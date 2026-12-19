@@ -283,18 +283,19 @@ def _remote_paths(url: str, fs: Any) -> set[str]:
 def _may_be_one_s3_object(input_file: str, output_file: str) -> bool:
     """Whether two S3 URLs with one key may name one object.
 
-    An access point reaches its bucket under an ARN or a `-s3alias` alias, so
-    the same key under either and under a bucket, or under two access points,
-    may be one object.
+    An access point reaches its bucket under an ARN, a `-s3alias` alias, an
+    S3 Express access point name (`--xa-s3`) or an Outposts alias (`--op-s3`),
+    so the same key under one of these and under a bucket, or under two access
+    points, may be one object.
     """
     urls = (input_file, output_file)
-    if not all(map(is_s3_filename, urls)):
+    if not all(url.startswith(("s3://", "s3a://")) for url in urls):
         return False
     (input_bucket, input_key), (output_bucket, output_key) = map(
         s3_bucket_and_key, urls
     )
     return input_key == output_key and any(
-        bucket.startswith("arn:") or bucket.endswith("-s3alias")
+        bucket.startswith("arn:") or bucket.endswith(("-s3alias", "--xa-s3", "--op-s3"))
         for bucket in (input_bucket, output_bucket)
     )
 

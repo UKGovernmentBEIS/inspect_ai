@@ -1,5 +1,4 @@
 import base64
-import contextlib
 import hashlib
 import io
 import json
@@ -35,7 +34,6 @@ from inspect_ai._util.asyncfiles import (
 )
 from inspect_ai._util.constants import get_deserializing_context
 from inspect_ai._util.content import ContentDocument
-from inspect_ai._util.error import WriteConflictError
 from inspect_ai._util.file import FileInfo, filesystem, local_path
 from inspect_ai.dataset import Sample
 from inspect_ai.event._info import InfoEvent
@@ -4039,16 +4037,15 @@ async def test_json_header_only_write_to_an_s3_version_is_refused(
 
 # a key with slashes at its start names the key without them, as on main
 @skip_if_trio
-@pytest.mark.parametrize("scheme", ["s3", "s3a"])
 async def test_json_header_only_write_with_a_leading_slash_keeps_the_samples(
-    s3_two_json_log_versions: tuple[str, list[str]], scheme: str
+    s3_two_json_log_versions: tuple[str, list[str]],
 ) -> None:
     location, _ = s3_two_json_log_versions
     bucket, key = location.removeprefix("s3://").split("/", 1)
     log = await read_eval_log_async(location, format="json")
     log.samples = None
     await write_eval_log_async(
-        log, f"{scheme}://{bucket}//{key}", format="json", header_only=True
+        log, f"s3://{bucket}//{key}", format="json", header_only=True
     )
     current = await read_eval_log_async(location, format="json")
     assert [sample.id for sample in current.samples or []] == ["new"]
@@ -4135,8 +4132,8 @@ def test_eval_log_with_a_hash_or_query_in_the_s3_key_round_trips(
     assert current.samples == log.samples
 
 
-# s3a:// reads, checks the ETag of and writes the key that s3:// does
-@pytest.mark.parametrize("char", ["#", "?"], ids=["hash", "query"])
+# s3a:// reads and writes the literal key through fsspec, as on main
+@pytest.mark.parametrize("char", ["", "#", "?"], ids=["plain", "hash", "query"])
 def test_s3a_header_only_edit_at_a_leading_slash_keeps_each_log(
     mock_s3: None, tmp_path: Path, char: str
 ) -> None:
@@ -4158,14 +4155,15 @@ def test_s3a_header_only_edit_at_a_leading_slash_keeps_each_log(
         s3.put_object(
             Bucket="test-bucket", Key=key, Body=Path(log.location).read_bytes()
         )
-    literal = s3.get_object(Bucket="test-bucket", Key=keys[1])["Body"].read()
+    normalized = s3.get_object(Bucket="test-bucket", Key=keys[0])["Body"].read()
 
     url = f"s3a://test-bucket//{prefix}/run{char}1.eval"
     log = read_eval_log(url)
+    assert log.eval.task == "literal"
     log.eval.metadata = {"edited": "header"}
-    with contextlib.suppress(WriteConflictError):
-        write_eval_log(log, url, if_match_etag=log.etag, header_only=True)
+    write_eval_log(log, url, if_match_etag=log.etag, header_only=True)
 
-    current = read_eval_log(f"s3://test-bucket/{keys[0]}")
-    assert current.samples == logs[0].samples
-    assert s3.get_object(Bucket="test-bucket", Key=keys[1])["Body"].read() == literal
+    current = read_eval_log(url)
+    assert current.eval.metadata == {"edited": "header"}
+    assert current.samples == logs[1].samples
+    assert s3.get_object(Bucket="test-bucket", Key=keys[0])["Body"].read() == normalized

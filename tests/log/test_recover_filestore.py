@@ -1,8 +1,15 @@
 """Tests for filestore-based eval log recovery."""
 
+import contextlib
+import importlib
 import json
 import os
+import socket
+import subprocess
+import sys
 import tempfile
+import time
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -13,6 +20,7 @@ import pytest
 from pydantic import JsonValue
 from pydantic_core import to_jsonable_python
 from test_helpers.buffer import simulate_crashed_buffer_db
+from test_helpers.utils import skip_if_trio
 
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.constants import LOG_SCHEMA_VERSION
@@ -720,6 +728,74 @@ def test_cleanup_sample_buffer_filestores_trio() -> None:
     CI (see the NOTE above the trio tests in test_eval_log.py).
     """
     anyio.run(_cleanup_filestores_scenario, backend="trio")
+
+
+@contextlib.contextmanager
+def _separate_moto_server() -> Iterator[str]:
+    """A moto server in its own process, so it shares no state with `mock_s3`."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server = subprocess.Popen(
+        [sys.executable, "-m", "moto.server", "-p", str(port)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        endpoint = f"http://127.0.0.1:{port}"
+        for _ in range(100):
+            with contextlib.suppress(OSError):
+                socket.create_connection(("127.0.0.1", port), timeout=0.1).close()
+                break
+            time.sleep(0.1)
+        yield endpoint
+    finally:
+        server.terminate()
+        server.wait()
+
+
+# s3a:// reads the log from fsspec's configured store, which owns the buffer
+@skip_if_trio
+async def test_cleanup_keeps_an_s3a_buffer_when_another_endpoint_lacks_the_log(
+    mock_s3: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import boto3
+
+    S3FileSystem = importlib.import_module("s3fs").S3FileSystem
+    with _separate_moto_server() as endpoint:
+        conf = importlib.import_module("fsspec.config").conf
+        monkeypatch.setitem(conf, "s3", {"endpoint_url": endpoint})
+        S3FileSystem.clear_instance_cache()
+        s3 = boto3.client("s3", endpoint_url=endpoint)
+        s3.create_bucket(
+            Bucket="test-bucket",
+            CreateBucketConfiguration={"LocationConstraint": "us-west-1"},
+        )
+        log = EvalLog(
+            eval=EvalSpec(
+                created=datetime.now(timezone.utc).isoformat(),
+                task="test_task",
+                model="mockllm/model",
+                dataset=EvalDataset(name="test", samples=1),
+                config=EvalConfig(),
+            ),
+            status="started",
+        )
+        await write_eval_log_async(log, str(tmp_path / "run.eval"))
+        body = (tmp_path / "run.eval").read_bytes()
+        s3.put_object(Bucket="test-bucket", Key="logs/run.eval", Body=body)
+        buffer = ["logs/.buffer/run/.keep", "logs/.buffer/run/manifest.json"]
+        for key in buffer:
+            s3.put_object(Bucket="test-bucket", Key=key, Body=b"{}")
+
+        try:
+            async with AsyncFilesystem():
+                await cleanup_sample_buffer_filestores("s3a://test-bucket/logs")
+        finally:
+            S3FileSystem.clear_instance_cache()
+
+        listed = s3.list_objects_v2(Bucket="test-bucket", Prefix="logs/.buffer/")
+        assert sorted(o["Key"] for o in listed.get("Contents", [])) == buffer
 
 
 def _create_multi_sample_fixture(temp_dir: str) -> tuple[str, Manifest]:

@@ -428,7 +428,7 @@ class EvalRecorder(FileRecorder):
                 if not fs.is_local() and header_only is False:
                     with tempfile.NamedTemporaryFile(delete=False) as temp:
                         temp_log = temp.name
-                    if fs.is_s3():
+                    if is_s3_filename(location):
                         # download file and get ETag so it matches the content
                         etag = await _s3_download_with_etag(
                             location, temp_log, async_fs
@@ -449,7 +449,7 @@ class EvalRecorder(FileRecorder):
 
                 if etag is not None:
                     log.etag = etag
-                elif fs.is_s3() and header_only:
+                elif is_s3_filename(location) and header_only:
                     # ETag is captured from the S3 response used to read the
                     # central directory, so no extra request is needed.
                     log.etag = reader.etag
@@ -564,8 +564,7 @@ class EvalRecorder(FileRecorder):
         if_match_etag: str | None = None,
         header_only: bool = False,
     ) -> str | None:
-        fs = filesystem(location)
-        if fs.is_s3() and (if_match_etag is not None or header_only):
+        if is_s3_filename(location) and (if_match_etag is not None or header_only):
             return await cls._write_log_s3(
                 location, log, if_match_etag, header_only=header_only
             )

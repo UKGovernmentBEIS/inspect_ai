@@ -773,6 +773,18 @@ _ARN = "arn:aws:s3:us-west-1:123456789012:accesspoint"
         ("s3://bucket/log.eval", "s3://ap-abc-s3alias/log.eval", True),
         ("s3a://ap-abc-s3alias/log.eval", "s3://bucket/log.eval", True),
         ("s3://ap-abc-s3alias/log.eval", "s3://bucket/other.eval", False),
+        (
+            "s3://bucket--usw2-az1--x-s3/log.eval",
+            "s3://ap--usw2-az1--xa-s3/log.eval",
+            True,
+        ),
+        (
+            "s3a://ap--usw2-az1--xa-s3/log.eval",
+            "s3://bucket--usw2-az1--x-s3/log.eval",
+            True,
+        ),
+        ("s3://ap-abc--op-s3/log.eval", "s3://bucket/log.eval", True),
+        ("s3://ap--usw2-az1--xa-s3/log.eval", "s3://ap-abc--op-s3/log.eval", True),
     ],
     ids=[
         "protocol-alias",
@@ -789,6 +801,10 @@ _ARN = "arn:aws:s3:us-west-1:123456789012:accesspoint"
         "bucket-to-alias",
         "alias-to-bucket",
         "alias-different-key",
+        "directory-bucket-to-express-access-point",
+        "express-access-point-to-directory-bucket",
+        "outposts-alias-to-bucket",
+        "express-access-point-to-outposts-alias",
     ],
 )
 def test_is_same_log_file_remote(input_file: str, output_file: str, same: bool) -> None:
@@ -2483,9 +2499,8 @@ def test_stream_convert_s3_to_a_key_with_a_fragment_or_query_keeps_the_input(
 
 @pytest.mark.parametrize("stream", [False, 1])
 @pytest.mark.parametrize("to", ["eval", "json"])
-@pytest.mark.parametrize("scheme", ["s3", "s3a"])
 def test_convert_without_overwrite_refuses_the_s3_key_it_would_write(
-    mock_s3: None, scheme: str, to: Literal["eval", "json"], stream: int | bool
+    mock_s3: None, to: Literal["eval", "json"], stream: int | bool
 ) -> None:
     """The recorder writes `s3://bucket//x` to the key `x`."""
     import shortuuid
@@ -2493,7 +2508,7 @@ def test_convert_without_overwrite_refuses_the_s3_key_it_would_write(
     root = f"convert-{shortuuid.uuid()}"
     source_file = f"s3://test-bucket/{root}/src/log.eval"
     _write_four_sample_log(source_file)
-    output_dir = f"{scheme}://test-bucket//{root}"
+    output_dir = f"s3://test-bucket//{root}"
     key = f"{root}/log.{to}"
     s3 = boto3.client("s3")
     s3.put_object(Bucket="test-bucket", Key=key, Body=b"existing")
@@ -2509,15 +2524,17 @@ def test_convert_without_overwrite_refuses_the_s3_key_it_would_write(
     assert s3.get_object(Bucket="test-bucket", Key=key)["Body"].read() == b"existing"
 
 
+@pytest.mark.parametrize("suffix", ["-s3alias", "--xa-s3", "--op-s3"])
 @pytest.mark.parametrize("to_alias", [True, False], ids=["to-alias", "from-alias"])
 def test_stream_convert_s3_between_a_bucket_and_an_access_point_alias_is_refused(
-    mock_s3: None, to_alias: bool
+    mock_s3: None, monkeypatch: pytest.MonkeyPatch, to_alias: bool, suffix: str
 ) -> None:
     import shortuuid
 
     # moto serves the alias as a bucket of its own, so the source is checked
-    # where it was written
-    alias = f"ap-{shortuuid.uuid().lower()[:8]}-s3alias"
+    # where it was written; it has no S3 Express sessions for `--xa-s3`
+    monkeypatch.setenv("AWS_S3_DISABLE_EXPRESS_SESSION_AUTH", "true")
+    alias = f"ap-{shortuuid.uuid().lower()[:8]}{suffix}"
     s3 = boto3.client("s3")
     s3.create_bucket(
         Bucket=alias, CreateBucketConfiguration={"LocationConstraint": "us-west-1"}

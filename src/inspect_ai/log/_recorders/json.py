@@ -10,7 +10,11 @@ from pydantic import BaseModel, Field
 from pydantic_core import from_json
 from typing_extensions import override
 
-from inspect_ai._util.asyncfiles import AsyncFilesystem, s3_bucket_and_key
+from inspect_ai._util.asyncfiles import (
+    AsyncFilesystem,
+    is_s3_filename,
+    s3_bucket_and_key,
+)
 from inspect_ai._util.atomic_write import atomic_write_bytes
 from inspect_ai._util.constants import (
     LOG_SCHEMA_VERSION,
@@ -323,7 +327,7 @@ class JSONRecorder(FileRecorder):
             # Fast path: header only
             try:
                 log = _read_header_streaming(location)
-                if fs.is_s3():
+                if is_s3_filename(location):
                     file_info = fs.info(location)
                     log.etag = file_info.etag
                 return log
@@ -339,7 +343,7 @@ class JSONRecorder(FileRecorder):
                     raise ValueError(f"Unable to read log file: {location}") from ex
 
         # full reads (and fallback to streaming reads if they encounter invalid json characters)
-        if fs.is_s3():
+        if is_s3_filename(location):
             # read content and get ETag such that they always match
             content, etag = await _s3_read_with_etag(location)
             raw_data = from_json(content)
@@ -397,7 +401,7 @@ class JSONRecorder(FileRecorder):
         """
         from inspect_ai.log._file import eval_log_json
 
-        if filesystem(location).is_s3():
+        if is_s3_filename(location):
             # look up, merge and upload the key the S3 write goes to: s3fs
             # keeps slashes at the start of a key that it drops
             location = "s3://{}/{}".format(*s3_bucket_and_key(location))
@@ -427,7 +431,7 @@ class JSONRecorder(FileRecorder):
         # the resulting bytes are immutable and safe to hand to a thread)
         log_bytes = eval_log_json(log)
 
-        if fs.is_s3():
+        if is_s3_filename(location):
             bucket, key = s3_bucket_and_key(location)
             async with AsyncFilesystem() as async_fs:
                 if if_match_etag is not None:
