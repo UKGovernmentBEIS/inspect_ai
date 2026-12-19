@@ -5469,10 +5469,19 @@ def test_log_record_during_buffer_write_is_missing_from_store(
     monkeypatch.setattr(TaskLogger, "log_sample_event", log_during_write)
     log = run(agent_task(samples=1), tmp_path, tamper_evident_store=evalhost_env.url)
     assert log.status == "success", log.error
-    assert log.samples and any(
-        isinstance(e, LoggerEvent)
-        and e.message.message.endswith("Unclosed client session")
+    assert log.samples
+    injected = [
+        e
         for e in log.samples[0].events
-    )
+        if isinstance(e, LoggerEvent)
+        and e.message.message.endswith("Unclosed client session")
+    ]
+    assert len(injected) == 1, injected
+    stored = {
+        row.event_id
+        for record in _sample_records(evalhost_env, log.eval.eval_id)
+        for row in record.rows.events
+    }
+    assert injected[0].uuid and injected[0].uuid not in stored
     findings = tamper_check(evalhost_env, tmp_path).findings
     assert [f.kind for f in findings] == ["event_mismatch"], findings
