@@ -180,11 +180,7 @@ class SGLangAPI(OpenAICompatibleAPI):
             raise pip_dependency_error("SGLang Server", ["sglang"])
 
         # no key was configured: use a random one, not a publicly known default
-        # a key given as a server arg is the configured key, so that the
-        # server is never launched with two
-        args_keys = [self.server_args.pop(k, None) for k in ("api_key", "api-key")]
-        args_key = next((str(k) for k in args_keys if k), None)
-        api_key = api_key or args_key or secrets.token_hex(32)
+        api_key = api_key or secrets.token_hex(32)
 
         # Handle device configuration
         self.server_args, env_vars = configure_devices(

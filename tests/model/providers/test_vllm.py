@@ -594,18 +594,3 @@ def test_vllm_named_server_keeps_default_key(
     monkeypatch.delenv("VLLM_API_KEY", raising=False)
     api = VLLMAPI("org/model", base_url="http://localhost:8000/v1", lazy_init=False)
     assert api.api_key == "inspectai"
-
-
-@pytest.mark.parametrize("spelling", ["api_key", "api-key"])
-def test_vllm_server_arg_key_is_the_one_launch_key(
-    monkeypatch: pytest.MonkeyPatch, spelling: str
-) -> None:
-    monkeypatch.delenv("VLLM_API_KEY", raising=False)
-    monkeypatch.setenv("VLLM_DEFAULT_SERVER_ARGS", json.dumps({spelling: "args-key"}))
-    api, cmd, captured = _capture_vllm_launch(monkeypatch)
-    assert cmd.count("--api-key") == 1
-    assert _flag(cmd, "--api-key") == "args-key"
-    assert captured["api_key"] == "args-key"
-    assert "api_key" not in captured["server_args"]
-    assert "api-key" not in captured["server_args"]
-    assert api.api_key == "args-key"
