@@ -5445,17 +5445,17 @@ def test_task_retry_attempts_after_failed_write_has_no_findings(
     assert report.inconclusive_samples == [], report
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="https://github.com/UKGovernmentBEIS/inspect_ai/issues/7485: the "
-    "transcript skips a subscriber that is mid-callback, so the record reaches "
-    "the .eval file but not the store",
-)
-def test_log_record_during_buffer_write_reaches_store(
+def test_log_record_during_buffer_write_is_missing_from_store(
     evalhost_env: MotoStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A log record emitted while an event is buffered (eg. by a finalizer the garbage collector runs) is in the store as in the .eval file."""
+    """Pins https://github.com/UKGovernmentBEIS/inspect_ai/issues/7485.
+
+    A log record emitted while an event is buffered (eg. by a finalizer the
+    garbage collector runs) reaches the .eval file but not the store: the
+    transcript skips a subscriber that is mid-callback. The tamper check then
+    reports one ``event_mismatch``. When that changes, update this test and
+    the issue.
+    """
     log_sample_event = TaskLogger.log_sample_event
     calls = 0
 
@@ -5474,4 +5474,5 @@ def test_log_record_during_buffer_write_reaches_store(
         and e.message.message.endswith("Unclosed client session")
         for e in log.samples[0].events
     )
-    assert tamper_check(evalhost_env, tmp_path).findings == []
+    findings = tamper_check(evalhost_env, tmp_path).findings
+    assert [f.kind for f in findings] == ["event_mismatch"], findings

@@ -3654,11 +3654,7 @@ def _drop_http_filesystems() -> None:
     and the record can land in the transcript of a later test.
     """
     http = fsspec.get_filesystem_class("http")
-    cached = [
-        *inspect_ai._view.common._async_connections.values(),
-        *http._cache.values(),
-    ]
-    for fs in cached:
+    for fs in inspect_ai._view.common._async_connections.values():
         if isinstance(fs, http) and fs._session is not None:
             http.close_session(None, fs._session)
     inspect_ai._view.common._async_connections.clear()
