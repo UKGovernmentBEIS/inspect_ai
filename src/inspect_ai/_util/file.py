@@ -611,11 +611,6 @@ def default_fs_options(file: str) -> dict[str, Any]:
         raise PrerequisiteError(
             "ERROR: The s3 interface is not supported when running under the trio async backend."
         )
-    if scheme == "s3a" and "?versionId=" in file:
-        # s3fs would write or delete the current object, not the version
-        raise ValueError(
-            f"{file} cannot be used: an s3a:// URL with '?versionId=' is not supported."
-        )
     if scheme == "hf":
         _ensure_hf_filesystem_dependencies()
 

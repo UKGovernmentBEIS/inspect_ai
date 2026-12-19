@@ -3987,23 +3987,31 @@ def test_json_log_reads_the_s3_version_a_url_names(
 
 
 @pytest.mark.parametrize("header_only", [True, False])
-@pytest.mark.parametrize("scheme", ["s3", "s3a"])
 def test_json_log_read_of_an_s3_version_with_a_leading_slash_is_refused(
-    s3_two_json_log_versions: tuple[str, list[str]], scheme: str, header_only: bool
+    s3_two_json_log_versions: tuple[str, list[str]], header_only: bool
 ) -> None:
     location, (old, _) = s3_two_json_log_versions
     bucket, key = location.removeprefix("s3://").split("/", 1)
-    url = f"{scheme}://{bucket}//{key}?versionId={old}"
+    url = f"s3://{bucket}//{key}?versionId={old}"
     with pytest.raises(ValueError, match="cannot be used"):
         read_eval_log(url, header_only=header_only, format="json")
 
 
-@pytest.mark.parametrize("scheme", ["s3", "s3a"])
-async def test_async_filesystem_refuses_an_s3_version_id(
-    s3_two_json_log_versions: tuple[str, list[str]], scheme: str
+# s3a:// reads the named version, as on main
+def test_s3a_json_header_read_of_a_version_reads_it(
+    s3_two_json_log_versions: tuple[str, list[str]],
 ) -> None:
     location, (old, _) = s3_two_json_log_versions
-    url = f"{scheme}://{location.removeprefix('s3://')}?versionId={old}"
+    url = f"s3a://{location.removeprefix('s3://')}?versionId={old}"
+    header = read_eval_log(url, header_only=True, format="json")
+    assert header.eval.task == "old"
+
+
+async def test_async_filesystem_refuses_an_s3_version_id(
+    s3_two_json_log_versions: tuple[str, list[str]],
+) -> None:
+    location, (old, _) = s3_two_json_log_versions
+    url = f"{location}?versionId={old}"
     before = _s3_object_versions(location)
     async with AsyncFilesystem() as fs:
         with pytest.raises(ValueError, match="cannot be used"):

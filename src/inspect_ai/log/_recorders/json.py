@@ -314,7 +314,7 @@ class JSONRecorder(FileRecorder):
     ) -> EvalLog:
         fs = filesystem(location)
         if (
-            fs.is_s3()
+            is_s3_filename(location)
             and "?versionId=" in location
             and fs.fs.split_path(location)[1].startswith("/")
         ):
