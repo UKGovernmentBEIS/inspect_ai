@@ -327,7 +327,7 @@ class JSONRecorder(FileRecorder):
             # Fast path: header only
             try:
                 log = _read_header_streaming(location)
-                if is_s3_filename(location):
+                if fs.is_s3():
                     file_info = fs.info(location)
                     log.etag = file_info.etag
                 return log
@@ -343,7 +343,7 @@ class JSONRecorder(FileRecorder):
                     raise ValueError(f"Unable to read log file: {location}") from ex
 
         # full reads (and fallback to streaming reads if they encounter invalid json characters)
-        if is_s3_filename(location):
+        if fs.is_s3():
             # read content and get ETag such that they always match
             content, etag = await _s3_read_with_etag(location)
             raw_data = from_json(content)
@@ -431,7 +431,7 @@ class JSONRecorder(FileRecorder):
         # the resulting bytes are immutable and safe to hand to a thread)
         log_bytes = eval_log_json(log)
 
-        if is_s3_filename(location):
+        if fs.is_s3():
             bucket, key = s3_bucket_and_key(location)
             async with AsyncFilesystem() as async_fs:
                 if if_match_etag is not None:

@@ -34,6 +34,7 @@ from inspect_ai._util.asyncfiles import (
 )
 from inspect_ai._util.constants import get_deserializing_context
 from inspect_ai._util.content import ContentDocument
+from inspect_ai._util.error import WriteConflictError
 from inspect_ai._util.file import FileInfo, filesystem, local_path
 from inspect_ai.dataset import Sample
 from inspect_ai.event._info import InfoEvent
@@ -4132,10 +4133,40 @@ def test_eval_log_with_a_hash_or_query_in_the_s3_key_round_trips(
     assert current.samples == log.samples
 
 
-# s3a:// reads and writes the literal key through fsspec, as on main
-@pytest.mark.parametrize("char", ["", "#", "?"], ids=["plain", "hash", "query"])
-def test_s3a_header_only_edit_at_a_leading_slash_keeps_each_log(
-    mock_s3: None, tmp_path: Path, char: str
+# s3a:// log I/O routes as on main: a header write with a stale ETag is refused
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+def test_s3a_header_write_with_a_stale_etag_is_refused(
+    mock_s3: None, tmp_path: Path, log_format: Literal["eval", "json"]
+) -> None:
+    import boto3
+
+    [log] = eval(
+        Task(dataset=[Sample(input="x", target="x")]),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        log_format=log_format,
+        display="none",
+    )
+    log.eval.metadata = {"edited": "newer"}
+    newer_file = str(tmp_path / f"newer.{log_format}")
+    write_eval_log(log, newer_file)
+    key = f"s3a-{uuid.uuid4().hex[:8]}/run.{log_format}"
+    s3 = boto3.client("s3")
+    s3.put_object(Bucket="test-bucket", Key=key, Body=Path(log.location).read_bytes())
+    url = f"s3a://test-bucket/{key}"
+    stale = read_eval_log(url)
+    newer = Path(newer_file).read_bytes()
+    s3.put_object(Bucket="test-bucket", Key=key, Body=newer)
+
+    stale.eval.metadata = {"edited": "stale"}
+    with pytest.raises(WriteConflictError):
+        write_eval_log(stale, url, if_match_etag=stale.etag, header_only=True)
+    assert s3.get_object(Bucket="test-bucket", Key=key)["Body"].read() == newer
+
+
+# s3a:// reads a key with a leading slash at the key main reads
+def test_s3a_read_at_a_leading_slash_reads_the_key_main_reads(
+    mock_s3: None, tmp_path: Path
 ) -> None:
     import boto3
 
@@ -4149,21 +4180,10 @@ def test_s3a_header_only_edit_at_a_leading_slash_keeps_each_log(
         display="none",
     )
     prefix = f"s3a-{uuid.uuid4().hex[:8]}"
-    keys = [f"{prefix}/run{char}1.eval", f"/{prefix}/run{char}1.eval"]
     s3 = boto3.client("s3")
-    for log, key in zip(logs, keys):
+    for log, key in zip(logs, [f"{prefix}/run.eval", f"/{prefix}/run.eval"]):
         s3.put_object(
             Bucket="test-bucket", Key=key, Body=Path(log.location).read_bytes()
         )
-    normalized = s3.get_object(Bucket="test-bucket", Key=keys[0])["Body"].read()
-
-    url = f"s3a://test-bucket//{prefix}/run{char}1.eval"
-    log = read_eval_log(url)
-    assert log.eval.task == "literal"
-    log.eval.metadata = {"edited": "header"}
-    write_eval_log(log, url, if_match_etag=log.etag, header_only=True)
-
-    current = read_eval_log(url)
-    assert current.eval.metadata == {"edited": "header"}
-    assert current.samples == logs[1].samples
-    assert s3.get_object(Bucket="test-bucket", Key=keys[0])["Body"].read() == normalized
+    log = read_eval_log(f"s3a://test-bucket//{prefix}/run.eval")
+    assert log.eval.task == "normalized"

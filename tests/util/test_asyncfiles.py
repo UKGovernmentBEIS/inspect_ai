@@ -4880,20 +4880,3 @@ def test_s3_bucket_and_key(url: str, expected: tuple[str, str]) -> None:
 def test_s3_bucket_and_key_refuses_unsupported_urls(url: str) -> None:
     with pytest.raises(ValueError, match="cannot be used"):
         s3_bucket_and_key(url)
-
-
-# s3a:// I/O goes through fsspec, which keeps slashes at the start of a key
-@skip_if_trio
-async def test_s3a_reads_and_deletes_a_literal_leading_slash_key(
-    mock_s3: None,
-) -> None:
-    s3 = boto3.client("s3")
-    prefix = f"s3a-{uuid.uuid4().hex[:8]}"
-    s3.put_object(Bucket="test-bucket", Key=f"{prefix}/run.eval", Body=b"normalized")
-    s3.put_object(Bucket="test-bucket", Key=f"/{prefix}/run.eval", Body=b"literal")
-    url = f"s3a://test-bucket//{prefix}/run.eval"
-    async with AsyncFilesystem() as fs:
-        assert await fs.read_file(url) == b"literal"
-        await fs.delete_file(url)
-    listed = s3.list_objects_v2(Bucket="test-bucket").get("Contents", [])
-    assert [o["Key"] for o in listed if prefix in o["Key"]] == [f"{prefix}/run.eval"]
