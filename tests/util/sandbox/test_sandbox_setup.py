@@ -748,8 +748,9 @@ async def test_sample_configs_resolve_against_the_task_directory(
 
 
 @pytest.mark.parametrize("route", ["declared", "eval", "task_with"])
+@pytest.mark.parametrize("has_launch_file", [True, False])
 async def test_package_task_caller_sandbox_resolves_against_the_launch_directory(
-    dirs: Dirs, route: str
+    dirs: Dirs, route: str, has_launch_file: bool
 ) -> None:
     """A caller's relative sandbox config names the launch directory's file.
 
@@ -757,10 +758,12 @@ async def test_package_task_caller_sandbox_resolves_against_the_launch_directory
     directory and the launch directory hold a different `compose.yaml`.
     The task's own declaration resolves against its module directory; an
     override passed to `eval(sandbox=...)` (as CLI `--sandbox` is) or set
-    with `task_with()` resolves against the launch directory.
+    with `task_with()` resolves against the launch directory, even when
+    the launch file is missing and a same-named package file exists.
     """
-    for directory in dirs:
-        (directory / "compose.yaml").write_text(f"name: {directory.name}\n")
+    (dirs.task / "compose.yaml").write_text("name: task\n")
+    if has_launch_file:
+        (dirs.launch / "compose.yaml").write_text("name: launch\n")
     spec = SandboxEnvironmentSpec("setup_probe", "compose.yaml")
     task = _package_task_in(dirs.task, dataset=[Sample(input="x")], sandbox=spec)
 
@@ -777,9 +780,19 @@ async def test_package_task_caller_sandbox_resolves_against_the_launch_directory
         [log] = await eval_async(task, model="mockllm/model", sandbox=eval_sandbox)
     assert log.status == "success", log.error
 
-    expected = (expected_dir / "compose.yaml").as_posix()
+    # The probe accepts an unresolved string, unlike a provider that opens
+    # the file. Verify that neither hook substitutes the existing package file.
+    expected = (
+        (expected_dir / "compose.yaml").as_posix()
+        if route == "declared" or has_launch_file
+        else "compose.yaml"
+    )
     for hook in ["task_init", "sample_init"]:
-        assert [c.config for c in ProbeState.hooks(hook)] == [expected], hook
+        [call] = ProbeState.hooks(hook)
+        assert call.config == expected, hook
+        if route != "declared" and not has_launch_file:
+            assert _same_dir(call.cwd, dirs.launch), hook
+            assert not (dirs.launch / expected).exists(), hook
 
 
 @pytest.mark.parametrize("config", [None, "compose.yaml", '{"image": "python:3.12"}'])

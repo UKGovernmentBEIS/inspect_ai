@@ -50,7 +50,6 @@ from inspect_ai.util._sandbox.context import (
 from inspect_ai.util._sandbox.docker.docker import DockerSandboxEnvironment
 from inspect_ai.util._sandbox.environment import (
     SandboxEnvironment,
-    SandboxEnvironmentConfigType,
     SandboxEnvironmentSpec,
     TaskInitEnvironment,
 )
@@ -369,13 +368,10 @@ async def resolve_sandbox(
 ) -> SandboxEnvironmentSpec | None:
     """Resolve a sample's sandbox from the task's sandbox and its own.
 
-    The resolved config's relative paths are made absolute against
-    `task_dir` (see `resolve_config_paths()`), so a sample's own relative
-    config resolves the same way for setup and at sample start.
+    The task config was already resolved by the loader against its source
+    directory. Only a selected sample config is resolved against `task_dir`,
+    both for setup and at sample start.
     """
-    # resolved sandbox
-    resolved_sandbox: SandboxEnvironmentSpec | None = None
-
     # resolve sandbox (task type overrides sample type, but sample config
     # file overrides task config file if they have the same type or if
     # the sample has a docker compatible config)
@@ -394,9 +390,10 @@ async def resolve_sandbox(
                 )
             )
         ):
-            sandbox_config: SandboxEnvironmentConfigType | None = sample.sandbox.config
+            return SandboxEnvironmentSpec(
+                task_sandbox.type, resolve_config_paths(sample.sandbox.config, task_dir)
+            )
         else:
-            sandbox_config = task_sandbox.config
             # a sample config only reaches this branch when it is declared for
             # another sandbox type and is not carried over. The message leaves
             # out the file name, as warn_once dedupes on the message text.
@@ -432,17 +429,14 @@ async def resolve_sandbox(
                         f"configuration that the '{task_sandbox.type}' sandbox does "
                         "not support, so it will not be used.",
                     )
-        resolved_sandbox = SandboxEnvironmentSpec(task_sandbox.type, sandbox_config)
-    elif sample.sandbox is not None:
-        resolved_sandbox = sample.sandbox
-
-    if resolved_sandbox is not None:
-        resolved_sandbox = SandboxEnvironmentSpec(
-            resolved_sandbox.type,
-            resolve_config_paths(resolved_sandbox.config, task_dir),
+        # A missing task path can still be relative. Do not retry it against
+        # the sample's base directory and silently select a different file.
+        return task_sandbox
+    if sample.sandbox is not None:
+        return SandboxEnvironmentSpec(
+            sample.sandbox.type, resolve_config_paths(sample.sandbox.config, task_dir)
         )
-
-    return resolved_sandbox
+    return None
 
 
 async def _retrying_httpx_get(
