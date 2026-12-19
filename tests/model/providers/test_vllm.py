@@ -1,17 +1,26 @@
 import json
+from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
-from typing import Any
+from typing import Any, NamedTuple, cast
 
 import anyio
 import pytest
 from anyio.abc import TaskStatus
 from test_helpers.utils import skip_if_github_action, skip_if_no_vllm
 
+from inspect_ai._util.constants import BASE_64_DATA_REMOVED
+from inspect_ai._util.images import UnresolvedMediaError
+from inspect_ai.event import ModelEvent
+from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import (
     ChatMessageUser,
+    ContentImage,
+    ContentText,
+    ContentVideo,
     GenerateConfig,
     get_model,
+    messages_to_openai,
 )
 from inspect_ai.model._model_config import model_to_model_config
 from inspect_ai.model._model_data.model_data import ModelInfo
@@ -23,23 +32,20 @@ from inspect_ai.model._providers.vllm import (
 )
 
 
-@pytest.mark.parametrize(
-    "provider,model_args,path",
-    [
-        pytest.param("vllm", {}, "/v1/chat/completions", id="default-lazy"),
-        pytest.param("vllm", {"lazy_init": False}, "/v1/chat/completions", id="eager"),
-        pytest.param("vllm-completions", {}, "/v1/completions", id="completions"),
-    ],
-)
-async def test_vllm_generate_against_http_server(
+class _VLLMHTTPServer(NamedTuple):
+    base_url: str
+    paths: list[str]
+    requests: list[dict[str, Any]]
+
+
+@pytest.fixture
+def vllm_http_server(
     monkeypatch: pytest.MonkeyPatch,
     isolated_model_registry: None,
-    provider: str,
-    model_args: dict[str, Any],
-    path: str,
-) -> None:
+) -> Iterator[_VLLMHTTPServer]:
     monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
     paths: list[str] = []
+    requests: list[dict[str, Any]] = []
 
     class Handler(BaseHTTPRequestHandler):
         def reply(self, payload: dict[str, object]) -> None:
@@ -53,7 +59,9 @@ async def test_vllm_generate_against_http_server(
             self.reply({"data": [{"id": "my-model", "max_model_len": 4096}]})
 
         def do_POST(self) -> None:
-            self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append(
+                json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            )
             chat = self.path == "/v1/chat/completions"
             choice = (
                 {"message": {"role": "assistant", "content": "ok"}}
@@ -74,18 +82,90 @@ async def test_vllm_generate_against_http_server(
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            async with get_model(
-                f"{provider}/my-model",
+            yield _VLLMHTTPServer(
                 base_url=f"http://127.0.0.1:{server.server_port}/v1",
-                config=GenerateConfig(max_retries=0),
-                memoize=False,
-                **model_args,
-            ) as model:
-                assert (await model.generate("Hi")).completion == "ok"
+                paths=paths,
+                requests=requests,
+            )
         finally:
             server.shutdown()
             thread.join()
-    assert paths == ["/v1/models", path]
+
+
+@pytest.mark.parametrize(
+    "provider,model_args,path",
+    [
+        pytest.param("vllm", {}, "/v1/chat/completions", id="default-lazy"),
+        pytest.param("vllm", {"lazy_init": False}, "/v1/chat/completions", id="eager"),
+        pytest.param("vllm-completions", {}, "/v1/completions", id="completions"),
+    ],
+)
+async def test_vllm_generate_against_http_server(
+    vllm_http_server: _VLLMHTTPServer,
+    provider: str,
+    model_args: dict[str, Any],
+    path: str,
+) -> None:
+    async with get_model(
+        f"{provider}/my-model",
+        base_url=vllm_http_server.base_url,
+        config=GenerateConfig(max_retries=0),
+        memoize=False,
+        **model_args,
+    ) as model:
+        assert (await model.generate("Hi")).completion == "ok"
+    assert vllm_http_server.paths == ["/v1/models", path]
+
+
+async def test_vllm_video_input(vllm_http_server: _VLLMHTTPServer) -> None:
+    video = "data:video/mp4;base64,AAAA"
+    image = "data:image/png;base64,iVBORw0KGgo="
+    message = ChatMessageUser(
+        content=[
+            ContentText(text="Compare"),
+            ContentImage(image=image),
+            ContentVideo(video=video, format="mp4"),
+            ContentText(text="with this clip"),
+            ContentVideo(video="data:;base64,AQID", format="mov"),
+        ]
+    )
+    init_transcript(Transcript())
+    async with get_model(
+        "vllm/my-model", base_url=vllm_http_server.base_url, memoize=False
+    ) as model:
+        assert (await model.generate([message])).completion == "ok"
+
+    (request,) = vllm_http_server.requests
+    assert request["messages"][0]["content"] == [
+        {"type": "text", "text": "Compare"},
+        {"type": "image_url", "image_url": {"url": image, "detail": "auto"}},
+        {"type": "video_url", "video_url": {"url": video}},
+        {"type": "text", "text": "with this clip"},
+        {"type": "video_url", "video_url": {"url": "data:video/quicktime;base64,AQID"}},
+    ]
+    (event,) = [e for e in transcript().events if isinstance(e, ModelEvent)]
+    assert event.call is not None
+    logged = cast(list[dict[str, Any]], event.call.request["messages"])
+    for index in (2, 4):
+        assert logged[0]["content"][index]["video_url"]["url"] == BASE_64_DATA_REMOVED
+
+
+async def test_openai_chat_still_rejects_video() -> None:
+    video = ContentVideo(video="data:video/mp4;base64,AAAA", format="mp4")
+    with pytest.raises(RuntimeError, match="Video content is not currently supported"):
+        await messages_to_openai([ChatMessageUser(content=[video])])
+
+
+async def test_vllm_serializer_rejects_unresolved_video(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
+    api = VLLMAPI("my-model")
+    message = ChatMessageUser(
+        content=[ContentVideo(video="file:///tmp/clip.mp4", format="mp4")]
+    )
+    with pytest.raises(UnresolvedMediaError, match="materialized"):
+        await api.messages_to_openai([message])
 
 
 async def test_vllm_reresolve_preserves_pending_rebuild(
