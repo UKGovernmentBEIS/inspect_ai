@@ -626,12 +626,21 @@ def test_sglang_started_server_binds_loopback_with_generated_key(
 def test_sglang_started_server_keeps_configured_host_and_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("SGLANG_API_KEY", "env-key")
-    api, cmd, _ = _capture_sglang_launch(monkeypatch, host="0.0.0.0")
+    monkeypatch.delenv("SGLANG_API_KEY", raising=False)
+    api, cmd, _ = _capture_sglang_launch(monkeypatch, host="0.0.0.0", api_key="k")
     assert _flag(cmd, "--host") == "0.0.0.0"
-    assert _flag(cmd, "--api-key") == "env-key"
-    assert api.api_key == "env-key"
+    assert _flag(cmd, "--api-key") == "k"
+    assert api.api_key == "k"
 
-    api, cmd, _ = _capture_sglang_launch(monkeypatch, api_key="arg-key")
-    assert _flag(cmd, "--api-key") == "arg-key"
-    assert api.api_key == "arg-key"
+    # an explicit key equal to the old default is kept
+    api, cmd, _ = _capture_sglang_launch(monkeypatch, api_key="inspectai")
+    assert _flag(cmd, "--api-key") == "inspectai"
+
+
+def test_sglang_generated_key_is_never_parsed_as_a_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SGLANG_API_KEY", raising=False)
+    for _ in range(200):
+        _, cmd, _ = _capture_sglang_launch(monkeypatch)
+        assert _flag(cmd, "--api-key").isalnum()

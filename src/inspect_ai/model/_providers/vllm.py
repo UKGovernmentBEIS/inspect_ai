@@ -180,6 +180,9 @@ class VLLMAPI(OpenAICompatibleAPI):
         if base_url and port:
             raise ValueError("base_url and port cannot both be provided.")
 
+        # whether a key was configured: only an unconfigured key is replaced
+        # with a random one when this process starts the server
+        self._api_key_configured = bool(api_key or os.environ.get("VLLM_API_KEY"))
         self.api_key = api_key or os.environ.get("VLLM_API_KEY", "inspectai")
         self.api_key_vars = ["VLLM_API_KEY"]
         self.model_name = model_name
@@ -243,10 +246,10 @@ class VLLMAPI(OpenAICompatibleAPI):
             external_url = self._init_base_url or os.environ.get("VLLM_BASE_URL")
             if not external_url:
                 self._apply_api_key_overrides()
-                # no key was configured: a server this process starts gets
-                # a random one, not a publicly known default
-                if self.api_key == "inspectai":
-                    self.api_key = secrets.token_urlsafe(32)
+                # no key was configured or supplied by a hook: a server this
+                # process starts gets a random one, not a known default
+                if not self._api_key_configured and self.api_key == "inspectai":
+                    self.api_key = secrets.token_hex(32)
             server.api_key = self.api_key
             if external_url:
                 server.base_url = external_url

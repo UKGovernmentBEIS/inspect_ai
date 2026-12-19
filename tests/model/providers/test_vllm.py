@@ -564,6 +564,30 @@ def test_vllm_started_server_keeps_configured_host_and_key(
     assert api.api_key == "arg-key"
 
 
+@pytest.mark.parametrize("source", ["arg", "env"])
+def test_vllm_started_server_keeps_an_explicit_old_default_key(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    kwargs: dict[str, Any] = {}
+    if source == "arg":
+        kwargs["api_key"] = "inspectai"
+    else:
+        monkeypatch.setenv("VLLM_API_KEY", "inspectai")
+    api, cmd, _ = _capture_vllm_launch(monkeypatch, **kwargs)
+    assert _flag(cmd, "--api-key") == "inspectai"
+    assert api.api_key == "inspectai"
+
+
+def test_vllm_generated_key_is_never_parsed_as_a_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    for _ in range(200):
+        _, cmd, _ = _capture_vllm_launch(monkeypatch)
+        assert _flag(cmd, "--api-key").isalnum()
+
+
 def test_vllm_named_server_keeps_default_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
