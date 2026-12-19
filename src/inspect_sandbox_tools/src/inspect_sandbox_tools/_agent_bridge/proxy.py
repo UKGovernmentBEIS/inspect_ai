@@ -2293,8 +2293,13 @@ async def model_proxy_server(
                 return _google_missing_model()
             json_body["model"] = model_name
 
+            # Only the CLI version is needed to select the reply format.
+            agent = request["headers"].get("user-agent", "")
+            cli = re.match(r"GeminiCLI(?:-tui)?/[0-9]+\.[0-9]+\.[0-9]+(?=/| |$)", agent)
             completion = await call_bridge_model_service_async(
-                "generate_google", json_data=json_body
+                "generate_google",
+                json_data=json_body,
+                **({"headers": {"user-agent": cli.group()}} if cli else {}),
             )
 
             error = _provider_error(completion)

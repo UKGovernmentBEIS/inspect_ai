@@ -3745,3 +3745,24 @@ async def test_proxy_leaves_client_header_policy_to_host(
         headers = params["headers"]
         for name, value in _CLIENT_HEADERS.items():
             assert headers[name.lower()] == value
+
+
+@pytest.mark.parametrize("client", ["GeminiCLI", "GeminiCLI-tui"])
+async def test_google_proxy_passes_only_gemini_cli_version(
+    client: str,
+    proxy_server_recording_bridge: tuple[str, list[tuple[str, dict[str, Any]]]],
+) -> None:
+    base_url, calls = proxy_server_recording_bridge
+    async with ClientSession() as session:
+        async with session.post(
+            f"{base_url}/v1beta/models/inspect:generateContent",
+            json={"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+            headers={
+                "User-Agent": f"{client}/0.56.0/gemini-3-flash-preview (win32; x64; terminal)",
+                "X-Custom": "omit",
+            },
+        ) as response:
+            await response.read()
+    [(method, params)] = calls
+    assert method == "generate_google"
+    assert params["headers"] == {"user-agent": f"{client}/0.56.0"}

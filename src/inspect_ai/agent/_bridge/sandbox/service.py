@@ -1,3 +1,4 @@
+import re
 from logging import getLogger  # noqa: E402
 from typing import Awaitable, Callable, Protocol, cast
 
@@ -329,9 +330,17 @@ def generate_google(
         json_data: dict[str, JsonValue],
         headers: dict[str, str] | None = None,
     ) -> dict[str, JsonValue]:
-        del headers
+        agent = (headers or {}).get("user-agent", "")
+        cli = re.fullmatch(
+            r"GeminiCLI(?:-tui)?/([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})", agent
+        )
         completion = await inspect_google_api_request(
-            json_data, web_search, code_execution, bridge
+            json_data,
+            web_search,
+            code_execution,
+            bridge,
+            gemini_cli_native=cli is not None
+            and tuple(map(int, cli.groups())) >= (0, 56, 0),
         )
         return completion
 
