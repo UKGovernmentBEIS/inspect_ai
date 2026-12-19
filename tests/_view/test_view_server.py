@@ -4024,6 +4024,40 @@ def test_log_delete_refuses_an_s3_key_with_a_leading_slash(
         )
 
 
+# with no log at `logs/x`, the viewer read `/logs/x` and deletes that same log
+@pytest.mark.parametrize("scheme", ["s3", "s3a"])
+@pytest.mark.parametrize("name", ["run.json", "run.eval", "run?1.json"])
+def test_log_delete_removes_an_s3_key_with_a_leading_slash_when_it_is_the_only_log(
+    mock_s3: None, scheme: str, name: str
+) -> None:
+    import boto3
+    import shortuuid
+
+    root = f"delete-{shortuuid.uuid()}"
+    s3 = boto3.client("s3")
+    s3.put_object(Bucket="test-bucket", Key=f"/{root}/{name}", Body=b"log")
+
+    class mapping_policy(FileMappingPolicy):
+        async def map(self, request: Request, file: str) -> str:
+            return f"{scheme}://test-bucket/{file}"
+
+        async def unmap(self, request: Request, file: str) -> str:
+            return file.removeprefix(f"{scheme}://test-bucket/")
+
+    with fastapi.testclient.TestClient(
+        fastapi_server.view_server_app(mapping_policy=mapping_policy())
+    ) as client:
+        path = urllib.parse.quote(f"/{root}/{name}", safe="/")
+        response = client.request(
+            "DELETE", f"/log-delete/{path}", headers=FRONTEND_REQUEST_HEADERS
+        )
+
+    assert response.status_code == 200
+    for prefix in (f"/{root}/", f"{root}/"):
+        listed = s3.list_objects_v2(Bucket="test-bucket", Prefix=prefix)
+        assert listed.get("Contents", []) == []
+
+
 # rm_file drops the version id and puts a delete marker over the current log
 @pytest.mark.parametrize(
     "scheme,name",

@@ -528,10 +528,12 @@ async def delete_log(log_file: str) -> None:
         if "?versionId=" in log_file:
             # rm_file drops the version and would put a delete marker on the log
             raise ValueError(f"{log_file} cannot be deleted: it names an S3 version.")
-        if fs.fs.split_path(log_file)[1].startswith("/"):
-            # a full-log read drops the '/', so the viewer may have shown another log
+        bucket, key, _ = fs.fs.split_path(log_file)
+        if key.startswith("/") and fs.fs.exists(f"{bucket}/{key.lstrip('/')}"):
+            # a full-log read drops the '/', so the viewer may have shown that log
             raise ValueError(
-                f"{log_file} cannot be deleted: its S3 key starts with '/'."
+                f"{log_file} cannot be deleted: its S3 key starts with '/' and "
+                f"{bucket}/{key.lstrip('/')} also exists."
             )
         # s3fs `rm` expands `?` and `*` in the key
         fs.fs.rm_file(log_file)
