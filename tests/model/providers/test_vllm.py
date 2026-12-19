@@ -2,7 +2,7 @@ import json
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple
 
 import anyio
 import pytest
@@ -145,9 +145,22 @@ async def test_vllm_video_input(vllm_http_server: _VLLMHTTPServer) -> None:
     ]
     (event,) = [e for e in transcript().events if isinstance(e, ModelEvent)]
     assert event.call is not None
-    logged = cast(list[dict[str, Any]], event.call.request["messages"])
-    for index in (2, 4):
-        assert logged[0]["content"][index]["video_url"]["url"] == BASE_64_DATA_REMOVED
+    redacted_video = {"type": "video_url", "video_url": {"url": BASE_64_DATA_REMOVED}}
+    assert event.call.request["messages"] == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Compare"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": BASE_64_DATA_REMOVED, "detail": "auto"},
+                },
+                redacted_video,
+                {"type": "text", "text": "with this clip"},
+                redacted_video,
+            ],
+        }
+    ]
 
 
 async def test_openai_chat_still_rejects_video() -> None:
