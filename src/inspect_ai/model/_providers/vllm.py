@@ -32,20 +32,15 @@ from inspect_ai.model._chat_message import (
     ChatMessageUser,
 )
 from inspect_ai.model._generate_config import GenerateConfig
-from inspect_ai.model._model import RetryDecision
+from inspect_ai.model._model import AttemptTimeoutError, RetryDecision
 from inspect_ai.model._model_call import ModelCall
-from inspect_ai.model._model_data.model_data import ModelInfo
-from inspect_ai.model._model_info import (
-    _get_custom_model_info,
-    _get_model_info_direct,
-    set_model_info,
-)
 from inspect_ai.model._model_output import ModelOutput
 from inspect_ai.tool._tool_choice import ToolChoice
 from inspect_ai.tool._tool_info import ToolInfo
 
 from ._vllm_lora import (
     VLLMServer,
+    _normalize_api_base,
     _vllm_servers,
     ensure_adapter_loaded,
     get_adapter_rank,
@@ -61,14 +56,6 @@ CONTEXT_WINDOW_TIMEOUT = 30.0
 
 CONTEXT_WINDOW_MAX_ATTEMPTS = 3
 """Attempts to reach /v1/models before settling for the static catalog."""
-
-_registered_context_windows: dict[str, int] = {}
-"""Context windows registered from a vLLM server, keyed by model info name.
-
-set_model_info() records no provenance, so this is what tells a caller's own
-registration (which wins) apart from one of ours (which a restarted server
-serving a different max_model_len needs to replace).
-"""
 
 logger = logging.getLogger(__name__)
 
@@ -186,7 +173,11 @@ class VLLMAPI(OpenAICompatibleAPI):
 
         # Store for deferred OpenAICompatibleAPI.__init__()
         self._init_config = config
-        self._init_base_url = f"http://localhost:{port}/v1" if port else base_url
+        self._init_base_url = (
+            f"http://localhost:{port}/v1"
+            if port
+            else base_url or os.environ.get("VLLM_BASE_URL")
+        )
         self._resolved_epoch = -1
         self._context_window_registered = False
         self._context_window_attempts = 0
@@ -212,7 +203,13 @@ class VLLMAPI(OpenAICompatibleAPI):
 
         # Get or create the shared server entry for this base model
         # and incrementally update LoRA config.
-        self._server = _vllm_servers.setdefault(self.base_model, VLLMServer())
+        endpoint = self._init_base_url
+        server_key = (
+            (self.base_model, _normalize_api_base(endpoint))
+            if endpoint
+            else self.base_model
+        )
+        self._server = _vllm_servers.setdefault(server_key, VLLMServer())
         if self.adapter:
             self._server.enable_lora = True
             rank = get_adapter_rank(self.adapter)
@@ -238,7 +235,7 @@ class VLLMAPI(OpenAICompatibleAPI):
         server = self._server
 
         if server.base_url is None:
-            external_url = self._init_base_url or os.environ.get("VLLM_BASE_URL")
+            external_url = self._init_base_url
             if not external_url:
                 self._apply_api_key_overrides()
             server.api_key = self.api_key
@@ -258,13 +255,15 @@ class VLLMAPI(OpenAICompatibleAPI):
                 server.process = process
                 server.port = port
 
+        # Share the adapter lock, but preserve each client's API path.
+        client_url = self._init_base_url or server.base_url
         super().__init__(
             model_name=self.base_model,
-            base_url=server.base_url,
+            base_url=client_url,
             api_key=self.api_key,
             config=self._init_config,
             service="vLLM",
-            service_base_url=server.base_url,
+            service_base_url=client_url,
             client_timeout=self._client_timeout,
         )
         if self.adapter:
@@ -272,6 +271,8 @@ class VLLMAPI(OpenAICompatibleAPI):
 
         # resolved only once the adapter is loaded: a caller that finds the
         # epoch current skips the lock and uses the server at once
+        if self._resolved_epoch >= 0:
+            self._reset_context_window_discovery()
         self._resolved_epoch = self._server._epoch
 
     @override
@@ -308,11 +309,27 @@ class VLLMAPI(OpenAICompatibleAPI):
         self._context_window_registered = False
         self._context_window_attempts = 0
         self._context_window_generation += 1
+        self._served_context_window = None
 
     async def _ensure_server_started(self) -> None:
         """Lazy version of ``_resolve_server`` — thread-safe for concurrent ``generate()`` calls."""
         await self._resolve_server_off_loop()
+
+    @override
+    async def _prepare_context_window(
+        self,
+        input: list[ChatMessage] | None = None,
+        *,
+        attempt_timeout: int | None = None,
+    ) -> float:
+        started = anyio.current_time()
+        with anyio.move_on_after(attempt_timeout) as startup:
+            await self._ensure_server_started()
+        if startup.cancel_called:
+            raise AttemptTimeoutError(attempt_timeout)
+        elapsed = anyio.current_time() - started
         await self._register_context_window()
+        return elapsed
 
     async def _resolve_server_off_loop(self) -> None:
         """Resolve the server in a worker thread, under the server's lock.
@@ -329,7 +346,7 @@ class VLLMAPI(OpenAICompatibleAPI):
         # An existing server someone named may sit behind a proxy; a server this
         # process starts never does. Resolving with a named server builds the
         # client and starts nothing, and runs as it does before a generate.
-        url = self._init_base_url or os.environ.get("VLLM_BASE_URL")
+        url = self._init_base_url
         if not url:
             return None
         await self._resolve_server_off_loop()
@@ -344,7 +361,7 @@ class VLLMAPI(OpenAICompatibleAPI):
         return str(self.base_url).rstrip("/").removesuffix("/v1")
 
     async def _register_context_window(self) -> None:
-        """Register the server's ``max_model_len`` (from ``/v1/models``) as the context window.
+        """Read the served context window from ``/v1/models`` for this instance.
 
         The static catalog does not know the served window. Best-effort: any
         failure falls back to the catalog.
@@ -352,13 +369,12 @@ class VLLMAPI(OpenAICompatibleAPI):
         if self._context_window_registered:
             return
         # Double-checked under a dedicated lock so concurrent generate() calls
-        # don't each fetch /v1/models or race on set_model_info. Not the
+        # don't each fetch /v1/models. Not the
         # server's _init_lock: the fetch would then block server startup for
         # every other model sharing the server.
         async with self._context_window_lock:
             if self._context_window_registered:
                 return
-            self._context_window_attempts += 1
             generation = self._context_window_generation
 
             headers: dict[str, str] = {}
@@ -379,6 +395,7 @@ class VLLMAPI(OpenAICompatibleAPI):
                 # flag unset and let a later generate() retry, bounded since
                 # a permanently unreachable endpoint shouldn't be re-probed on
                 # every call.
+                self._context_window_attempts += 1
                 if self._context_window_attempts >= CONTEXT_WINDOW_MAX_ATTEMPTS:
                     self._context_window_registered = True
                 logger.debug(f"Could not reach vLLM /v1/models: {ex}")
@@ -395,60 +412,7 @@ class VLLMAPI(OpenAICompatibleAPI):
                     resp.json(), self.service_model_name(), self.base_model
                 )
                 if max_model_len:
-                    name = self.input_tokens_name()
-                    custom = _get_custom_model_info(name)
-                    if (
-                        custom is not None
-                        and _registered_context_windows.get(name)
-                        != custom.context_length
-                    ):
-                        # an explicit set_model_info() is the caller stating the
-                        # window they want, sometimes deliberately below the
-                        # served one
-                        logger.debug(
-                            f"vLLM server reports max_model_len={max_model_len} for "
-                            f"{name}; keeping the context window registered with "
-                            f"set_model_info()."
-                        )
-                        return
-                    # direct (non provider-resolving) lookup: resolving would
-                    # instantiate whichever provider shares the model's org
-                    # prefix (e.g. "openai/gpt-oss-120b") just for metadata.
-                    existing = _get_model_info_direct(name)
-                    previous = existing.context_length if existing is not None else None
-                    if existing is not None:
-                        # rebuild from public fields rather than model_copy():
-                        # a copy carries over the private _input_tokens override
-                        # that ModelInfo.input_tokens prefers over context_length,
-                        # so the served window would be registered but not used.
-                        # Dropping it also caps input capacity at max_model_len,
-                        # which bounds input and output together.
-                        fields = existing.model_dump()
-                        fields["context_length"] = max_model_len
-                        info = ModelInfo(**fields)
-                    else:
-                        info = ModelInfo(context_length=max_model_len)
-                    set_model_info(name, info)
-                    _registered_context_windows[name] = max_model_len
-                    if previous is None:
-                        # catalog miss: the model would otherwise run with the
-                        # 128k default, the scenario from #4215 — worth surfacing
-                        logger.info(
-                            f"vLLM server reports max_model_len={max_model_len} for "
-                            f"{name}; using it as the context window "
-                            f"(model not in catalog)."
-                        )
-                    elif previous != max_model_len:
-                        logger.info(
-                            f"vLLM server reports max_model_len={max_model_len} for "
-                            f"{name}; using it as the context window "
-                            f"(catalog had {previous})."
-                        )
-                    else:
-                        logger.debug(
-                            f"Registered context window {max_model_len} for {name} "
-                            f"from vLLM /v1/models."
-                        )
+                    self._served_context_window = max_model_len
             except Exception as ex:
                 logger.debug(
                     f"Could not read context window from vLLM /v1/models: {ex}"
@@ -639,7 +603,7 @@ class VLLMAPI(OpenAICompatibleAPI):
         the scope when given; otherwise the base model is — auto-started
         servers are keyed by base model, so same base model, same endpoint.
         """
-        return self._init_base_url or os.environ.get("VLLM_BASE_URL") or self.base_model
+        return self._init_base_url or self.base_model
 
     @override
     def should_retry(self, ex: BaseException) -> bool | RetryDecision:
