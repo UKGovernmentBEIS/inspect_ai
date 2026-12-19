@@ -1118,6 +1118,12 @@ def eval_command(ctx: click.Context, /, **params: Any) -> None:
     Monitor a running eval from another shell with `inspect ctl`
     (see `inspect ctl --help`).
     """
+    _run_eval_command(ctx, params, is_eval_set=False)
+
+
+def _run_eval_command(
+    ctx: click.Context, params: dict[str, Any], *, is_eval_set: bool
+) -> None:
     with (
         _armed_ctl_pointer(),
         _json_prerequisite_errors_to_stderr(params["json_output"] or params["detach"]),
@@ -1177,7 +1183,12 @@ def eval_command(ctx: click.Context, /, **params: Any) -> None:
                 value = params.get(name)
                 params[name] = () if isinstance(value, tuple) else None
 
-        _eval_command_impl(run_params=run_params, **params)
+        success = _eval_command_impl(
+            run_params=run_params, is_eval_set=is_eval_set, **params
+        )
+
+    if is_eval_set:
+        ctx.exit(0 if success else 1)
 
 
 @contextlib.contextmanager
@@ -1353,8 +1364,21 @@ def _eval_command_impl(
     log_format: Literal["eval", "json"] | None,
     log_level_transcript: str,
     json_output: bool,
+    is_eval_set: bool,
+    retry_attempts: int | None = None,
+    retry_immediate: bool | None = None,
+    retry_wait: int | None = None,
+    retry_connections: float | None = None,
+    no_retry_cleanup: bool | None = None,
+    incomplete_action: IncompleteAction = "retry",
+    incomplete_max: float | None = None,
+    bundle_dir: str | None = None,
+    bundle_overwrite: bool = False,
+    embed_viewer: bool = False,
+    log_dir_allow_dirty: bool | None = None,
+    eval_set_id: str | None = None,
     **common: Unpack[CommonOptions],
-) -> None:
+) -> bool:
     # read config
     config = config_from_locals(dict(locals()))
 
@@ -1371,7 +1395,7 @@ def _eval_command_impl(
     process_common_options(common)
 
     # exec eval
-    eval_exec(
+    return eval_exec(
         tasks=tasks,
         solver=solver,
         log_level=common["log_level"],
@@ -1455,7 +1479,19 @@ def _eval_command_impl(
         no_score_display=no_score_display,
         acp_server=acp_server,
         ctl_server=ctl_server,
-        is_eval_set=False,
+        is_eval_set=is_eval_set,
+        retry_attempts=retry_attempts,
+        retry_immediate=retry_immediate,
+        retry_wait=retry_wait,
+        retry_connections=retry_connections,
+        retry_cleanup=not no_retry_cleanup,
+        incomplete_action=incomplete_action,
+        incomplete_max=incomplete_max,
+        bundle_dir=bundle_dir,
+        bundle_overwrite=bool(bundle_overwrite),
+        embed_viewer=bool(embed_viewer),
+        log_dir_allow_dirty=log_dir_allow_dirty,
+        eval_set_id=eval_set_id,
         json_output=json_output,
         **config,
     )
@@ -1561,145 +1597,7 @@ def _eval_command_impl(
 )
 @eval_options
 @click.pass_context
-def eval_set_command(
-    ctx: click.Context,
-    tasks: tuple[str, ...] | None,
-    retry_attempts: int | None,
-    retry_immediate: bool | None,
-    retry_wait: int | None,
-    retry_connections: float | None,
-    no_retry_cleanup: bool | None,
-    incomplete_action: IncompleteAction,
-    incomplete_max: float | None,
-    solver: str | None,
-    trace: bool | None,
-    approval: str | None,
-    review: str | None,
-    sentinel: str | None,
-    sentinel_arg: tuple[str, ...] | None,
-    sentinel_proxy: SentinelProxy | None,
-    sentinel_endpoints: str | None,
-    tamper_evident_store: str | None,
-    notification: bool | str | None,
-    model: str | None,
-    model_base_url: str | None,
-    m: tuple[str, ...] | None,
-    model_config: str | None,
-    model_spec: tuple[str, ...] | None,
-    run_config: str | None,
-    model_role: tuple[str, ...] | None,
-    t: tuple[str, ...] | None,
-    task_config: str | None,
-    s: tuple[str, ...] | None,
-    solver_config: str | None,
-    scanner: str | None,
-    scanner_arg: tuple[str, ...] | None,
-    scans: str | None,
-    scan_name: str | None,
-    scan_tags: str | None,
-    scan_metadata: tuple[str, ...] | None,
-    scan_filter: tuple[str, ...] | None,
-    scan_model: str | None,
-    scan_model_base_url: str | None,
-    scan_model_arg: tuple[str, ...] | None,
-    scan_model_config: str | None,
-    scan_model_role: tuple[str, ...] | None,
-    scan_generate_config: str | None,
-    tags: str | None,
-    metadata: tuple[str, ...] | None,
-    sandbox: str | None,
-    no_sandbox_cleanup: bool | None,
-    sandbox_prebuilt: bool | None,
-    checkpoint: str | None,
-    acp_server: bool | int | str | None,
-    ctl_server: bool | str | None,
-    epochs: int | None,
-    epochs_reducer: str | None,
-    no_epochs_reducer: bool | None,
-    limit: str | None,
-    sample_id: str | None,
-    sample_shuffle: int | None,
-    generate_config: str | None,
-    max_retries: int | None,
-    max_transient_retries: int | None,
-    timeout: int | None,
-    attempt_timeout: int | None,
-    stream_idle_timeout: int | None,
-    max_connections: int | None,
-    adaptive_connections: str | None,
-    max_tokens: int | None,
-    system_message: str | None,
-    best_of: int | None,
-    frequency_penalty: float | None,
-    presence_penalty: float | None,
-    logit_bias: str | None,
-    seed: int | None,
-    stop_seqs: str | None,
-    temperature: float | None,
-    top_p: float | None,
-    top_k: int | None,
-    num_choices: int | None,
-    logprobs: bool | None,
-    top_logprobs: int | None,
-    prompt_logprobs: int | None,
-    parallel_tool_calls: bool | None,
-    internal_tools: bool | None,
-    max_tool_output: int | None,
-    cache_prompt: str | None,
-    fallback_models: str | None,
-    fail_on_refusal: bool | None,
-    verbosity: Literal["low", "medium", "high"] | None,
-    effort: Literal["low", "medium", "high", "xhigh", "max"] | None,
-    reasoning_effort: str | None,
-    reasoning_mode: Literal["standard", "pro"] | None,
-    reasoning_tokens: int | None,
-    reasoning_summary: Literal["none", "concise", "detailed", "auto"] | None,
-    reasoning_history: Literal["none", "all", "last", "auto"] | None,
-    response_schema: ResponseSchema | None,
-    extra_headers: str | None,
-    extra_body: str | None,
-    cache: int | str | None,
-    batch: int | str | None,
-    modalities: str | None,
-    message_limit: int | None,
-    token_limit: int | TokenLimit | None,
-    turn_limit: int | None,
-    time_limit: int | None,
-    working_limit: int | None,
-    cost_limit: float | None,
-    model_cost_config: str | None,
-    max_samples: int | None,
-    max_dataset_memory: int | None,
-    max_tasks: int | None,
-    max_subprocesses: int | None,
-    max_sandboxes: int | None,
-    fail_on_error: bool | float | None,
-    no_fail_on_error: bool | None,
-    continue_on_fail: bool | None,
-    retry_on_error: int | None,
-    score_on_error: bool | None,
-    no_log_samples: bool | None,
-    no_log_realtime: bool | None,
-    log_images: bool | None,
-    log_model_api: bool | None,
-    log_refusals: bool | None,
-    log_buffer: int | None,
-    log_shared: int | None,
-    log_convert: list[Literal["atif"] | EEEOptions] | None,
-    log_convert_dir: str | None,
-    no_score: bool | None,
-    no_score_display: bool | None,
-    bundle_dir: str | None,
-    bundle_overwrite: bool | None,
-    embed_viewer: bool | None,
-    log_dir_allow_dirty: bool | None,
-    log_format: Literal["eval", "json"] | None,
-    log_level_transcript: str,
-    eval_set_id: str | None,
-    json_output: bool,
-    detach: bool,
-    **common: Unpack[CommonOptions],
-) -> int:
+def eval_set_command(ctx: click.Context, /, **params: Any) -> None:
     """Evaluate a set of tasks with retries.
 
     Monitor a running eval from another shell with `inspect ctl`
@@ -1707,131 +1605,7 @@ def eval_set_command(
 
     Learn more about eval sets at https://inspect.aisi.org.uk/eval-sets.html.
     """
-    with (
-        _armed_ctl_pointer(),
-        _json_prerequisite_errors_to_stderr(json_output or detach),
-    ):
-        if detach:
-            exec_detached(ctl_server=ctl_server)
-
-        # read config
-        config = config_from_locals(dict(locals()))
-
-        # --json owns stdout (JSON lines only), so route the display to the
-        # quiet "none" renderer — including when --no-ansi would otherwise
-        # promote it back to "rich" or --trace (/INSPECT_EVAL_TRACE) would
-        # promote it to "conversation", which writes panels to stdout
-        if json_output:
-            common["display"] = "none"
-            common["no_ansi"] = None
-            trace = None
-
-        # resolve common options
-        process_common_options(common)
-
-        # exec eval
-        success = eval_exec(
-            tasks=tasks,
-            solver=solver,
-            log_level=common["log_level"],
-            log_level_transcript=log_level_transcript,
-            log_dir=common["log_dir"],
-            log_format=log_format,
-            model=model,
-            model_base_url=model_base_url,
-            m=m,
-            model_config=model_config,
-            model_spec=model_spec,
-            run_config=run_config,
-            model_role=model_role,
-            t=t,
-            task_config=task_config,
-            s=s,
-            solver_config=solver_config,
-            scanner=scanner,
-            scanner_arg=scanner_arg,
-            scans=scans,
-            scan_name=scan_name,
-            scan_tags=scan_tags,
-            scan_metadata=scan_metadata,
-            scan_filter=scan_filter,
-            scan_model=scan_model,
-            scan_model_base_url=scan_model_base_url,
-            scan_model_arg=scan_model_arg,
-            scan_model_config=scan_model_config,
-            scan_model_role=scan_model_role,
-            scan_generate_config=scan_generate_config,
-            tags=tags,
-            metadata=metadata,
-            trace=trace,
-            approval=approval,
-            review=review,
-            sentinel=sentinel,
-            sentinel_arg=sentinel_arg,
-            sentinel_proxy=sentinel_proxy,
-            sentinel_endpoints=sentinel_endpoints,
-            tamper_evident_store=tamper_evident_store,
-            notification=notification,
-            sandbox=sandbox,
-            no_sandbox_cleanup=no_sandbox_cleanup,
-            sandbox_prebuilt=sandbox_prebuilt,
-            checkpoint=checkpoint,
-            epochs=epochs,
-            epochs_reducer=epochs_reducer,
-            no_epochs_reducer=no_epochs_reducer,
-            limit=limit,
-            sample_id=sample_id,
-            sample_shuffle=sample_shuffle,
-            message_limit=message_limit,
-            token_limit=token_limit,
-            turn_limit=turn_limit,
-            cost_limit=cost_limit,
-            model_cost_config=model_cost_config,
-            time_limit=time_limit,
-            working_limit=working_limit,
-            max_samples=max_samples,
-            max_dataset_memory=max_dataset_memory,
-            max_tasks=max_tasks,
-            max_subprocesses=max_subprocesses,
-            max_sandboxes=max_sandboxes,
-            fail_on_error=fail_on_error,
-            no_fail_on_error=no_fail_on_error,
-            continue_on_fail=continue_on_fail,
-            retry_on_error=retry_on_error,
-            score_on_error=score_on_error,
-            debug_errors=common["debug_errors"],
-            no_log_samples=no_log_samples,
-            no_log_realtime=no_log_realtime,
-            log_images=log_images,
-            log_model_api=log_model_api,
-            log_refusals=log_refusals,
-            log_buffer=log_buffer,
-            log_shared=log_shared,
-            log_convert=log_convert,
-            log_convert_dir=log_convert_dir,
-            no_score=no_score,
-            no_score_display=no_score_display,
-            acp_server=acp_server,
-            ctl_server=ctl_server,
-            is_eval_set=True,
-            retry_attempts=retry_attempts,
-            retry_immediate=retry_immediate,
-            retry_wait=retry_wait,
-            retry_connections=retry_connections,
-            retry_cleanup=not no_retry_cleanup,
-            incomplete_action=incomplete_action,
-            incomplete_max=incomplete_max,
-            bundle_dir=bundle_dir,
-            bundle_overwrite=True if bundle_overwrite else False,
-            embed_viewer=True if embed_viewer else False,
-            log_dir_allow_dirty=log_dir_allow_dirty,
-            eval_set_id=eval_set_id,
-            json_output=json_output,
-            **config,
-        )
-
-    # exit code indicating whether the evals are all complete
-    ctx.exit(0 if success else 1)
+    _run_eval_command(ctx, params, is_eval_set=True)
 
 
 class TaskInput(BaseModel):
@@ -2036,7 +1810,8 @@ def merge_run_config_params(
     cli_params: dict[str, Any],
     solver_args: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    params = dict(run_params)
+    # Both entry points require tasks. None triggers discovery in the current directory.
+    params: dict[str, Any] = {"tasks": None, **run_params}
     for key, value in cli_params.items():
         if value is None or value == {}:
             continue
@@ -2253,8 +2028,6 @@ def eval_exec(
     run_params: dict[str, Any] | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> bool:
-    if run_config and is_eval_set:
-        raise PrerequisiteError("--run-config is only supported by inspect eval.")
     if run_config and task_config:
         raise PrerequisiteError("--run-config cannot be used with --task-config.")
     if run_config and solver_config:
