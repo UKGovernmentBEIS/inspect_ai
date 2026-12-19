@@ -2220,3 +2220,68 @@ async def test_streaming_recovery_empty_pools_emits_null_events_data() -> None:
 
             assert "events_data" in raw
             assert raw["events_data"] is None
+
+
+def _upload_tree(s3: Any, local_dir: str, prefix: str) -> list[str]:
+    keys = []
+    for root, _, files in os.walk(local_dir):
+        for name in files:
+            path = os.path.join(root, name)
+            key = f"{prefix}/{os.path.relpath(path, local_dir)}"
+            s3.upload_file(path, "test-bucket", key)
+            keys.append(key)
+    return sorted(keys)
+
+
+def _s3_keys(s3: Any, prefix: str) -> list[str]:
+    listed = s3.list_objects_v2(Bucket="test-bucket", Prefix=prefix)
+    return sorted(o["Key"] for o in listed.get("Contents", []))
+
+
+# s3fs's `rm` and `mv` expand `?` in a literal key, so `jobs?1` matched `jobsA1`
+@skip_if_trio
+async def test_recover_s3_buffer_cleanup_keeps_a_neighbor_matching_a_question_mark(
+    mock_s3: None, tmp_path: Path
+) -> None:
+    import boto3
+
+    s3 = boto3.client("s3")
+    eval_path, _ = _create_filestore_fixture(str(tmp_path), num_segments=2)
+    _write_crashed_eval(eval_path)
+    _upload_tree(s3, str(tmp_path), "jobs?1")
+    neighbor = _upload_tree(s3, str(tmp_path), "jobsA1")
+
+    async with AsyncFilesystem():
+        await recover_eval_log_async(
+            "s3://test-bucket/jobs?1/test.eval",
+            cleanup=True,
+            _db_dir=tmp_path / "empty_db_dir",
+        )
+
+    assert _s3_keys(s3, "jobs?1/.buffer/") == []
+    assert _s3_keys(s3, "jobsA1/") == neighbor
+
+
+@skip_if_trio
+async def test_recover_s3_overwrite_replaces_only_a_key_with_a_question_mark(
+    mock_s3: None, tmp_path: Path
+) -> None:
+    import boto3
+
+    s3 = boto3.client("s3")
+    eval_path = str(tmp_path / "run.eval")
+    _write_crashed_eval(eval_path)
+    for key in ["logs/run?1.eval", "logs/runA1.eval"]:
+        s3.upload_file(eval_path, "test-bucket", key)
+
+    log = "s3://test-bucket/logs/run?1.eval"
+    async with AsyncFilesystem():
+        recovered = await recover_eval_log_async(
+            log, overwrite=True, allow_no_buffer=True, _db_dir=tmp_path / "db"
+        )
+        assert recovered.location == log
+        assert (await read_eval_log_async(log)).status == "error"
+
+    assert _s3_keys(s3, "logs/") == ["logs/run?1.eval", "logs/runA1.eval"]
+    neighbor = s3.get_object(Bucket="test-bucket", Key="logs/runA1.eval")
+    assert neighbor["Body"].read() == Path(eval_path).read_bytes()

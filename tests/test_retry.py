@@ -1765,3 +1765,35 @@ def test_eval_retry_model_cost_config(tmp_path: Path) -> None:
         [log.location, "--model-cost-config", str(pricing_file), "--display", "none"],
     )
     assert res.exit_code == 0, f"CLI retry failed: {res.output}\n{res.exception}"
+
+
+# s3fs's `rm` expands `?` in a literal key, so `rt?1` matched `rtA1`
+def test_eval_retry_removes_only_its_recovered_s3_key(
+    mock_s3: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import boto3
+
+    import inspect_ai.log._recover as recover_module
+
+    started_log = eval(
+        retry_incomplete_task(),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        run_samples=False,
+    )[0]
+    assert started_log.location and started_log.status == "started"
+    recovered = "s3://test-bucket/rt?1/x-recovered.eval"
+
+    async def recover(*args: Any, **kwargs: Any) -> EvalLog:
+        return started_log.model_copy(update={"location": recovered})
+
+    monkeypatch.setattr(recover_module, "recover_eval_log_async", recover)
+    s3 = boto3.client("s3")
+    for key in ["rt?1/x-recovered.eval", "rtA1/x-recovered.eval"]:
+        s3.put_object(Bucket="test-bucket", Key=key, Body=b"log")
+
+    (final,) = eval_retry(started_log.location, log_dir=str(tmp_path))
+
+    assert final.status == "success"
+    listed = s3.list_objects_v2(Bucket="test-bucket")
+    assert [o["Key"] for o in listed["Contents"]] == ["rtA1/x-recovered.eval"]

@@ -842,6 +842,10 @@ def cleanup_sample_buffer_filestore(
                         Path(fs.fs._strip_protocol(buffer_dir)), create=False
                     )
                 directory.cleanup()
+        elif fs.is_s3():
+            # s3fs `rm` expands `?` and `*` in the literal buffer path
+            for key in fs.fs.find(buffer_dir):
+                fs.fs.rm_file(key)
         else:
             fs.rm(buffer_dir, recursive=True)
     except Exception as ex:

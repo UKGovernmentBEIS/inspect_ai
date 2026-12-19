@@ -63,7 +63,7 @@ from inspect_ai._util._async import (
     raise_unwrapped,
     unwrap_exception_group,
 )
-from inspect_ai._util.asyncfiles import with_async_fs
+from inspect_ai._util.asyncfiles import AsyncFilesystem, with_async_fs
 from inspect_ai._util.config import parse_cli_args, resolve_args
 from inspect_ai._util.constants import (
     DEFAULT_EPOCHS,
@@ -72,7 +72,7 @@ from inspect_ai._util.constants import (
     JSON_LOG_FORMAT,
 )
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai._util.file import absolute_file_path, filesystem
+from inspect_ai._util.file import absolute_file_path
 from inspect_ai._util.log_context import set_run_shape
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.platform import platform_init
@@ -2350,7 +2350,8 @@ async def eval_retry_async(
     for idx, recovered_file in recovered_files.items():
         if eval_logs[idx].status == "success":
             try:
-                filesystem(recovered_file).rm(recovered_file)
+                async with AsyncFilesystem() as afs:
+                    await afs.delete_file(recovered_file)
             except Exception:
                 pass
 
