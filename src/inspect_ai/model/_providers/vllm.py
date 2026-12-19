@@ -205,6 +205,13 @@ class VLLMAPI(OpenAICompatibleAPI):
         self.server_args = merge_env_server_args(
             VLLM_DEFAULT_SERVER_ARGS, server_args, logger
         )
+        # a key given as a server arg is the configured key, so that the
+        # server is never launched with two
+        args_keys = [self.server_args.pop(k, None) for k in ("api_key", "api-key")]
+        args_key = next((str(k) for k in args_keys if k), None)
+        if args_key and not self._api_key_configured:
+            self.api_key = args_key
+            self._api_key_configured = True
 
         # Handle use_chat_template (same semantics as HF provider)
         self._use_chat_template = self.server_args.pop("use_chat_template", None)

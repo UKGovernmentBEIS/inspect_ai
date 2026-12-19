@@ -180,7 +180,11 @@ class SGLangAPI(OpenAICompatibleAPI):
             raise pip_dependency_error("SGLang Server", ["sglang"])
 
         # no key was configured: use a random one, not a publicly known default
-        api_key = api_key or secrets.token_hex(32)
+        # a key given as a server arg is the configured key, so that the
+        # server is never launched with two
+        args_keys = [self.server_args.pop(k, None) for k in ("api_key", "api-key")]
+        args_key = next((str(k) for k in args_keys if k), None)
+        api_key = api_key or args_key or secrets.token_hex(32)
 
         # Handle device configuration
         self.server_args, env_vars = configure_devices(
@@ -366,6 +370,13 @@ class SGLangAPI(OpenAICompatibleAPI):
                 f"Registered context window {max_model_len} for {name} "
                 f"from SGLang /v1/models."
             )
+
+    @override
+    def _apply_api_key_overrides(self) -> None:
+        # a server this process started accepts only the key it was launched
+        # with, so that key is kept for the server's lifetime
+        if self.server_process is None:
+            super()._apply_api_key_overrides()
 
     @override
     async def refresh_credentials(self) -> None:

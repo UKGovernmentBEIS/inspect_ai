@@ -1506,7 +1506,7 @@ The following environment variables are supported by the SGLang provider:
 | Variable | Description |
 |----------------------------|--------------------------------------------|
 | `SGLANG_BASE_URL` | Base URL for requests (optional, defaults to the server started by Inspect) |
-| `SGLANG_API_KEY` | API key for an existing SGLang server (optional; a server started by Inspect uses `-M api_key=...` or a randomly generated key) |
+| `SGLANG_API_KEY` | API key for an existing SGLang server. For evaluation, Inspect uses `-M api_key=...` or generates a key. A model-info lookup can start a separate server with a fixed key. |
 | `SGLANG_DEFAULT_SERVER_ARGS` | JSON string of default server args (e.g., '{"tp": 4, "context_length": 8192}') |
 
 SGLang is a fast and efficient language model server that supports a variety of model architectures and configurations. Its usage in Inspect is almost identical to the [vLLM provider](#vllm). You can either let Inspect start and stop the server for you, or start the server manually and then connect to it:

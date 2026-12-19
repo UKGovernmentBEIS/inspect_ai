@@ -644,3 +644,33 @@ def test_sglang_generated_key_is_never_parsed_as_a_flag(
     for _ in range(200):
         _, cmd, _ = _capture_sglang_launch(monkeypatch)
         assert _flag(cmd, "--api-key").isalnum()
+
+
+@pytest.mark.parametrize("spelling", ["api_key", "api-key"])
+def test_sglang_server_arg_key_is_the_one_launch_key(
+    monkeypatch: pytest.MonkeyPatch, spelling: str
+) -> None:
+    monkeypatch.delenv("SGLANG_API_KEY", raising=False)
+    api, cmd, captured = _capture_sglang_launch(monkeypatch, **{spelling: "args-key"})
+    assert cmd.count("--api-key") == 1
+    assert _flag(cmd, "--api-key") == "args-key"
+    assert captured["api_key"] == "args-key"
+    assert "api_key" not in captured["server_args"]
+    assert "api-key" not in captured["server_args"]
+    assert api.api_key == "args-key"
+
+
+def test_sglang_started_server_key_survives_an_api_key_hook(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.hooks import _hooks
+
+    monkeypatch.delenv("SGLANG_API_KEY", raising=False)
+    monkeypatch.setattr(_hooks, "has_api_key_override", lambda: True)
+    monkeypatch.setattr(_hooks, "override_api_key", lambda var, value: "hook-key")
+    api, cmd, _ = _capture_sglang_launch(monkeypatch)
+    key = _flag(cmd, "--api-key")
+    assert key != "hook-key"
+    assert api.api_key == key
+    api._apply_api_key_overrides()
+    assert api.api_key == key
