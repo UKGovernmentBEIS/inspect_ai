@@ -1,6 +1,7 @@
 import functools
 import logging
 import os
+import secrets
 import socket
 from subprocess import Popen
 from typing import Any, cast
@@ -17,15 +18,11 @@ from inspect_ai._util.content import (
     ContentReasoning,
     ContentText,
 )
-from inspect_ai._util.error import PrerequisiteError, pip_dependency_error
+from inspect_ai._util.error import pip_dependency_error
 from inspect_ai._util.local_server import (
     DEFAULT_RETRY_DELAY,
     configure_devices,
-    generate_api_key,
-    load_server_config_file,
     merge_env_server_args,
-    resolve_launch_api_key,
-    split_api_key_server_arg,
     start_local_server,
     terminate_process,
 )
@@ -40,7 +37,6 @@ from inspect_ai.model._model import RetryDecision
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_data.model_data import ModelInfo
 from inspect_ai.model._model_info import (
-    MODEL_INFO_LOOKUP_API_KEY,
     _get_custom_model_info,
     _get_model_info_direct,
     set_model_info,
@@ -60,13 +56,6 @@ from .openai_compatible import OpenAICompatibleAPI
 
 VLLM_DEFAULT_SERVER_ARGS = "VLLM_DEFAULT_SERVER_ARGS"
 VLLM_CONFIGURE_LOGGING = "VLLM_CONFIGURE_LOGGING"
-
-EXISTING_SERVER_DEFAULT_API_KEY = "inspectai"
-"""Key sent to an existing server when no key is configured.
-
-A server started without `--api-key` accepts any key. A server Inspect starts
-never uses this value: it gets a generated key instead.
-"""
 
 CONTEXT_WINDOW_TIMEOUT = 30.0
 """Timeout for the /v1/models fetch that resolves the served context window."""
@@ -127,14 +116,12 @@ class VLLMAPI(OpenAICompatibleAPI):
             ``/v1/models`` is self-describing and same-path-different-revision
             loads don't collide.
         base_url (str | None): Base URL of an existing vLLM server. If
-            not provided, a new server will be started on this machine.
+            not provided, a new server will be started on localhost.
         port (int | None): Port of an existing vLLM server on localhost.
             If not provided, a free port is chosen automatically.
         api_key (str | None): API key for the vLLM server. Defaults to
-            the ``VLLM_API_KEY`` env var. If neither is set, a server that
-            Inspect starts gets a randomly generated key, which Inspect
-            uses for its own requests, and ``"inspectai"`` is sent to an
-            existing server.
+            the ``VLLM_API_KEY`` env var. If neither is set, a server
+            Inspect starts gets a randomly generated key.
         config (GenerateConfig): Configuration for generation. Defaults
             to ``GenerateConfig()``.
         is_mistral (bool): Whether the model is a Mistral model. If
@@ -154,10 +141,8 @@ class VLLMAPI(OpenAICompatibleAPI):
 
             - ``timeout`` (int): Server startup timeout in seconds
               (default: 10 minutes).
-            - ``host`` (str): Host to bind the server's HTTP API to
-              (default: ``"127.0.0.1"``, so only this machine can reach
-              the API). Set it (e.g. ``"0.0.0.0"``) together with
-              ``VLLM_API_KEY`` to expose the API to other machines.
+            - ``host`` (str): Host to bind the server to (default:
+              ``"127.0.0.1"``).
             - ``configure_logging`` (bool): Enable fine-grained vLLM
               logging (default: ``False``).
             - ``device`` / ``devices`` (str): GPU device(s) to run the
@@ -195,10 +180,7 @@ class VLLMAPI(OpenAICompatibleAPI):
         if base_url and port:
             raise ValueError("base_url and port cannot both be provided.")
 
-        self._configured_api_key = api_key or os.environ.get("VLLM_API_KEY")
-        # the key a server this instance is starting was launched with
-        self._launch_api_key: str | None = None
-        self.api_key = self._configured_api_key
+        self.api_key = api_key or os.environ.get("VLLM_API_KEY", "inspectai")
         self.api_key_vars = ["VLLM_API_KEY"]
         self.model_name = model_name
         self.base_url: str | None = None
@@ -251,38 +233,23 @@ class VLLMAPI(OpenAICompatibleAPI):
     # -- server lifecycle ----------------------------------------------------
 
     def _resolve_server(self) -> None:
-        """Resolve or start the vLLM server, then call ``super().__init__``.
-
-        Eager construction (``lazy_init=False``) calls this directly and a
-        ``generate()`` calls it from a worker thread, so the server's start
-        lock makes sure that models sharing a server start it only once.
-        """
-        with self._server._start_lock:
-            self._resolve_server_locked()
-
-    def _resolve_server_locked(self) -> None:
+        """Resolve or start the vLLM server, then call ``super().__init__``."""
         if self._resolved_epoch == self._server._epoch:
             return
-        # An instance built only to canonicalize a model name never starts,
-        # adopts or connects to a server: its key is a public placeholder.
-        if self._configured_api_key == MODEL_INFO_LOOKUP_API_KEY:
-            raise RuntimeError(
-                "This vLLM model was created only to look up model info "
-                "and cannot use a server."
-            )
 
         server = self._server
-        # start from the configured key: one adopted from a server that close()
-        # stopped must not carry over to its replacement
-        self.api_key = self._configured_api_key
 
         if server.base_url is None:
             external_url = self._init_base_url or os.environ.get("VLLM_BASE_URL")
+            if not external_url:
+                self._apply_api_key_overrides()
+                # no key was configured: a server this process starts gets
+                # a random one, not a publicly known default
+                if self.api_key == "inspectai":
+                    self.api_key = secrets.token_urlsafe(32)
+            server.api_key = self.api_key
             if external_url:
-                self._resolve_existing_server_key()
-                with server._record_lock:
-                    server.api_key = self.api_key
-                    server.base_url = external_url
+                server.base_url = external_url
                 if self._use_chat_template is False:
                     logger.warning(
                         "use_chat_template=False has no effect when connecting "
@@ -290,34 +257,12 @@ class VLLMAPI(OpenAICompatibleAPI):
                         "starting the server instead."
                     )
             else:
-                # one key, in this order: api_key or VLLM_API_KEY (as hooks
-                # resolve it), an api_key among the server args, a new key.
-                # It is worked out from what was configured and held in a
-                # local: a credential refresh on this instance can write
-                # self.api_key at any point while the server starts.
-                configured_key = resolve_launch_api_key(
-                    "VLLM_API_KEY", self._configured_api_key
-                )
-                _, server_arg_key = split_api_key_server_arg(self.server_args)
-                # vLLM prefers a key in its config file to VLLM_API_KEY, so
-                # a file that sets one would start a server Inspect cannot reach
-                _reject_config_file_api_key(self.server_args.get("config"))
-                launch_key = configured_key or server_arg_key or generate_api_key()
-                self.api_key = self._launch_api_key = launch_key
                 base_url, process, port = self._start_server(self.base_model, self.port)
                 logger.info(f"vLLM server started at {base_url}")
 
-                # other instances adopt this key in _apply_api_key_overrides().
-                # Key and process are published together: a refresh on another
-                # thread sees the whole record of this server or none of it.
-                with server._record_lock:
-                    server.api_key = launch_key
-                    server.base_url = base_url
-                    server.process = process
-                    server.port = port
-                    self.api_key = launch_key
-        elif server.process is None:
-            self._resolve_existing_server_key()
+                server.base_url = base_url
+                server.process = process
+                server.port = port
 
         super().__init__(
             model_name=self.base_model,
@@ -335,56 +280,16 @@ class VLLMAPI(OpenAICompatibleAPI):
         # epoch current skips the lock and uses the server at once
         self._resolved_epoch = self._server._epoch
 
-    def _resolve_existing_server_key(self) -> None:
-        # Hooks see the key as it was configured, an empty VLLM_API_KEY
-        # included, before the fallback for a server with no key fills it in.
-        self._apply_configured_key_overrides()
-        self.api_key = self.api_key or EXISTING_SERVER_DEFAULT_API_KEY
-
-    def _apply_configured_key_overrides(self) -> None:
-        """Apply key overrides, the `INSPECT_API_KEY_OVERRIDE` callback included.
-
-        With no key configured, the base class asks registered hooks for one
-        but not the legacy callback, which is asked here with the same empty
-        value.
-        """
-        from inspect_ai.hooks._hooks import has_api_key_override, override_api_key
-
-        super()._apply_api_key_overrides()
-        if (
-            not self.api_key
-            and os.environ.get("VLLM_API_KEY") is None
-            and not has_api_key_override()
-        ):
-            self.api_key = override_api_key("VLLM_API_KEY", "") or self.api_key
-
-    @override
-    def _connects_directly(self) -> bool:
-        return self._server.process is not None
-
     @override
     def _apply_api_key_overrides(self) -> None:
-        # A server Inspect started accepts only the key it was launched with.
-        # Every instance sharing it uses that key, across client rebuilds and
-        # credential refreshes, until close() stops the server.
-        #
-        # Hooks run outside the record lock (they can be slow). What they
-        # return is used only if, under the lock, no started server is found:
-        # the start path publishes a server's key and process under the same
-        # lock, so this never writes over the key of a server that is running.
-        server = self._server
-        with server._record_lock:
-            if server.process is not None:
-                assert server.api_key is not None
-                self.api_key = server.api_key
-                return
-        self._apply_configured_key_overrides()
-        with server._record_lock:
-            if server.process is not None:
-                assert server.api_key is not None
-                self.api_key = server.api_key
-            else:
-                server.api_key = self.api_key
+        # Managed servers accept the fixed key passed at launch. Reuse it
+        # across clients and refreshes until that server is restarted.
+        if self._server.process is not None:
+            assert self._server.api_key is not None
+            self.api_key = self._server.api_key
+        else:
+            super()._apply_api_key_overrides()
+            self._server.api_key = self.api_key
 
     @override
     async def refresh_credentials(self) -> None:
@@ -482,8 +387,7 @@ class VLLMAPI(OpenAICompatibleAPI):
                 # every call.
                 if self._context_window_attempts >= CONTEXT_WINDOW_MAX_ATTEMPTS:
                     self._context_window_registered = True
-                # the type only: the message can carry the request's headers
-                logger.debug(f"Could not reach vLLM /v1/models: {type(ex).__name__}")
+                logger.debug(f"Could not reach vLLM /v1/models: {ex}")
                 return
 
             if generation != self._context_window_generation:
@@ -577,8 +481,7 @@ class VLLMAPI(OpenAICompatibleAPI):
 
         # Work on a copy — the pops below are destructive and the original
         # must survive intact for restarts after close().
-        # The key was chosen in _resolve_server(), so one among the args goes.
-        server_args, _ = split_api_key_server_arg(self.server_args)
+        server_args = dict(self.server_args)
 
         server = self._server
         if server.enable_lora:
@@ -597,19 +500,23 @@ class VLLMAPI(OpenAICompatibleAPI):
         timeout = server_args.pop("timeout", None)
         host: str = server_args.pop("host", "127.0.0.1")
 
-        # The key goes to vLLM in VLLM_API_KEY, not as --api-key: other users
-        # of the machine can read a process's arguments, not its environment.
-        # The key is a str here: __init__ and the override paths set only strs.
-        # _launch_api_key, not self.api_key, which a refresh can change meanwhile
-        api_key = self._launch_api_key or cast(str, self.api_key)
-        env_vars["VLLM_API_KEY"] = api_key
-        cmd = ["vllm", "serve", model_path, "--host", host]
+        # the key is a str here: __init__ and the override paths set only strs
+        api_key = cast(str, self.api_key)
+        cmd = [
+            "vllm",
+            "serve",
+            model_path,
+            "--host",
+            host,
+            "--api-key",
+            api_key,
+        ]
 
         base_url, process, found_port = start_local_server(
             cmd,
             host=host,
             port=port,
-            api_key=api_key,
+            api_key=self.api_key,
             server_type="vLLM",
             timeout=timeout,
             server_args=server_args,
@@ -638,9 +545,6 @@ class VLLMAPI(OpenAICompatibleAPI):
 
         Does not close the OpenAI client (use ``aclose`` for that).
         """
-        # an instance built only to look up model info owns no server
-        if self._configured_api_key == MODEL_INFO_LOOKUP_API_KEY:
-            return
         if self._server.process is not None and self._server.process.poll() is None:
             logger.info("Cleaning up vLLM server")
             terminate_process(self._server.process)
@@ -651,11 +555,10 @@ class VLLMAPI(OpenAICompatibleAPI):
         # this method is sync).  Concurrent close + resolve on different
         # threads could race; callers should not close while another thread
         # is actively resolving or generating.
-        with self._server._record_lock:
-            self._server.base_url = None
-            self._server.api_key = None
-            self._server.port = None
-            self._server.process = None
+        self._server.base_url = None
+        self._server.api_key = None
+        self._server.port = None
+        self._server.process = None
         self._server.loaded_adapters.clear()
         self._server._epoch += 1
         # a restarted server may be serving a different max_model_len
@@ -731,10 +634,8 @@ class VLLMAPI(OpenAICompatibleAPI):
         Override the OpenAI-compatible default (which keys by api_key) since
         vLLM is a local server: the rate-limit boundary is the endpoint URL,
         not the credential. Multiple vLLM servers on different hosts/ports
-        are independent concurrency scopes, but servers someone started
-        often share a key (or have none), so keying by it would collapse
-        them to one slot. The key is also a credential, which this scope
-        must not contain.
+        are independent concurrency scopes, but all default to the same
+        api_key (`"inspectai"`) and would otherwise collapse to one slot.
 
         Keys on construction-time identity rather than the live ``base_url``,
         which resolves lazily on the first generate — a connection key that
@@ -820,28 +721,6 @@ class VLLMAPI(OpenAICompatibleAPI):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _reject_config_file_api_key(config_path: Any) -> None:
-    """Stop if a vLLM `--config` YAML file sets an API key.
-
-    vLLM prefers a key in its config file to `VLLM_API_KEY`, which is how
-    Inspect hands the server its key. A file that sets one would start a
-    server with a key Inspect does not send, so the key has to be given to
-    Inspect instead.
-    """
-    if not config_path:
-        return
-    loaded = load_server_config_file(str(config_path), "vLLM")
-    if isinstance(loaded, dict) and any(
-        str(name).replace("_", "-") == "api-key" for name in loaded
-    ):
-        raise PrerequisiteError(
-            f"The vLLM config file {config_path} sets an API key. Remove it "
-            "from the file and give the key to Inspect instead, with the "
-            "api_key model arg or the VLLM_API_KEY environment variable: "
-            "Inspect passes it to the server it starts."
-        )
 
 
 def _server_context_length(

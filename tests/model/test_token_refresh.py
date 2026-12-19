@@ -914,7 +914,7 @@ async def test_vllm_credentials_match_server(
                 return httpx.Response(200, json={"data": [{"id": "preloaded"}]})
 
             class AdapterClient(httpx.Client):
-                def __init__(self, trust_env: bool = True) -> None:
+                def __init__(self) -> None:
                     super().__init__(transport=httpx.MockTransport(adapter_models))
 
             monkeypatch.setattr(

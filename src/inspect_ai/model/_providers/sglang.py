@@ -1,11 +1,6 @@
 import atexit
-import contextlib
 import os
-import re
-import sys
-import tempfile
-from importlib.metadata import PackageNotFoundError
-from importlib.metadata import version as package_version
+import secrets
 from logging import getLogger
 from subprocess import Popen
 from typing import Any
@@ -19,11 +14,7 @@ from inspect_ai._util.error import PrerequisiteError, pip_dependency_error
 from inspect_ai._util.local_server import (
     DEFAULT_RETRY_DELAY,
     configure_devices,
-    generate_api_key,
-    load_server_config_file,
     merge_env_server_args,
-    resolve_launch_api_key,
-    split_api_key_server_arg,
     start_local_server,
     terminate_process,
 )
@@ -33,7 +24,6 @@ from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_data.model_data import ModelInfo
 from inspect_ai.model._model_info import (
-    MODEL_INFO_LOOKUP_API_KEY,
     _get_custom_model_info,
     _get_model_info_direct,
     set_model_info,
@@ -48,9 +38,6 @@ from .openai_compatible import OpenAICompatibleAPI
 # SGLANG_BASE_URL = "SGLANG_BASE_URL"
 # SGLANG_API_KEY = "SGLANG_API_KEY"
 SGLANG_DEFAULT_SERVER_ARGS = "SGLANG_DEFAULT_SERVER_ARGS"
-
-SGLANG_CONFIG_FILE_VERSION = (0, 5, 3)
-"""The first SGLang release whose server reads a `--config` file."""
 
 CONTEXT_WINDOW_TIMEOUT: float = 30.0
 """Timeout for the /v1/models fetch that resolves the served context window."""
@@ -81,12 +68,12 @@ class SGLangAPI(OpenAICompatibleAPI):
 
     Additional server_args:
         timeout (int): Timeout for the server (default: 10 minutes)
-        host (str): Host to bind the server's HTTP API to (default: "127.0.0.1", so only this machine can reach the API). Set it (e.g. "0.0.0.0") together with SGLANG_API_KEY to expose the API to other machines.
+        host (str): Host to bind the server to (default: "127.0.0.1")
         device (str): Devices to run the server on. Can be a single device or a list of devices as used in CUDA_VISIBLE_DEVICES. If tp is not provided, the server will use the number of devices as the tensor parallel size.
 
     Environment variables:
         SGLANG_BASE_URL: Base URL for an existing SGLang server
-        SGLANG_API_KEY: API key for the SGLang server. If neither this nor api_key is set, a server that Inspect starts gets a randomly generated key, which Inspect uses for its own requests.
+        SGLANG_API_KEY: API key for the SGLang server
         SGLANG_DEFAULT_SERVER_ARGS: JSON string of default server args, e.g. '{"tp": 4, "context_length": 8192}'
     """
 
@@ -111,8 +98,6 @@ class SGLangAPI(OpenAICompatibleAPI):
 
         # Initialize server process and port variables
         self.server_process: Popen[str] | None = None
-        # the key of a server this process started (see _apply_api_key_overrides)
-        self._started_server_api_key: str | None = None
         self.port: int | None = port
         self.server_args = merge_env_server_args(
             SGLANG_DEFAULT_SERVER_ARGS, server_args, logger
@@ -147,26 +132,13 @@ class SGLangAPI(OpenAICompatibleAPI):
         except PrerequisiteError:
             self.server_found = False
 
-        # An instance built only to canonicalize a model name (see
-        # MODEL_INFO_LOOKUP_API_KEY) never starts a server: the placeholder is
-        # public, and a second server would be loaded just to answer a name.
-        self._lookup_only = (
-            not self.server_found and api_key == MODEL_INFO_LOOKUP_API_KEY
-        )
-        if self._lookup_only:
-            self.api_key = None
-            return
-
         if not self.server_found:
             logger.warning(
                 f"Existing SGLang server not found. Starting new server for {model_name}."
             )
 
             # Start the server
-            base_url, api_key = self._start_server(
-                model_name, api_key=self._resolve_launch_api_key(api_key)
-            )
-            self._started_server_api_key = api_key
+            base_url, api_key = self._start_server(model_name, api_key=api_key)
             logger.warning(f"SGLang server started at {base_url}")
 
             # Initialize with new server
@@ -188,34 +160,6 @@ class SGLangAPI(OpenAICompatibleAPI):
             return None
         return self.client, self._named_base_url
 
-    def _resolve_launch_api_key(self, api_key: str | None) -> str | None:
-        """The key to start a server with, or None for a generated one.
-
-        One key, in this order: `api_key` or `SGLANG_API_KEY`, an `api_key`
-        among the server args. A configured key goes through the
-        `override_api_key` hooks first, as it does for the client, so that a
-        server is never started with a reference a hook would resolve.
-        """
-        self.server_args, server_arg_key = split_api_key_server_arg(self.server_args)
-        # with no key configured (an empty SGLANG_API_KEY counts as none), a
-        # hook or the INSPECT_API_KEY_OVERRIDE callback can still supply one
-        return (
-            resolve_launch_api_key("SGLANG_API_KEY", api_key or None) or server_arg_key
-        )
-
-    @override
-    def _apply_api_key_overrides(self) -> None:
-        # A server Inspect started accepts only the key it was started with,
-        # so that key is kept across client rebuilds and credential refreshes.
-        if self._started_server_api_key is not None:
-            self.api_key = self._started_server_api_key
-        else:
-            super()._apply_api_key_overrides()
-
-    @override
-    def _connects_directly(self) -> bool:
-        return self.server_process is not None
-
     def _start_server(
         self,
         model_path: str,
@@ -225,8 +169,7 @@ class SGLangAPI(OpenAICompatibleAPI):
 
         Args:
             model_path: Path to the model to use
-            api_key: API key for the server. If not provided, a random key is generated.
-
+            api_key: API key for the server
         Returns:
             tuple[str, str]: The base URL for the server and the API key
         """
@@ -236,8 +179,10 @@ class SGLangAPI(OpenAICompatibleAPI):
         except ImportError:
             raise pip_dependency_error("SGLang Server", ["sglang"])
 
-        if not api_key:
-            api_key = generate_api_key()
+        # no key was configured: use a random one, not a publicly known default
+        api_key = (
+            api_key or os.environ.get("SGLANG_API_KEY") or secrets.token_urlsafe(32)
+        )
 
         # Handle device configuration
         self.server_args, env_vars = configure_devices(
@@ -247,55 +192,27 @@ class SGLangAPI(OpenAICompatibleAPI):
         timeout = self.server_args.pop("timeout", None)
         host = self.server_args.pop("host", "127.0.0.1")
 
-        # The key goes to SGLang in a config file only this user can read, not
-        # as --api-key: other users of the machine can read a process's
-        # arguments. SGLang has no environment variable for it. An SGLang too
-        # old to read a config file gets the key as --api-key.
-        config_path: str | None = None
-        if _sglang_reads_config_file():
-            config_path = _write_api_key_config(
-                api_key, self.server_args.pop("config", None)
-            )
-            key_args = ["--config", config_path]
-        else:
-            logger.warning(
-                "The installed SGLang is older than 0.5.3, "
-                "so the server's API key is passed on its command line, where "
-                "other users of this machine can read it. Upgrade SGLang to "
-                "keep the key private."
-            )
-            # one argument, so a key that starts with "--" is still masked
-            # where the command is logged
-            key_args = [f"--api-key={api_key}"]
-
         # Create server command as a list instead of a string
         cmd = [
-            # the interpreter whose SGLang version was checked above
-            sys.executable, "-m", "sglang.launch_server",
-            *key_args,
+            "python", "-m", "sglang.launch_server",
             "--model-path", model_path,
             "--host", host,
+            "--api-key", api_key,
             # while the default backend is supposed to be xgrammar, for some reason leaving this
             # unspecified causes the server to fail when using ebnf grammars
             "--grammar-backend", self.server_args.pop("grammar_backend", "xgrammar"),
         ]  # fmt: skip
 
-        try:
-            base_url, self.server_process, self.port = start_local_server(
-                cmd,
-                host=host,
-                port=None,  # find a free port
-                api_key=api_key,
-                server_type="SGLang",
-                timeout=timeout,
-                server_args=self.server_args,
-                env=env_vars,
-            )
-        finally:
-            # SGLang reads the file as it parses its arguments, before it is ready
-            if config_path is not None:
-                with contextlib.suppress(OSError):
-                    os.remove(config_path)
+        base_url, self.server_process, self.port = start_local_server(
+            cmd,
+            host=host,
+            port=None,  # find a free port
+            api_key=api_key,
+            server_type="SGLang",
+            timeout=timeout,
+            server_args=self.server_args,
+            env=env_vars,
+        )
 
         # Register cleanup function to run when Python exits
         atexit.register(self._cleanup_server)
@@ -317,8 +234,8 @@ class SGLangAPI(OpenAICompatibleAPI):
 
         Override the OpenAI-compatible default (which keys by api_key) since
         SGLang is a local server: the rate-limit boundary is the endpoint
-        URL, not the credential (servers someone started often share a key,
-        or have none). Without this override two SGLang servers on
+        URL, not the credential (which defaults to the literal `"inspectai"`
+        for all instances). Without this override two SGLang servers on
         different hosts/ports would collapse to one concurrency slot.
         """
         return self.base_url or "sglang"
@@ -344,9 +261,8 @@ class SGLangAPI(OpenAICompatibleAPI):
 
     async def aclose(self) -> None:
         """Close the client and terminate the server if we started it."""
-        # Close the OpenAI client (a lookup-only instance has none)
-        if not self._lookup_only:
-            await super().aclose()
+        # Close the OpenAI client
+        await super().aclose()
 
         self.close()
 
@@ -393,8 +309,7 @@ class SGLangAPI(OpenAICompatibleAPI):
                 self._context_window_attempts += 1
                 if self._context_window_attempts >= CONTEXT_WINDOW_MAX_ATTEMPTS:
                     self._context_window_registered = True
-                # the type only: the message can carry the request's headers
-                logger.debug(f"Could not reach SGLang /v1/models: {type(ex).__name__}")
+                logger.debug(f"Could not reach SGLang /v1/models: {ex}")
                 return
 
             if generation != self._context_window_generation:
@@ -486,11 +401,6 @@ class SGLangAPI(OpenAICompatibleAPI):
         tool_choice: ToolChoice,
         config: GenerateConfig,
     ) -> ModelOutput | tuple[ModelOutput | Exception, ModelCall]:
-        if self._lookup_only:
-            raise RuntimeError(
-                "This SGLang model was created only to look up model info "
-                "and cannot generate."
-            )
         await self._register_context_window()
 
         # check if last message is an assistant message, in this case we want to
@@ -583,46 +493,3 @@ def _server_context_length(data: Any, model_id: str) -> int | None:
             f"{model_id}; falling back to the static catalog window."
         )
     return None
-
-
-def _sglang_reads_config_file() -> bool:
-    """Whether the installed SGLang has the `--config` option."""
-    # compare release numbers only: SGLang publishes post-releases
-    # ("0.5.3.post1"), which are not older than the release they follow
-    try:
-        match = re.match(r"(\d+)\.(\d+)\.(\d+)", package_version("sglang"))
-    except PackageNotFoundError:
-        return False
-    if match is None:
-        return False
-    return tuple(int(part) for part in match.groups()) >= SGLANG_CONFIG_FILE_VERSION
-
-
-def _write_api_key_config(api_key: str, user_config: str | None) -> str:
-    """Write an SGLang config file holding the API key and return its path.
-
-    SGLang reads one YAML file of options (`--config`), each applied as if
-    given on the command line before the real arguments. The file is created
-    readable by its owner only. SGLang takes a single config file, so the
-    options of one named in the server args are copied into this one.
-    """
-    import yaml
-
-    options: dict[str, Any] = {}
-    if user_config:
-        loaded = load_server_config_file(user_config, "SGLang")
-        # an empty file loads as None; anything else that is not a mapping
-        # (false, 0, a list) is an error, as it is for SGLang itself
-        if loaded is None:
-            loaded = {}
-        if not isinstance(loaded, dict):
-            raise ValueError(
-                f"SGLang config file {user_config} must hold a mapping of options."
-            )
-        options, _ = split_api_key_server_arg(loaded)
-    options["api-key"] = api_key
-
-    fd, path = tempfile.mkstemp(prefix="inspect-sglang-", suffix=".yaml")
-    with os.fdopen(fd, "w") as f:
-        yaml.safe_dump(options, f)
-    return path

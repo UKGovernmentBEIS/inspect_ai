@@ -1240,30 +1240,16 @@ The following environment variables are supported by the vLLM provider:
 | Variable | Description |
 |----------------------------|--------------------------------------------|
 | `VLLM_BASE_URL` | Base URL for requests (optional, defaults to the server started by Inspect) |
-| `VLLM_API_KEY` | API key for the vLLM server (optional, a server Inspect starts gets a generated key by default) |
+| `VLLM_API_KEY` | API key for the vLLM server (optional; a server started by Inspect gets a randomly generated key if this is unset) |
 | `VLLM_DEFAULT_SERVER_ARGS` | JSON string of default server args (e.g., '{"tensor_parallel_size": 4, "max_model_len": 8192}') |
+
+A vLLM server started by Inspect accepts connections from the local machine only (it binds to `127.0.0.1`). To reach it from another machine, pass `-M host=0.0.0.0` and set `VLLM_API_KEY` to a key of your own. The same applies to the `sglang` provider and `SGLANG_API_KEY`.
 
 You can also access models from ModelScope rather than Hugging Face, see the [vLLM documentation](https://docs.vllm.ai/en/stable/getting_started/quickstart.html) for details on this.
 
 vLLM is generally much faster than the Hugging Face provider as the library is designed entirely for inference speed whereas the Hugging Face library is more general purpose.
 
 The `vllm` provider streams only when the caller passes an `on_stream` callback to `generate()` or sets [`stream_idle_timeout`](models.qmd#stream-idle-timeout). It takes no `stream` model arg, so to avoid streaming, don't pass `on_stream` and leave `stream_idle_timeout` unset.
-
-### Server Access {#vllm-server-access}
-
-By default, Inspect binds the vLLM HTTP API to `127.0.0.1`. Its `/v1` routes require a key. vLLM workers can still listen on other interfaces, so restrict network access to the host even with the default bind address. Unless you set a key yourself, Inspect generates one for the server and uses it for its own requests, so you don't need to configure anything. Inspect passes the key to the server in its environment rather than on its command line, and sends its own requests straight to the server, ignoring any `HTTP_PROXY` or similar proxy settings.
-
-If you want other machines to reach the server (e.g. to share it across a cluster), give it an API key of your own and set the `host` to bind to. Set `VLLM_API_KEY` or `SGLANG_API_KEY` in the environment before running Inspect. To listen on all interfaces, pass `-M host=0.0.0.0`. For SGLang, use version 0.5.3 or later to keep the key out of the server's arguments.
-
-``` bash
-export VLLM_API_KEY=<your-server-api-key>
-inspect eval arc.py --model vllm/meta-llama/Meta-Llama-3-8B-Instruct \
-    -M host=0.0.0.0
-```
-
-Clients on other machines then send that key, as described in [vLLM Server](#vllm-server) below. The environment variable keeps the key out of the arguments of the `inspect` process, which other users of the machine can read; the `api_key` model arg also works, but puts the key there. Do not put the key in a vLLM config file (the `config` server arg): vLLM would use the file's key in place of the one Inspect passes it, so Inspect stops before starting a server whose config file sets an API key. Use `0.0.0.0` to listen on every interface, or the address of one interface. Inspect connects to `127.0.0.1` by default. It uses the name `localhost` only if you set `host` to `localhost`. For any other `host`, Inspect sends its own requests to that address, and to loopback of the same family for `0.0.0.0` or `::`. An API key that cannot be sent in an HTTP header (for example one that ends in a newline read from a file) stops Inspect before it starts the server.
-
-The key does not protect the whole server. vLLM checks the key on `/v1` routes. Coverage of other routes varies by version. Some inference routes remain accessible without a key, as vLLM's [security guide](https://docs.vllm.ai/en/latest/usage/security/) describes. When you share a server, also restrict which machines can reach it (e.g. with a firewall or a private network), or put it behind an authenticating proxy that exposes only the routes you intend.
 
 ### Multiple Servers
 
@@ -1520,7 +1506,7 @@ The following environment variables are supported by the SGLang provider:
 | Variable | Description |
 |----------------------------|--------------------------------------------|
 | `SGLANG_BASE_URL` | Base URL for requests (optional, defaults to the server started by Inspect) |
-| `SGLANG_API_KEY` | API key for the SGLang server (optional, a server Inspect starts gets a generated key by default) |
+| `SGLANG_API_KEY` | API key for the SGLang server (optional; a server started by Inspect gets a randomly generated key if this is unset) |
 | `SGLANG_DEFAULT_SERVER_ARGS` | JSON string of default server args (e.g., '{"tp": 4, "context_length": 8192}') |
 
 SGLang is a fast and efficient language model server that supports a variety of model architectures and configurations. Its usage in Inspect is almost identical to the [vLLM provider](#vllm). You can either let Inspect start and stop the server for you, or start the server manually and then connect to it:
@@ -1536,10 +1522,6 @@ or
 ``` bash
 $ inspect eval arc.py --model sglang/meta-llama/Meta-Llama-3-8B-Instruct --model-base-url http://localhost:8080/v1 -M api_key=<your-server-api-key>
 ```
-
-As with vLLM, Inspect binds the HTTP API of a server it starts to `127.0.0.1` by default, and that API requires a key (one that Inspect generates, unless you set your own). This covers the HTTP API only, so restrict network access to the host as well. To let other machines reach it, set `SGLANG_API_KEY` in the environment before running Inspect and pass `-M host=0.0.0.0` to listen on all interfaces. Use SGLang 0.5.3 or later to keep the key out of the server's arguments. The key is not a substitute for network controls: when you share a server, also restrict which machines can reach it. See [Server Access](#vllm-server-access) for details.
-
-Inspect passes the key to a server it starts in a temporary SGLang config file that only you can read (`--config`), rather than on the server's command line. SGLang before 0.5.3 has no config file option, so there Inspect passes the key on the command line, where other users of the machine can read it, and logs a warning.
 
 ### Tool Use and Reasoning
 

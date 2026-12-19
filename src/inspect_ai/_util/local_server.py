@@ -4,15 +4,12 @@ import os
 import platform
 import random
 import re
-import secrets
 import socket
 import subprocess
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import httpx
-
-from inspect_ai._util.error import PrerequisiteError
 
 # Set up logger for this module
 logger = logging.getLogger(__name__)
@@ -150,106 +147,6 @@ def _command_secrets(command: list[str]) -> list[str]:
     ]
 
 
-def generate_api_key() -> str:
-    """Generate a random API key for a server Inspect starts.
-
-    The key never begins with "-", so the server's argument parser reads it
-    as the value of `--api-key` rather than as another flag.
-    """
-    while True:
-        key = secrets.token_urlsafe(32)
-        if not key.startswith("-"):
-            return key
-
-
-_API_KEY_SERVER_ARGS = ("api_key", "api-key")
-
-
-def split_api_key_server_arg(
-    server_args: dict[str, Any],
-) -> tuple[dict[str, Any], str | None]:
-    """Take the API key out of a server's args, whichever way it is spelled.
-
-    A provider chooses one key for a server it starts and hands it to the
-    server once. Left in the args, a key would become a second `--api-key`
-    on the command line, where other users of the machine can read it and
-    where it can disagree with the key Inspect sends.
-
-    Returns:
-        The args without `api_key` / `api-key`, and the key they held (None
-        if they held none or an empty one).
-    """
-    remaining = {k: v for k, v in server_args.items() if k not in _API_KEY_SERVER_ARGS}
-    for name in _API_KEY_SERVER_ARGS:
-        value = server_args.get(name)
-        if value:
-            return remaining, str(value)
-    return remaining, None
-
-
-def resolve_launch_api_key(env_var: str, configured: str | None) -> str | None:
-    """The key configured for a server Inspect starts, as hooks resolve it.
-
-    `configured` is the key given to the provider; without one, `env_var` is
-    read now, so a value loaded after the model was created still counts.
-    `override_api_key` hooks (and the `INSPECT_API_KEY_OVERRIDE` callback) see
-    that value, or an empty one when there is none. Only None from them keeps
-    the original: an empty answer means no key, so a reference a hook declined
-    to resolve never becomes the server's key. The environment is not changed.
-
-    Returns:
-        The key, or None or an empty string when the caller should use a
-        server-args key or generate one.
-    """
-    from inspect_ai.hooks._hooks import override_api_key
-    from inspect_ai.model._model_info import MODEL_INFO_LOOKUP_API_KEY
-
-    # the model info lookup's placeholder is public, so it is never a key
-    if configured == MODEL_INFO_LOOKUP_API_KEY:
-        configured = None
-    key = configured if configured is not None else os.environ.get(env_var)
-    override = override_api_key(env_var, key or "")
-    return key if override is None else override
-
-
-def load_server_config_file(path: str, server_type: str) -> Any:
-    """Load a server's YAML config file, without quoting it in errors.
-
-    A config file can hold an API key, and a YAML parse error quotes the text
-    it failed on. The error raised here names the file and the position only,
-    and does not chain the parser's error.
-    """
-    import yaml
-
-    position = ""
-    try:
-        with open(path, "r") as f:
-            return yaml.safe_load(f)
-    except yaml.YAMLError as ex:
-        mark = getattr(ex, "problem_mark", None)
-        if mark is not None:
-            position = f" (line {mark.line + 1}, column {mark.column + 1})"
-    raise PrerequisiteError(
-        f"The {server_type} config file {path} is not valid YAML{position}."
-    )
-
-
-def local_server_url_host(host: str) -> str:
-    """The host Inspect connects to for a server bound to `host`.
-
-    A server bound to one address is reached at that address, as it was
-    given: `localhost` can resolve to another address family than the one the
-    server listens on, where a different program may hold the same port. A
-    server bound to every interface is reached at the loopback address of the
-    same family.
-    """
-    if host in ("", "0.0.0.0"):
-        return "127.0.0.1"
-    if host == "::":
-        return "[::1]"
-    return f"[{host}]" if ":" in host and not host.startswith("[") else host
-
-
 def reserve_port(
     host: str, start: int = 30000, end: int = 40000
 ) -> Tuple[int, socket.socket]:
@@ -273,7 +170,7 @@ def reserve_port(
         # On macOS, let the OS pick a free port but not open it
         # It leads to a small racode condition window until the port
         # is actually opened by the llm server
-        with socket.socket(_socket_family(host), socket.SOCK_STREAM) as s:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind((host, 0))  # Bind to any free port
             port = s.getsockname()[1]
         return port, s
@@ -283,7 +180,7 @@ def reserve_port(
     random.shuffle(candidates)
 
     for port in candidates:
-        sock = socket.socket(_socket_family(host), socket.SOCK_STREAM)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             # Attempt to bind to the port on localhost
@@ -293,30 +190,6 @@ def reserve_port(
             sock.close()  # Failed to bind, try next port
             continue
     raise RuntimeError("No free port available.")
-
-
-def _socket_family(host: str) -> socket.AddressFamily:
-    """The address family of a bind address: IPv6 for a literal such as `::1`."""
-    return socket.AF_INET6 if ":" in host else socket.AF_INET
-
-
-def check_api_key_header_value(api_key: str | None, server_type: str) -> None:
-    """Stop if an API key cannot be sent in an HTTP Authorization header.
-
-    A key read from a file often ends in a newline. HTTP clients reject such
-    a header, and their errors and debug logs quote it, key included, so the
-    key is refused before any request is made. The error omits the value.
-    """
-    if api_key and (
-        api_key != api_key.strip()
-        or any(ord(c) < 0x20 or ord(c) >= 0x7F for c in api_key)
-    ):
-        raise PrerequisiteError(
-            f"The API key for the {server_type} server cannot be sent in an HTTP "
-            "header: it has leading or trailing whitespace (for example a "
-            "newline read from a file), a control character or a non-ASCII "
-            "character. Remove those characters from the key."
-        )
 
 
 def release_port(lock_socket: socket.socket) -> None:
@@ -333,9 +206,7 @@ def release_port(lock_socket: socket.socket) -> None:
 
 
 def execute_shell_command(
-    command: list[str],
-    env: Optional[dict[str, str]] = None,
-    secrets: Optional[list[str]] = None,
+    command: list[str], env: Optional[dict[str, str]] = None
 ) -> subprocess.Popen[str]:
     """
     Execute a command and return its process handle.
@@ -343,8 +214,6 @@ def execute_shell_command(
     Args:
         command: List of command arguments
         env: Optional environment variables to pass to the subprocess
-        secrets: Secret values that reach the process some other way than
-            the command (e.g. in its environment), to mask in its logged output
 
     Returns:
         A subprocess.Popen object representing the running process
@@ -364,7 +233,7 @@ def execute_shell_command(
         env=process_env,  # Pass the environment variables
     )
 
-    redact_line = _output_redactor(_command_secrets(command) + (secrets or []))
+    redact_line = _output_redactor(_command_secrets(command))
 
     # Set up background thread to read and log stdout
     def log_output() -> None:
@@ -423,7 +292,6 @@ def launch_server_cmd(
     host: str = "127.0.0.1",
     port: Optional[int] = None,
     env: Optional[dict[str, str]] = None,
-    secrets: Optional[list[str]] = None,
 ) -> Tuple[subprocess.Popen[str], int, list[str]]:
     """
     Launch a server process with the given base command and return the process, port, and full command.
@@ -433,7 +301,6 @@ def launch_server_cmd(
         host: Host to bind to
         port: Port to bind to. If None, a free port is reserved.
         env: Optional environment variables to pass to the subprocess
-        secrets: Secret values to mask in the process's logged output
 
     Returns:
         Tuple of (process, port, full_command)
@@ -446,7 +313,7 @@ def launch_server_cmd(
     full_command = command + ["--port", str(port)]
     logger.info(f"Launching server on port {port}")
 
-    process = execute_shell_command(full_command, env=env, secrets=secrets)
+    process = execute_shell_command(full_command, env=env)
 
     if lock_socket is not None:
         process_socket_map[process] = lock_socket
@@ -479,10 +346,6 @@ def wait_for_server(
     """
     Wait for the server to be ready by polling the /v1/models endpoint.
 
-    The server is one this process started, so requests go straight to it:
-    proxies set in the environment (e.g. `HTTP_PROXY`) are not used, and so
-    never receive the API key.
-
     Args:
         base_url: The base URL of the server
         process: The subprocess running the server
@@ -491,7 +354,6 @@ def wait_for_server(
         timeout: Maximum time to wait in seconds. None means wait forever.
         api_key: The API key to use for the request
     """
-    check_api_key_header_value(api_key, "local")
     logger.info(f"Waiting for server at {base_url} to become ready...")
     start_time = time.time()
     debug_advice = "Try rerunning with '--log-level debug' to see the full traceback."
@@ -526,7 +388,6 @@ def wait_for_server(
                 f"{base_url}/v1/models",
                 headers={"Authorization": f"Bearer {api_key or 'None'}"},
                 timeout=5.0,  # Short timeout for individual requests
-                trust_env=False,
             )
             if response.status_code == 200:
                 logger.info("Server is ready.")
@@ -538,8 +399,7 @@ def wait_for_server(
             )
         except httpx.RequestError as e:
             # Log connection errors but don't treat as hard error yet
-            # the type only: the message can carry the Authorization header
-            logger.debug(f"Server check failed: {type(e).__name__}, retrying...")
+            logger.debug(f"Server check failed: {e}, retrying...")
             pass  # Request failed (e.g., connection refused), will retry
 
         # Wait before the next poll attempt
@@ -563,9 +423,7 @@ def start_local_server(
         base_cmd: List of base command arguments
         host: Host to bind to
         port: Port to bind to. If None, a free port is reserved.
-        api_key: API key the server was given, used to check that it is
-            ready. The caller hands the key to the server (in `base_cmd` or
-            `env`); it is masked in the server's logged output either way.
+        api_key: API key to use for server authentication
         server_type: Type of server being started (for error messages)
         timeout: Maximum time to wait for server to become ready
         server_args: Additional server arguments to pass to the command
@@ -576,9 +434,6 @@ def start_local_server(
     Raises:
         RuntimeError: If server fails to start
     """
-    # before anything is started: see check_api_key_header_value()
-    check_api_key_header_value(api_key, server_type)
-
     full_command = base_cmd
     server_process = None
 
@@ -601,16 +456,11 @@ def start_local_server(
 
     try:
         server_process, found_port, full_command = launch_server_cmd(
-            full_command,
-            host=host,
-            port=port,
-            env=process_env,
-            secrets=[api_key] if api_key else None,
+            full_command, host=host, port=port, env=process_env
         )
-        url_host = local_server_url_host(host)
-        base_url = f"http://{url_host}:{found_port}/v1"
+        base_url = f"http://localhost:{found_port}/v1"
         wait_for_server(
-            f"http://{url_host}:{found_port}",
+            f"http://localhost:{found_port}",
             server_process,
             api_key=api_key,
             timeout=timeout,

@@ -1,16 +1,12 @@
 """Tests for vLLM LoRA adapter support."""
 
-from subprocess import Popen
-from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
-import httpx
 import pytest
 from test_helpers.utils import skip_if_github_action, skip_if_no_vllm
 
 from inspect_ai.dataset import Sample
 from inspect_ai.model import ChatMessageUser, GenerateConfig, get_model
-from inspect_ai.model._providers import _vllm_lora
 from inspect_ai.model._providers._vllm_lora import (
     LoRAAdapter,
     VLLMServer,
@@ -358,7 +354,7 @@ class TestVLLMAPIClose:
 
         # First resolve — simulate the server starting.
         api._server.base_url = "http://localhost:9000/v1"
-        api._server.api_key = "test-key"
+        api._server.api_key = "inspectai"
         self._simulate_resolved(api)
 
         api.close()
@@ -430,65 +426,9 @@ class TestEnsureAdapterLoaded:
             ensure_adapter_loaded(server, adapter)
 
         mock_load.assert_called_once_with(
-            "http://localhost:8000/v1", adapter, "test-key", direct=False
+            "http://localhost:8000/v1", adapter, "test-key"
         )
         assert adapter in server.loaded_adapters
-
-    def test_started_server_is_reached_without_environment_proxies(self) -> None:
-        """A server this process started gets direct requests, a named one does not."""
-        adapter = LoRAAdapter("org/adapter")
-        server = self._make_server()
-        server.process = Mock(spec=Popen)
-
-        with (
-            patch(
-                "inspect_ai.model._providers._vllm_lora._adapter_on_server",
-                return_value=False,
-            ) as mock_check,
-            patch("inspect_ai.model._providers._vllm_lora._load_adapter") as mock_load,
-        ):
-            ensure_adapter_loaded(server, adapter)
-
-        mock_check.assert_called_once_with(
-            "http://localhost:8000/v1", "org/adapter", "test-key", direct=True
-        )
-        mock_load.assert_called_once_with(
-            "http://localhost:8000/v1", adapter, "test-key", direct=True
-        )
-
-    @pytest.mark.parametrize("direct", [True, False])
-    def test_requests_use_environment_proxies_only_when_not_direct(
-        self, monkeypatch: pytest.MonkeyPatch, direct: bool
-    ) -> None:
-        clients: list[dict[str, Any]] = []
-
-        class _Client:
-            def __init__(self, **kwargs: Any) -> None:
-                clients.append(kwargs)
-
-            def __enter__(self) -> "_Client":
-                return self
-
-            def __exit__(self, *exc: Any) -> None:
-                pass
-
-            def get(self, *args: Any, **kwargs: Any) -> Any:
-                return httpx.Response(
-                    200, json={"data": []}, request=httpx.Request("GET", args[0])
-                )
-
-            post = get
-
-        monkeypatch.setattr(
-            "inspect_ai.model._providers._vllm_lora.httpx.Client", _Client
-        )
-        url = "http://localhost:8000/v1"
-        _vllm_lora._adapter_on_server(url, "org/adapter", "test-key", direct=direct)
-        _vllm_lora._load_adapter(
-            url, LoRAAdapter("/local/adapter"), "test-key", direct=direct
-        )
-
-        assert clients == [{"trust_env": not direct}] * 2
 
     def test_same_path_different_revisions_coexist(self) -> None:
         """Two revisions of the same path get distinct vLLM lora_names."""
@@ -506,9 +446,7 @@ class TestEnsureAdapterLoaded:
         ):
             ensure_adapter_loaded(server, v2)
 
-        mock_load.assert_called_once_with(
-            "http://localhost:8000/v1", v2, "test-key", direct=False
-        )
+        mock_load.assert_called_once_with("http://localhost:8000/v1", v2, "test-key")
         assert v1 in server.loaded_adapters
         assert v2 in server.loaded_adapters
 
