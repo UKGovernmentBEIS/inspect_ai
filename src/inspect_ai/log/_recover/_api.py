@@ -346,7 +346,9 @@ async def recover_eval_log_async(
             raise RecoveryNotAvailable(f"The eval for {log} is still running")
         # a finished log here may be an earlier recovery from a buffer since
         # removed; an interrupted recovery's partial log reads as "started"
-        if filesystem(write_output).exists(write_output):
+        async with AsyncFilesystem() as afs:
+            output_exists = await afs.exists(write_output)
+        if output_exists:
             existing_output = await read_eval_log_async(
                 write_output, header_only=True, format="eval"
             )
