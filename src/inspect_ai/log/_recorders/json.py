@@ -406,7 +406,7 @@ class JSONRecorder(FileRecorder):
             location = "s3://{}/{}".format(*s3_bucket_and_key(location))
             fs = filesystem(location)
             if header_only and fs.fs.split_path(literal)[1].startswith("/"):
-                if not fs.exists(location):
+                if fs.exists(literal) and not fs.exists(location):
                     # the header was read at the literal key, which is not written
                     raise ValueError(
                         f"{literal} cannot be edited: its S3 key starts with '/'."

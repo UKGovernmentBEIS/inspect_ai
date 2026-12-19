@@ -4088,6 +4088,9 @@ def test_json_header_only_write_at_a_literal_leading_slash_key_is_refused(
         write_eval_log(header, location, header_only=True)
     listed = s3.list_objects_v2(Bucket="test-bucket", Prefix=prefix)
     assert listed.get("Contents", []) == []
+    # a new destination is created without the '/', as on main
+    write_eval_log(header, f"s3://test-bucket//{prefix}/new/run.json", header_only=True)
+    assert read_eval_log(f"s3://test-bucket/{prefix}/new/run.json").samples is None
 
 
 @pytest.mark.parametrize("log_format", ["eval", "json"])
