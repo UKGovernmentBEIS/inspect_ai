@@ -75,6 +75,28 @@ Alternatively, if the human agent is working within VS Code then two links are p
 
 -   **VS Code Terminal** opens a new terminal in the main editor area of VS Code (so that it is afforded more space than the default terminal in the panel.
 
+### Readiness Callback
+
+Pass an async `on_ready` callback to `human_cli()` to run setup once the sandbox command service has started and is ready to accept `task` commands:
+
+``` python
+from inspect_ai import Agent
+from inspect_ai.agent import agent, human_cli
+
+@agent
+def my_human(port: int = 8080) -> Agent:
+    async def on_ready() -> None:
+        await start_operator(port)
+
+    return human_cli(on_ready=on_ready)
+
+eval(my_task(), solver=my_human(port=9000))
+```
+
+Pass `on_ready` through a registered `@agent` factory rather than passing a plain callable to `human_cli()` as a solver override. A solver override records a plain callable argument only as its name, so `eval_retry()` cannot restore the callback and rejects the string with an error pointing to the factory pattern. The factory's arguments are serialized, and a retry runs the factory again to recreate the callback.
+
+The callback runs with normal sandbox event recording, so sandbox operations it makes (for example `sandbox().exec()` or `sandbox().write_file()`) appear in the sample transcript. When `on_ready` is `None` (the default), behavior is unchanged.
+
 ### Task Commands
 
 The Human agent installs agent task tools in the default sandbox and presents the user with both task instructions and documentation for the various tools (e.g. `task submit`, `task start`, `task stop`, `task instructions`, etc.). By default, the following command are available:
