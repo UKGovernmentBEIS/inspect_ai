@@ -4971,7 +4971,7 @@ def google_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _GoogleFile
     )
     # documents within the inline request cap are sent inline; force the
     # Files API path these tests cover
-    monkeypatch.setattr(google_provider, "_INLINE_REQUEST_MAX_BYTES", 0)
+    monkeypatch.setattr(google_provider, "_MAX_INLINE_DOCUMENT_BYTES", 0)
     client = Client(api_key="test-key")
     fake = _FakeFiles()
     monkeypatch.setattr(client, "_files", fake)
@@ -5010,7 +5010,7 @@ async def test_google_document_inline_on_vertex(
 async def test_google_document_inline_on_vertex_ignores_inline_cap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(google_provider, "_INLINE_REQUEST_MAX_BYTES", 0)
+    monkeypatch.setattr(google_provider, "_MAX_INLINE_DOCUMENT_BYTES", 0)
     monkeypatch.setattr(google_provider, "inspect_kvstore", _no_upload_cache)
     client = _vertex_client()
 
@@ -5043,13 +5043,13 @@ async def test_google_document_inline_request_cap_boundary(
     data = b"a,b\n1,2\n"
     encoded_size = 4 * ((len(data) + 2) // 3)
 
-    monkeypatch.setattr(google_provider, "_INLINE_REQUEST_MAX_BYTES", encoded_size)
+    monkeypatch.setattr(google_provider, "_MAX_INLINE_DOCUMENT_BYTES", encoded_size)
     inline = await chat_content_to_part(client, _document("text/csv", data))
 
     assert inline.inline_data is not None
     assert fake.uploads == []
 
-    monkeypatch.setattr(google_provider, "_INLINE_REQUEST_MAX_BYTES", encoded_size - 1)
+    monkeypatch.setattr(google_provider, "_MAX_INLINE_DOCUMENT_BYTES", encoded_size - 1)
     uploaded = await chat_content_to_part(client, _document("text/csv", data))
 
     assert uploaded.file_data is not None

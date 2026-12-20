@@ -209,11 +209,13 @@ def _is_truthy(value: Any) -> bool:
 SAFETY_SETTINGS = "safety_settings"
 DEFAULT_GOOGLE_HTTP_TIMEOUT = 60 * 60
 
-# Gemini caps a request carrying inline data at 20 MB, including the
-# base64-encoded bytes (a third larger than the raw bytes) and the prompt.
-# Documents that fit are sent inline; larger documents are uploaded through the
-# Files API, which only the Gemini Developer API provides (Vertex AI has none).
-_INLINE_REQUEST_MAX_BYTES = 20 * 1024 * 1024
+# Per-document threshold for choosing inline over upload: documents whose
+# base64-encoded bytes (a third larger than the raw bytes) are at most this
+# size are sent inline; larger ones are uploaded through the Files API, which
+# only the Gemini Developer API provides (Vertex AI has none). This is not
+# Gemini's request limit: it measures a single document, so a request with
+# several inline parts can be larger.
+_MAX_INLINE_DOCUMENT_BYTES = 20 * 1024 * 1024
 
 
 # Key under ContentReasoning.internal that links a redacted reasoning block
@@ -2224,7 +2226,7 @@ async def chat_content_to_part(
         return Part.from_bytes(mime_type=mime_type, data=content_bytes)
     elif isinstance(content, ContentDocument):
         media = _content_media_data(content)
-        if client.vertexai or _fits_inline_request(media.content_bytes):
+        if client.vertexai or _document_fits_inline(media.content_bytes):
             return Part.from_bytes(mime_type=media.mime_type, data=media.content_bytes)
         file = await _upload_file(client, media.content_bytes, media.mime_type)
     else:
@@ -3102,15 +3104,15 @@ def _files_cache_key(client: Client, content_bytes: bytes, mime_type: str) -> st
     return f"v2:{digest}"
 
 
-def _fits_inline_request(content_bytes: bytes) -> bool:
-    """Whether base64-encoded `content_bytes` fit Gemini's inline request cap.
+def _document_fits_inline(content_bytes: bytes) -> bool:
+    """Whether a document's base64-encoded bytes are within the inline threshold.
 
     Documents that fit are sent inline: Vertex AI has no Files API, and a
     generateContent proxy need not expose one either. Larger documents are
     uploaded through the Files API, which only the Gemini Developer API has.
     """
     encoded_bytes = 4 * ((len(content_bytes) + 2) // 3)
-    return encoded_bytes <= _INLINE_REQUEST_MAX_BYTES
+    return encoded_bytes <= _MAX_INLINE_DOCUMENT_BYTES
 
 
 class _MediaData(NamedTuple):
