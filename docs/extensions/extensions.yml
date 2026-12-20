@@ -289,7 +289,7 @@
 
 - name: "[Capsulate Sandbox](https://github.com/capsulatedev/inspect-capsulate)"
   description: |
-    Runs each sample in its own KVM virtual machine on Capsulate, destroyed when the sample ends. Tasks with a Dockerfile or compose file run unchanged, with Docker inside the machine.
+    Runs each sample in its own KVM virtual machine on Capsulate, destroyed when the sample ends. Capsulate runs Docker inside the VM for supported Dockerfile and Compose configurations.
   author: "[Capsulate](https://github.com/capsulatedev)"
   categories: ["Sandboxes"]
 
