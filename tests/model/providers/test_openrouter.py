@@ -5,6 +5,7 @@ errors returned in a 200 response.
 """
 
 import json
+from pathlib import Path
 from typing import Any, Callable, Coroutine
 
 import httpx2
@@ -15,7 +16,7 @@ from inspect_ai.model import Model, get_model
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model import RetryDecision
 from inspect_ai.model._model_call import ModelCall
-from inspect_ai.model._model_output import ModelOutput, ModelUsage
+from inspect_ai.model._model_output import ModelOutput, ModelUsage, StopDetails
 from inspect_ai.model._openai import OpenAIResponseError
 from inspect_ai.model._providers.openrouter import (
     OpenRouterAPI,
@@ -1333,956 +1334,104 @@ async def test_generate_streamed_top_level_error_chunk_retries() -> None:
     assert output.completion == "ok"
 
 
-# -- Content-block outcomes -> content_filter -----------------------------------
+_GEMINI_BLOCK = "Gemini blocked the request: PROHIBITED_CONTENT"
 
 
-@pytest.mark.parametrize(
-    ("code", "message", "metadata", "expected_content"),
-    [
-        (
-            400,
-            "Gemini blocked the request: PROHIBITED_CONTENT",
-            {"provider_name": "Google"},
-            "Gemini blocked the request: PROHIBITED_CONTENT",
-        ),
-        (
-            403,
-            "Provider returned error",
-            {"provider_name": "Google", "raw": "Gemini blocked the request: SAFETY"},
-            "Gemini blocked the request: SAFETY",
-        ),
-    ],
-)
-async def test_generate_200_content_block_returns_content_filter(
-    code: int,
-    message: str,
-    metadata: dict[str, Any],
-    expected_content: str,
-) -> None:
-    """OpenRouter 200 choice errors carrying Gemini safety blocks score as content_filter."""
-    requests: list[httpx2.Request] = []
-    response = _completion(
-        content="",
-        finish_reason="error",
-        error={"code": code, "message": message, "metadata": metadata},
-    )
-    response["model"] = "google/gemini-3.1-flash-lite"
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
-        return httpx2.Response(200, json=response)
-
-    model = get_model(
+def _gemini_model(
+    handler: Callable[[httpx2.Request], Coroutine[None, None, httpx2.Response]],
+) -> Model:
+    return get_model(
         "openrouter/google/gemini-3.1-flash-lite",
         api_key="test",
         base_url="http://test/v1",
         http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
         memoize=False,
     )
-    output = await model.generate("hello", config=GenerateConfig(max_retries=1))
+
+
+async def test_generate_gemini_content_block_scorable_in_eval(tmp_path: Path) -> None:
+    """HTTP 200 code-400 Gemini block becomes a scorable content_filter output."""
+    from inspect_ai import Task, eval_async
+    from inspect_ai.dataset import Sample
+    from inspect_ai.event._model import ModelEvent
+    from inspect_ai.scorer import includes
+
+    requests: list[httpx2.Request] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(
+            200, json={"error": {"code": 400, "message": _GEMINI_BLOCK}}
+        )
+
+    async with _gemini_model(handler) as model:
+        logs = await eval_async(
+            Task(
+                dataset=[Sample(input="hello", target="PROHIBITED_CONTENT")],
+                scorer=includes(),
+            ),
+            model=model,
+            max_retries=1,
+            log_dir=str(tmp_path),
+        )
 
     assert len(requests) == 1
-    assert output.stop_reason == "content_filter"
-    assert output.completion == expected_content
-    assert output.model == "google/gemini-3.1-flash-lite"
-    assert output.choices[0].stop_details is not None
-    assert output.choices[0].stop_details.type == "refusal"
-    assert output.choices[0].stop_details.explanation == expected_content
-    assert output._rejection is True
-
-
-async def test_generate_streamed_200_content_block_preserves_usage() -> None:
-    """Streamed partial usage before a top-level Gemini block error chunk is kept."""
-    base = _completion(content="partial")
-    base["model"] = "google/gemini-3.1-flash-lite"
-    error_chunk = _chunk(
-        base,
-        {
-            "index": 0,
-            "finish_reason": "error",
-            "delta": {"content": ""},
-        },
-    ) | {
-        "error": {
-            "code": 400,
-            "message": "Gemini blocked the request: PROHIBITED_CONTENT",
-        }
-    }
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        return _sse(
-            [
-                _chunk(
-                    base,
-                    {
-                        "index": 0,
-                        "finish_reason": None,
-                        "delta": {"role": "assistant", "content": "par"},
-                    },
-                )
-                | {
-                    "usage": {
-                        "prompt_tokens": 12,
-                        "completion_tokens": 4,
-                        "total_tokens": 16,
-                    }
-                },
-                error_chunk,
-            ]
-        )
-
-    model = get_model(
-        "openrouter/google/gemini-3.1-flash-lite",
-        api_key="test",
-        base_url="http://test/v1",
-        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
-        stream=True,
-        memoize=False,
+    assert logs[0].status == "success"
+    assert logs[0].samples is not None
+    sample = logs[0].samples[0]
+    assert sample.error is None
+    assert sample.output.stop_reason == "content_filter"
+    assert sample.output.completion == _GEMINI_BLOCK
+    assert sample.output.choices[0].stop_details == StopDetails(
+        type="refusal", explanation=_GEMINI_BLOCK
     )
-    output = await model.generate("hello", config=GenerateConfig(max_retries=1))
-
-    assert output.stop_reason == "content_filter"
-    assert output.completion == "Gemini blocked the request: PROHIBITED_CONTENT"
-    assert output.usage is not None
-    assert output.usage.input_tokens == 12
-    assert output.usage.output_tokens == 4
-    assert output._rejection is False
-
-
-async def test_generate_200_top_level_error_content_block() -> None:
-    """Top-level HTTP 200 error payload without choices converts to content_filter."""
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(
-            200,
-            json={
-                "model": "google/gemini-3.1-flash-lite",
-                "error": {
-                    "code": 400,
-                    "message": "Gemini blocked the request: PROHIBITED_CONTENT",
-                },
-            },
-        )
-
-    model = get_model(
-        "openrouter/google/gemini-3.1-flash-lite",
-        api_key="test",
-        base_url="http://test/v1",
-        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
-        memoize=False,
-    )
-    output = await model.generate("hello", config=GenerateConfig(max_retries=1))
-
-    assert output.stop_reason == "content_filter"
-    assert output.completion == "Gemini blocked the request: PROHIBITED_CONTENT"
-    assert output._rejection is True
-
-
-async def test_generate_streamed_single_chunk_choice_error_content_block() -> None:
-    """A choice-level Gemini block on the first streamed chunk converts to content_filter."""
-    response = _completion(
-        content="partial",
-        finish_reason="error",
-        error={
-            "code": 400,
-            "message": "Gemini blocked the request: PROHIBITED_CONTENT",
-        },
-    )
-    response["model"] = "google/gemini-3.1-flash-lite"
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        return _streamed(response)
-
-    model = get_model(
-        "openrouter/google/gemini-3.1-flash-lite",
-        api_key="test",
-        base_url="http://test/v1",
-        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
-        stream=True,
-        memoize=False,
-    )
-    output = await model.generate("hello", config=GenerateConfig(max_retries=1))
-
-    assert output.stop_reason == "content_filter"
-    assert output.completion == "Gemini blocked the request: PROHIBITED_CONTENT"
-    assert output._rejection is False
+    assert sample.output.model == "google/gemini-3.1-flash-lite"
+    assert sample.scores is not None and sample.scores["includes"].value == "C"
+    event = next(e for e in sample.events if isinstance(e, ModelEvent))
+    assert event.error is None
+    assert event.call is not None and event.call.error is True
+    assert event.call.response is not None
+    assert event.call.response["error"] == {"code": 400, "message": _GEMINI_BLOCK}
 
 
 @pytest.mark.parametrize(
-    ("status_code", "body"),
+    "response",
     [
-        (400, {"error": {"message": "Gemini blocked the request: PROHIBITED_CONTENT"}}),
-        (400, {"message": "Gemini blocked the request: RECITATION"}),
-        (
-            403,
-            {
-                "error": {
-                    "message": "Provider returned error",
-                    "metadata": {"raw": "Gemini blocked the request: IMAGE_SAFETY"},
-                }
-            },
+        {"error": {"code": 400, "message": "Invalid request"}},
+        {"error": {"code": 403, "message": _GEMINI_BLOCK}},
+        {"error": {"code": 400, "message": "Gemini blocked the request: OTHER"}},
+        _completion(
+            "partial",
+            finish_reason="error",
+            error={"code": 400, "message": _GEMINI_BLOCK},
         ),
     ],
 )
-async def test_generate_http_status_content_block_returns_content_filter(
-    status_code: int, body: dict[str, Any]
+async def test_generate_other_openrouter_errors_still_raise(
+    response: dict[str, Any],
 ) -> None:
-    """HTTP 400/403 responses carrying Gemini safety blocks convert to content_filter."""
-    requests: list[httpx2.Request] = []
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
-        return httpx2.Response(status_code, json=body)
-
-    model = get_model(
-        "openrouter/google/gemini-3.1-flash-lite",
-        api_key="test",
-        base_url="http://test/v1",
-        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
-        memoize=False,
-    )
-    output = await model.generate("hello", config=GenerateConfig(max_retries=1))
-
-    assert len(requests) == 1
-    assert output.stop_reason == "content_filter"
-    assert output.choices[0].stop_details is not None
-    assert output.choices[0].stop_details.type == "refusal"
-
-
-def test_openrouter_handle_stream_error_converts_content_block() -> None:
-    from openai import APIError, PermissionDeniedError
-
-    api = _make_api("openrouter/google/gemini-3.1-flash-lite")
-    req = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
-    resp_403 = httpx2.Response(403, request=req)
-
-    stream_err = APIError(
-        message="Gemini blocked the request: PROHIBITED_CONTENT",
-        request=req,
-        body={"message": "Gemini blocked the request: PROHIBITED_CONTENT"},
-    )
-    out_stream = api.handle_stream_error(stream_err)
-    assert out_stream is not None
-    assert out_stream.stop_reason == "content_filter"
-
-    perm_err = PermissionDeniedError(
-        message="Provider returned error",
-        response=resp_403,
-        body={
-            "error": {
-                "message": "Provider returned error",
-                "metadata": {"raw": "Gemini blocked the request: PROHIBITED_CONTENT"},
-            }
-        },
-    )
-    out_perm = api.handle_stream_error(perm_err)
-    assert out_perm is not None
-    assert out_perm.stop_reason == "content_filter"
-    assert out_perm.completion == "Gemini blocked the request: PROHIBITED_CONTENT"
-
-    resp_err = OpenAIResponseError(
-        "content_block", "Gemini blocked the request: BLOCKLIST"
-    )
-    out_resp = api.handle_stream_error(resp_err)
-    assert out_resp is not None
-    assert out_resp.stop_reason == "content_filter"
-
-
-@pytest.mark.parametrize(
-    ("status_code", "message"),
-    [
-        (400, "Gemini blocked the request: MALFORMED_FUNCTION_CALL"),
-        (400, "Invalid model identifier"),
-        (403, "Account blocked due to unpaid balance"),
-        (403, "Invalid API key"),
-    ],
-)
-async def test_generate_http_status_non_safety_errors_still_raise(
-    status_code: int, message: str
-) -> None:
-    """Unrelated 400/403 errors and non-safety Gemini errors must keep raising."""
-    from openai import BadRequestError, PermissionDeniedError
-
-    from inspect_ai.model._model import ModelGenerateError
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(
-            status_code, json={"error": {"code": status_code, "message": message}}
-        )
-
-    model = get_model(
-        "openrouter/google/gemini-3.1-flash-lite",
-        api_key="test",
-        base_url="http://test/v1",
-        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
-        memoize=False,
-    )
-    expected_exc = BadRequestError if status_code == 400 else PermissionDeniedError
-    with pytest.raises(ModelGenerateError) as excinfo:
-        await model.generate("hello", config=GenerateConfig(max_retries=0))
-    assert isinstance(excinfo.value.__cause__, expected_exc)
-
-
-def test_on_response_non_safety_or_5xx_gemini_error_not_converted() -> None:
-    """Non-safety 400/403 raise OpenRouterError; 502 keeps transient retry handling."""
-    api = _make_api("openrouter/google/gemini-3.1-flash-lite")
-
-    malformed = _completion(
-        finish_reason="error",
-        error={
-            "code": 400,
-            "message": "Gemini blocked the request: MALFORMED_FUNCTION_CALL",
-        },
-    )
-    assert isinstance(_raised(api, malformed), OpenRouterError)
-
-    transient = _completion(
-        finish_reason="error",
-        error={
-            "code": 502,
-            "message": "Gemini blocked the request: PROHIBITED_CONTENT",
-        },
-    )
-    ex = _raised(api, transient)
-    assert isinstance(ex, OpenAIResponseError)
-    assert api.should_retry(ex) == RetryDecision.transient()
-
-
-# -- Content-block usage, retries, and edge cases -------------------------------
-
-
-async def test_generate_200_non_streamed_content_block_preserves_usage() -> None:
-    """Non-streamed HTTP 200 choice errors keep completion usage and _rejection=False."""
-    response = _completion(
-        content="partial",
-        finish_reason="error",
-        error={
-            "code": 400,
-            "message": "Gemini blocked the request: PROHIBITED_CONTENT",
-        },
-    )
-    response["model"] = "google/gemini-3.1-flash-lite"
-    response["usage"] = {
-        "prompt_tokens": 12,
-        "completion_tokens": 4,
-        "total_tokens": 16,
-    }
-
     async def handler(request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(200, json=response)
 
-    model = get_model(
-        "openrouter/google/gemini-3.1-flash-lite",
-        api_key="test",
-        base_url="http://test/v1",
-        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
-        memoize=False,
-    )
-    output = await model.generate("hello", config=GenerateConfig(max_retries=1))
-
-    assert output.stop_reason == "content_filter"
-    assert output.completion == "Gemini blocked the request: PROHIBITED_CONTENT"
-    assert output.model == "google/gemini-3.1-flash-lite"
-    assert output.usage is not None
-    assert output.usage.input_tokens == 12
-    assert output.usage.output_tokens == 4
-    assert output._rejection is False
+    async with _gemini_model(handler) as model:
+        with pytest.raises(OpenRouterError):
+            await model.generate("hello", config=GenerateConfig(max_retries=1))
 
 
-async def test_generate_streamed_top_level_502_gemini_block_retries() -> None:
-    """A streamed top-level 502 with Gemini block wording retries as transient."""
-    base = _completion(content="partial")
-    base["model"] = "google/gemini-3.1-flash-lite"
-    responses = [
-        _sse(
-            [
-                _chunk(
-                    base,
-                    {
-                        "index": 0,
-                        "finish_reason": "error",
-                        "delta": {"content": ""},
-                    },
-                )
-                | {
-                    "error": {
-                        "code": 502,
-                        "message": "Gemini blocked the request: PROHIBITED_CONTENT",
-                    }
-                }
-            ]
-        ),
-        _streamed(_completion("ok")),
-    ]
-    requests: list[httpx2.Request] = []
-
+@pytest.mark.parametrize("tokens", [None, 12])
+async def test_gemini_block_usage(tokens: int | None) -> None:
     async def handler(request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
-        return responses[len(requests) - 1]
-
-    output = await _streaming_model(handler).generate(
-        "hello", config=GenerateConfig(max_retries=1)
-    )
-
-    assert len(requests) == 2
-    assert output.completion == "ok"
-
-
-@pytest.mark.parametrize("via_200", [False, True])
-async def test_generate_403_moderation_flagged_input_returns_content_filter(
-    via_200: bool,
-) -> None:
-    """OpenRouter 403 moderation payloads with reasons and flagged_input score as content_filter."""
-    from inspect_ai.model._model import ModelGenerateError
-
-    error_obj = {
-        "code": 403,
-        "message": "Your input was flagged by moderation.",
-        "metadata": {
-            "reasons": ["hate", "violence"],
-            "flagged_input": "redacted",
-            "provider_name": "OpenAI",
-        },
-    }
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        if via_200:
-            return httpx2.Response(
-                200, json={"model": "openai/gpt-4o", "error": error_obj}
-            )
-        return httpx2.Response(403, json={"error": error_obj})
-
-    model = get_model(
-        "openrouter/openai/gpt-4o",
-        api_key="test",
-        base_url="http://test/v1",
-        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
-        memoize=False,
-    )
-    output = await model.generate("hello", config=GenerateConfig(max_retries=0))
-
-    assert output.stop_reason == "content_filter"
-    assert output.completion == "Your input was flagged by moderation."
-    assert output.choices[0].stop_details is not None
-    assert output.choices[0].stop_details.type == "refusal"
-
-    # A 403 missing reasons/flagged_input must still raise.
-    async def plain_403(request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(
-            403,
-            json={
-                "error": {
-                    "code": 403,
-                    "message": "Forbidden",
-                    "metadata": {"provider_name": "OpenAI"},
-                }
-            },
-        )
-
-    model_plain = get_model(
-        "openrouter/openai/gpt-4o",
-        api_key="test",
-        base_url="http://test/v1",
-        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(plain_403)),
-        memoize=False,
-    )
-    with pytest.raises(ModelGenerateError):
-        await model_plain.generate("hello", config=GenerateConfig(max_retries=0))
-
-
-@pytest.mark.parametrize("reason", ["JAILBREAK", "MODEL_ARMOR"])
-def test_on_response_additional_gemini_block_reasons(reason: str) -> None:
-    """JAILBREAK and MODEL_ARMOR Gemini block reasons convert to content_filter."""
-    api = _make_api("openrouter/google/gemini-3.1-flash-lite")
-    msg = f"Gemini blocked the request: {reason}"
-    response = _completion(
-        finish_reason="error",
-        error={"code": 400, "message": msg},
-    )
-    out = api.on_response(response)
-    assert out is not None
-    assert out.stop_reason == "content_filter"
-    assert out.completion == msg
-
-
-@pytest.mark.parametrize(
-    "raw_value",
-    [
-        json.dumps(
-            {
-                "error": {
-                    "code": 400,
-                    "message": "Gemini blocked the request: PROHIBITED_CONTENT",
-                }
+        body: dict[str, Any] = {"error": {"code": 400, "message": _GEMINI_BLOCK}}
+        if tokens is not None:
+            body["usage"] = {
+                "prompt_tokens": tokens,
+                "completion_tokens": 0,
+                "total_tokens": tokens,
             }
-        ),
-        {
-            "error": {
-                "code": 400,
-                "message": "Gemini blocked the request: PROHIBITED_CONTENT",
-            }
-        },
-    ],
-    ids=["json-string", "dict"],
-)
-def test_on_response_extracts_clean_message_from_metadata_raw(raw_value: Any) -> None:
-    """JSON string and dict metadata.raw extract the inner message cleanly."""
-    api = _make_api("openrouter/google/gemini-3.1-flash-lite")
-    response = _completion(
-        finish_reason="error",
-        error={
-            "code": 400,
-            "message": "Provider returned error",
-            "metadata": {"raw": raw_value},
-        },
-    )
-    out = api.on_response(response)
-    assert out is not None
-    assert out.stop_reason == "content_filter"
-    assert out.completion == "Gemini blocked the request: PROHIBITED_CONTENT"
+        return httpx2.Response(200, json=body)
 
-
-def test_on_response_null_message_raises_openrouter_error() -> None:
-    """A top-level error with a null message raises OpenRouterError instead of TypeError."""
-    api = _make_api("openrouter/google/gemini-3.1-flash-lite")
-    response: dict[str, Any] = {
-        "model": "google/gemini-3.1-flash-lite",
-        "error": {"code": 400, "message": None},
-    }
-    assert isinstance(_raised(api, response), OpenRouterError)
-
-
-def test_handle_bad_request_plain_string_body() -> None:
-    """Plain-string HTTP error bodies are matched cleanly."""
-    from openai import BadRequestError
-
-    api = _make_api("openrouter/google/gemini-3.1-flash-lite")
-    req = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
-    ex = BadRequestError(
-        message="Error code: 400 - Gemini blocked the request: PROHIBITED_CONTENT",
-        response=httpx2.Response(400, request=req),
-        body="Gemini blocked the request: PROHIBITED_CONTENT",
-    )
-    out = api.handle_bad_request(ex)
-    assert isinstance(out, ModelOutput)
-    assert out.stop_reason == "content_filter"
-    assert out.completion == "Gemini blocked the request: PROHIBITED_CONTENT"
-
-
-@pytest.mark.parametrize("status_code", [400, 403])
-async def test_generate_responses_api_http_content_block(status_code: int) -> None:
-    """End-to-end Responses API HTTP 400/403 Gemini blocks convert to content_filter."""
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(
-            status_code,
-            json={
-                "error": {
-                    "code": status_code,
-                    "message": "Gemini blocked the request: PROHIBITED_CONTENT",
-                }
-            },
-        )
-
-    model = get_model(
-        "openrouter/google/gemini-3.1-flash-lite",
-        api_key="test",
-        base_url="http://test/v1",
-        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
-        responses_api=True,
-        memoize=False,
-    )
-    output = await model.generate("hello", config=GenerateConfig(max_retries=0))
-
-    assert output.stop_reason == "content_filter"
-    assert output.completion == "Gemini blocked the request: PROHIBITED_CONTENT"
-
-
-@pytest.mark.parametrize("code", ["server_error", "rate_limit_exceeded"])
-async def test_generate_responses_api_200_failed_retryable_string_code_retries(
-    code: str,
-) -> None:
-    """Responses API HTTP 200 failed responses with retryable string codes still retry."""
-    requests: list[httpx2.Request] = []
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
-        if len(requests) == 1:
-            return httpx2.Response(
-                200,
-                json={
-                    "id": "resp_1",
-                    "object": "response",
-                    "created_at": 0,
-                    "status": "failed",
-                    "model": "google/gemini-3.1-flash-lite",
-                    "output": [],
-                    "parallel_tool_calls": True,
-                    "tool_choice": "auto",
-                    "tools": [],
-                    "error": {
-                        "code": code,
-                        "message": "Gemini blocked the request: PROHIBITED_CONTENT",
-                    },
-                },
-            )
-        return httpx2.Response(
-            200,
-            json={
-                "id": "resp_2",
-                "object": "response",
-                "created_at": 0,
-                "status": "completed",
-                "model": "google/gemini-3.1-flash-lite",
-                "output": [
-                    {
-                        "id": "msg_1",
-                        "type": "message",
-                        "role": "assistant",
-                        "status": "completed",
-                        "content": [
-                            {"type": "output_text", "text": "ok", "annotations": []}
-                        ],
-                    }
-                ],
-                "parallel_tool_calls": True,
-                "tool_choice": "auto",
-                "tools": [],
-            },
-        )
-
-    model = get_model(
-        "openrouter/google/gemini-3.1-flash-lite",
-        api_key="test",
-        base_url="http://test/v1",
-        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
-        responses_api=True,
-        memoize=False,
-    )
-    output = await model.generate("hello", config=GenerateConfig(max_retries=1))
-
-    assert len(requests) == 2
-    assert output.completion == "ok"
-
-
-@pytest.mark.parametrize("code", ["server_error", "rate_limit_exceeded"])
-async def test_generate_streamed_top_level_retryable_string_code_retries(
-    code: str,
-) -> None:
-    """Streamed top-level retryable string error codes retry instead of converting."""
-    base = _completion(content="partial")
-    base["model"] = "google/gemini-3.1-flash-lite"
-    responses = [
-        _sse(
-            [
-                _chunk(
-                    base,
-                    {
-                        "index": 0,
-                        "finish_reason": "error",
-                        "delta": {"content": ""},
-                    },
-                )
-                | {
-                    "error": {
-                        "code": code,
-                        "message": "Gemini blocked the request: PROHIBITED_CONTENT",
-                    }
-                }
-            ]
-        ),
-        _streamed(_completion("ok")),
-    ]
-    requests: list[httpx2.Request] = []
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
-        return responses[len(requests) - 1]
-
-    output = await _streaming_model(handler).generate(
-        "hello", config=GenerateConfig(max_retries=1)
-    )
-
-    assert len(requests) == 2
-    assert output.completion == "ok"
-
-
-async def test_generate_streamed_403_moderation_returns_content_filter() -> None:
-    """Streamed top-level 403 moderation errors convert to content_filter."""
-    base = _completion(content="")
-    base["model"] = "openai/gpt-4o"
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        return _sse(
-            [
-                _chunk(
-                    base,
-                    {
-                        "index": 0,
-                        "finish_reason": "error",
-                        "delta": {"content": ""},
-                    },
-                )
-                | {
-                    "error": {
-                        "code": 403,
-                        "message": "Your input was flagged by moderation.",
-                        "metadata": {
-                            "reasons": ["hate"],
-                            "flagged_input": "redacted",
-                        },
-                    }
-                }
-            ]
-        )
-
-    output = await _streaming_model(handler).generate(
-        "hello", config=GenerateConfig(max_retries=0)
-    )
-
-    assert output.stop_reason == "content_filter"
-    assert output.completion == "Your input was flagged by moderation."
-
-
-def test_openrouter_error_details_with_none_body() -> None:
-    """_openrouter_error_details handles APIError instances with body=None."""
-    from openai import APIError
-
-    from inspect_ai.model._providers.openrouter import _openrouter_error_details
-
-    req = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
-    ex = APIError(
-        message="Gemini blocked the request: PROHIBITED_CONTENT",
-        request=req,
-        body=None,
-    )
-    details = _openrouter_error_details(ex)
-    assert details.message == "Gemini blocked the request: PROHIBITED_CONTENT"
-    assert details.metadata is None
-    assert details.status_code is None
-
-
-def test_on_response_403_moderation_blank_message_uses_fallback() -> None:
-    """403 moderation with a blank message falls back to listing metadata reasons."""
-    api = _make_api("openrouter/openai/gpt-4o")
-    response: dict[str, Any] = {
-        "model": "openai/gpt-4o",
-        "error": {
-            "code": 403,
-            "message": "   ",
-            "metadata": {
-                "reasons": ["hate", "harassment"],
-                "flagged_input": "redacted",
-            },
-        },
-    }
-    out = api.on_response(response)
-    assert out is not None
-    assert out.stop_reason == "content_filter"
-    assert out.completion == "Moderation flagged input: hate, harassment"
-
-
-@pytest.mark.parametrize(
-    "metadata",
-    [
-        {"reasons": [], "flagged_input": "redacted"},
-        {"reasons": ["hate"]},
-    ],
-    ids=["empty-reasons", "missing-flagged-input"],
-)
-def test_on_response_403_moderation_incomplete_metadata_raises(
-    metadata: dict[str, Any],
-) -> None:
-    """403 moderation requires both non-empty reasons and flagged_input."""
-    api = _make_api("openrouter/openai/gpt-4o")
-    response: dict[str, Any] = {
-        "model": "openai/gpt-4o",
-        "error": {
-            "code": 403,
-            "message": "Your input was flagged by moderation.",
-            "metadata": metadata,
-        },
-    }
-    assert isinstance(_raised(api, response), OpenRouterError)
-
-
-@pytest.mark.parametrize(
-    "raw_value",
-    [
-        {"error": "Gemini blocked the request: PROHIBITED_CONTENT"},
-        json.dumps({"error": "Gemini blocked the request: PROHIBITED_CONTENT"}),
-        [
-            {
-                "error": {
-                    "code": 400,
-                    "message": "Gemini blocked the request: PROHIBITED_CONTENT",
-                }
-            }
-        ],
-        json.dumps(
-            [
-                {
-                    "error": {
-                        "code": 400,
-                        "message": "Gemini blocked the request: PROHIBITED_CONTENT",
-                    }
-                }
-            ]
-        ),
-        json.dumps(
-            {
-                "error": {
-                    "message": json.dumps(
-                        {
-                            "error": {
-                                "message": "Gemini blocked the request: PROHIBITED_CONTENT"
-                            }
-                        }
-                    )
-                }
-            }
-        ),
-    ],
-    ids=[
-        "dict-str-error",
-        "json-str-error",
-        "list-of-error",
-        "json-list-of-error",
-        "doubly-encoded-message",
-    ],
-)
-def test_on_response_extracts_nested_metadata_raw_variants(raw_value: Any) -> None:
-    """Dict string errors, lists, and doubly-encoded messages extract cleanly."""
-    api = _make_api("openrouter/google/gemini-3.1-flash-lite")
-    response = _completion(
-        finish_reason="error",
-        error={
-            "code": 400,
-            "message": "Provider returned error",
-            "metadata": {"raw": raw_value},
-        },
-    )
-    out = api.on_response(response)
-    assert out is not None
-    assert out.stop_reason == "content_filter"
-    assert out.completion == "Gemini blocked the request: PROHIBITED_CONTENT"
-
-
-async def test_generate_streamed_choice_error_cache_creation_usage() -> None:
-    """A streamed chunk-1 choice error with cache_creation_input_tokens converts cleanly."""
-    base = _completion(content="")
-    base["model"] = "anthropic/claude-sonnet-4"
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        return _sse(
-            [
-                _chunk(
-                    base,
-                    {
-                        "index": 0,
-                        "finish_reason": "error",
-                        "delta": {"role": "assistant", "content": ""},
-                        "error": {
-                            "code": 403,
-                            "message": "Your input was flagged by moderation.",
-                            "metadata": {
-                                "reasons": ["hate"],
-                                "flagged_input": "redacted",
-                            },
-                        },
-                    },
-                )
-                | {
-                    "usage": {
-                        "prompt_tokens": 100,
-                        "completion_tokens": 0,
-                        "total_tokens": 100,
-                        "cache_creation_input_tokens": 40,
-                    }
-                }
-            ]
-        )
-
-    model = get_model(
-        "openrouter/anthropic/claude-sonnet-4",
-        api_key="test",
-        base_url="http://test/v1",
-        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
-        stream=True,
-        memoize=False,
-    )
-    output = await model.generate("hello", config=GenerateConfig(max_retries=0))
-
-    assert output.stop_reason == "content_filter"
-    assert output.usage is not None
-    assert output.usage.input_tokens_cache_write == 40
-    assert output.usage.input_tokens == 60
-
-
-async def test_generate_200_non_streamed_reasoning_only_not_rejection() -> None:
-    """A non-streamed HTTP 200 choice error with reasoning-only output sets _rejection=False."""
-    response = _completion(
-        content="",
-        finish_reason="error",
-        error={
-            "code": 400,
-            "message": "Gemini blocked the request: PROHIBITED_CONTENT",
-        },
-    )
-    response["choices"][0]["message"]["reasoning"] = "step 1"
-    response["usage"] = None
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(200, json=response)
-
-    model = get_model(
-        "openrouter/google/gemini-3.1-flash-lite",
-        api_key="test",
-        base_url="http://test/v1",
-        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
-        memoize=False,
-    )
-    output = await model.generate("hello", config=GenerateConfig(max_retries=0))
-
-    assert output.stop_reason == "content_filter"
-    assert output._rejection is False
-
-
-def test_on_response_missing_message_key_raises_openrouter_error() -> None:
-    """A top-level error missing the message key raises OpenRouterError instead of KeyError."""
-    api = _make_api("openrouter/google/gemini-3.1-flash-lite")
-    response: dict[str, Any] = {
-        "model": "google/gemini-3.1-flash-lite",
-        "error": {"code": 400},
-    }
-    exc = _raised(api, response)
-    assert isinstance(exc, OpenRouterError)
-    assert "400" in str(exc)
-
-
-async def test_generate_200_content_block_with_empty_usage_dict() -> None:
-    """A convertible HTTP 200 with malformed usage: {} converts with usage=None."""
-    response = _completion(
-        content="partial",
-        finish_reason="error",
-        error={
-            "code": 400,
-            "message": "Gemini blocked the request: PROHIBITED_CONTENT",
-        },
-    )
-    response["usage"] = {}
-
-    async def handler(request: httpx2.Request) -> httpx2.Response:
-        return httpx2.Response(200, json=response)
-
-    model = get_model(
-        "openrouter/google/gemini-3.1-flash-lite",
-        api_key="test",
-        base_url="http://test/v1",
-        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
-        memoize=False,
-    )
-    output = await model.generate("hello", config=GenerateConfig(max_retries=0))
-
-    assert output.stop_reason == "content_filter"
-    assert output.usage is None
+    async with _gemini_model(handler) as model:
+        output = await model.generate("hello", config=GenerateConfig(max_retries=1))
+    assert output._rejection is (tokens is None)
+    if tokens is not None:
+        assert output.usage is not None and output.usage.input_tokens == tokens

@@ -19,7 +19,6 @@ from openai.types.chat import (
     ChatCompletionMessageParam,
     ChatCompletionToolParam,
 )
-from openai.types.completion_usage import CompletionUsage
 from typing_extensions import override
 
 from inspect_ai._util.logger import warn_once
@@ -51,12 +50,11 @@ from .._chat_message import ChatMessage, ChatMessageTool
 from .._generate_config import GenerateConfig
 from .._model import ModelAPI, RetryDecision
 from .._model_call import ModelCall, as_error_response
-from .._model_output import ChatCompletionChoice, ModelOutput, ModelUsage
+from .._model_output import ChatCompletionChoice, ModelOutput
 from .._openai import (
     OpenAIResponseError,
     messages_to_openai,
     model_output_from_openai,
-    model_usage_from_openai,
     needs_max_completion_tokens,
     openai_chat_tool_choice,
     openai_chat_tools,
@@ -65,7 +63,6 @@ from .._openai import (
     openai_handle_stream_error,
     openai_media_filter,
     reasons_by_default_model,
-    settle_converted_error,
 )
 from .._openai_models import (
     TopEffort,
@@ -346,24 +343,7 @@ class OpenAICompatibleAPI(ModelAPI):
                     model_call.set_response(
                         response, self._http_hooks.end_request(request_id)
                     )
-                    handled_response = self.on_response(response)
-                    if handled_response is not None:
-                        has_output = receipt.output or _completion_has_output(
-                            completion
-                        )
-                        usage = (
-                            completion.usage
-                            if completion.usage is not None
-                            else receipt.usage
-                        )
-                        model_name = completion.model or receipt.model
-                        settle_converted_error(
-                            handled_response,
-                            has_output,
-                            _safe_model_usage_from_openai(usage),
-                            model_name,
-                        )
-                        return handled_response, model_call
+                    self.on_response(response)
 
                     # get choices
                     choices = self.chat_choices_from_completion(completion, tools)
@@ -545,13 +525,9 @@ class OpenAICompatibleAPI(ModelAPI):
         """
         return {}
 
-    def on_response(self, response: dict[str, Any]) -> ModelOutput | None:
-        """Hook for subclasses to do custom response handling.
-
-        Return a `ModelOutput` to short-circuit response parsing (for example,
-        when a provider wraps a terminal refusal inside an HTTP 200 payload).
-        """
-        return None
+    def on_response(self, response: dict[str, Any]) -> None:
+        """Hook for subclasses to do custom response handling."""
+        pass
 
     def should_stream(self, config: GenerateConfig) -> bool:
         return False
@@ -736,32 +712,3 @@ class ModelInfo(ResponsesModelInfo):
 
     def is_codex(self) -> bool:
         return "codex" in self.model_family
-
-
-def _completion_has_output(completion: ChatCompletion) -> bool:
-    """Whether a completion carries output (any message field except role, or logprobs)."""
-    for choice in completion.choices or ():
-        if choice.logprobs is not None and (
-            choice.logprobs.content or choice.logprobs.refusal
-        ):
-            return True
-        if choice.message is not None:
-            message = choice.message.model_dump(exclude={"role"}, exclude_none=True)
-            if any(value not in ("", [], {}) for value in message.values()):
-                return True
-    return False
-
-
-def _safe_model_usage_from_openai(
-    usage: CompletionUsage | None,
-) -> ModelUsage | None:
-    """Convert OpenAI usage when required token counts are present integers."""
-    if usage is None:
-        return None
-    if not (
-        type(usage.prompt_tokens) is int
-        and type(usage.completion_tokens) is int
-        and type(usage.total_tokens) is int
-    ):
-        return None
-    return model_usage_from_openai(usage)
