@@ -243,6 +243,8 @@ def extract_named_params(
 
         if is_registry_object(named_params[param]):
             named_params[param] = registry_info(named_params[param]).name
+        elif (converter := value_to_float_dict(named_params[param])) is not None:
+            named_params[param] = converter
         elif callable(named_params[param]) and hasattr(named_params[param], "__name__"):
             named_params[param] = getattr(named_params[param], "__name__")
         elif isinstance(named_params[param], dict | list | BaseModel):
@@ -742,6 +744,71 @@ class RegistryDict(TypedDict):
     params: dict[str, Any]
 
 
+VALUE_TO_FLOAT_ARG = "__value_to_float_args__"
+"""Attribute a `value_to_float()` converter carries: the arguments it was created with."""
+
+VALUE_TO_FLOAT_TYPE = "value_to_float"
+"""Recorded type of a `value_to_float()` converter in a serialized argument."""
+
+VALUE_TO_FLOAT_PARAMS = ("correct", "incorrect", "partial", "noanswer")
+"""Arguments `value_to_float()` accepts, and the only ones a recorded converter may name."""
+
+
+class ValueToFloatDict(TypedDict):
+    type: str
+    params: dict[str, Any]
+
+
+def value_to_float_dict(o: object) -> ValueToFloatDict | None:
+    """Recorded form of a `value_to_float()` converter, or `None` for any other value.
+
+    The converter's arguments are recorded so that a metric rebuilt from a log
+    keeps the sentinel values it was created with. A converter built with an
+    argument that is not a plain value is not recordable and is recorded by
+    name, as before.
+    """
+    args = getattr(o, VALUE_TO_FLOAT_ARG, None)
+    if not isinstance(args, dict) or set(args) != set(VALUE_TO_FLOAT_PARAMS):
+        return None
+    if not all(isinstance(value, str | int | float | bool) for value in args.values()):
+        return None
+    return {"type": VALUE_TO_FLOAT_TYPE, "params": dict(args)}
+
+
+def is_value_to_float_dict(o: object) -> TypeGuard[ValueToFloatDict]:
+    return (
+        isinstance(o, dict)
+        and o.get("type") == VALUE_TO_FLOAT_TYPE
+        and isinstance(o.get("params"), dict)
+    )
+
+
+def value_to_float_from_dict(o: ValueToFloatDict) -> Any:
+    """Rebuild a `value_to_float()` converter from its recorded form.
+
+    Only the four named arguments are accepted and each must be a plain value,
+    so a converter rebuilt from a log someone else wrote cannot run code the
+    log names.
+    """
+    params = o["params"]
+    unknown = sorted(set(params) - set(VALUE_TO_FLOAT_PARAMS))
+    if unknown:
+        raise ValueError(
+            "A recorded value_to_float converter has unknown arguments: "
+            f"{', '.join(unknown)}."
+        )
+    for name, value in params.items():
+        if not isinstance(value, str | int | float | bool):
+            raise ValueError(
+                f"A recorded value_to_float converter argument '{name}' must be a "
+                f"plain value, not a {type(value).__name__}."
+            )
+
+    from inspect_ai.scorer._metric import value_to_float
+
+    return value_to_float(**params)
+
+
 def is_registry_dict(o: object) -> TypeGuard[RegistryDict]:
     if not isinstance(o, dict):
         return False
@@ -804,6 +871,8 @@ def registry_arg(
             raises `DisallowedRegistryArg`. Applies at every depth.
     """
     if isinstance(arg, dict):
+        if is_value_to_float_dict(arg):
+            return value_to_float_from_dict(arg)
         if is_registry_dict(arg):
             if allowed_types is not None and arg["type"] not in allowed_types:
                 raise DisallowedRegistryArg(f"a {arg['type']} ('{arg['name']}')")
@@ -876,7 +945,13 @@ def is_model_dict(o: object) -> TypeGuard[ModelDict]:
 
 def _param_as_plain(value: Any) -> Any:
     """A recorded parameter as plain data, with a callable recorded by its name."""
-    return to_jsonable_python(value, fallback=lambda x: getattr(x, "__name__", None))
+    return to_jsonable_python(value, fallback=_callable_param_as_plain)
+
+
+def _callable_param_as_plain(value: Any) -> Any:
+    """A callable nested in a recorded parameter: its arguments for a converter, else its name."""
+    converter = value_to_float_dict(value)
+    return converter if converter is not None else getattr(value, "__name__", None)
 
 
 def redact_model_dicts(value: Any) -> Any:
