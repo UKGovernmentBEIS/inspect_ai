@@ -518,6 +518,26 @@ async def test_numeric_match_operator_prefix_stays_incorrect(model_output: str):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    "model_output",
+    [
+        "The answer is 42؟",
+        "The answer is 42؛",
+        "«42»",
+        "The answer is «42»",
+    ],
+)
+async def test_numeric_match_with_arabic_guillemet_punctuation(model_output: str):
+    scorer = match(numeric=True)
+    state = simple_task_state(model_output=model_output)
+    result = await scorer(state, Target(["42"]))
+
+    assert result is not None
+    assert result.text == CORRECT
+    assert result.answer == "42"
+
+
+@pytest.mark.anyio
 async def test_numeric_match_exact_rejects_punctuation():
     # location="exact" stays actually exact: punctuation-wrapped numbers
     # do not match (the trim applies to begin/end/any extraction only)
