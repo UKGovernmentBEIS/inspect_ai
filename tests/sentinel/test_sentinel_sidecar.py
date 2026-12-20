@@ -2788,12 +2788,27 @@ async def test_a_stopped_calls_error_never_leads_back_to_itself() -> None:
 def test_a_request_that_names_no_sample_to_the_sidecar_isnt_scored_from_it(
     backend: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from inspect_ai.model._providers.openai_compatible_completions import (
+        OpenAICompatibleCompletionsAPI,
+    )
+
     monkeypatch.setenv("INSPECT_ASYNC_BACKEND", backend)
     stand_in = StandInSidecar()
+    send = OpenAICompatibleCompletionsAPI.generate
+
+    async def without_extra_headers(
+        self: OpenAICompatibleCompletionsAPI, *, config: GenerateConfig, **kwargs: Any
+    ) -> Any:
+        config = config.model_copy(update={"extra_headers": None})
+        return await send(self, config=config, **kwargs)
+
+    monkeypatch.setattr(
+        OpenAICompatibleCompletionsAPI, "generate", without_extra_headers
+    )
 
     async def completes(request: httpx2.Request) -> httpx2.Response:
-        # the raw completions provider sends an `x-irid`, and no
-        # `x-inspect-context`: its request registers no sample
+        # a provider that doesn't send `extra_headers` sends an `x-irid`, and
+        # no `x-inspect-context`: its request registers no sample
         if request.url.path != "/v1/completions":
             return await stand_in._handle_async(request)
         assert "x-irid" in request.headers

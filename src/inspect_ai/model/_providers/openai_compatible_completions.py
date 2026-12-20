@@ -146,7 +146,9 @@ async def generate_raw_completions(
 
     # Register ModelCall for eval log visibility.
     with api._http_hooks.request() as request_id:
-        request_kwargs["extra_headers"] = {HttpxHooks.REQUEST_ID_HEADER: request_id}
+        request_kwargs["extra_headers"] = {HttpxHooks.REQUEST_ID_HEADER: request_id} | (
+            config.extra_headers or {}
+        )
         model_call = set_active_model_event_call(request_kwargs)
 
         try:
