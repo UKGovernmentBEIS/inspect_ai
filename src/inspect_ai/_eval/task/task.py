@@ -258,8 +258,8 @@ class Task:
         self.cleanup = cleanup
         self.on_checkpoint = on_checkpoint
         self.on_resume = on_resume
-        self.scorer = resolve_scorer_metrics(resolve_scorer(scorer), metrics)
-        self.metrics = metrics
+        self._metrics = metrics
+        self._scorer = resolve_scorer_metrics(resolve_scorer(scorer), metrics)
         self.model = resolve_model(model)
         self.config = config
         self.model_roles = resolve_model_roles(model_roles)
@@ -319,6 +319,34 @@ class Task:
             return registry_unqualified_name(self)
         else:
             return "task"
+
+    @property
+    def scorer(self) -> list[Scorer] | None:
+        return self._scorer
+
+    @scorer.setter
+    def scorer(self, scorer: "Scorers | None") -> None:
+        self._scorer = resolve_scorer_metrics(resolve_scorer(scorer), self._metrics)
+
+    @property
+    def metrics(
+        self,
+    ) -> (
+        list[Metric | dict[str, list[Metric]]]
+        | dict[str, list[Metric]]
+        | None
+    ):
+        return self._metrics
+
+    @metrics.setter
+    def metrics(
+        self,
+        metrics: list[Metric | dict[str, list[Metric]]]
+        | dict[str, list[Metric]]
+        | None,
+    ) -> None:
+        self._metrics = metrics
+        resolve_scorer_metrics(self._scorer, metrics)
 
     @property
     def attribs(self) -> dict[str, Any]:

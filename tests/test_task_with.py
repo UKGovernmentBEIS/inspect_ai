@@ -4,12 +4,12 @@ from typing import Any
 import pytest
 from test_helpers.tasks import minimal_task
 
-from inspect_ai import task_with
-from inspect_ai._eval.task.task import Task
+from inspect_ai import Task, eval, task_with
 from inspect_ai.agent import Agent, AgentState, agent
 from inspect_ai.approval._policy import ApprovalPolicyConfig, ApproverPolicyConfig
+from inspect_ai.dataset import Sample
 from inspect_ai.log import HeadlineMetric
-from inspect_ai.scorer import match
+from inspect_ai.scorer import match, mean
 
 
 def test_task_with_add_options():
@@ -155,3 +155,30 @@ def test_task_with_scorer_dict_is_type_error() -> None:
     scorers: Any = {"accuracy_strict": match(location="end")}
     with pytest.raises(TypeError, match="dict of scorers"):
         task_with(Task(), scorer=scorers)
+
+
+def test_task_with_and_assign_apply_metrics_override() -> None:
+    ds = [Sample(input="hi", target="hello")]
+
+    def score_metrics(task: Task) -> list[str]:
+        log = eval(task, model="mockllm/model", display="none")[0]
+        assert log.results is not None
+        return list(log.results.scores[0].metrics)
+
+    assert score_metrics(
+        task_with(Task(dataset=ds), scorer=[match()], metrics=[mean()])
+    ) == ["mean"]
+
+    t_assign_scorer = Task(dataset=ds, metrics=[mean()])
+    t_assign_scorer.scorer = [match()]
+    assert score_metrics(t_assign_scorer) == ["mean"]
+
+    t_with_scorer = task_with(Task(dataset=ds, metrics=[mean()]), scorer=[match()])
+    assert score_metrics(t_with_scorer) == ["mean"]
+
+    t_with_metrics = task_with(Task(dataset=ds, scorer=[match()]), metrics=[mean()])
+    assert score_metrics(t_with_metrics) == ["mean"]
+
+    t_assign_metrics = Task(dataset=ds, scorer=[match()])
+    t_assign_metrics.metrics = [mean()]
+    assert score_metrics(t_assign_metrics) == ["mean"]
