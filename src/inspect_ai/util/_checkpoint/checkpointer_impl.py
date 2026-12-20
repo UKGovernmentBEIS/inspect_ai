@@ -63,6 +63,7 @@ from inspect_ai.util._span import SpanRotationScope
 from inspect_ai.util._store import Store, store_jsonable
 
 from ._host_egress import host_egress
+from ._layout.eval_checkpoints_dir import eval_checkpoints_dir
 from ._layout.host_context import (
     AGENT_STATE,
     ASSISTANT_INTERNAL,
@@ -248,15 +249,20 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
             self._cached = None
 
     async def cleanup_staging(self) -> None:
-        """Remove this sample's staging dir at teardown.
+        """Remove the sample staging dir at teardown.
 
-        Keyed by sample, not entry: a retry attempt replaces the
-        setup without closing the previous one, so teardown may hold
-        a never-entered setup while earlier staging is on disk.
+        Runs whether or not the setup entered: hydrate can create staging
+        and then fail before entry completes. The path is keyed by the
+        resolved destination, so another eval's staging is never at it.
+        Local destinations create no staging dir, so the clear is a no-op.
         """
         try:
             await clear_sample_staging_dir(
-                self._log_location, self._sample_id, self._epoch
+                eval_checkpoints_dir(
+                    self._log_location, self._config.checkpoints_location
+                ),
+                self._sample_id,
+                self._epoch,
             )
         except Exception:
             logger.warning(

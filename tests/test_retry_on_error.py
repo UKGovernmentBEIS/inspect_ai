@@ -422,3 +422,27 @@ def test_cancel_during_sample_teardown_suppresses_retry() -> None:
     assert attempts == 1
     assert log.status == "success"
     assert not log.samples
+
+
+async def test_retry_without_committed_checkpoint_clears_destination(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A prior attempt may have uploaded packs without its checkpoint
+    # record landing; the fresh repository must not mix with them.
+    cleared: list[tuple[str, int | str, int]] = []
+
+    async def fake_delete(eval_dir: str, sample_id: int | str, epoch: int) -> None:
+        cleared.append((eval_dir, sample_id, epoch))
+
+    monkeypatch.setattr(
+        "inspect_ai._eval.task.run.delete_sample_checkpoints_dir", fake_delete
+    )
+    log = (
+        await eval_async(
+            Task(solver=failing_solver_deterministic([True, False]), checkpoint=True),
+            model="mockllm/model",
+            retry_on_error=1,
+        )
+    )[0]
+    assert log.status == "success"
+    assert len(cleared) == 1
