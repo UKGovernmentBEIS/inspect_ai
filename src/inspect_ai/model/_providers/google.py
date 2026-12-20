@@ -1449,8 +1449,9 @@ class GoogleGenAIAPI(ModelAPI):
 
         It is Inspect's, or else the one google-genai reads from the environment where it is given none: `GOOGLE_VERTEX_BASE_URL` on Vertex AI, and `GOOGLE_GEMINI_BASE_URL` on the Gemini API. Inspect reads the first itself, but only as the model is made, which is before `eval()` loads a `.env` file for a model made ahead of it. A default set in google-genai with `set_default_base_urls()` isn't seen, as the SDK keeps it private.
         """
-        # google-genai takes an empty base URL for none, as Inspect's is where
-        # INSPECT_EVAL_MODEL_BASE_URL is exported empty
+        # an empty base URL, as Inspect's is where INSPECT_EVAL_MODEL_BASE_URL
+        # is exported empty, makes google-genai fall back to the environment
+        # variable below
         if self.base_url:
             return self.base_url
         variable = (
