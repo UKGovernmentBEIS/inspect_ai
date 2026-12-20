@@ -12,7 +12,7 @@ provider's wording is matched as well.
 
 import json
 import re
-from typing import Any
+from typing import Any, NamedTuple
 
 from openai.types.chat import ChatCompletion
 from pydantic import JsonValue
@@ -45,18 +45,52 @@ XAI_REFUSAL_MARKERS = (
 
 # the proxy appends routing details after the upstream message
 _TRAILER = re.compile(r"\n+(?:model=|LiteLLM: model group )")
+# same trailer when newlines are literal `\n` escapes (inside JSON or reprs)
+_TRAILER_ANY = re.compile(r"(?:\n|\\n)+(?:model=|LiteLLM: model group )")
 # `litellm.BadRequestError: ContextWindowExceededError: ` ...
 _ERROR_CLASSES = re.compile(r"^(?:(?:litellm\.)?\w+Error:\s*)+")
+# non-400/422 LiteLLM error classes that must not be reclassified as refusals
+_NON_BAD_REQUEST_CLASSES = re.compile(
+    r"\b(?:PermissionDenied|Authentication|RateLimit|InternalServer|"
+    r"ServiceUnavailable|APITimeout|APIConnection|NotFound)Error\b",
+    re.IGNORECASE,
+)
 # `AnthropicError - `, `BedrockException: Context Window Error - `
 _PROVIDER_PREFIX = re.compile(r"^\w+(?:Exception|Error)\b[^-{]*-\s*")
 _BYTES_REPR = re.compile(r"^b(['\"])(.*)\1$", re.DOTALL)
 
 
+class _PrimarySplit(NamedTuple):
+    primary: str
+    trailer: str
+
+
+class _JsonErrorFields(NamedTuple):
+    message: str | None
+    code: str | None
+    error_type: str | None
+    has_message_key: bool
+
+
+def _split_primary(message: str) -> _PrimarySplit:
+    """Split `message` into its primary error and any routing/fallback trailer."""
+    parts = _TRAILER_ANY.split(message, maxsplit=1)
+    return _PrimarySplit(parts[0], parts[1] if len(parts) > 1 else "")
+
+
 def primary_error_message(message: str) -> str:
     """Keep the primary error's class for matching, excluding any fallback errors."""
-    # A trailer inside a JSON-wrapped error has escaped newlines. Only
-    # normalize them for matching; upstream_message needs the original JSON.
-    return _TRAILER.split(message.replace(r"\n", "\n"), maxsplit=1)[0]
+    return _split_primary(message).primary
+
+
+def _has_fallback_failure(trailer: str) -> bool:
+    """Whether the routing trailer carries a failed fallback error.
+
+    When a router fallback also fails (e.g. a streamed Responses refusal after
+    an unrelated primary error), LiteLLM can copy the fallback's error code
+    onto the outer response envelope.
+    """
+    return " also failed:" in trailer
 
 
 def litellm_error_model_output(
@@ -66,6 +100,7 @@ def litellm_error_model_output(
     *,
     code: str | None = None,
     error_type: str | None = None,
+    openai_classification: bool = True,
 ) -> ModelOutput | None:
     """Model output for a context window or content policy error, else None.
 
@@ -76,9 +111,40 @@ def litellm_error_model_output(
             `XAI_REFUSAL_MARKERS`.
         code: The SDK error code, if supplied.
         error_type: The SDK error type, if supplied.
+        openai_classification: Whether to fall back to OpenAI's shared
+            code/type classifier (`False` for HTTP 403 `PermissionDeniedError`
+            so blocked API keys are not treated as refusals).
     """
-    primary = primary_error_message(message)
+    primary, trailer = _split_primary(message)
     lowered = primary.lower()
+    # Match explicit LiteLLM exception classes before broad upstream substrings
+    # (e.g. `"input length"`) so a mapped refusal cannot be reclassified.
+    if "litellm.contextwindowexceedederror" in lowered:
+        content = upstream_message(message, fallback=CONTEXT_LENGTH_EXCEEDED_MESSAGE)
+        return ModelOutput.from_content(
+            model=model_name,
+            content=content,
+            stop_reason="model_length",
+            error=content,
+        )
+    if any(marker in lowered for marker in CONTENT_POLICY_MARKERS):
+        content = upstream_message(message)
+        return ModelOutput.from_content(
+            model=model_name,
+            content=content,
+            stop_reason="content_filter",
+            stop_details=StopDetails(type="refusal", explanation=content),
+        )
+    if xai and any(marker in lowered for marker in XAI_REFUSAL_MARKERS):
+        content = upstream_message(message)
+        return ModelOutput.from_content(
+            model=model_name,
+            content=content,
+            stop_reason="content_filter",
+            stop_details=StopDetails(type="refusal", explanation=content),
+        )
+    if not openai_classification or _NON_BAD_REQUEST_CLASSES.search(primary):
+        return None
     if any(marker in lowered for marker in CONTEXT_WINDOW_MARKERS):
         content = upstream_message(message, fallback=CONTEXT_LENGTH_EXCEEDED_MESSAGE)
         return ModelOutput.from_content(
@@ -87,15 +153,29 @@ def litellm_error_model_output(
             stop_reason="model_length",
             error=content,
         )
-    policy_markers = CONTENT_POLICY_MARKERS + (XAI_REFUSAL_MARKERS if xai else ())
-    if any(marker in lowered for marker in policy_markers):
-        content = upstream_message(message)
-        return ModelOutput.from_content(
-            model=model_name,
-            content=content,
-            stop_reason="content_filter",
-            stop_details=StopDetails(type="refusal", explanation=content),
+    primary_fields = _primary_json_error_fields(message)
+    if _has_fallback_failure(trailer):
+        # When a router fallback also failed, LiteLLM can surface the fallback's
+        # code/type on the outer envelope (e.g. `response.failed` on Responses
+        # streaming). Use structured fields from the primary JSON body only when
+        # that JSON body itself does not wrap the fallback failure; otherwise
+        # ignore envelope code/type-only matches and keep `invalid_request_error`
+        # only because its heuristic checks `primary`.
+        primary_json_is_tainted = (
+            primary_fields is not None
+            and primary_fields.message is not None
+            and _has_fallback_failure(_split_primary(primary_fields.message).trailer)
         )
+        if primary_fields is not None and not primary_json_is_tainted:
+            code = primary_fields.code
+            error_type = primary_fields.error_type
+        else:
+            code = None
+            if error_type != "invalid_request_error":
+                error_type = None
+    elif primary_fields is not None:
+        code = primary_fields.code or code
+        error_type = primary_fields.error_type or error_type
     # Use the shared OpenAI classifier directly. The inherited HTTP and
     # stream handlers would re-scan str(ex) or ex.message including fallbacks.
     return openai_refusal_model_output(
@@ -132,6 +212,32 @@ def with_upstream_refusals(completion: ChatCompletion) -> ChatCompletion:
     return completion.model_copy(update={"choices": choices})
 
 
+def _unwrap_error_body(message: str) -> str:
+    without_trailer = _TRAILER.split(message, maxsplit=1)[0]
+    text = without_trailer.strip()
+    text = _ERROR_CLASSES.sub("", text)
+    text = _PROVIDER_PREFIX.sub("", text).strip()
+    bytes_repr = _BYTES_REPR.match(text)
+    if bytes_repr:
+        text = bytes_repr.group(2)
+    return text
+
+
+def _primary_json_error_fields(message: str) -> _JsonErrorFields | None:
+    text = _unwrap_error_body(message)
+    fields = _json_error_fields(text)
+    if fields is not None:
+        return fields
+    # Handle an escaped trailer appended outside a JSON or `b'...'` body.
+    stripped = _TRAILER_ANY.split(text, maxsplit=1)[0].strip()
+    if stripped == text:
+        return None
+    bytes_repr = _BYTES_REPR.match(stripped)
+    if bytes_repr:
+        stripped = bytes_repr.group(2)
+    return _json_error_fields(stripped)
+
+
 def upstream_message(message: str, *, fallback: str | None = None) -> str:
     """The upstream provider's message within a LiteLLM error message.
 
@@ -140,21 +246,27 @@ def upstream_message(message: str, *, fallback: str | None = None) -> str:
     `fallback` when provided and nothing is left; otherwise returns the
     trailer-stripped message so routing details are never preserved.
     """
-    without_trailer = _TRAILER.split(message, maxsplit=1)[0]
-    text = without_trailer.strip()
-    text = _ERROR_CLASSES.sub("", text)
-    text = _PROVIDER_PREFIX.sub("", text).strip()
-    bytes_repr = _BYTES_REPR.match(text)
-    if bytes_repr:
-        text = bytes_repr.group(2)
-    extracted = _json_error_message(text) or text
-    if extracted:
-        extracted = _TRAILER.split(extracted, maxsplit=1)[0].strip()
+    text = _unwrap_error_body(message)
+    json_fields = _primary_json_error_fields(message)
+    if json_fields is not None and (
+        json_fields.message is not None or json_fields.has_message_key
+    ):
+        extracted = (
+            _TRAILER_ANY.split(json_fields.message, maxsplit=1)[0].strip()
+            if json_fields.message is not None
+            else ""
+        )
+        if extracted:
+            return extracted
+        if fallback is not None:
+            return fallback
+        return ""
+    extracted = _TRAILER_ANY.split(text, maxsplit=1)[0].strip()
     if extracted:
         return extracted
     if fallback is not None:
         return fallback
-    return without_trailer
+    return _TRAILER_ANY.split(message, maxsplit=1)[0]
 
 
 def sanitize_litellm_error_response(
@@ -166,7 +278,7 @@ def sanitize_litellm_error_response(
         if isinstance(value, str):
             if (
                 key in ("message", "body")
-                or _TRAILER.search(value)
+                or _TRAILER_ANY.search(value)
                 or _ERROR_CLASSES.match(value)
             ):
                 return upstream_message(value, fallback=fallback)
@@ -180,7 +292,7 @@ def sanitize_litellm_error_response(
     return {k: _sanitize(k, v) for k, v in response.items()}
 
 
-def _json_error_message(text: str) -> str | None:
+def _json_error_fields(text: str) -> _JsonErrorFields | None:
     try:
         body: Any = json.loads(text)
     except ValueError:
@@ -189,10 +301,23 @@ def _json_error_message(text: str) -> str | None:
         return None
     error = body.get("error", body)
     if isinstance(error, dict):
-        # `{"error": {"message": ...}}`
+        # `{"error": {"message": ..., "code": ..., "type": ...}}`
         message = error.get("message")
+        code = error.get("code")
+        error_type = error.get("type")
+        has_message_key = "message" in error
     else:
         # `{"error": "Bad Request", "message": ...}`, or xAI's
         # `{"code": ..., "error": "..."}` with the message in `error`
         message = body.get("message") or error
-    return message if isinstance(message, str) and message else None
+        code = body.get("code")
+        error_type = body.get("type")
+        has_message_key = isinstance(message, str) or (
+            message is None and ("message" in body or "error" in body)
+        )
+    return _JsonErrorFields(
+        message=message if isinstance(message, str) and message else None,
+        code=code if isinstance(code, str) and code else None,
+        error_type=error_type if isinstance(error_type, str) and error_type else None,
+        has_message_key=has_message_key,
+    )
