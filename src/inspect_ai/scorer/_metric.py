@@ -32,6 +32,7 @@ from inspect_ai._util.constants import DESERIALIZING
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.metadata import MT, metadata_as
 from inspect_ai._util.registry import (
+    VALUE_TO_FLOAT_ARG,
     RegistryInfo,
     create_registry_object,
     is_registry_object,
@@ -471,6 +472,19 @@ def value_to_float(
         # couldn't extract a value
         logger.warning(f"Unable to convert value to float: {value}")
         return 0.0
+
+    # record the sentinel values so that a metric rebuilt from a log maps them
+    # the same way (a converter built with a non-plain value is recorded by name)
+    setattr(
+        to_float,
+        VALUE_TO_FLOAT_ARG,
+        {
+            "correct": correct,
+            "incorrect": incorrect,
+            "partial": partial,
+            "noanswer": noanswer,
+        },
+    )
 
     return to_float
 
