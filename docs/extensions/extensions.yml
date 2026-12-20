@@ -287,6 +287,11 @@
   author: "[Sandcovery](https://www.sandcovery.com)"
   categories: ["Sandboxes"]
 
+- name: "[Capsulate Sandbox](https://github.com/capsulatedev/inspect-capsulate)"
+  description: |
+    Runs each sample in its own KVM virtual machine on Capsulate, destroyed when the sample ends. Tasks with a Dockerfile or compose file run unchanged, with Docker inside the machine.
+  author: "[Capsulate](https://github.com/capsulatedev)"
+  categories: ["Sandboxes"]
 
 - name: "[Inspect Costs Plugin](https://github.com/jasongwartz/inspect_costs_plugin/)"
   description: |
