@@ -287,6 +287,12 @@
   author: "[Sandcovery](https://www.sandcovery.com)"
   categories: ["Sandboxes"]
 
+- name: "[PC Place Sandbox](https://github.com/kay-pcplace/inspect-pcplace)"
+  description: |
+    Runs each sample on its own PC Place VM (Ubuntu, Docker, open internet), deleted when the sample ends. Compose files and Dockerfiles run unchanged with Docker inside the VM.
+  author: "[PC Place](https://pc.place/?ref=inspect_ai)"
+  categories: ["Sandboxes"]
+
 
 - name: "[Inspect Costs Plugin](https://github.com/jasongwartz/inspect_costs_plugin/)"
   description: |
