@@ -5,6 +5,7 @@ The provider SDKs are given an httpx2 client whose transport answers here, so no
 It checks credentials as the sidecar does: it keeps the token an eval's first registration sends, never hands one back, and refuses a call or a model request whose signature doesn't match that token or whose timestamp is outside its window. A model request's signature covers its `x-irid`, and one without an `x-irid` is refused. The signatures are checked here with the standard library, not with Inspect's own signing, so the two are checked against each other.
 """
 
+import base64
 import hashlib
 import hmac
 import json
@@ -54,7 +55,7 @@ class Turn:
     """How many seconds the stand-in's clock moves on once the turn is answered, as during a long backoff before a retry. It needs `StandInSidecar.now` set."""
 
     stop_reason: str | None = None
-    """An Anthropic stop reason in place of the one the turn's content gives, such as `pause_turn`."""
+    """An Anthropic stop reason in place of the one the turn's content gives, such as `pause_turn`, or a Gemini finish reason, such as `CONTINUATION`."""
 
     judging: dict[str, Any] | None = None
     """What the sidecar's judging of the call took, such as `judging_time` and `judging_usage`, added to the answer `request_result` gives with `judgment`."""
@@ -135,7 +136,7 @@ class StandInSidecar:
 
     @property
     def model_calls(self) -> list[httpx2.Request]:
-        return [r for r in self.requests if r.url.path in _MODEL_ROUTES]
+        return [r for r in self.requests if model_route(r.url.path) is not None]
 
     _holds: dict[int, float] = field(default_factory=dict)
     """How long to hold each model call before answering it, by the request's `id()`."""
@@ -204,7 +205,8 @@ class StandInSidecar:
             else:
                 body["result"] = answer
             return httpx2.Response(200, json=body)
-        if path in _MODEL_ROUTES:
+        route = model_route(path)
+        if route is not None:
             asked = json.loads(request.content)
             context = request.headers.get("x-inspect-context")
             if context is not None:
@@ -224,7 +226,9 @@ class StandInSidecar:
                 self.judgments[irid] = turn.judgment
                 self.judging[irid] = turn.judging or {}
             self._holds[id(request)] = turn.delay
-            answered = _MODEL_ROUTES[path](turn, bool(asked.get("stream")), asked)
+            # Gemini's method says whether the reply is streamed
+            stream = bool(asked.get("stream")) or path.endswith(GEMINI_STREAM)
+            answered = route(turn, stream, asked)
             if turn.later:
                 assert self.now is not None, "a turn's `later` needs `now` set"
                 self.now += turn.later
@@ -569,11 +573,60 @@ def _chat(turn: Turn, stream: bool, asked: dict[str, Any]) -> httpx2.Response:
     )
 
 
+def _gemini(turn: Turn, stream: bool, asked: dict[str, Any]) -> httpx2.Response:
+    if turn.status != 200:
+        error = {"code": turn.status, "message": "Refused.", "status": "REFUSED"}
+        return _error(turn, {"error": error})
+    parts: list[dict[str, Any]] = [{"text": turn.text}] if turn.text else []
+    parts += [
+        {"functionCall": {"id": id, "name": name, "args": arguments}}
+        for id, name, arguments in turn.calls
+    ]
+    candidate: dict[str, Any] = {
+        "content": {"role": "model", "parts": parts},
+        "finishReason": turn.stop_reason or "STOP",
+        "index": 0,
+    }
+    if turn.stop_reason == "CONTINUATION":
+        candidate["continuationToken"] = base64.b64encode(b"continue").decode()
+    reply = {
+        "candidates": [candidate],
+        "usageMetadata": {
+            "promptTokenCount": 5,
+            "candidatesTokenCount": 2,
+            "totalTokenCount": 7,
+        },
+        "modelVersion": "gemini-2.5-flash",
+        "responseId": "resp_1",
+    }
+    if not stream:
+        return httpx2.Response(200, json=reply)
+    # one event, and no `[DONE]`, as Gemini's stream ends
+    return httpx2.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content=f"data: {json.dumps(reply)}\n\n".encode(),
+    )
+
+
 _MODEL_ROUTES = {
     "/v1/messages": _anthropic,
     "/v1/responses": _responses,
     "/v1/chat/completions": _chat,
 }
+
+GEMINI = ":generateContent"
+GEMINI_STREAM = ":streamGenerateContent"
+"""The ends of the paths of Gemini's methods, on the Gemini API and on Vertex AI, whose paths hold the model's name."""
+
+
+def model_route(
+    path: str,
+) -> Callable[[Turn, bool, dict[str, Any]], httpx2.Response] | None:
+    """The handler of a model call to the path, or None for a path that isn't one."""
+    if path.endswith((GEMINI, GEMINI_STREAM)):
+        return _gemini
+    return _MODEL_ROUTES.get(path)
 
 
 def _error(turn: Turn, body: dict[str, Any]) -> httpx2.Response:

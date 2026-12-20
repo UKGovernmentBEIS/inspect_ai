@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 import ssl
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from copy import copy
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -14,6 +16,7 @@ from typing import Any, Literal, NamedTuple, Sequence, cast
 # SDK Docs: https://googleapis.github.io/python-genai/
 import aiohttp
 import anyio
+import httpx
 from google.genai import Client
 from google.genai._extra_utils import (
     StreamContinuation,  # noqa: PLC2701  # google-genai's continuation logic is not public; reusing StreamContinuation keeps continuation requests in step with the SDK's
@@ -60,6 +63,8 @@ from pydantic import JsonValue
 from shortuuid import uuid
 from typing_extensions import override
 
+from inspect_ai._sentinel._sidecar._http import SidecarHttpClient
+from inspect_ai._sentinel._sidecar._received import current_receiving
 from inspect_ai._util.constants import BASE_64_DATA_REMOVED, NO_CONTENT
 from inspect_ai._util.content import (
     Content as InspectContent,
@@ -81,6 +86,7 @@ from inspect_ai._util.http import (
     parse_retry_after_from_exception,
 )
 from inspect_ai._util.http_defaults import default_async_client
+from inspect_ai._util.httpx import httpx_should_retry_no_status_code
 from inspect_ai._util.images import inline_media_data
 from inspect_ai._util.kvstore import inspect_kvstore
 from inspect_ai._util.logger import warn_once
@@ -204,6 +210,34 @@ GOOGLE_USE_ADC = "GOOGLE_USE_ADC"
 def _is_truthy(value: Any) -> bool:
     """Truthy check for boolean model args / env vars (repo convention)."""
     return str(value).lower() in ("true", "1", "yes")
+
+
+class _SentCredentials(NamedTuple):
+    """The credentials google-genai sends with a model's requests."""
+
+    kind: Literal["oauth", "api_key", "vertex", "none"]
+    """OAuth on the Gemini API, an API key, a token on Vertex AI, or none, as to an API gateway."""
+    held: Any = None
+    """The OAuth credentials, the API key, or the `credentials` model arg of a Vertex AI model: None where Application Default Credentials are used."""
+
+    @property
+    def principal(self) -> tuple[str, object]:
+        """What is equal only for models that send the same credentials.
+
+        A sentinel sidecar's answer to a probe depends on the credentials the probe was sent with, so the task keeps one answer for each (`TaskSidecars`).
+        """
+        held = self.held
+        return (self.kind, held if isinstance(held, str) or held is None else id(held))
+
+
+@asynccontextmanager
+async def _closing(client: httpx.AsyncClient | None) -> AsyncIterator[None]:
+    """Close the client, if there is one, when the block exits."""
+    try:
+        yield
+    finally:
+        if client is not None:
+            await client.aclose()
 
 
 SAFETY_SETTINGS = "safety_settings"
@@ -796,6 +830,10 @@ class GoogleGenAIAPI(ModelAPI):
         # initialize batcher
         self._batcher: GoogleBatcher | None = None
 
+        # made when a sentinel sidecar is first looked for (`proxy_endpoint`)
+        self._sidecar_client: SidecarHttpClient | None = None
+        self._vertex_credentials: GoogleOAuthCredentials | None = None
+
     def is_vertex(self) -> bool:
         return self.service == "vertex"
 
@@ -848,9 +886,21 @@ class GoogleGenAIAPI(ModelAPI):
         # resolve batcher as required
         self._resolve_batcher(config, http_options)
 
+        # An agent call through a sentinel sidecar is sent with httpx: the
+        # hooks that sign its requests and make sure of the sample's
+        # registration at the sidecar (`HttpxHooks`) run on httpx only, and
+        # google-genai sends with aiohttp under asyncio unless it is given an
+        # httpx client. google-genai doesn't close a client it was given.
+        sidecar_transport = (
+            default_async_client(verify=self._ssl_context())
+            if current_receiving() is not None
+            else None
+        )
+        http_options.httpx_async_client = sidecar_transport
+
         # create client and manage its lifetime to this call
         client = self.model_client(http_options)
-        async with client.aio:
+        async with client.aio, _closing(sidecar_transport):
             # create hooks and allocate request
             async_httpx_client = client._api_client._async_httpx_client  # noqa: SLF001  # dec-17-2026 baseline
             if async_httpx_client is not None:
@@ -1359,7 +1409,140 @@ class GoogleGenAIAPI(ModelAPI):
             return RetryDecision.transient()
         if is_truncated_aiohttp_payload(ex):
             return RetryDecision.transient()
+        # the same errors on genai's httpx transport, which calls through a
+        # sentinel sidecar use under asyncio (see generate); other calls
+        # under trio keep the classification they had
+        if (
+            current_receiving() is not None
+            and httpx_should_retry_no_status_code(ex)
+            # a request httpx can't send as it is, such as one with a header
+            # value that isn't legal, fails the same way each time
+            and not isinstance(ex, httpx.LocalProtocolError)
+        ):
+            return RetryDecision.transient()
         return RetryDecision.no()
+
+    def proxy_endpoint(self) -> SidecarHttpClient | None:
+        """The client for a sentinel sidecar behind the model's base URL, or None where the model is called at Google's own address.
+
+        The base URL is the one someone set (`GOOGLE_BASE_URL`, `GOOGLE_VERTEX_BASE_URL`, the model's base URL, or on the Gemini API `GOOGLE_GEMINI_BASE_URL`, which google-genai reads), on the Gemini API or on Vertex AI. The client is the same on every call, as the sidecar client tells one model's way to the sidecar from another's by it, until the base URL or the credentials change: google-genai reads its base URL and `GEMINI_API_KEY` from the environment again for each client it makes, and an API key override replaces the key (`initialize`).
+        """
+        base_url = self._custom_base_url()
+        if base_url is None:
+            return None
+        sent = self._sent_credentials(base_url)
+        client = self._sidecar_client
+        if client is None or (client.base_url, client.principal) != (
+            base_url,
+            sent.principal,
+        ):
+            client = self._sidecar_client = SidecarHttpClient(
+                base_url,
+                functools.partial(self._credential_headers, base_url, sent),
+                verify=self._ssl_context(),
+                principal=sent.principal,
+            )
+        return client
+
+    def _custom_base_url(self) -> str | None:
+        """The base URL google-genai sends the model's requests to in place of Google's own address, or None.
+
+        It is Inspect's, or else the one google-genai reads from the environment where it is given none: `GOOGLE_VERTEX_BASE_URL` on Vertex AI, and `GOOGLE_GEMINI_BASE_URL` on the Gemini API. Inspect reads the first itself, but only as the model is made, which is before `eval()` loads a `.env` file for a model made ahead of it. A default set in google-genai with `set_default_base_urls()` isn't seen, as the SDK keeps it private.
+        """
+        # google-genai takes an empty base URL for none, as Inspect's is where
+        # INSPECT_EVAL_MODEL_BASE_URL is exported empty
+        if self.base_url:
+            return self.base_url
+        variable = (
+            "GOOGLE_VERTEX_BASE_URL" if self.is_vertex() else "GOOGLE_GEMINI_BASE_URL"
+        )
+        return os.environ.get(variable) or None
+
+    def _vertex_gateway(self, base_url: str) -> bool:
+        """Whether google-genai sends the model's Vertex AI requests to an API gateway at the base URL, with no credentials of its own.
+
+        It does where the base URL isn't Google's own and it was given neither an API key nor both a project and a location; a project or location it reads from the environment doesn't count, and it drops them.
+        """
+        return (
+            self.is_vertex()
+            and not self.api_key
+            and not base_url.endswith(".googleapis.com")
+            and not (self.model_args.get("project") and self.model_args.get("location"))
+        )
+
+    def _sent_credentials(self, base_url: str) -> _SentCredentials:
+        """The credentials google-genai sends with the model's requests to the base URL.
+
+        It sends an API key wherever it has one. On Vertex AI without one, it sends a token for the `credentials` model arg, or else for Application Default Credentials, unless it sends the requests to an API gateway (`_vertex_gateway`), which takes its credentials from headers someone configured.
+        """
+        if self._oauth and self._credentials is not None:
+            return _SentCredentials("oauth", self._credentials)
+        # Given no key, google-genai reads GOOGLE_API_KEY and then
+        # GEMINI_API_KEY, for each client it makes. On Vertex AI it sets aside
+        # a key from the environment for the project and location, which
+        # Inspect requires of a model with no key.
+        api_key = self.api_key or (
+            None
+            if self.is_vertex()
+            else os.environ.get(GOOGLE_API_KEY) or os.environ.get(GEMINI_API_KEY)
+        )
+        if api_key:
+            return _SentCredentials("api_key", api_key.strip())
+        if not self.is_vertex() or self._vertex_gateway(base_url):
+            return _SentCredentials("none")
+        return _SentCredentials("vertex", self.model_args.get("credentials"))
+
+    async def _credential_headers(
+        self,
+        base_url: str,
+        made_with: _SentCredentials,
+        refused: Mapping[str, str] | None,
+    ) -> dict[str, str]:
+        """The headers that carry the model's credentials, as google-genai sends them with its requests to the base URL.
+
+        A request to a sentinel sidecar carries them, as the proxy checks them as it checks a model request. They are the model's credentials as they are now, so that an API key replaced since the sidecar was found (`initialize`) isn't sent. Once the model's base URL is another, they are the ones the sidecar's client was made with, which aren't another proxy's.
+
+        Args:
+            base_url: The base URL the sidecar's client was made for.
+            made_with: The credentials it was made with.
+            refused: The headers a request was just refused with (a 401), or None. A token that is still the one refused is replaced, as a model request's is after a 401 (`should_retry`): the proxy may refuse a token that hasn't expired, such as a revoked one. A token of the `credentials` model arg is left alone. Those credentials are the caller's, google-genai sends the model's requests with them, and they may hold nothing to get another token with.
+        """
+        sent = (
+            self._sent_credentials(base_url)
+            if self._custom_base_url() == base_url
+            else made_with
+        )
+        if sent.kind == "api_key":
+            return {"x-goog-api-key": sent.held}
+        if sent.kind == "none":
+            return {}
+        if sent.kind == "oauth":
+            credentials: GoogleOAuthCredentials = sent.held
+            quota_project = self._quota_project_id
+        else:
+            if self._vertex_credentials is None:
+                self._vertex_credentials = (
+                    GoogleOAuthCredentials(sent.held)
+                    if sent.held is not None
+                    else await anyio.to_thread.run_sync(
+                        resolve_google_credentials, None
+                    )
+                )
+            credentials = self._vertex_credentials
+            quota_project = getattr(credentials.credentials, "quota_project_id", None)
+        renewable = sent.kind == "oauth" or sent.held is None
+        if renewable and credentials.headers(quota_project) == refused:
+            token = credentials.credentials.token
+            credentials.invalidate()
+            try:
+                await credentials.ensure_valid()
+            except BaseException:
+                # the model's requests may still be accepted with the token
+                if credentials.credentials.token is None:
+                    credentials.credentials.token = token
+                raise
+        await credentials.ensure_valid()
+        return credentials.headers(quota_project)
 
     @override
     def _client_endpoint(self) -> str | None:

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import anyio
+import httpx
 import pytest
 from google.genai import Client
 from google.genai.errors import APIError, ClientError, ServerError
@@ -4149,6 +4150,43 @@ def test_should_retry_aiohttp_transport_errors(exception_factory):
     assert isinstance(decision, RetryDecision)
     assert decision.retry
     assert decision.kind == "transient"
+
+
+@pytest.mark.parametrize(
+    "exception_factory",
+    [
+        lambda: httpx.ConnectError("connect failed"),
+        lambda: httpx.RemoteProtocolError("peer closed connection"),
+        lambda: httpx.ReadTimeout("timed out"),
+    ],
+)
+def test_httpx_transport_errors_are_retried_only_through_a_sentinel_sidecar(
+    exception_factory,
+):
+    # a call through a sidecar is sent with httpx in place of aiohttp, and
+    # retries the same errors; a call under trio, sent with httpx too, keeps
+    # what it did before
+    from inspect_ai._sentinel._sidecar._received import receiving_call
+    from inspect_ai.model._model import RetryDecision
+
+    api = GoogleGenAIAPI(
+        model_name="gemini-2.0-flash", base_url=None, api_key="test-key"
+    )
+
+    direct = api.should_retry(exception_factory())
+    with receiving_call():
+        through_sidecar = api.should_retry(exception_factory())
+
+    assert isinstance(direct, RetryDecision) and not direct.retry
+    assert isinstance(through_sidecar, RetryDecision)
+    assert through_sidecar.retry
+    assert through_sidecar.kind == "transient"
+
+    # a request httpx can't send, as with a header value that ends in a
+    # newline, fails the same way on a retry
+    with receiving_call():
+        unsendable = api.should_retry(httpx.LocalProtocolError("Illegal header value"))
+    assert isinstance(unsendable, RetryDecision) and not unsendable.retry
 
 
 def test_should_retry_unrelated_error_not_retried():

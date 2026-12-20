@@ -580,11 +580,12 @@ class TaskSidecars:
                 await self._register(found)
             return found
 
-        # a definite answer holds for the task; one that couldn't tell is
-        # asked again on the next call, so a failure at task start doesn't
-        # leave a sidecar unused for the whole task
+        # a definite answer holds for the task, for the credentials it was
+        # given; one that couldn't tell is asked again on the next call, so a
+        # failure at task start doesn't leave a sidecar unused for the whole
+        # task
         found = await self._found.run(
-            (client.base_url, api.api_key),
+            (client.base_url, api.api_key, client.principal),
             probe_and_register,
             keep=lambda found: isinstance(found, Sidecar) or found.definite,
         )

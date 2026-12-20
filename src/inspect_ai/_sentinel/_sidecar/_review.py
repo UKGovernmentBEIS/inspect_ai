@@ -288,9 +288,13 @@ async def finish_paused_call(
                 received.request_id = received.reviewed_request_id
         error = _returned_exception(result)
         if error_try is not None:
+            # An error with no response of its own is one that the provider's
+            # code made from the response, as Google's makes a `RuntimeError`
+            # from a 429 for a quota of zero. The headers that the HTTP hook
+            # stored say whether that response was the fetched error.
             marked = (
                 _failed_try_number(error)
-                if error is not None
+                if error is not None and getattr(error, "response", None) is not None
                 else _failed_try_number_in(
                     response_headers.latest if response_headers is not None else None
                 )
