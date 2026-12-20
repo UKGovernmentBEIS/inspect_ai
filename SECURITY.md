@@ -43,6 +43,8 @@ When you evaluate an adversarial model, the sandbox is the security boundary. Wi
 ### Out of scope
 
 - The `local` sandbox runs commands directly on your machine with no isolation. This is documented behavior and is not a vulnerability.
+- Dataset fields you map to a sample's `sandbox`, `files` or `setup`, with a `FieldSpec` or in your own `record_to_sample` function. These can run code and read files on the host, so mapping them trusts the dataset as you would task code. Inspect does not read these fields from a dataset unless you map them.
+- Media paths and other file references that your own `record_to_sample` function copies from a dataset into a sample. Inspect only limits file paths in `input` when it reads the input itself, with a `FieldSpec` or from a Hugging Face `eval.yaml`.
 - Model-generated code running inside a sandbox is the purpose of the sandbox and is not a vulnerability.
 - Capabilities you grant to an agent, such as agent bridge grants, writable host mounts, sandbox networking, or an ACP server on a TCP address the sandbox or other machines can reach.
 - Credentials you put in a sandbox yourself, for example through an agent's environment. Code in the sandbox can read them.
@@ -59,6 +61,8 @@ When you evaluate an adversarial model, the sandbox is the security boundary. Wi
 
 ## Disclosure
 
-We publish fixes as a GitHub security advisory on this repository and request a CVE where one applies. We will credit you by name unless you ask us not to.
+We fix most reports with an ordinary pull request and release, usually within days. The pull request and release notes describe the corrected behavior, not how to exploit it. When a vulnerability is serious enough that users need to upgrade urgently, we also publish a GitHub security advisory on this repository and request a CVE where one applies.
 
-Please keep the details private until the advisory is published.
+If you would like credit, tell us the name or handle to use and we will credit you in the pull request that fixes the issue. When the fix has no public pull request, we will credit you in the advisory or in a public follow-up.
+
+Please keep the details private until the fix is available in a stable release of each affected package (`inspect_ai` on PyPI and `@meridianlabs/log-viewer` on npm). If any part of the fix falls outside those packages, please also wait for us to confirm that part is in place.

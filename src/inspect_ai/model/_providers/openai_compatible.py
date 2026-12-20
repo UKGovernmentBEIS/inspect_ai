@@ -3,7 +3,6 @@ from collections.abc import AsyncIterable
 from logging import getLogger
 from typing import Any, Literal, NamedTuple, cast
 
-import httpx2
 from openai import (
     APIError,
     APIStatusError,
@@ -13,7 +12,7 @@ from openai import (
     PermissionDeniedError,
     UnprocessableEntityError,
 )
-from openai._types import NOT_GIVEN, NotGiven
+from openai._types import NOT_GIVEN, NotGiven  # noqa: PLC2701  # dec-17-2026 baseline
 from openai.types.chat import (
     ChatCompletion,
     ChatCompletionChunk,
@@ -26,10 +25,15 @@ from inspect_ai._util.logger import warn_once
 from inspect_ai.log._samples import set_active_model_event_call
 from inspect_ai.model._openai import (
     chat_choices_from_openai,
+    chat_completion_stream_receipt,
     openai_chat_completion_stream_final,
     openai_classify_retry,
 )
 from inspect_ai.model._openai_responses import ResponsesModelInfo
+from inspect_ai.model._providers._openai_timeout import (
+    openai_client_timeout,
+    openai_http_timeout,
+)
 from inspect_ai.model._providers.openai_responses import generate_responses
 from inspect_ai.model._providers.util.chatapi import (
     ChatAPIHandler,
@@ -41,7 +45,7 @@ from inspect_ai.model._providers.util.llama31 import Llama31Handler
 from inspect_ai.tool import ToolChoice, ToolInfo
 from inspect_ai.util._json import JSON_SCHEMA_EXTENDED_FIELDS
 
-from ..._util.http_defaults_httpx2 import connect_timeout, default_client_kwargs
+from ..._util.http_defaults_httpx2 import default_client_kwargs
 from .._chat_message import ChatMessage, ChatMessageTool
 from .._generate_config import GenerateConfig
 from .._model import ModelAPI, RetryDecision
@@ -49,10 +53,6 @@ from .._model_call import ModelCall, as_error_response
 from .._model_output import ChatCompletionChoice, ModelOutput
 from .._openai import (
     OpenAIResponseError,
-    always_reasons_model,
-    is_gpt_5_model,
-    is_gpt_5_plus_model,
-    is_o_series_model,
     messages_to_openai,
     model_output_from_openai,
     needs_max_completion_tokens,
@@ -63,6 +63,13 @@ from .._openai import (
     openai_handle_stream_error,
     openai_media_filter,
     reasons_by_default_model,
+)
+from .._openai_models import (
+    TopEffort,
+    always_reasons_model,
+    is_gpt_5_model,
+    is_gpt_5_plus_model,
+    is_o_series_model,
     supports_native_max_reasoning_effort,
 )
 from .._stream import model_stream_requested
@@ -171,7 +178,9 @@ class OpenAICompatibleAPI(ModelAPI):
         self.strict_tools = strict_tools
 
         # store client_timeout for http client creation
-        self.client_timeout = client_timeout
+        self.client_timeout = openai_client_timeout(
+            client_timeout, model_args.pop("timeout", None)
+        )
 
         # store http_client and model_args for reinitialization
         self.http_client = model_args.pop("http_client", self._create_http_client())
@@ -186,18 +195,9 @@ class OpenAICompatibleAPI(ModelAPI):
         # than hand-building one: a client and its config objects must be the
         # same httpx flavor — a mismatch silently corrupts the timeout config
         # (#4837). Our kwargs win over its setdefaults.
-        if self.client_timeout is not None:
-            # client_timeout is the overall budget and must not shorten the
-            # connect deadline.
-            return DefaultAsyncHttpxClient(
-                **default_client_kwargs(
-                    timeout=httpx2.Timeout(
-                        timeout=self.client_timeout,
-                        connect=max(self.client_timeout, connect_timeout()),
-                    )
-                )
-            )
-        return DefaultAsyncHttpxClient(**default_client_kwargs())
+        return DefaultAsyncHttpxClient(
+            **default_client_kwargs(timeout=openai_http_timeout(self.client_timeout))
+        )
 
     def _create_client(self) -> AsyncOpenAI:
         return AsyncOpenAI(
@@ -289,7 +289,10 @@ class OpenAICompatibleAPI(ModelAPI):
                 input = chat_api_messages_for_handler(input, tools, handler)
 
             # allocate request_id (so we can see it from ModelCall)
-            with self._http_hooks.request() as request_id:
+            with (
+                self._http_hooks.request() as request_id,
+                chat_completion_stream_receipt() as receipt,
+            ):
                 # get completion params (slice off service from model name)
                 completion_params = self.completion_params(
                     config=config,
@@ -364,7 +367,9 @@ class OpenAICompatibleAPI(ModelAPI):
                         as_error_response(ex.body),
                         self._http_hooks.end_request(request_id),
                     )
-                    return self.handle_bad_request(ex), model_call
+                    handled = self.handle_bad_request(ex)
+                    receipt.settle(handled)
+                    return handled, model_call
                 except APIStatusError as ex:
                     # 413 (payload too large) has no dedicated SDK exception type but
                     # is a bad-request-class error (e.g. CloudFlare signals context
@@ -374,7 +379,9 @@ class OpenAICompatibleAPI(ModelAPI):
                             as_error_response(ex.body),
                             self._http_hooks.end_request(request_id),
                         )
-                        return self.handle_bad_request(ex), model_call
+                        handled = self.handle_bad_request(ex)
+                        receipt.settle(handled)
+                        return handled, model_call
                     raise
                 except APIError as ex:
                     output = self.handle_stream_error(ex)
@@ -384,6 +391,7 @@ class OpenAICompatibleAPI(ModelAPI):
                         as_error_response(ex.body),
                         self._http_hooks.end_request(request_id),
                     )
+                    receipt.settle(output)
                     return output, model_call
 
     def resolve_tools(
@@ -680,6 +688,9 @@ class ModelInfo(ResponsesModelInfo):
         if self._supports_max_reasoning_effort is not None:
             return self._supports_max_reasoning_effort
         return supports_native_max_reasoning_effort(self.model_family)
+
+    def top_reasoning_effort(self) -> TopEffort:
+        return "max" if self.supports_max_reasoning_effort() else "xhigh"
 
     def reasons_by_default(self) -> bool:
         return reasons_by_default_model(self.model_family) and not self.is_gpt_5_chat()

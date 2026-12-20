@@ -69,7 +69,11 @@ from inspect_ai._control.cancel import (
     cancel_tool_call,
     drain_task,
 )
-from inspect_ai._control.discovery import default_socket_path, discovery_dir
+from inspect_ai._control.discovery import (
+    default_socket_path,
+    discovery_dir,
+    unavailable_reason,
+)
 from inspect_ai._control.events import DEFAULT_PAGE_LIMIT, sample_events
 from inspect_ai._control.limits import (
     UnknownConcurrencyKeyError,
@@ -1900,6 +1904,12 @@ class ControlServer:
                 except OSError:
                     pass
             self._unlink_socket()
+            # the process-wide app keeps this server after it stops, and the
+            # finished task's context holds the run's ContextVars, such as the
+            # run queue and its logs. On Python 3.15+ each `asyncio.Server`
+            # uvicorn created also copies that context.
+            self._serve_task = None
+            self._uvicorn_server = None
 
 
 @asynccontextmanager
@@ -1918,6 +1928,11 @@ async def control_server(
     depends on the control channel coming up.
     """
     if not enabled:
+        yield None
+        return
+
+    if reason := unavailable_reason():
+        logger.warning("%s The eval will run without it.", reason)
         yield None
         return
 

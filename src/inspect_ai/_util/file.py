@@ -47,7 +47,7 @@ from inspect_ai._util.error import (
     WriteConflictError,
     pip_dependency_error,
 )
-from inspect_ai._util.git import redact_url_credentials
+from inspect_ai._util.redact import redact_url
 from inspect_ai._util.trace import trace_message
 
 if TYPE_CHECKING:
@@ -106,15 +106,8 @@ def file(
           if you are accessing a public S3 bucket with no credentials.
 
     """
-    # get the default storage options for the scheme then apply passed options
-    options = default_fs_options(file)
-    options.update(fs_options)
-
-    # open the file
-    open_file = fsspec.open(file, mode=mode, encoding=encoding, **options)
-
     # yield the file and ensure it is closed when we exit the context
-    with open_file as f:
+    with open_file(file, mode, encoding, fs_options) as f:
         try:
             yield f
         finally:
@@ -130,6 +123,11 @@ def open_file(
     # get the default storage options for the scheme then apply passed options
     options = default_fs_options(file)
     options.update(fs_options)
+
+    # s3 has no directories: fsspec's makedirs before each write is a HeadBucket
+    # (then a GetBucketLocation, then a CreateBucket, as each one fails)
+    if url_protocol(file) == "s3":
+        options.setdefault("auto_mkdir", False)
 
     # open the file and return the stream
     return fsspec.open(file, mode=mode, encoding=encoding, **options)
@@ -665,14 +663,47 @@ def _is_chained_http_url(file: str) -> bool:
     )
 
 
+def chained_url_target(file: str) -> str:
+    """The URL of the filesystem a chained fsspec URL writes to, or `file`.
+
+    fsspec chains filesystems with `::`, as in `simplecache::s3://bucket/x`
+    or `simplecache://::s3://bucket/x`, and the outer layers write through to
+    the innermost one. fsspec resolves the chain here, so the path is the one
+    a write uses (which comes from the first link when it has one). Options
+    in the inner URL that are not part of its path, such as an Azure
+    account, are not kept. A URL that fsspec does not resolve to a wrapping
+    filesystem is returned as is.
+    """
+    if "::" not in file:
+        return file
+    fs, path = fsspec.core.url_to_fs(file)
+    if _wrapped_filesystem(fs) is None:
+        return file
+    while (inner := _wrapped_filesystem(fs)) is not None:
+        protocols = [fs.protocol] if isinstance(fs.protocol, str) else fs.protocol
+        if "dir" in protocols:
+            # a `DirFileSystem` path is relative to its own
+            path = fs._join(path)
+        fs = inner
+    return str(fs.unstrip_protocol(path))
+
+
+def _wrapped_filesystem(fs: Any) -> Any:
+    """The filesystem `fs` writes through to, if it wraps one.
+
+    Caching and `dir` filesystems keep it in `fs`, `AsyncFileSystemWrapper`
+    in `sync_fs`.
+    """
+    for name in ("fs", "sync_fs"):
+        inner = getattr(fs, name, None)
+        if isinstance(inner, fsspec.AbstractFileSystem):
+            return inner
+    return None
+
+
 def http_redirects_refused() -> bool:
     """Whether `refuse_http_redirects()` is active in this context."""
     return _refuse_http_redirects.get()
-
-
-def _url_without_secrets(url: str) -> str:
-    """`url` without userinfo, query or fragment, which can carry credentials."""
-    return redact_url_credentials(url).split("#", 1)[0].split("?", 1)[0]
 
 
 async def _redirect_refusing_client(**kwargs: Any) -> "aiohttp.ClientSession":
@@ -690,9 +721,9 @@ async def _redirect_refusing_client(**kwargs: Any) -> "aiohttp.ClientSession":
     ) -> None:
         location = params.response.headers.get("Location")
         params.response.close()
-        target = _url_without_secrets(location) if location else "an unknown URL"
+        target = redact_url(location) if location else "an unknown URL"
         raise HTTPRedirectError(
-            f"HTTP redirect from {_url_without_secrets(str(params.url))} "
+            f"HTTP redirect from {redact_url(str(params.url))} "
             f"to {target} was not followed."
         )
 

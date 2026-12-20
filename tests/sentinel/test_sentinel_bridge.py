@@ -25,6 +25,7 @@ from test_helpers.container_work import container_work
 from test_helpers.limits import priced_models, with_usage
 from test_helpers.utils import (
     skip_if_no_anthropic,
+    skip_if_no_docker,
     skip_if_no_google,
     skip_if_no_openai,
 )
@@ -42,7 +43,13 @@ from inspect_ai._util.content import (
     ContentText,
 )
 from inspect_ai._util.exception import TerminateSampleError
-from inspect_ai.agent import Agent, AgentState, agent, agent_bridge
+from inspect_ai.agent import (
+    Agent,
+    AgentState,
+    agent,
+    agent_bridge,
+    sandbox_agent_bridge,
+)
 from inspect_ai.agent._acp.transport_live import LiveAcpTransport
 from inspect_ai.agent._bridge._errors import PROVIDER_ERROR_KEY
 from inspect_ai.agent._bridge._sentinel import _SavedHandouts
@@ -54,7 +61,7 @@ from inspect_ai.agent._bridge.types import (
     BridgedToolId,
     target_execution_id,
 )
-from inspect_ai.agent._bridge.util import bridge_generate
+from inspect_ai.agent._bridge.util import bridge_generate, granted_tool_search_tools
 from inspect_ai.approval import (
     Approval,
     ApprovalPolicy,
@@ -66,6 +73,7 @@ from inspect_ai.approval._apply import apply_tool_approval, approval
 from inspect_ai.dataset import Sample
 from inspect_ai.event import (
     ApprovalEvent,
+    ErrorEvent,
     ModelEvent,
     SentinelEvent,
     SpanBeginEvent,
@@ -105,6 +113,7 @@ from inspect_ai.tool import (
 from inspect_ai.tool._tool import ToolParsingError
 from inspect_ai.tool._tool_call import ToolCallError, default_tool_call_viewer
 from inspect_ai.tool._tool_params import ToolParam, ToolParams
+from inspect_ai.util import sandbox
 from inspect_ai.util._checkpoint import Manual
 from inspect_ai.util._checkpoint._layout.host_context import read as read_host_context
 from inspect_ai.util._checkpoint.checkpointer import Checkpointer, ResumeCheckpoint
@@ -336,6 +345,9 @@ async def generate(
         requested_model=None,
     )
     return output
+
+
+generate_with = generate
 
 
 def in_process_bridge(input: list[ChatMessage]) -> AgentBridge:
@@ -1316,6 +1328,137 @@ async def test_sentinel_errors_fail_the_sample(after: bool) -> None:
     assert isinstance(bridge._failure.error, PermissionError)
 
 
+@solver
+def bridged_scaffold_carries_on(
+    sandbox: bool, model: Scripted, caught: list[Exception]
+) -> Solver:
+    """A bridged scaffold whose first turn's call fails its check, which it would catch before generating again."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        bridge = sandbox_bridge() if sandbox else in_process_bridge([])
+        for prompt in [TASK, "Go on."]:
+            try:
+                await generate_with(bridge, model, [ChatMessageUser(content=prompt)])
+            except Exception as ex:
+                caught.append(ex)
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize("sandbox", [False, True])
+def test_a_bridged_scaffold_that_catches_a_sentinel_failure_is_stopped(
+    sandbox: bool,
+) -> None:
+    model = Scripted(calls_output(READ), calls_output())
+    caught: list[Exception] = []
+    task = Task(
+        dataset=[Sample(input=TASK)],
+        solver=bridged_scaffold_carries_on(sandbox, model, caught),
+        sentinel=[bridge_raising()],
+    )
+    log = eval(task, model="mockllm/model")[0]
+    assert log.status == "error"
+    assert log.samples
+    [sample] = log.samples
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    assert [
+        e.error
+        for e in sample.events
+        if isinstance(e, SentinelEvent) and e.status == "error"
+    ] == ["PermissionError: sentinel denied"]
+    assert len([e for e in sample.events if isinstance(e, ErrorEvent)]) == 1
+    # the turn was cancelled before the scaffold could catch its failure, and
+    # nothing reached the model after it
+    assert caught == []
+    assert len(model.inputs) == 1
+
+
+@protocol
+def bridge_fails_the_first_turn(turns: list[int]) -> Protocol:
+    async def check(
+        context: Context, step: BeforeGenerate, escalations: Escalations
+    ) -> Decision | None:
+        turns.append(len(turns) + 1)
+        if len(turns) == 1:
+            raise PermissionError("sentinel denied")
+        return None
+
+    return check
+
+
+_RETRYING_SCAFFOLD = (
+    "import json\n"
+    "import os\n"
+    "import time\n"
+    "import urllib.error\n"
+    "import urllib.request\n"
+    "\n"
+    "def complete():\n"
+    "    request = urllib.request.Request(\n"
+    "        os.environ['OPENAI_BASE_URL'] + '/chat/completions',\n"
+    "        data=json.dumps({'model': 'inspect', 'messages': [{'role': 'user', 'content': 'Hi.'}]}).encode(),\n"
+    "        headers={'Content-Type': 'application/json'},\n"
+    "    )\n"
+    "    return urllib.request.urlopen(request).read().decode()\n"
+    "\n"
+    "for turn in range(2):\n"
+    "    for attempt in range(30):\n"
+    "        try:\n"
+    "            print(complete(), flush=True)\n"
+    "            break\n"
+    "        except urllib.error.HTTPError as ex:\n"
+    "            print('error', ex.code, flush=True)\n"
+    "            break\n"
+    "        except urllib.error.URLError:\n"
+    "            time.sleep(0.5)\n"
+)
+"""Scaffold run in the container: two chat completions through the model proxy, the second sent even if the first gets an error reply."""
+
+
+@skip_if_no_docker
+@pytest.mark.slow
+def test_a_sandbox_bridged_scaffold_s_failed_turn_fails_the_sample(
+    tmp_path: Path,
+) -> None:
+    turns: list[int] = []
+    model = Scripted(calls_output())
+    ran: list[str] = []
+
+    @agent
+    def scaffold() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            async with sandbox_agent_bridge(state) as bridge:
+                result = await sandbox().exec(
+                    cmd=["python3", "-c", _RETRYING_SCAFFOLD],
+                    env={"OPENAI_BASE_URL": "http://localhost:13131/v1"},
+                    timeout=60,
+                )
+                ran.append(result.stdout)
+                return bridge.state
+
+        return execute
+
+    task = Task(
+        dataset=[Sample(input=TASK)],
+        solver=scaffold(),
+        sandbox="docker",
+        sentinel=[bridge_fails_the_first_turn(turns)],
+    )
+    log = eval(task, model=model.model, log_dir=str(tmp_path), display="plain")[0]
+    assert log.status == "error"
+    assert log.samples
+    [sample] = log.samples
+    assert sample.error is not None
+    assert sample.error.message == "PermissionError('sentinel denied')"
+    # the scaffold's run was cancelled at the failed turn: its second turn was
+    # never checked or sent to the model
+    assert turns == [1]
+    assert model.inputs == []
+    assert ran == []
+
+
 @protocol
 def bridge_grouped_failure(after: bool, reverse: bool) -> ProtocolGroup:
     async def before(
@@ -1936,34 +2079,6 @@ def test_a_result_steps_digest_covers_or_names_every_field_of_the_step() -> None
     assert STEP_DIGEST_FIELDS.isdisjoint(STEP_DIGEST_EXCLUDED)
     assert {field.name for field in fields(AfterToolCall)} == (
         STEP_DIGEST_FIELDS | STEP_DIGEST_EXCLUDED.keys()
-    )
-
-
-def test_a_result_steps_digest_tells_apart_generations_that_returned_different_messages() -> (
-    None
-):
-    """Two generations with the same input, tools and tool choice give different steps when they returned different messages (`assistant_message`)."""
-    from inspect_ai.agent._bridge._sentinel import Produced
-
-    input: list[ChatMessage] = [ChatMessageUser(content=TASK)]
-
-    def produced(call: ToolCall) -> Produced:
-        output = calls_output(call)
-        output.message.id = "reply"
-        event = ModelEvent(
-            model="mockllm/model",
-            input=input,
-            tools=[],
-            tool_choice="auto",
-            config=GenerateConfig(),
-            output=output,
-        )
-        return Produced(event, agent_span_id=None)
-
-    assert produced(READ).digest == produced(READ).digest
-    assert (
-        produced(READ).digest
-        != produced(replace(READ, arguments={"path": "other.txt"})).digest
     )
 
 
@@ -2631,17 +2746,16 @@ def test_each_handout_of_a_repeated_host_call_names_its_run_and_steps(
     assert executions[0].execution_id == target_execution_id(handouts[0], targets[0])
 
     # a result names its handout while that is the id's only one; once the call
-    # is handed out again, which handout a result answers can't be told
+    # is handed out again, which handout a result answers can't be told, and
+    # a result already checked is not checked again
     results = [
         (e.explanation, e.execution_id)
         for e in events
         if isinstance(e, SentinelEvent) and e.stage == "tool_result"
     ]
-    unknown = [("saw contents 1", None)] * len(targets) + [
-        ("saw contents 2", None)
-    ] * len(targets)
+    second = [("saw contents 2", None)] * len(targets)
     if cached:
-        assert results == unknown
+        assert results == [("saw contents 1", None)] * len(targets) + second
     else:
         assert (
             results
@@ -2649,7 +2763,7 @@ def test_each_handout_of_a_repeated_host_call_names_its_run_and_steps(
                 ("saw contents 1", target_execution_id(handouts[0], target))
                 for target in targets
             ]
-            + unknown
+            + second
         )
 
 
@@ -3409,12 +3523,16 @@ PATH_SCHEMA: dict[str, Any] = {
 
 
 async def dialect_round_trip(
-    dialect: str, bridge: AgentBridge, results: Sequence[Any] = ("x",)
+    dialect: str,
+    bridge: AgentBridge,
+    results: Sequence[Any] = ("x",),
+    names: Sequence[str] | None = None,
 ) -> None:
     """A scaffold sending one request, then its response and the call's result.
 
     With several `results`, a request is sent with each in turn, as a
-    scaffold reporting the call's result again, changed.
+    scaffold reporting the call's result again, changed. For Google, `names`
+    gives the function each result is reported under (`read_file` by default).
     """
     if dialect == "completions":
         from inspect_ai.agent._bridge.completions import (
@@ -3528,7 +3646,7 @@ async def dialect_round_trip(
         parts = first["candidates"][0]["content"]["parts"]
         [function_call] = [p["functionCall"] for p in parts if "functionCall" in p]
         contents.append({"role": "model", "parts": parts})
-        for text in results:
+        for index, text in enumerate(results):
             contents[2:] = [
                 {
                     "role": "user",
@@ -3536,7 +3654,7 @@ async def dialect_round_trip(
                         {
                             "functionResponse": {
                                 "id": function_call.get("id"),
-                                "name": "read_file",
+                                "name": names[index] if names else "read_file",
                                 "response": {"output": text},
                             }
                         }
@@ -4231,7 +4349,7 @@ async def test_a_bridge_does_not_resume_from_incomplete_result_checks(
 async def test_a_result_checked_before_a_checkpoint_is_checked_once_more_after_resume(
     dialect: str, sandbox: bool, tmp_path: Path
 ) -> None:
-    """A resumed bridge has no proposals, so a result's step has no context: another step, checked once, then not again."""
+    """A resumed run opens a new agent span, as `run()` does on each invocation, so its steps are in another conversation: a result checked before the checkpoint is checked once more, without context, then not again."""
     seen: Steps = []
     model = Scripted(calls_output(replace(READ, id=LATE)), calls_output())
     start = AgentState(messages=[ChatMessageUser(content=TASK)])
@@ -4240,11 +4358,12 @@ async def test_a_result_checked_before_a_checkpoint_is_checked_once_more_after_r
         with _patch_sample_runtime([]):
             checkpointer = real_checkpointer(tmp_path)
             bridge = started_with(sandbox, model.model, deepcopy(start), checkpointer)
-            with active([bridge_recording(seen)]):
-                handed = await dialect_proposal(dialect, bridge, TASK)
-                await dialect_history_request(
-                    dialect, bridge, replace(READ, id=handed), "safe"
-                )
+            async with span("agent", type="agent"):
+                with active([bridge_recording(seen)]):
+                    handed = await dialect_proposal(dialect, bridge, TASK)
+                    await dialect_history_request(
+                        dialect, bridge, replace(READ, id=handed), "safe"
+                    )
             await checkpointer.checkpoint()
             checkpointer.close()
 
@@ -4252,11 +4371,12 @@ async def test_a_result_checked_before_a_checkpoint_is_checked_once_more_after_r
             resumed = real_checkpointer(tmp_path, saved)
             try:
                 bridge = started_with(sandbox, model.model, deepcopy(start), resumed)
-                with active([bridge_recording(seen)]):
-                    for result in ["safe", "safe", "changed"]:
-                        await dialect_history_request(
-                            dialect, bridge, replace(READ, id=handed), result
-                        )
+                async with span("agent", type="agent"):
+                    with active([bridge_recording(seen)]):
+                        for result in ["safe", "safe", "changed"]:
+                            await dialect_history_request(
+                                dialect, bridge, replace(READ, id=handed), result
+                            )
             finally:
                 resumed.close()
 
@@ -4266,6 +4386,47 @@ async def test_a_result_checked_before_a_checkpoint_is_checked_once_more_after_r
         (as_handed(dialect, "safe"), True),
         (as_handed(dialect, "changed"), True),
     ]
+
+
+@pytest.mark.parametrize("sandbox", [False, True])
+@pytest.mark.parametrize("dialect", DIALECTS)
+async def test_a_result_checked_before_its_proposal_was_evicted_is_not_checked_again(
+    dialect: str, sandbox: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A result checked with its proposal's context is not checked again once the proposal is evicted; a changed result still is."""
+    from inspect_ai.agent._bridge import _sentinel
+
+    monkeypatch.setattr(_sentinel, "_MAX_PROPOSALS", 2)
+    seen: Steps = []
+    calls = [
+        replace(READ, id=f"c{i}", arguments={"path": f"{i}.txt"}) for i in range(6)
+    ]
+    model = Scripted(*(calls_output(call) for call in calls), calls_output())
+    bridge = started_with(
+        sandbox, model.model, AgentState(messages=[ChatMessageUser(content=TASK)])
+    )
+
+    with active([bridge_recording(seen)]):
+        # one call per turn, each request carrying every earlier result
+        for turn in range(len(calls) + 1):
+            await dialect_turns_request(
+                dialect,
+                bridge,
+                [(call, f"r{i}") for i, call in enumerate(calls[:turn])],
+            )
+        await dialect_turns_request(
+            dialect,
+            bridge,
+            [(call, "changed" if i == 0 else f"r{i}") for i, call in enumerate(calls)],
+        )
+
+    assert set(bridge._handouts.handed) == {call.id for call in calls}
+    afters = [step for step in seen if isinstance(step, AfterToolCall)]
+    assert [(step.call.id, step.input is None) for step in afters] == [
+        *((call.id, False) for call in calls),
+        (calls[0].id, True),
+    ]
+    assert afters[-1].result.text == as_handed(dialect, "changed")
 
 
 # arguments JSON carries alike, which a model can tell apart
@@ -5616,13 +5777,11 @@ async def test_identical_results_of_other_handed_arguments_are_each_checked() ->
 
     afters = [s for s in seen if isinstance(s, AfterToolCall)]
     # the id handed over again in a later request is ambiguous from then on:
-    # the first result's replay is another step (no context), checked once,
-    # concurrently with the second result
-    first, *last = [(s.call.arguments["path"], s.input) for s in afters]
-    assert first == ("safe.txt", model.inputs[0])
-    assert sorted(last, key=str) == [
+    # the second result is checked with no context, and the first result's
+    # replay is the step already checked
+    assert [(s.call.arguments["path"], s.input) for s in afters] == [
+        ("safe.txt", model.inputs[0]),
         (READ.arguments["path"], None),
-        ("safe.txt", None),
     ]
 
 
@@ -13006,14 +13165,16 @@ async def test_a_cached_gemini_regeneration_from_before_functions_were_recorded_
         wire=wire,
     )
     regenerate: list[ChatMessage] = [ChatMessageUser(content="Regenerate.")]
-    await model.model.generate(regenerate, ANTHROPIC_TOOLS)
+    bridge = in_process_bridge([])
+    # under the bridge's grant, which keys the bridge's cached generations
+    with granted_tool_search_tools(bridge.allow_remote_mcp):
+        await model.model.generate(regenerate, ANTHROPIC_TOOLS)
 
     async def response_filter(
         model: Model, output: ModelOutput, input: GenerateInput
     ) -> ModelOutput:
         return await model.generate(regenerate, input[1], input[2], input[3])
 
-    bridge = in_process_bridge([])
     bridge.response_filter = response_filter
     input: list[ChatMessage] = [ChatMessageUser(content=TASK)]
     with active([bridge_recording([])]) if checked else nullcontext():
@@ -13429,16 +13590,16 @@ async def test_calls_keep_the_models_ids_and_their_own_state(
         assert types == [generated_type, generated_type]
     if checked and case != "reject":
         # each result is checked as its own call under the id it was handed
-        # under: once, or, with the calls proposed again in a later request
-        # (ambiguous from then on), also each replay without the proposal's
-        # context and each of the later turn's
+        # under: once, and with the calls proposed again in a later request
+        # (ambiguous from then on), each of the later turn's too; a replay of
+        # a checked result is not checked again
         afters = [
             (step.call.id, _path(step.call.arguments))
             for step in seen
             if isinstance(step, AfterToolCall) and step.call.id in model_ids
         ]
         assert sorted(afters) == sorted(
-            list(zip(model_ids, paths)) * (3 if case == "proposed_again" else 1)
+            list(zip(model_ids, paths)) * (2 if case == "proposed_again" else 1)
         )
 
 
@@ -13454,7 +13615,9 @@ async def test_live_anthropic_cached_retries_with_interleaved_thinking_continue(
     init_transcript(Transcript())
     init_sample_assistant_internal()
     model = get_model(
-        "anthropic/claude-sonnet-4-5",
+        # budgeted thinking with the interleaved-thinking beta normally thinks on
+        # every step; Claude 4.7+ only has adaptive thinking, which often skips one
+        "anthropic/claude-sonnet-4-6",
         config=GenerateConfig(cache=True, reasoning_tokens=1024),
     )
     bridge = AgentBridge(AgentState(messages=[]), model_aliases={"inspect": model})
@@ -13530,7 +13693,7 @@ async def test_live_anthropic_cached_retries_with_interleaved_thinking_continue(
 
 LIVE_RESPONSES_CALLS: dict[str, tuple[str, Any, Any, dict[str, Any]]] = {
     "custom": (
-        "openai/gpt-5",
+        "openai/gpt-6-luna",
         {
             "type": "custom",
             "name": "apply_patch",

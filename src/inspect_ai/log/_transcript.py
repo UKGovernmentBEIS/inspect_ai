@@ -745,6 +745,8 @@ class Transcript:
         self._timelines.append(timeline)
 
     def _event(self, event: Event) -> None:
+        if _events_suppressed.get():
+            return
         track_pending = event.uuid is not None
         event_key = self._ensure_event_key(event)
         # Duplicate detection covers RESIDENT events only — tracking every
@@ -842,6 +844,8 @@ class Transcript:
         return self._agent_spans.agent_span(span_id)
 
     def _event_updated(self, event: Event) -> None:
+        if _events_suppressed.get():
+            return
         if self._is_resident(event):
             self._process_event(event)
             self._set_attachment_refs(event)
@@ -919,7 +923,7 @@ class Transcript:
             # attachments condensing makes are not retained
             call_attachments: dict[str, str] = {}
             condensed_call = self._call_walk_cache.condense(
-                raw_call, call_attachments, self._context
+                raw_call, ChainMap(call_attachments, self._attachments), self._context
             )
             self._notify_subscribers(
                 event,
@@ -952,7 +956,9 @@ class Transcript:
         response: CondensedJson | None = None
         response_attachments: dict[str, str] = {}
         if replaced and call.response is not None:
-            response = condense_call_response(call.response, response_attachments)
+            response = condense_call_response(
+                call.response, ChainMap(response_attachments, self._attachments)
+            )
             stored_call = call.model_copy(update={"response": response.condensed})
             attachments = ChainMap(response_attachments, self._attachments)
         self._notify_subscribers(
@@ -1426,6 +1432,30 @@ def track_store_changes() -> Iterator[None]:
                 pass
         raise
     log_changes()
+
+
+@contextlib.contextmanager
+def suppress_events() -> Iterator[None]:
+    """Drop the transcript events recorded within a block of code.
+
+    Every event recorded or updated inside the block, in any transcript, is
+    dropped: it is not stored and no subscriber gets it. For Inspect's own
+    work that should leave no trace in the sample, such as the tamper-evident
+    store's writes, whose library warnings would otherwise be recorded as
+    `LoggerEvent`s. Worker threads started inside the block
+    (`anyio.to_thread.run_sync`, `asyncio.to_thread`) and tasks started
+    inside it copy the context, so their events are dropped too. An event
+    recorded outside the block and updated inside it is updated in place,
+    but subscribers do not get the update.
+    """
+    token = _events_suppressed.set(True)
+    try:
+        yield
+    finally:
+        _events_suppressed.reset(token)
+
+
+_events_suppressed: ContextVar[bool] = ContextVar("events_suppressed", default=False)
 
 
 def init_transcript(transcript: Transcript) -> None:

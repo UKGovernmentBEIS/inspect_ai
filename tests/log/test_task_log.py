@@ -193,6 +193,9 @@ class _FlushRecorder:
     ) -> None:
         self.discard_count += 1
 
+    async def sample_summaries(self, eval_spec: EvalSpec) -> list[Any]:
+        return []
+
     async def flush(self, eval_spec: EvalSpec) -> None:
         self.flush_count += 1
         self.flush_started.set()
@@ -1519,10 +1522,10 @@ async def test_dynamic_seed_reads_prior_once_per_attempt(
             full_reads.append(location)
         return await read_log(location)
 
-    async def count_member(reader: AsyncZipReader, name: str) -> bytes:
+    async def count_member(reader: AsyncZipReader, name: str, *args: Any) -> bytes:
         if reader._filename == prior:
             member_reads.append((reader, name))
-        return await read_member(reader, name)
+        return await read_member(reader, name, *args)
 
     monkeypatch.setattr(log_file, "read_eval_log_async", count_log)
     monkeypatch.setattr(AsyncZipReader, "read_member_fully", count_member)

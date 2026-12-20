@@ -1,0 +1,63 @@
+{
+  "wire": "bedrock-converse",
+  "case": "mid_stream_error",
+  "mode": "streamed",
+  "source": {
+    "kind": "documented",
+    "date": "2026-12-04",
+    "url": "https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStream.html#API_runtime_ConverseStream_ResponseElements",
+    "evidence": "ConverseStream 'Response Elements': the stream can carry modelStreamErrorException, 'A streaming error occurred. Retry your request.' (HTTP status 424); its message is that description. An error on an event stream is an exception message whose :exception-type is the member name (https://smithy.io/2.0/aws/amazon-eventstream.html#modeled-error-events). The events before it are the first four of the user guide's partial ConverseStream example (https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html), so the error follows partial text. The content type is the one Bedrock sends with a stream: 'For streaming, the content type in the response is always set to application/vnd.amazon.eventstream' (https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModelWithResponseStream.html#API_runtime_InvokeModelWithResponseStream_Examples)."
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/vnd.amazon.eventstream"
+    },
+    "events": [
+      {
+        "event": "messageStart",
+        "message_type": "event",
+        "data": {
+          "role": "assistant"
+        }
+      },
+      {
+        "event": "contentBlockDelta",
+        "message_type": "event",
+        "data": {
+          "delta": {
+            "text": ""
+          },
+          "contentBlockIndex": 0
+        }
+      },
+      {
+        "event": "contentBlockDelta",
+        "message_type": "event",
+        "data": {
+          "delta": {
+            "text": " Title"
+          },
+          "contentBlockIndex": 0
+        }
+      },
+      {
+        "event": "contentBlockDelta",
+        "message_type": "event",
+        "data": {
+          "delta": {
+            "text": ":"
+          },
+          "contentBlockIndex": 0
+        }
+      },
+      {
+        "event": "modelStreamErrorException",
+        "message_type": "exception",
+        "data": {
+          "message": "A streaming error occurred. Retry your request."
+        }
+      }
+    ]
+  }
+}

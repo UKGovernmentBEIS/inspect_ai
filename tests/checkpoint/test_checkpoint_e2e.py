@@ -31,10 +31,12 @@ both sandbox snapshot strategies — the default ``restic-incremental``
 and ``archive`` — so the full kill/resume cycle (capture, adopt,
 restore, strategy pin round-trip) runs end-to-end against each.
 
-Requires Docker: the sandbox backup path runs Linux tooling inside the
-sandbox (an injected restic binary, or tar + compressor for the archive
-strategy), which only works with a Linux container
+The sandbox tests require Docker: the sandbox backup path runs Linux tooling
+inside the sandbox (an injected restic binary, or tar + compressor for the
+archive strategy), which only works with a Linux container
 (``detect_sandbox_os`` rejects non-Linux hosts).
+``test_resume_over_a_lowered_limit_is_scored_on_the_restored_state`` runs
+in-process with no sandbox.
 """
 
 from __future__ import annotations
@@ -65,9 +67,12 @@ from checkpoint.resume_kill_harness import (
     CANCEL_FILE_ENV,
     LAYER1_CONTENT,
     LITERAL_ENV,
+    RETENTION_ENV,
     SIBLING_CKPT_GLOB_ENV,
     SIGNAL_ENV,
     STRATEGY_ENV,
+    SUBAGENT_ENV,
+    SUBAGENT_SPAN,
     TARGET_ENV,
     TURN_LIMIT_ENV,
     TWO_SAMPLE_ENV,
@@ -80,13 +85,32 @@ from checkpoint.resume_kill_thinking_harness import (
     CRASH_FILE_ENV,
     committed_thinking_signatures,
 )
-from inspect_ai import eval_retry
+from checkpoint.resume_tool_checkpoint_harness import ANSWER as TOOL_CHECKPOINT_ANSWER
+from inspect_ai import Task, eval, eval_retry, task
 from inspect_ai._util.file import local_path
-from inspect_ai.event import Event, ModelEvent, SpanBeginEvent, SpanEndEvent, ToolEvent
+from inspect_ai.agent import react
+from inspect_ai.dataset import Sample
+from inspect_ai.event import (
+    Event,
+    InfoEvent,
+    ModelEvent,
+    SpanBeginEvent,
+    SpanEndEvent,
+    ToolEvent,
+)
 from inspect_ai.event._checkpoint import CheckpointEvent
-from inspect_ai.log import list_eval_logs, read_eval_log
-from inspect_ai.model import ChatMessageAssistant, ChatMessageTool
-from inspect_ai.scorer import CORRECT
+from inspect_ai.log import EvalSample, list_eval_logs, read_eval_log
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageAssistant,
+    ChatMessageTool,
+    GenerateConfig,
+    ModelOutput,
+    get_model,
+)
+from inspect_ai.scorer import CORRECT, includes
+from inspect_ai.tool import Tool, ToolChoice, ToolInfo, tool
+from inspect_ai.util import CheckpointConfig, TurnInterval
 from inspect_ai.util._checkpoint._layout.eval_checkpoints_dir import (
     eval_checkpoints_dir,
 )
@@ -510,6 +534,11 @@ def test_checkpoint_resume_keeps_literal_reference_text(
 
     assert resume.status == "success"
     assert resume.location
+    stored = read_eval_log(resume.location)
+    assert stored.samples is not None
+    assert stored.samples[0].attachments[literal.removeprefix("attachment://")] == (
+        WRITE_CMD
+    )
     for resolve in (True, "core"):
         log = read_eval_log(resume.location, resolve_attachments=resolve)
         assert log.samples is not None
@@ -765,6 +794,129 @@ def test_checkpoint_resume_rehydrated_event_layout(
         assert ckpt3_details.additional_files is None
 
 
+@skip_if_no_docker
+@pytest.mark.slow
+def test_checkpoint_resume_keeps_layout_with_span_open_across_checkpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Restore nests by span id when a subagent span stays open across fires.
+
+    The killed attempt opens sub-1 before ckpt-2 fires and closes it after,
+    then opens sub-2, which is still open when ckpt-4 (the latest) fires and
+    the process is killed. In the resumed log, every restored checkpoint span
+    and ``CheckpointEvent`` must be a direct child of "checkpoint restore 1"
+    (not the transcript root, and not the still-open sub-2), and each
+    subagent's events must stay in its own span.
+    """
+    cancel_file = tmp_path / "cancels.txt"
+    monkeypatch.setenv(CANCEL_FILE_ENV, str(cancel_file))
+    monkeypatch.setenv(TARGET_ENV, "1")
+    monkeypatch.setenv(SUBAGENT_ENV, "1")
+    # stateful on disk; reset for flaky-retry re-runs (see the layout test)
+    cancel_file.unlink(missing_ok=True)
+
+    log_dir = str(tmp_path / "logs")
+    tests_dir = Path(__file__).parent.parent
+
+    with checkpoint_docker_projects(tmp_path):
+        _run_interrupted_attempt(log_dir, None, tests_dir)
+        resume = eval_retry(read_eval_log(_latest_log(log_dir)), log_dir=log_dir)[0]
+
+    assert resume.status == "success"
+    completed = read_eval_log(resume.location)
+    assert completed.samples is not None
+    events = completed.samples[0].events
+
+    # the premise: ckpt-2 fired while sub-1 was open, ckpt-4 while sub-2 was
+    order = [
+        e.data if isinstance(e, InfoEvent) else e.checkpoint_id
+        for e in events
+        if isinstance(e, InfoEvent | CheckpointEvent)
+    ]
+    assert order.index("sub-1-open") < order.index(2) < order.index("sub-1-close")
+    assert order.index("sub-2-open") < order.index(4)
+
+    spans = {e.id: e for e in events if isinstance(e, SpanBeginEvent)}
+    [restore] = [s for s in spans.values() if s.type == "prior_run"]
+    assert restore.name == "checkpoint restore 1"
+
+    restored_spans = {
+        s.name: s.parent_id
+        for s in spans.values()
+        if s.type == "checkpoint" and s.name in {f"checkpoint {n}" for n in range(1, 5)}
+    }
+    assert restored_spans == {f"checkpoint {n}": restore.id for n in range(1, 5)}
+    restored_markers = {
+        e.checkpoint_id: e.span_id
+        for e in events
+        if isinstance(e, CheckpointEvent) and e.checkpoint_id <= 4
+    }
+    assert restored_markers == {n: restore.id for n in range(1, 5)}
+
+    def _ancestors(span_id: str | None) -> list[str]:
+        chain: list[str] = []
+        while span_id in spans:
+            chain.append(span_id)
+            span_id = spans[span_id].parent_id
+        return chain
+
+    subs = [s for s in spans.values() if s.name == SUBAGENT_SPAN]
+    assert len(subs) == 2
+    assert all(restore.id in _ancestors(s.id) for s in subs)
+    sub_events = {
+        e.data: e.span_id
+        for e in events
+        if isinstance(e, InfoEvent) and str(e.data).startswith("sub-")
+    }
+    assert sub_events == {
+        "sub-1-open": subs[0].id,
+        "sub-1-close": subs[0].id,
+        "sub-2-open": subs[1].id,
+    }
+
+
+@skip_if_no_docker
+@pytest.mark.slow
+def test_checkpoint_retention_delete_after_cancel_and_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With retention="delete", a cancel keeps the checkpoints and the resume's success deletes its own.
+
+    The Ctrl-C'd attempt's cancelled log leaves its checkpoints in place, the
+    retry resumes from them, and the retry's success removes the checkpoints
+    dir it wrote.
+    """
+    cancel_file = tmp_path / "cancels.txt"
+    monkeypatch.setenv(CANCEL_FILE_ENV, str(cancel_file))
+    monkeypatch.setenv(TARGET_ENV, "1")
+    monkeypatch.setenv(RETENTION_ENV, "delete")
+    cancel_file.unlink(missing_ok=True)
+
+    log_dir = str(tmp_path / "logs")
+    tests_dir = Path(__file__).parent.parent
+
+    with checkpoint_docker_projects(tmp_path):
+        # fresh eval, Ctrl-C'd at turn 2 (after ck1/ck2)
+        _run_interrupted_attempt(log_dir, None, tests_dir, "SIGINT")
+        cancelled = _latest_log(log_dir)
+        cancelled_dir = Path(local_path(eval_checkpoints_dir(cancelled, None)))
+        assert list(cancelled_dir.glob("*/ckpt-*.json")), (
+            "the cancelled attempt's checkpoints were deleted"
+        )
+
+        reset_generates()
+        resume = eval_retry(read_eval_log(cancelled), log_dir=log_dir)[0]
+
+    assert resume.status == "success"
+    assert resume.samples is not None and resume.samples[0].error is None
+    # resumed from the checkpoints rather than re-running: one bash turn and
+    # the submit
+    assert generates() == 2
+    resume_dir = Path(local_path(eval_checkpoints_dir(resume.location, None)))
+    assert resume_dir != cancelled_dir
+    assert not resume_dir.exists()
+
+
 def _run_hydrate_interrupted_resume(
     log_dir: str, retry_from: str, tests_dir: Path, interrupt: str
 ) -> None:
@@ -974,3 +1126,150 @@ def test_checkpoint_retry_preserves_queued_sample_checkpoints(
         "the queued sample did not resume from its checkpoints — its "
         "prior-attempt progress was silently discarded"
     )
+
+
+@pytest.mark.slow
+def test_checkpoint_resume_nests_checkpoints_fired_inside_a_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checkpoints fired from inside a tool are restored inside their wrap.
+
+    A fire inside a tool ends ``checkpoint 1`` and begins ``checkpoint 2``
+    while the tool span is still open, so the restored span events
+    interleave. Both restored checkpoint spans must still have the
+    ``prior_run`` wrap as parent, not the killed attempt's agent span
+    (which is not in the resumed log).
+    """
+    cancel_file = tmp_path / "cancels.txt"
+    monkeypatch.setenv(CANCEL_FILE_ENV, str(cancel_file))
+    # stateful on disk; reset for flaky-retry re-runs (see the layout test)
+    cancel_file.unlink(missing_ok=True)
+
+    log_dir = str(tmp_path / "logs")
+    tests_dir = Path(__file__).parent.parent
+
+    # --- attempt #0: two in-tool checkpoints, then SIGKILL --------------
+    _run_interrupted_attempt(
+        log_dir, None, tests_dir, harness_name="resume_tool_checkpoint_harness.py"
+    )
+
+    # --- resume: in-process, to completion -------------------------------
+    resume = eval_retry(read_eval_log(_latest_log(log_dir)), log_dir=log_dir)[0]
+
+    assert resume.status == "success"
+    assert resume.samples is not None and len(resume.samples) == 1
+    sample = resume.samples[0]
+    assert sample.error is None
+    assert sample.scores is not None
+    assert sample.scores["includes"].value == CORRECT
+    assert TOOL_CHECKPOINT_ANSWER in sample.output.completion
+
+    completed = read_eval_log(resume.location)
+    assert completed.samples is not None
+    events = completed.samples[0].events
+
+    span_begins = [e for e in events if isinstance(e, SpanBeginEvent)]
+    (wrap,) = [s for s in span_begins if s.type == "prior_run"]
+    wrap_begin = events.index(wrap)
+    wrap_end = next(
+        i
+        for i, e in enumerate(events)
+        if isinstance(e, SpanEndEvent) and e.id == wrap.id
+    )
+    restored = events[wrap_begin + 1 : wrap_end]
+
+    restored_checkpoints = [
+        e for e in restored if isinstance(e, SpanBeginEvent) and e.type == "checkpoint"
+    ]
+    assert [(s.name, s.parent_id) for s in restored_checkpoints] == [
+        ("checkpoint 1", wrap.id),
+        ("checkpoint 2", wrap.id),
+    ]
+    assert {e.checkpoint_id for e in restored if isinstance(e, CheckpointEvent)} == {
+        1,
+        2,
+    }
+
+    # no span in the resumed log points at a parent the log doesn't hold
+    span_ids = {s.id for s in span_begins}
+    dangling = [
+        (s.name, s.parent_id)
+        for s in span_begins
+        if s.parent_id is not None and s.parent_id not in span_ids
+    ]
+    assert not dangling, f"spans with a parent missing from the log: {dangling}"
+
+
+@tool
+def count_calls(fail_at: int) -> Tool:
+    calls = 0
+
+    async def execute() -> str:
+        """Count one call."""
+        nonlocal calls
+        calls += 1
+        if calls == fail_at:
+            raise RuntimeError(f"count_calls failed on call {calls}")
+        return "counted"
+
+    return execute
+
+
+def _always_counts(
+    input: list[ChatMessage],
+    tools: list[ToolInfo],
+    tool_choice: ToolChoice,
+    config: GenerateConfig,
+) -> ModelOutput:
+    return ModelOutput.for_tool_call("mockllm/model", "count_calls", {})
+
+
+@task
+def errors_on_the_fifth_turn() -> Task:
+    """One tool call per turn under ``TurnInterval(every=1)``, so a checkpoint per turn."""
+    return Task(
+        dataset=[Sample(id=1, input="Count.", target="done")],
+        solver=react(tools=[count_calls(fail_at=5)]),
+        scorer=includes(),
+        # on the task: eval_retry() rebuilds the task from this factory
+        model=get_model("mockllm/model", custom_outputs=_always_counts),
+        checkpoint=CheckpointConfig(trigger=TurnInterval(every=1)),
+    )
+
+
+def _count(sample: EvalSample, kind: type[Event]) -> int:
+    return sum(isinstance(e, kind) for e in sample.events)
+
+
+@pytest.mark.slow
+def test_resume_over_a_lowered_limit_is_scored_on_the_restored_state(
+    tmp_path: Path,
+) -> None:
+    first = eval(errors_on_the_fifth_turn(), log_dir=str(tmp_path / "first"))[0]
+    assert first.status == "error"
+    assert first.samples is not None and len(first.samples) == 1
+    restored_turns = _count(first.samples[0], CheckpointEvent)
+    assert restored_turns >= 3
+
+    lowered = first.model_copy(deep=True)
+    lowered.eval.config.token_limit = 1
+    limited = eval_retry(lowered, log_dir=str(tmp_path / "limited"))[0]
+    assert limited.samples is not None and len(limited.samples) == 1
+    sample = limited.samples[0]
+
+    assert sample.error is None, sample.error
+    assert sample.limit is not None and sample.limit.type == "token"
+    # this attempt made no model call and committed no checkpoint
+    assert _count(sample, ModelEvent) == restored_turns
+    assert _count(sample, CheckpointEvent) == restored_turns
+    # the scorer saw the restored conversation
+    assert sum(m.role == "assistant" for m in sample.messages) == restored_turns
+    resumes = [
+        e.data
+        for e in sample.events
+        if isinstance(e, InfoEvent)
+        and e.source == "checkpoint"
+        and isinstance(e.data, dict)
+        and e.data.get("event") == "resume"
+    ]
+    assert [data["attempt"] for data in resumes] == ["resume_for_scoring"]

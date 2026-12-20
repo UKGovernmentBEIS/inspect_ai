@@ -3,7 +3,7 @@
 import os
 import tempfile
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
@@ -13,7 +13,7 @@ from test_helpers.buffer import simulate_crashed_buffer_db
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.constants import LOG_SCHEMA_VERSION
 from inspect_ai._util.content import Content, ContentImage, ContentText
-from inspect_ai._util.hash import mm3_hash
+from inspect_ai._util.hash import content_key
 from inspect_ai._util.json import JsonChange
 from inspect_ai.dataset._dataset import Sample
 from inspect_ai.event._event import Event
@@ -43,6 +43,11 @@ from inspect_ai.log._recover import (
     RecoveryNotAvailable,
     recover_eval_log,
     recover_eval_log_async,
+)
+from inspect_ai.log._sentinel_stats import (
+    SentinelEvalStats,
+    SentinelStats,
+    SentinelStepCounts,
 )
 from inspect_ai.log._transcript import Transcript, _transcript, init_transcript
 from inspect_ai.model._chat_message import (
@@ -268,6 +273,86 @@ async def test_e2e_recovery_with_recorder_created_eval() -> None:
                 assert in_progress_s2.scores is None
                 assert len(in_progress_s2.messages) > 0  # partial messages preserved
 
+            finally:
+                buffer.cleanup()
+
+
+def _sentinel_stats(rejected: int) -> dict[str, SentinelStats]:
+    return {
+        "guard": SentinelStats(
+            steps={"tool_call": SentinelStepCounts(total=2, judged=2)},
+            actions={"reject": rejected, "proceed": 2 - rejected},
+        )
+    }
+
+
+async def test_e2e_recovery_adds_up_the_samples_sentinel_stats() -> None:
+    async with AsyncFilesystem():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            eval_path = os.path.join(temp_dir, "sentinel.eval")
+            output_path = os.path.join(temp_dir, "sentinel-recovered.eval")
+            eval_spec = _make_eval_spec(num_samples=3)
+            log_start = LogStart(
+                version=LOG_SCHEMA_VERSION, eval=eval_spec, plan=EvalPlan()
+            )
+
+            zip_log = ZipLogFile(eval_path)
+            await zip_log.init(log_start=None, summary_counter=0, summaries=[])
+            await zip_log.start(log_start)
+            for id, rejected in ((1, 1), (2, 0)):
+                sample = _make_realistic_sample(id, epoch=1)
+                sample.sentinel_stats = _sentinel_stats(rejected)
+                await zip_log.buffer_sample(sample)
+            await zip_log.write_buffered_samples()
+            await zip_log.flush()
+
+            db_dir = os.path.join(temp_dir, "bufferdb")
+            buffer = SampleBufferDatabase(eval_path, create=True, db_dir=Path(db_dir))
+            try:
+                summary = EvalSampleSummary(
+                    id=3,
+                    epoch=1,
+                    input="Question 3",
+                    target="6",
+                    started_at=datetime.now(timezone.utc).isoformat(),
+                )
+                buffer.start_sample(summary)
+                buffer.log_events(
+                    [
+                        SampleEvent(
+                            id=3,
+                            epoch=1,
+                            event=_make_model_event(
+                                [ChatMessageUser(content="Question 3")], "6"
+                            ),
+                        )
+                    ]
+                )
+                buffer.complete_sample(
+                    summary.model_copy(
+                        update={
+                            "completed_at": datetime.now(timezone.utc).isoformat(),
+                            "sentinel_stats": _sentinel_stats(2),
+                        }
+                    ),
+                    sample_metadata=None,
+                )
+                _simulate_crashed_buffer(buffer)
+
+                log = await recover_eval_log_async(
+                    eval_path, output=output_path, cleanup=False, _db_dir=db_dir
+                )
+
+                expected = {
+                    "guard": SentinelEvalStats(
+                        steps={"tool_call": SentinelStepCounts(total=6, judged=6)},
+                        actions={"reject": 3, "proceed": 3},
+                        samples=3,
+                    )
+                }
+                assert log.stats.sentinel_stats == expected
+                read_log = await read_eval_log_async(output_path, header_only=True)
+                assert read_log.stats.sentinel_stats == expected
             finally:
                 buffer.cleanup()
 
@@ -1395,6 +1480,109 @@ async def test_recovery_restores_full_input_target_and_scores(
 
 
 @pytest.mark.parametrize("buffer_kind", ["database", "filestore"])
+async def test_recovery_metrics_use_final_metadata(
+    buffer_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recovered metrics see the final metadata, as the run's metrics did.
+
+    The solver changed the metadata that a grouped() or cluster key reads.
+    """
+    from inspect_ai._eval.task import results as results_module
+
+    metric_metadata: dict[str, dict[str, Any] | None] = {}
+    original_eval_results = results_module.eval_results
+
+    def capture_eval_results(*args: Any, **kwargs: Any) -> Any:
+        for scores in kwargs["scores"]:
+            sample_score = scores["sc"]
+            metric_metadata[str(sample_score.sample_id)] = sample_score.sample_metadata
+        return original_eval_results(*args, **kwargs)
+
+    monkeypatch.setattr(results_module, "eval_results", capture_eval_results)
+
+    async with AsyncFilesystem():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            eval_path = os.path.join(temp_dir, "metadata.eval")
+            output_path = os.path.join(temp_dir, "metadata-recovered.eval")
+            zip_log = ZipLogFile(eval_path)
+            await zip_log.init(log_start=None, summary_counter=0, summaries=[])
+            await zip_log.start(
+                LogStart(
+                    version=LOG_SCHEMA_VERSION,
+                    eval=_make_eval_spec(num_samples=2),
+                    plan=EvalPlan(),
+                )
+            )
+            await zip_log.flush()
+
+            db_dir = os.path.join(temp_dir, "bufferdb")
+            buffer = SampleBufferDatabase(eval_path, create=True, db_dir=Path(db_dir))
+            for sample_id, category, value in [("a", "x", "C"), ("b", "y", "I")]:
+                sample = Sample(
+                    id=sample_id, input="q", metadata={"category": category}
+                )
+                started = datetime.now(timezone.utc)
+                buffer.start_sample(
+                    EvalSampleSummary(
+                        id=sample_id,
+                        epoch=1,
+                        input="q",
+                        target="",
+                        started_at=started.isoformat(),
+                    )
+                )
+                buffer.log_events(
+                    [
+                        SampleEvent(
+                            id=sample_id,
+                            epoch=1,
+                            event=SampleInitEvent(sample=sample, state={}),
+                        ),
+                        SampleEvent(
+                            id=sample_id,
+                            epoch=1,
+                            event=ScoreEvent(
+                                score=Score(value=value), scorer="sc", scorer_args={}
+                            ),
+                        ),
+                    ]
+                )
+                buffer.complete_sample(
+                    EvalSampleSummary(
+                        id=sample_id,
+                        epoch=1,
+                        input="q",
+                        target="",
+                        scores={"sc": Score(value=value)},
+                        started_at=started.isoformat(),
+                        completed_at=(started + timedelta(seconds=1)).isoformat(),
+                    ),
+                    sample_metadata={"category": "relabelled"},
+                )
+
+            if buffer_kind == "filestore":
+                sync_to_filestore(buffer, SampleBufferFilestore(eval_path, create=True))
+                db_dir = os.path.join(temp_dir, "empty_db_dir")
+            else:
+                _simulate_crashed_buffer(buffer)
+
+            await recover_eval_log_async(
+                eval_path, output=output_path, cleanup=False, _db_dir=db_dir
+            )
+
+            assert metric_metadata == {
+                "a": {"category": "relabelled"},
+                "b": {"category": "relabelled"},
+            }
+            recovered = await read_eval_log_async(output_path)
+            assert recovered.samples is not None
+            assert [s.metadata for s in recovered.samples] == [
+                {"category": "relabelled"},
+                {"category": "relabelled"},
+            ]
+
+
+@pytest.mark.parametrize("buffer_kind", ["database", "filestore"])
 async def test_recovery_keeps_messages_and_output_inline(buffer_kind: str) -> None:
     """Recovered messages and output match a normal run's log.
 
@@ -1930,7 +2118,7 @@ async def test_recovery_keeps_literal_reference_text(
     its `SampleInitEvent` and its call from the buffered call.
     """
     prompt = "You are a careful assistant who answers in full. " * 4
-    literal = f"{protocol}{mm3_hash(prompt)}"
+    literal = f"{protocol}{content_key(prompt)}"
     input: list[ChatMessage] = [
         ChatMessageSystem(content=prompt),
         ChatMessageUser(content=literal),
@@ -1961,6 +2149,7 @@ async def test_recovery_keeps_literal_reference_text(
         await model.generate(input)
     finally:
         _transcript.reset(token)
+    assert call_attachments[content_key(prompt)] == prompt
 
     async with AsyncFilesystem():
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -2001,7 +2190,17 @@ async def test_recovery_keeps_literal_reference_text_in_summary_input(
     records the event, so recovery takes the input from the buffered summary.
     """
     prompt = "You are a careful assistant who answers in full. " * 4
-    literal = f"{protocol}{mm3_hash(prompt)}"
+    literal = f"{protocol}{content_key(prompt)}"
+
+    def assert_prompt_pooled(buffer: SampleBufferDatabase) -> None:
+        import sqlite3
+
+        with sqlite3.connect(buffer.db_path) as conn:
+            rows = conn.execute(
+                "SELECT content FROM attachments WHERE sample_id = ? AND hash = ?",
+                ("s1", content_key(prompt)),
+            ).fetchall()
+        assert rows == [(prompt,)]
 
     async with AsyncFilesystem():
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -2014,6 +2213,7 @@ async def test_recovery_keeps_literal_reference_text_in_summary_input(
                     ChatMessageSystem(content=prompt),
                     ChatMessageUser(content=literal),
                 ],
+                before_crash=assert_prompt_pooled,
             )
             recovered = await read_eval_log_async(output_path, resolve_attachments=True)
 

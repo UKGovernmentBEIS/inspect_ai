@@ -1,16 +1,29 @@
 from logging import getLogger
+from typing import Protocol
 
 from inspect_ai.model._chat_message import ChatMessage
 from inspect_ai.tool._tool_call import ToolCall, ToolCallView
 from inspect_ai.util._notify import notify
 
-from .._approval import Approval, ApprovalDecision
+from .._approval import (
+    Approval,
+    ApprovalDecision,
+    approval_cancelled,
+    cancelled_approval,
+)
 from .._approver import Approver
 from .._registry import approver
 from .console import console_approval
+from .manager import ApprovalRequest
 from .panel import panel_approval
 
 logger = getLogger(__name__)
+
+
+class HumanApprovalUI(Protocol):
+    """Collect an answer to a human approval request."""
+
+    async def __call__(self, request: ApprovalRequest) -> Approval: ...
 
 
 @approver(name="human")
@@ -51,6 +64,12 @@ def human_approver(
             "cannot supply a modified tool call), so it will not be offered."
         )
 
+    return _interactive_approver(tuple(choices), _read_human_choice)
+
+
+def _interactive_approver(
+    offered: tuple[ApprovalDecision, ...], read_choice: HumanApprovalUI
+) -> Approver:
     async def approve(
         message: str,
         call: ToolCall,
@@ -61,11 +80,6 @@ def human_approver(
         # graph and reaching it at module load closes a cycle (approval ->
         # log -> transcript -> approval)
         from inspect_ai.log._samples import awaiting_human
-
-        # deferred: the ACP shim imports `acp.schema`, the single largest
-        # cost of `import inspect_ai`, and only matters once a human
-        # approval is actually requested
-        from .acp import request_human_approval_via_acp
 
         # Ping the operator out-of-band via Apprise (no-op when no
         # notification target is configured) regardless of which
@@ -80,26 +94,52 @@ def human_approver(
         # sample on the control channel. The function name travels with it as
         # the request's one structural detail.
         with awaiting_human("approval", call.function):
-            # Phase 14: if ACP clients (Zed via `inspect acp --stdio`,
-            # the Phase 15 TUI, etc.) are attached to this sample, route
-            # the prompt through ACP `session/request_permission` so the
-            # operator can respond in the editor they're working in.
-            # Returns None when the sample isn't reachable over ACP (no
-            # ACP server accepting clients) or the shim hit an internal
-            # error, and we fall through to the in-proc panel / console
-            # below. Otherwise it waits until an attached client answers.
-            acp_result = await request_human_approval_via_acp(
-                message=message, call=call, view=view, choices=choices
+            request = ApprovalRequest(
+                message=message,
+                call=call,
+                view=view,
+                history=history,
+                choices=list(offered),
             )
-            if acp_result is not None:
-                return acp_result
-
-            # try to use the panel approval (available in fullscreen display)
-            try:
-                return await panel_approval(message, call, view, history, choices)
-
-            # fallback to plain console approval (available in all displays)
-            except NotImplementedError:
-                return console_approval(message, view, choices, call)
+            response = await read_choice(request)
+            if approval_cancelled(response):
+                return response.model_copy(
+                    update={"decision": "reject", "modified": None}
+                )
+            if response.decision in offered:
+                return response
+            detail = f": {response.explanation}" if response.explanation else ""
+            return cancelled_approval(
+                "reject",
+                f"The approval interface returned an unoffered decision "
+                f"({response.decision}{detail}). Offered choices: {', '.join(offered)}.",
+            )
 
     return approve
+
+
+async def _read_human_choice(request: ApprovalRequest) -> Approval:
+    """Try the editor, full-screen panel, then plain console for this request."""
+    # Loading the ACP schema is expensive during import and only needed on demand.
+    from .acp import request_human_approval_via_acp
+
+    answer = await request_human_approval_via_acp(
+        message=request.message,
+        call=request.call,
+        view=request.view,
+        choices=request.choices,
+    )
+    if answer is not None:
+        return answer
+    try:
+        return await panel_approval(
+            request.message,
+            request.call,
+            request.view,
+            request.history,
+            request.choices,
+        )
+    except NotImplementedError:
+        return console_approval(
+            request.message, request.view, request.choices, request.call
+        )

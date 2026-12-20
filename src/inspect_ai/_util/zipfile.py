@@ -14,15 +14,20 @@ frame well under that threshold.
 from __future__ import annotations
 
 import logging
+import struct
 import sys
 import tempfile
 import time
 import zipfile
+import zlib
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import IO, TYPE_CHECKING, Any, BinaryIO
 
 import anyio
 import anyio.from_thread
+
+from .compression import DecompressedSizeError, decompress_stream
+from .zip_common import ZipCompressionMethod
 
 if TYPE_CHECKING:
     import zstandard
@@ -187,8 +192,8 @@ def _install_multiframe_patches() -> None:
     if getattr(zipfile, "_inspect_ai_multiframe_installed", False):
         return
 
-    original_compressor = zipfile._get_compressor  # type: ignore[attr-defined]
-    original_decompressor = zipfile._get_decompressor  # type: ignore[attr-defined]
+    original_compressor = zipfile._get_compressor  # type: ignore[attr-defined]  # noqa: SLF001  # zipfile has no public hook for its compressors; the patch writes zstd entries as multiple frames that the viewer can read
+    original_decompressor = zipfile._get_decompressor  # type: ignore[attr-defined]  # noqa: SLF001  # zipfile has no public hook for its decompressors; the patch reads every frame of Inspect's multi-frame zstd entries (CPython 3.14's stops after the first) and delegates other compression types
 
     def patched_compressor(compress_type: int, compresslevel: int | None = None) -> Any:
         if compress_type == _ZIP_ZSTANDARD:
@@ -211,15 +216,81 @@ def _install_multiframe_patches() -> None:
             return _MultiFrameZstdDecompressObj()
         return original_decompressor(compress_type)
 
-    zipfile._get_compressor = patched_compressor  # type: ignore[attr-defined]
-    zipfile._get_decompressor = patched_decompressor  # type: ignore[attr-defined]
-    zipfile._inspect_ai_multiframe_installed = True  # type: ignore[attr-defined]
+    zipfile._get_compressor = patched_compressor  # type: ignore[attr-defined]  # noqa: SLF001  # zipfile has no public hook for its compressors; the patch writes zstd entries as multiple frames that the viewer can read
+    zipfile._get_decompressor = patched_decompressor  # type: ignore[attr-defined]  # noqa: SLF001  # zipfile has no public hook for its decompressors; the patch reads every frame of Inspect's multi-frame zstd entries (CPython 3.14's stops after the first) and delegates other compression types
+    zipfile._inspect_ai_multiframe_installed = True  # type: ignore[attr-defined]  # noqa: SLF001  # a marker this module sets on zipfile so the patch is installed once; zipfile does not use it
 
 
 _install_multiframe_patches()
 
 
 __all__ = ["zipfile_compress_kwargs"]
+
+
+class _LimitedReader:
+    """Reads no more than `size` bytes in total from a file."""
+
+    def __init__(self, fp: IO[bytes], size: int) -> None:
+        self._fp = fp
+        self._left = size
+
+    def read(self, size: int, /) -> bytes:
+        data = self._fp.read(min(size, self._left)) if self._left > 0 else b""
+        self._left -= len(data)
+        return data
+
+
+# size of a ZIP local file header, before its file name and extra field
+_LOCAL_HEADER_SIZE = 30
+
+
+def read_zip_member_bounded(zip: zipfile.ZipFile, member: str, max_size: int) -> bytes:
+    """Read a member whole, decompressing no more than `max_size` bytes.
+
+    `ZipFile.open(member).read(n)` does not bound decompression: the zstd
+    decompressor (`_MultiFrameZstdDecompressObj`) expands all the input it is
+    given, and the result is then cut to the size the archive declares. So this
+    reads the member's compressed bytes in chunks and decompresses them with a
+    limit, after checking that the member lies within the archive.
+
+    Raises:
+        DecompressedSizeError: The member is larger than `max_size`, whatever
+            size the archive declares for it.
+        zipfile.BadZipFile: The member's data doesn't match the size or CRC
+            the archive declares.
+    """
+    info = zip.getinfo(member)
+    if info.file_size > max_size:
+        raise DecompressedSizeError(max_size)
+    fp = zip.fp
+    if fp is None:
+        raise ValueError("Attempt to read from a ZIP archive that is closed.")
+    try:
+        method = ZipCompressionMethod(info.compress_type)
+    except ValueError:
+        raise NotImplementedError(
+            f"Unsupported compression method: {info.compress_type}"
+        ) from None
+
+    # the local header's name and extra field lengths (which can differ from
+    # the central directory's) give the offset of the member's data
+    fp.seek(info.header_offset)
+    local_header = fp.read(_LOCAL_HEADER_SIZE)
+    if len(local_header) != _LOCAL_HEADER_SIZE or local_header[:4] != b"PK\x03\x04":
+        raise zipfile.BadZipFile(f"Bad local file header for '{member}'")
+    name_length, extra_length = struct.unpack("<2H", local_header[26:30])
+    data_offset = info.header_offset + _LOCAL_HEADER_SIZE + name_length + extra_length
+    # the member's data must end before the central directory. The sizes come
+    # from the archive, so without this a declared compressed size could be
+    # far larger than the archive itself.
+    if data_offset + info.compress_size > zip.start_dir:
+        raise zipfile.BadZipFile(f"Overlapped entries: '{member}'")
+    fp.seek(data_offset)
+
+    data = decompress_stream(_LimitedReader(fp, info.compress_size), method, max_size)
+    if len(data) != info.file_size or zlib.crc32(data) != info.CRC:
+        raise zipfile.BadZipFile(f"Bad size or CRC-32 for '{member}'")
+    return data
 
 
 # ---------------------------------------------------------------------------

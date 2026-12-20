@@ -288,6 +288,10 @@ async def test_recover_prefers_buffer_entries_over_seeded_prior_records() -> Non
             assert by_id[3].error is not None
             assert "prior failure" not in by_id[3].error.message
             assert any(getattr(e, "event", "") == "model" for e in by_id[3].events)
+            # the superseded records are left out, not written and then shadowed
+            with ZipFile(output_path) as zf:
+                members = [n for n in zf.namelist() if n.startswith("samples/")]
+            assert len(members) == 3
 
 
 async def test_recover_keeps_seeded_records_the_buffer_does_not_supersede() -> None:

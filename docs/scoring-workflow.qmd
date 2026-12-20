@@ -3,7 +3,7 @@ title: Scoring Workflow
 llms-description: Defer scoring with --no-score, re-score logs with the inspect score command and the score() function, control append vs. overwrite, and edit scores.
 ---
 
-## Unscored Evals
+## Deferred Scoring
 
 By default, model output in evaluations is automatically scored. However, you can defer scoring by using the `--no-score` option. For example:
 
@@ -22,7 +22,7 @@ Using a distinct scoring step is particularly useful during scorer development, 
 You can score an evaluation previously run this way using the `inspect score` command:
 
 ``` bash
-# score an unscored eval
+# score an eval run with --no-score
 inspect score ./logs/2024-02-23_task_gpt-4_TUhnCn473c6.eval
 ```
 
@@ -74,6 +74,8 @@ When rescoring a previously scored log file you have two options:
 2)  Overwrite Mode: The new scores will replace the existing scores in the log file, removing the old results.
 
 You can choose which mode to use based on whether you want to preserve or discard the previous scoring data.
+
+If the task [named its scores](multiple-scorers.qmd#naming-scores) by passing a dict of scorers, the names are saved in the log. To keep the task’s score names, run `inspect score` with `--action overwrite` and omit `--scorer`. Appending scores or supplying `--scorer` generates names for the new scores.
 
 ::: {.callout-note appearance="simple"}
 When using append mode, the new scorer uses its own metrics independently; the original eval's metric configuration is not applied to the appended scorer. This means append works even when the original eval used metrics from packages that are not available in the current environment.

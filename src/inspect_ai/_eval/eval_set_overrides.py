@@ -62,9 +62,10 @@ outside the process. That is a property of the transport rather than a
 judgement about the field.
 
 Fields the rule admits but selection mode has already decided are excluded
-with their reason recorded in `NOT_OVERRIDABLE`: `fail_on_error` is forced
-`False` for a worker, task retry is disabled, and the eval-set orchestration
-arguments (`retry_*`, `bundle_*`, `log_dir_allow_dirty`, `embed_viewer`) never
+with their reason recorded in `NOT_OVERRIDABLE`: `fail_on_error` and task
+retry follow the selection's `completion`, and the other eval-set
+orchestration arguments (`retry_wait`, `retry_connections`,
+`retry_cleanup`, `bundle_*`, `log_dir_allow_dirty`, `embed_viewer`) never
 reach a worker at all.
 
 ## Versioning
@@ -75,7 +76,10 @@ ignoring it — which is the whole of what a version gate would buy for a
 container whose fields are all optional. The selection document *does* carry a
 version, and `overrides` is gated within it as a container
 (`EVAL_SET_SELECTION_VERSION`); adding a field here bumps that version so a
-selection carrying it is refused wholesale by an older reader.
+selection carrying it is refused wholesale by an older reader. A new
+`GenerateConfig` field inside `generate_config` doesn't bump it: an older
+reader refuses that key by name when a document sets it, so a document that
+sets `max_transient_retries` needs a reader that knows it.
 
 This module is deliberately not part of the public API: the models here are a
 wire format written by external runners (currently inspect_steward, which
@@ -254,7 +258,7 @@ class EvalSetOverrides(BaseModel):
     generate_config: GenerateConfig | None = None
     """Model transport settings, overriding the definition's.
 
-    Restricted to the fields `task_identifier()` excludes from the generate config — `max_retries`, `timeout`, `attempt_timeout`, `max_connections`, `adaptive_connections`, `batch`, `cache`, and `cache_prompt`. Every other generate-config field is part of what the model is asked to do, so setting one here is refused by name rather than silently changing task identity.
+    Restricted to the fields `task_identifier()` excludes from the generate config — `max_retries`, `max_transient_retries`, `timeout`, `attempt_timeout`, `stream_idle_timeout`, `max_connections`, `adaptive_connections`, `batch`, `cache`, and `cache_prompt`. Every other generate-config field is part of what the model is asked to do, so setting one here is refused by name rather than silently changing task identity.
     """
 
     @field_validator("generate_config", mode="before")
@@ -446,15 +450,15 @@ NOT_OVERRIDABLE: dict[str, str] = {
     "cost_limit": "part of task identity",
     "eval_set_id": "carried by the selection document itself",
     "scanner": "carried by the selection document's own `scanners` field, with merge (not override) semantics",
-    "fail_on_error": "forced to False for a worker, so the runner adjudicates",
-    "continue_on_fail": "moot once fail_on_error is False",
-    "acp_server": "forced on for a worker, which is detached and cannot prompt",
+    "fail_on_error": "decided by the selection's `completion`: forced to False, or the definition's",
+    "continue_on_fail": "decided by the selection's `completion`: moot, or the definition's",
+    "acp_server": "forced on for a worker, which is detached and cannot prompt; the selection's `acp_transport` decides whether the definition chooses its transport",
     "ctl_server": "demoted to eval-set's own on/off, which owns the keep-alive park",
-    "retry_attempts": "eval-set retry orchestration, which a worker never performs",
+    "retry_attempts": "decided by the selection's `completion`: unused, or the definition's",
     "retry_wait": "eval-set retry orchestration, which a worker never performs",
     "retry_connections": "eval-set retry orchestration, which a worker never performs",
     "retry_cleanup": "eval-set retry orchestration, which a worker never performs",
-    "retry_immediate": "eval-set retry orchestration, which a worker never performs",
+    "retry_immediate": "decided by the selection's `completion`: unused, or only sets the attempt count",
     "incomplete_action": "eval-set recovery orchestration, which a worker never performs",
     "incomplete_max": "eval-set recovery orchestration, which a worker never performs",
     "bundle_dir": "eval-set bundling, which a worker skips",
@@ -462,6 +466,10 @@ NOT_OVERRIDABLE: dict[str, str] = {
     "embed_viewer": "eval-set bundling, which a worker skips",
     "log_dir_allow_dirty": "eval-set log directory bookkeeping, which a worker skips",
     "sentinel_proxy": "experimental, and not yet part of the runner protocol",
+    "sentinel_endpoints": "experimental, and not yet part of the runner protocol",
+    "tamper_evident_store": "experimental, and not yet part of the runner protocol",
+    "log_convert": "log conversion output, not yet part of the runner protocol",
+    "log_convert_dir": "log conversion output, not yet part of the runner protocol",
 }
 """Every `eval_set()` parameter that is deliberately not overridable, and why.
 

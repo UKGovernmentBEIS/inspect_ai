@@ -89,6 +89,7 @@ from ._layout.staging_dir import (
     clear_sample_staging_dir,
     ensure_context_dir,
     ensure_sample_staging_dir,
+    ensure_storage_dir,
     host_repo_dir,
     is_remote_destination,
 )
@@ -303,7 +304,9 @@ async def hydrate(
     else:
         sample_staging = None
         sample_root = new_sample_checkpoints_dir
-    sample_context_dir = await ensure_context_dir(sample_root)
+    sample_context_dir = await ensure_context_dir(
+        sample_root, private=sample_staging is not None
+    )
 
     # remote destination: pull the payload into local staging (restic
     # can't run against S3). The egress manifest is seeded after Phase 2
@@ -398,6 +401,7 @@ async def hydrate(
         storage_subpath = strategy_storage_subpath(
             strategy_config_name(strategy_config), name
         )
+        await ensure_storage_dir(sample_root, storage_subpath)
         sandbox_sessions[name] = SandboxSnapshotSession(
             strategy=create_strategy(strategy_config),
             context=SnapshotContext(
@@ -642,14 +646,11 @@ def _load_host_state(
         synthesized = _synthesize_trailing_checkpoint_event(
             sample_root, latest_committed_id
         )
-        # Stamp the synthesized event with the restored session's active
-        # span (the innermost still-open span), matching the span the
-        # prior checkpoint events carry. Constructing the event live
-        # otherwise stamps `current_span_id()` — the *resuming* session's
-        # span, which lives outside the `prior_run` wrap and would dangle
-        # the checkpoint under the current agent instead of nesting it as
-        # a peer of the other restored checkpoints.
-        synthesized.span_id = _innermost_open_span_id(rehydrated_events)
+        # Constructing the event here stamps `current_span_id()` — the
+        # *resuming* session's span, which lives outside the `prior_run`
+        # wrap and would dangle the checkpoint under the current agent
+        # instead of nesting it as a peer of the other restored checkpoints.
+        synthesized.span_id = _checkpoint_parent_span_id(rehydrated_events)
         rehydrated_events.append(synthesized)
 
     rehydrated_events = materialize_pooled_events(
@@ -727,9 +728,10 @@ def _wrap_prior_run(events: list[Event], parent_span_id: str | None) -> list[Eve
     - Surviving ``prior_run`` wraps in the head pointed at a prior
       session's (now-sliced) ``agent`` span; rewrite them to
       ``parent_span_id`` so they sit as siblings under the current span.
-    - Depth-0 ``span_begin`` events in the tail (the checkpoint spans)
-      get ``parent_id`` rewritten to the new wrap; other depth-0 events
-      (``CheckpointEvent``s, inter-checkpoint execs) get ``span_id``
+    - In the tail, a ``span_begin`` whose parent did not begin in the
+      tail (the checkpoint spans) gets ``parent_id`` rewritten to the new
+      wrap; any other event whose span did not begin in the tail
+      (``CheckpointEvent``s, inter-checkpoint execs) gets ``span_id``
       rewritten to it. ``span_end`` events carry no ``parent_id`` and
       pass through unchanged.
 
@@ -783,7 +785,7 @@ def _wrap_prior_run(events: list[Event], parent_span_id: str | None) -> list[Eve
     # Slice the tail to its first *new* `checkpoint` span, dropping the
     # resumed session's own structural scaffolding (`init` / `solvers` /
     # `solver` / `agent` spans + setup execs). The new checkpoint span's
-    # `parent_id` points at the (now-dropped) `agent` span; the depth-0
+    # `parent_id` points at the (now-dropped) `agent` span; the
     # reparenting below rewrites it to the new wrap.
     first_new_ckpt = next(
         (
@@ -808,37 +810,39 @@ def _wrap_prior_run(events: list[Event], parent_span_id: str | None) -> list[Eve
     )
     wrap_end = SpanEndEvent(id=wrap_id)
 
-    # Reparent depth-0 events in the tail so the UI nests them inside
-    # the new wrap. Two cases:
+    # Reparent tail events that point outside the tail so the UI nests them
+    # inside the new wrap. Two cases:
     #
-    # - Top-level `span_begin` (in practice each prior session's
-    #   `checkpoint N` span): rewrite `parent_id` to the wrap. Their
-    #   original `parent_id` points at a span from the prior attempt's
-    #   transcript (e.g. `react/agent`) that doesn't exist in this
-    #   attempt.
-    # - Other top-level events (in practice `CheckpointEvent`s emitted
-    #   between checkpoint spans): rewrite `span_id` to the wrap.
-    #   Their original `span_id` came from the prior attempt's
-    #   `_current_span_id` ContextVar at emit time — also stale.
+    # - `span_begin` whose parent didn't begin in the tail (in practice
+    #   each prior session's `checkpoint N` span): rewrite `parent_id` to
+    #   the wrap. Their original `parent_id` points at a span from the prior
+    #   attempt's transcript (e.g. `react/agent`) that doesn't exist in
+    #   this attempt.
+    # - Other events whose span didn't begin in the tail (in practice
+    #   `CheckpointEvent`s emitted between checkpoint spans): rewrite
+    #   `span_id` to the wrap. Their original `span_id` came from the prior
+    #   attempt's `_current_span_id` ContextVar at emit time — also stale.
     #
-    # Events at depth > 0 are inside their checkpoint span; their
-    # `span_id` already points at that span, which is in the tail and
-    # nests under the wrap via the rewritten `parent_id`. No change
-    # needed there.
-    new_tail: list[Event] = []
-    depth = 0
-    for e in tail:
-        if isinstance(e, SpanBeginEvent):
-            if depth == 0:
-                e = e.model_copy(update={"parent_id": wrap_id})
-            depth += 1
-        elif isinstance(e, SpanEndEvent):
-            depth -= 1
-        elif depth == 0:
-            e = e.model_copy(update={"span_id": wrap_id})
-        new_tail.append(e)
+    # Matching by span id rather than nesting depth matters because a fire
+    # inside a tool rotates checkpoint spans while the tool span is open, so
+    # span events interleave and `checkpoint N+1` begins at depth 1.
+    tail_span_ids = {e.id for e in tail if isinstance(e, SpanBeginEvent)}
+    new_tail = [_reparent_into_wrap(e, tail_span_ids, wrap_id) for e in tail]
 
     return list(head) + [wrap_begin, *new_tail, wrap_end]
+
+
+def _reparent_into_wrap(event: Event, tail_span_ids: set[str], wrap_id: str) -> Event:
+    """Point ``event`` at the wrap if it references a span outside the tail."""
+    if isinstance(event, SpanBeginEvent):
+        return (
+            event
+            if event.parent_id in tail_span_ids
+            else event.model_copy(update={"parent_id": wrap_id})
+        )
+    if isinstance(event, SpanEndEvent) or event.span_id in tail_span_ids:
+        return event
+    return event.model_copy(update={"span_id": wrap_id})
 
 
 def _synthesize_trailing_checkpoint_event(
@@ -861,19 +865,33 @@ def _synthesize_trailing_checkpoint_event(
     )
 
 
-def _innermost_open_span_id(events: list[Event]) -> str | None:
-    """Return the id of the innermost span still open at the end of ``events``.
+def _checkpoint_parent_span_id(events: list[Event]) -> str | None:
+    """Return the span the latest live fire stamped on its ``CheckpointEvent``.
 
-    This is the restored session's active span at context-write time — the
-    agent span the checkpoints fire within. ``None`` if no span is open.
+    The fire ends the last ``checkpoint`` span in the firing task, so that
+    span's ``SpanEndEvent`` carries the firing task's current span as its
+    ``span_id``. If that is another span (the fire ran inside the caller's own
+    ``span()``), return it. Otherwise (``span_id`` is the checkpoint span
+    itself, or there is no end event) return the checkpoint span's parent.
+    The innermost span still open at context-write time is not a substitute:
+    a subagent span opened inside the checkpoint span can still be open when
+    the checkpoint fires. ``None`` if there is no checkpoint span.
     """
-    open_span_ids: list[str] = []
-    for e in events:
-        if isinstance(e, SpanBeginEvent):
-            open_span_ids.append(e.id)
-        elif isinstance(e, SpanEndEvent) and e.id in open_span_ids:
-            open_span_ids.remove(e.id)
-    return open_span_ids[-1] if open_span_ids else None
+    begin = next(
+        (
+            e
+            for e in reversed(events)
+            if isinstance(e, SpanBeginEvent) and e.type == "checkpoint"
+        ),
+        None,
+    )
+    if begin is None:
+        return None
+    end_span_id = next(
+        (e.span_id for e in events if isinstance(e, SpanEndEvent) and e.id == begin.id),
+        None,
+    )
+    return end_span_id if end_span_id not in (None, begin.id) else begin.parent_id
 
 
 def _validate_resume_state(

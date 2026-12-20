@@ -19,6 +19,17 @@ from pathlib import Path
 
 from inspect_ai._util.appdirs import inspect_data_dir
 from inspect_ai._util.discovery import list_alive_discovery_entries
+from inspect_ai._util.sockets import has_unix_sockets
+
+
+def unavailable_reason() -> str | None:
+    """Why this platform can't serve the control channel, or `None` if it can."""
+    if has_unix_sockets():
+        return None
+    return (
+        "The control channel (`inspect ctl`) is not available on native "
+        "Windows: Python there has no Unix domain sockets."
+    )
 
 
 def discovery_dir() -> Path:

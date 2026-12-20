@@ -2,8 +2,9 @@ import base64
 import html
 import json
 import re
+from array import array
 from logging import getLogger
-from typing import Literal, NamedTuple
+from typing import Iterator, Literal, NamedTuple
 
 from pydantic import JsonValue
 
@@ -112,7 +113,7 @@ def parse_content_with_reasoning(content: str) -> tuple[str, ReasoningCapsule | 
     - The first element is the input content with the <think> tag and its contents fully removed.
     - The second element is a ReasoningCapsule named tuple (or None if no <think> tag is found).
     """
-    block = _parse_think_block(content)
+    block = next(_think_blocks(content), None)
     if block is None:
         return content, None
     return (content[: block.start] + content[block.end :]).strip(), block.capsule
@@ -128,12 +129,13 @@ def split_content_with_reasoning(content: str) -> list[str | ReasoningCapsule]:
     other whitespace, such as code indentation, is kept. Empty text is omitted.
     """
     segments: list[str | ReasoningCapsule] = []
-    while (block := _parse_think_block(content)) is not None:
-        if text := content[: block.start].strip("\n"):
+    pos = 0
+    for block in _think_blocks(content):
+        if text := content[pos : block.start].strip("\n"):
             segments.append(text)
         segments.append(block.capsule)
-        content = content[block.end :]
-    if text := content.strip("\n"):
+        pos = block.end
+    if text := content[pos:].strip("\n"):
         segments.append(text)
     return segments
 
@@ -144,31 +146,25 @@ class _ThinkBlock(NamedTuple):
     capsule: ReasoningCapsule
 
 
-def _parse_think_block(content: str) -> _ThinkBlock | None:
-    """Find the first <think/> block, returning its span and parsed capsule.
+def _think_blocks(content: str) -> Iterator[_ThinkBlock]:
+    """Yield each <think/> block in order, with its span and parsed capsule.
 
     A block whose `internal` attribute `decode_internal` rejects is literal
     text (e.g. a model quoting the marker): it is skipped whole and the search
     continues after it.
     """
-    # Match <think> tag with any attributes
-    pattern = r"<think([^>]*)>(.*?)</think>"
-    offset = 0
-    while match := _find_nested_think_block(content, offset) or re.compile(
-        pattern, re.DOTALL
-    ).search(content, offset):
+    for match in _think_matches(content):
         try:
             internal = _parse_internal_attr(match.group(1))
         except NotInternal:
-            offset = match.end()
             continue
 
-        attrs_str = match.group(1)
         reasoning = match.group(2).strip()
 
-        # Parse attributes from opening tag
-        signature = _parse_attr(attrs_str, "signature")
-        redacted = _parse_attr(attrs_str, "redacted") == "true"
+        # Parse attributes from opening tag (not kept in a local, which would
+        # hold a copy of them while the caller parses the next block)
+        signature = _parse_attr(match.group(1), "signature")
+        redacted = _parse_attr(match.group(1), "redacted") == "true"
 
         # Extract nested <summary> tag from content
         reasoning, summary = _parse_summary(reasoning)
@@ -180,7 +176,7 @@ def _parse_think_block(content: str) -> _ThinkBlock | None:
 
         start, end = match.span()
 
-        return _ThinkBlock(
+        yield _ThinkBlock(
             start=start,
             end=end,
             capsule=ReasoningCapsule(
@@ -191,30 +187,94 @@ def _parse_think_block(content: str) -> _ThinkBlock | None:
                 internal=internal,
             ),
         )
-    return None
 
 
-def _find_nested_think_block(content: str, offset: int = 0) -> re.Match[str] | None:
-    start: int | None = None
-    depth = 0
-    pattern = re.compile(r"<think([^>]*)>(.*)</think>", re.DOTALL)
+_THINK_TAG = re.compile(r"<think([^>]*)>|</think>")
+_THINK_BLOCK_BALANCED = re.compile(r"<think([^>]*)>(.*)</think>", re.DOTALL)
+_THINK_BLOCK_FIRST_CLOSE = re.compile(r"<think([^>]*)>(.*?)</think>", re.DOTALL)
 
-    for match in re.compile(r"<think([^>]*)>|</think>", re.DOTALL).finditer(
-        content, offset
-    ):
-        tag = match.group(0)
-        if tag.startswith("<think"):
-            if start is None:
-                start = match.start()
-                depth = 1
+
+def _think_matches(content: str) -> Iterator[re.Match[str]]:
+    """Yield each candidate <think/> block, searching after the previous one.
+
+    A block runs from the first opening tag to its balanced closing tag or,
+    when it has none, to the first closing tag after it.
+
+    The text may come from a model or a sandboxed agent, so this runs in time
+    linear in its length (it is called on the event loop): each region is
+    scanned a bounded number of times. A failed balance scan records the
+    openings without a balanced close so later searches reuse them rather than
+    rescanning from each one.
+    """
+    # Every block ends with "</think>", so nothing after the last one matters.
+    # Stopping there also keeps `[^>]*` from scanning to the end of the text
+    # from each "<think" that has no ">".
+    last_close = content.rfind("</think>")
+    if last_close == -1:
+        return
+    tags_end = last_close + len("</think>")
+    # Sorted starts of openings with no balanced close that a later search can
+    # reach, once known (an array rather than a list or set keeps this to 8
+    # bytes per opening).
+    unbalanced: array[int] | None = None
+    # Index of the first of those at or after `start`. `start` only increases,
+    # so this only moves forward (a binary search per opening would not be
+    # linear).
+    cursor = 0
+    offset = 0
+    while (start := content.find("<think", offset, tags_end)) != -1:
+        match: re.Match[str] | None = None
+        if unbalanced is not None:
+            while cursor < len(unbalanced) and unbalanced[cursor] < start:
+                cursor += 1
+        if (
+            unbalanced is None
+            or cursor == len(unbalanced)
+            or unbalanced[cursor] != start
+        ):
+            # If this opening has no balanced close, the fallback below ends at
+            # the first "</think>" after its tag and the search resumes after
+            # that, so openings before it are only counted.
+            fallback_end = content.find("</think>", content.find(">", start), tags_end)
+            skipped = 0
+            opens = array("q")
+            # Popping never shrinks an array's buffer, which stays the size of
+            # the deepest nesting.
+            deepest = 0
+            for tag in _THINK_TAG.finditer(content, start, tags_end):
+                if tag.group(1) is not None:
+                    if tag.start() < fallback_end:
+                        skipped += 1
+                        continue
+                    opens.append(tag.start())
+                    if len(opens) > deepest:
+                        deepest = len(opens)
+                    continue
+                if opens:
+                    opens.pop()
+                else:
+                    skipped -= 1
+                if not opens and not skipped:
+                    match = _THINK_BLOCK_BALANCED.match(content, start, tag.end())
+                    break
             else:
-                depth += 1
-        elif start is not None:
-            depth -= 1
-            if depth == 0:
-                return pattern.search(content, start, match.end())
-
-    return None
+                # Keep a mostly empty buffer only as a compact copy.
+                unbalanced = opens if 2 * len(opens) >= deepest else array("q", opens)
+                cursor = 0
+            # Free the buffer before the caller copies the block's body.
+            del opens
+        if match is None:
+            # If this opening has no closing tag after it, neither does a later one.
+            match = _THINK_BLOCK_FIRST_CLOSE.match(content, start)
+            if match is None:
+                return
+        if unbalanced is not None and (not unbalanced or unbalanced[-1] < match.end()):
+            # No later search reaches these, so free them before the caller
+            # copies the block's body.
+            unbalanced = None
+            cursor = 0
+        yield match
+        offset = match.end()
 
 
 def _parse_attr(attrs_str: str, name: str) -> str | None:
@@ -238,10 +298,16 @@ def _parse_internal_attr(attrs_str: str) -> JsonValue | None:
     return None if raw is None else decode_internal(raw)
 
 
+_SUMMARY = re.compile(r"<summary>(.*?)</summary>\s*", re.DOTALL)
+
+
 def _parse_summary(content: str) -> tuple[str, str | None]:
     """Extract <summary> tag from content, returning (remaining_content, summary)."""
-    pattern = r"<summary>(.*?)</summary>\s*"
-    match = re.search(pattern, content, re.DOTALL)
+    # If the first opening has no closing tag after it, neither does a later
+    # one, so match only there rather than searching (which would rescan to
+    # the end of the text from every opening).
+    start = content.find("<summary>")
+    match = _SUMMARY.match(content, start) if start != -1 else None
     if match:
         summary = match.group(1)
         remaining = content[: match.start()] + content[match.end() :]

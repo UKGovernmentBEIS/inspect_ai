@@ -13,6 +13,7 @@ from test_helpers.transcript import FakeTranscriptHistoryProvider, make_model_ev
 from typing_extensions import assert_type
 
 from inspect_ai._util.constants import DEFAULT_LOG_MODEL_API_CALLS
+from inspect_ai._util.hash import content_key
 from inspect_ai.dataset._dataset import Sample
 from inspect_ai.event._event import Event
 from inspect_ai.event._info import InfoEvent
@@ -20,6 +21,7 @@ from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._sample_init import SampleInitEvent
 from inspect_ai.event._span import SpanBeginEvent
 from inspect_ai.log._condense import (
+    AttachmentKeyConflictError,
     WalkContext,
     attachment_refs_from_object,
     events_attachment_fn,
@@ -1737,3 +1739,17 @@ def test_bounded_transcript_releases_calls_of_evicted_events_nobody_holds() -> N
 
     assert len(transcript._condensed_calls) <= resident_tail
     assert all(ref() is not None for ref in transcript._evicted_call_events.values())
+
+
+def test_restored_attachment_key_with_other_content_is_refused() -> None:
+    """A restored key already stored with different content is not replaced."""
+    payload = "new large payload " * 20
+    key = content_key(payload)
+    restored = _model_event_with_call_payload("restored", "restored payload" * 10)
+    transcript = Transcript(bounded=False, log_model_api=True)
+    transcript._extend_restored_events([restored], {key: "restored body"})
+
+    with pytest.raises(AttachmentKeyConflictError):
+        transcript._event(_model_event_with_call_payload("event-1", payload))
+
+    assert transcript.attachments[key] == "restored body"

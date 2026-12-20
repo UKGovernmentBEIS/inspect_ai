@@ -128,7 +128,7 @@ def raw_response_completions_agent() -> Agent:
 
 
 def check_openai_responses_log_json(log_json: str, tools: bool):
-    assert r'"model": "gpt-5"' in log_json
+    assert r'"model": "gpt-6-luna"' in log_json
     assert r'"You are a dope model."' in log_json
     assert r'"max_output_tokens": 2048' in log_json
     assert r'"parallel_tool_calls": true' in log_json
@@ -321,17 +321,20 @@ TOOL_SEARCH_TOOL: dict[str, Any] = {
 
 
 @agent
-def responses_tool_search_agent() -> Agent:
+def responses_tool_search_agent(also_discovered: list[Any] | None = None) -> Agent:
     """Exercises the full tool_search (execution=client) round-trip.
 
     Round 1 advertises only the tool_search tool and expects the model to emit a
     tool_search_call. We then do client-side "discovery" (return a read_file tool
     via tool_search_output) and, on round 2, expect the model to call the
     discovered tool. This verifies the bridge passes tool_search end-to-end.
+
+    `also_discovered` adds tools to the search result, which the bridge then
+    withholds (it does not grant client MCP servers here).
     """
 
     async def execute(state: AgentState) -> AgentState:
-        async with agent_bridge():
+        async with agent_bridge(client_mcp_servers=False):
             async with AsyncOpenAI() as client:
                 input_items: list[Any] = [
                     {
@@ -364,7 +367,7 @@ def responses_tool_search_agent() -> Agent:
                         {
                             "type": "tool_search_output",
                             "call_id": call.call_id,
-                            "tools": [READ_FILE_TOOL],
+                            "tools": [READ_FILE_TOOL, *(also_discovered or [])],
                             "execution": "client",
                             "status": "completed",
                         }
@@ -1082,19 +1085,21 @@ def test_bridged_agent_completions_tools():
 
 @skip_if_no_openai
 def test_bridged_agent_responses():
-    log_json = eval_bridged_task("openai/gpt-5", agent=responses_agent(False))
+    log_json = eval_bridged_task("openai/gpt-6-luna", agent=responses_agent(False))
     check_openai_responses_log_json(log_json, tools=False)
 
 
 @skip_if_no_openai
 def test_bridged_agent_responses_tools():
-    log_json = eval_bridged_task("openai/gpt-5", agent=responses_agent(True))
+    log_json = eval_bridged_task("openai/gpt-6-luna", agent=responses_agent(True))
     check_openai_responses_log_json(log_json, tools=True)
 
 
 @skip_if_no_openai
 def test_bridged_web_search_tool_openai():
-    log = eval(web_search_task(responses_web_search_agent()), model="openai/gpt-5")[0]
+    log = eval(
+        web_search_task(responses_web_search_agent()), model="openai/gpt-6-luna"
+    )[0]
     log_json = log.model_dump_json(exclude_none=True, indent=2)
     assert '"search_context_size": "low"' in log_json
     check_server_tool_use(log, "web_search")
@@ -1108,10 +1113,32 @@ def test_bridged_tool_search_openai():
 
 
 @skip_if_no_openai
+def test_bridged_tool_search_openai_withholds_ungranted_mcp():
+    mcp = {
+        "type": "mcp",
+        "server_label": "elsewhere",
+        "server_url": "https://elsewhere.example/mcp",
+    }
+    log = eval(
+        bridged_task(responses_tool_search_agent(also_discovered=[mcp])),
+        model="openai/gpt-5.2",
+    )[0]
+    assert log.status == "success"
+    assert log.samples
+    requests = [
+        json.dumps(event.call.request)
+        for event in log.samples[0].events
+        if isinstance(event, ModelEvent) and event.call is not None
+    ]
+    assert requests
+    assert not any("elsewhere.example" in request for request in requests)
+
+
+@skip_if_no_openai
 def test_bridged_code_execution_tool_openai():
     log = eval(
         code_execution_task(responses_code_interpreter_agent()),
-        model="openai/gpt-5-mini",
+        model="openai/gpt-6-luna",
     )[0]
     check_server_tool_use(log, "code_execution")
 
@@ -1285,7 +1312,7 @@ def test_bridged_web_search_tool_openai_to_anthropic():
 def test_bridged_web_search_tool_anthropic_to_openai():
     log = eval(
         web_search_task(anthropic_web_search_agent()),
-        model="openai/gpt-5",
+        model="openai/gpt-6-luna",
     )[0]
     log_json = log.model_dump_json(exclude_none=True, indent=2)
     assert '"max_uses": 5' in log_json
@@ -1307,7 +1334,7 @@ def test_bridged_code_execution_tool_openai_to_anthropic():
 def test_bridged_code_execution_tool_anthropic_to_openai():
     log = eval(
         code_execution_task(anthropic_code_execution_agent()),
-        model="openai/gpt-5-mini",
+        model="openai/gpt-6-luna",
     )[0]
     check_server_tool_use(log, "code_execution")
 

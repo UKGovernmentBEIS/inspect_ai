@@ -240,3 +240,64 @@ def test_task_state_input_text_non_text_user_message():
 
     # no content parts at all: genuinely empty
     assert input_text([]) == ""
+
+
+def test_task_state_tools_setter_reads_before_clearing() -> None:
+    import itertools
+
+    from test_helpers.tools import addition, list_files, read_file
+    from test_helpers.utils import simple_task_state
+
+    add_tool = addition()
+    read_tool = read_file()
+    list_tool = list_files()
+
+    state = simple_task_state()
+    tools_ref = state.tools
+    state.tools = [add_tool, read_tool]
+    assert state.tools == [add_tool, read_tool]
+    assert state.tools is tools_ref
+
+    state.tools = state.tools
+    assert state.tools == [add_tool, read_tool]
+
+    state.tools = state.tools or [list_tool]
+    assert state.tools == [add_tool, read_tool]
+
+    state.tools = reversed(state.tools)
+    assert state.tools == [read_tool, add_tool]
+
+    state.tools = filter(lambda t: t is add_tool, state.tools)
+    assert state.tools == [add_tool]
+
+    state.tools = itertools.chain(state.tools, [read_tool])
+    assert state.tools == [add_tool, read_tool]
+
+    state.tools = (t for t in state.tools if t is read_tool)
+    assert state.tools == [read_tool]
+    assert state.tools is tools_ref
+
+
+def test_task_state_tools_setter_preserves_existing_on_error() -> None:
+    from test_helpers.tools import addition, read_file
+    from test_helpers.utils import simple_task_state
+
+    from inspect_ai.tool import Tool, ToolDef
+
+    class BrokenToolDef(ToolDef):
+        def as_tool(self) -> Tool:
+            raise RuntimeError("boom")
+
+    add_tool = addition()
+    read_tool = read_file()
+    state = simple_task_state()
+    state.tools = [add_tool]
+
+    with pytest.raises(RuntimeError, match="boom"):
+        state.tools = [read_tool, BrokenToolDef(read_tool)]
+
+    assert state.tools == [add_tool]
+
+    state.tools = [ToolDef(read_tool)]
+    assert len(state.tools) == 1
+    assert state.tools[0] is read_tool

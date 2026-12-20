@@ -58,6 +58,8 @@ class ScoreCommand(HumanAgentCommand):
                 result = await score(agent_state)
             else:
                 result = await score(self._state)
+            if not result:
+                return "No scorer returned a score for this answer."
 
             # record the scoring action in our state
             state.scorings.append(IntermediateScoring(time=state.time, scores=result))

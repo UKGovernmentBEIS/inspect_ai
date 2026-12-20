@@ -1,4 +1,5 @@
-from typing import Any, Callable, cast
+import functools
+from typing import Any, Callable, Literal, cast
 
 import click
 import yaml
@@ -7,6 +8,7 @@ from pydantic import ValidationError
 from inspect_ai._util.config import parse_cli_args, resolve_args
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.flag_values import int_bool_or_str_value, int_or_bool_value
+from inspect_ai.log._formats.eee import EEEOptions
 from inspect_ai.model import GenerateConfig, Model, ModelRoles, get_model
 from inspect_ai.util._limit import TokenLimit, parse_token_limit
 from inspect_ai.util._sandbox.environment import SandboxEnvironmentSpec
@@ -183,6 +185,17 @@ def parse_cli_config(
     return cli_config
 
 
+def parse_model_role_bindings(
+    model_roles: tuple[str, ...] | None,
+) -> dict[str, Any]:
+    try:
+        return parse_cli_args(model_roles, force_str=False)
+    except Exception as e:
+        raise ValueError(
+            "Could not parse model role arguments. Should be key-value pairs or valid YAML/JSON."
+        ) from e
+
+
 def parse_model_role_cli_args(
     model_roles: tuple[str, ...] | None,
 ) -> ModelRoles:
@@ -201,12 +214,7 @@ def parse_model_role_cli_args(
         ("grader={model: mockllm/model, temperature: 0.5}",) -> {'grader': <Model>}
         ('grader={"model": "mockllm/model", "temperature": 0.5}',) -> {'grader': <Model>}
     """
-    try:
-        parsed_args = parse_cli_args(model_roles, force_str=False)
-    except Exception as e:
-        raise ValueError(
-            "Could not parse model role arguments. Should be key-value pairs or valid YAML/JSON."
-        ) from e
+    parsed_args = parse_model_role_bindings(model_roles)
 
     def resolve_role_value(role_name: str, params: Any) -> str | Model:
         # if value is a dict, create a model instance
@@ -286,8 +294,8 @@ def parse_model_spec_cli_args(
         # Name a spec by its position and never by its content. The model args
         # of a spec can hold an api key, and its extra_headers can hold a token.
         # An error message reaches a terminal, a CI log, or a bug report.
-        # (model_args_for_log() redacts api keys from model args before a log
-        # records them; extra_headers is recorded verbatim.)
+        # (A log records model args and extra_headers with credentials dropped
+        # or redacted; see model_args_for_log() and generate_config_for_log().)
         label = f"--model-spec #{index}"
 
         try:
@@ -437,3 +445,120 @@ def default_provenance_author() -> str:
         return getpass.getuser()
     except Exception:
         return "unknown"
+
+
+def eee_options(func: Callable[..., Any]) -> Callable[..., Any]:
+    """The `--eee-*` options of the `eee` conversion target."""
+    options = [
+        click.option(
+            "--eee-organization",
+            type=str,
+            default=None,
+            help="Every Eval Ever: who ran the evaluation (required with the eee target).",
+        ),
+        click.option(
+            "--eee-relationship",
+            type=click.Choice(["first_party", "third_party", "collaborative", "other"]),
+            default=None,
+            help="Every Eval Ever: relationship of the organization that ran the evaluation to the model developer (required with the eee target).",
+        ),
+        click.option(
+            "--eee-model-developer",
+            type=str,
+            default=None,
+            help="Every Eval Ever: developer of the evaluated model (e.g. 'Anthropic'), for a model name with no developer in it. Applies to each log with no developer.",
+        ),
+        click.option(
+            "--eee-no-instances",
+            type=bool,
+            is_flag=True,
+            default=False,
+            help="Every Eval Ever: do not write instance-level rows.",
+        ),
+    ]
+    for option in reversed(options):
+        func = option(func)
+    return func
+
+
+def eee_options_from_cli(
+    eee_organization: str | None,
+    eee_relationship: str | None,
+    eee_model_developer: str | None,
+    eee_no_instances: bool,
+) -> EEEOptions:
+    """`EEEOptions` from the `--eee-*` options; raise if a required one is missing."""
+    if eee_organization is None or eee_relationship is None:
+        raise click.UsageError(
+            "The eee target requires --eee-organization and --eee-relationship."
+        )
+    return EEEOptions.model_validate(
+        {
+            "organization_name": eee_organization,
+            "evaluator_relationship": eee_relationship,
+            "instances": not eee_no_instances,
+            "model_developer": eee_model_developer,
+        }
+    )
+
+
+def check_no_eee_options(*values: Any) -> None:
+    """Raise if any `--eee-*` option is set, for a command with no eee target."""
+    if any(values):
+        raise click.UsageError("The --eee-* options apply only to the eee target.")
+
+
+def log_convert_options(func: Callable[..., Any]) -> Callable[..., Any]:
+    """The `--log-convert` options of `inspect eval`, `eval-set` and `eval-retry`.
+
+    The decorated function gets `log_convert` (the targets, or `None`) and
+    `log_convert_dir` in place of the options.
+    """
+
+    @click.option(
+        "--log-convert",
+        type=click.Choice(["eee", "atif"], case_sensitive=False),
+        multiple=True,
+        help="Convert each task's log when the task ends with a 'success' log: 'eee' (Every Eval Ever) or 'atif' (Agent Trajectory Interchange Format). May be given more than once. Requires --log-convert-dir.",
+    )
+    @click.option(
+        "--log-convert-dir",
+        type=str,
+        default=None,
+        help="Directory to write --log-convert output to.",
+    )
+    @eee_options
+    @functools.wraps(func)
+    def wrapper(
+        *args: Any,
+        log_convert: tuple[str, ...],
+        eee_organization: str | None,
+        eee_relationship: str | None,
+        eee_model_developer: str | None,
+        eee_no_instances: bool,
+        **kwargs: Any,
+    ) -> Any:
+        def target(name: str) -> Literal["atif"] | EEEOptions:
+            if name == "atif":
+                return "atif"
+            return eee_options_from_cli(
+                eee_organization,
+                eee_relationship,
+                eee_model_developer,
+                eee_no_instances,
+            )
+
+        if "eee" not in log_convert:
+            check_no_eee_options(
+                eee_organization,
+                eee_relationship,
+                eee_model_developer,
+                eee_no_instances,
+            )
+        return func(
+            *args,
+            log_convert=[target(name) for name in log_convert] or None,
+            **kwargs,
+        )
+
+    return wrapper

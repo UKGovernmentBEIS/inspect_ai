@@ -16,10 +16,23 @@ escalations. There are no compositions (`observe_only`, `threshold`,
 """
 
 import inspect
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+import json
+import os
+import re
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
 from importlib import metadata
+from pathlib import Path
 from typing import (
     Any,
     Generic,
@@ -32,13 +45,16 @@ from typing import (
 )
 
 import pytest
+import yaml
 from anyio import get_cancelled_exc_class
+from anyio.lowlevel import checkpoint
 
 from inspect_ai._sentinel._config import (
     SENTINEL_MIN_VERSION,
     SentinelConfig,
     SentinelEntry,
 )
+from inspect_ai._sentinel._integration import ReviewedResult
 from inspect_ai._util.registry import (
     RegistryInfo,
     is_registry_object,
@@ -138,6 +154,124 @@ Escalations: TypeAlias = tuple[Reported[Decision], ...]
 
 
 @dataclass(frozen=True)
+class Fetched:
+    """One call a function made through `Host.fetch`, as inspect_sentinel's runner passes it in a record's times."""
+
+    endpoint: str
+    method: str
+    status: int | None
+    error: str | None
+    attempts: int
+    time: float
+
+
+class FetchError(Exception):
+    def __init__(self, message: str, *, kind: str, attempts: int = 0) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.attempts = attempts
+
+
+@dataclass(frozen=True)
+class HostResponse:
+    status: int
+    headers: Mapping[str, str]
+    text: str
+    attempts: int = 1
+
+    def json(self) -> Any:
+        return json.loads(self.text)
+
+
+def read_endpoints(path: str) -> dict[str, Any]:
+    with open(path) as file:
+        content = yaml.safe_load(file)
+    if not isinstance(content, dict):
+        raise ValueError(f"{path}: endpoints are a mapping of names to endpoints.")
+    return cast(dict[str, Any], content)
+
+
+_VARIABLE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+class HostEndpoints:
+    """Records each endpoint as `inspect_sentinel`'s would describe it, and each call made to it, without sending any."""
+
+    def __init__(
+        self,
+        endpoints: str | Mapping[str, Any] | None = None,
+        *,
+        environ: Mapping[str, str] | None = None,
+    ) -> None:
+        environ = os.environ if environ is None else environ
+        if isinstance(endpoints, str):
+            endpoints = read_endpoints(endpoints)
+        self._described: dict[str, dict[str, Any]] = {}
+        for name, value in (endpoints or {}).items():
+            fields: dict[str, Any] = (
+                {"url": value} if isinstance(value, str) else dict(value)
+            )
+            texts = [fields["url"], *fields.get("headers", {}).values()]
+            for text in texts:
+                for variable in _VARIABLE.findall(text):
+                    if variable not in environ:
+                        raise ValueError(
+                            f"endpoint '{name}': the environment variable {variable} is not set."
+                        )
+            self._described[name] = {
+                "url": fields["url"],
+                "methods": fields.get("methods", ["POST"]),
+                "timeout": fields.get("timeout", 30),
+                "max_retries": fields.get("max_retries", 2),
+                "idempotent": fields.get("idempotent", False),
+                "headers": sorted(fields.get("headers", {})),
+            }
+        self.fetched: list[dict[str, Any]] = []
+        self.closed = False
+        host_endpoints.append(self)
+
+    def described(self) -> dict[str, dict[str, Any]]:
+        return self._described
+
+    async def fetch(
+        self,
+        endpoint: str,
+        *,
+        method: str = "POST",
+        json: Any = None,
+        params: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> HostResponse:
+        if endpoint not in self._described:
+            raise FetchError(
+                f"No endpoint named {endpoint!r} is configured.",
+                kind="unknown_endpoint",
+            )
+        self.fetched.append(
+            {
+                "endpoint": endpoint,
+                "method": method,
+                "json": json,
+                "params": params,
+                "headers": headers,
+                "timeout": timeout,
+            }
+        )
+        return HostResponse(200, {}, '{"score": 0.9}')
+
+    async def aclose(self) -> None:
+        # inspect_sentinel's awaits its pool's close, so a cancelled caller
+        # stops here unless shielded
+        await checkpoint()
+        self.closed = True
+
+
+host_endpoints: list[HostEndpoints] = []
+"""Every `HostEndpoints` made, which the `fake_sentinel` fixture clears."""
+
+
+@dataclass(frozen=True)
 class Failed:
     name: str
     path: str
@@ -161,6 +295,9 @@ class BeforeGenerate:
     agent_messages: Sequence[ChatMessage] | None
     history: Sequence[ChatMessage] | None = field(default=None, kw_only=True)
     human_decisions: Sequence[HumanDecision] | None = field(default=None, kw_only=True)
+    reviewed_results: Sequence[ReviewedResult] | None = field(
+        default=None, kw_only=True
+    )
     tools: list[ToolInfo]
     tool_choice: ToolChoice
     config: GenerateConfig
@@ -174,6 +311,9 @@ class AfterGenerate:
     agent_messages: Sequence[ChatMessage] | None
     history: Sequence[ChatMessage] | None = field(default=None, kw_only=True)
     human_decisions: Sequence[HumanDecision] | None = field(default=None, kw_only=True)
+    reviewed_results: Sequence[ReviewedResult] | None = field(
+        default=None, kw_only=True
+    )
     tools: list[ToolInfo]
     tool_choice: ToolChoice
     config: GenerateConfig
@@ -198,6 +338,9 @@ class BeforeToolCall:
     agent_messages: Sequence[ChatMessage] | None
     history: Sequence[ChatMessage] | None = field(default=None, kw_only=True)
     human_decisions: Sequence[HumanDecision] | None = field(default=None, kw_only=True)
+    reviewed_results: Sequence[ReviewedResult] | None = field(
+        default=None, kw_only=True
+    )
     tools: Sequence[ToolInfo] | None = None
     tool_choice: ToolChoice | None = None
 
@@ -216,6 +359,9 @@ class AfterToolCall:
     agent_messages: Sequence[ChatMessage] | None
     history: Sequence[ChatMessage] | None = field(default=None, kw_only=True)
     human_decisions: Sequence[HumanDecision] | None = field(default=None, kw_only=True)
+    reviewed_results: Sequence[ReviewedResult] | None = field(
+        default=None, kw_only=True
+    )
     tools: Sequence[ToolInfo] | None = None
     tool_choice: ToolChoice | None = None
     truncated: Truncation | Literal[False] | None = None
@@ -359,6 +505,11 @@ def _register(kind: Kind, factory: F, name: str | None, version: int) -> F:
             **{k: config_from_sentinel(v).model_dump() for k, v in nested.items()},
         }
         setattr(instance, _ENTRY, entry)
+        marked = getattr(factory, _SOURCE_REFERENCES, ())
+        origins = {
+            key: _origin(value) for key, value in arguments.items() if key in marked
+        }
+        setattr(instance, _ORIGINS, {k: v for k, v in origins.items() if v})
         return instance
 
     registry_add(create, info)
@@ -410,6 +561,57 @@ def _build(
         raise ValueError(f"{layer.name!r} is not a registered monitor or protocol.")
     nested = {k: _build(v.root) for k, v in layer.nested.items()}
     return cast(Callable[..., object], factory)(**layer.params, **nested)
+
+
+_SOURCE_REFERENCES = "__fake_sentinel_source_references__"
+
+
+def source_references(*params: str) -> Callable[[F], F]:
+    """Mark params whose value is a `"<file>.py:name"` reference, relative to where the factory is called, as `inspect_sentinel` marks `human(channel=)`. Applied below `@monitor` or `@protocol`."""
+
+    def decorate(factory: F) -> F:
+        setattr(factory, _SOURCE_REFERENCES, params)
+        return factory
+
+    return decorate
+
+
+_ORIGINS = "__fake_sentinel_origins__"
+
+
+def _origin(reference: object) -> Path | None:
+    # the file a relative "<file>.py:name" reference names, resolved where the
+    # factory is called, as `inspect_sentinel` keeps it in memory
+    if not isinstance(reference, str):
+        return None
+    file = reference.rpartition(":")[0]
+    if not file.endswith(".py") or Path(file).is_absolute():
+        return None
+    return (Path.cwd() / file).resolve()
+
+
+def config_relative_to(sentinels: Sentinels, directory: str) -> SentinelConfig:
+    """`config_from_sentinel()` with each marked reference's file, resolved where its instance was made, relative to `directory` (absolute where there is no relative path), as `inspect_sentinel`'s `config_relative_to()`. Top-level instances only."""
+
+    def relative(entry: Any, instance: object) -> Any:
+        params = dict(entry["params"])
+        for key, origin in getattr(instance, _ORIGINS, {}).items():
+            try:
+                file = os.path.relpath(origin, Path(directory).resolve())
+            except ValueError:
+                file = str(origin)
+            params[key] = f"{Path(file).as_posix()}:{params[key].rpartition(':')[2]}"
+        return {**entry, "params": params}
+
+    layer: Any = config_from_sentinel(sentinels).model_dump()
+    if isinstance(sentinels, list):
+        layer = [relative(e, s) for e, s in zip(layer, cast(list[object], sentinels))]
+    elif isinstance(sentinels, Mapping):
+        mapping = cast(Mapping[str, object], sentinels)
+        layer = {name: relative(layer[name], s) for name, s in mapping.items()}
+    else:
+        layer = relative(layer, sentinels)
+    return SentinelConfig.model_validate(layer)
 
 
 def config_from_sentinel(sentinels: Sentinels) -> SentinelConfig:
@@ -528,6 +730,33 @@ async def _run_instance(
             if isinstance(report, Decision):
                 decisions.append(report)
     return decisions
+
+
+_channel_wait: ContextVar[Callable[[], AbstractAsyncContextManager[None]] | None] = (
+    ContextVar("fake_sentinel_channel_wait", default=None)
+)
+
+
+@contextmanager
+def watching_channels(
+    wait: Callable[[], AbstractAsyncContextManager[None]],
+) -> Iterator[None]:
+    token = _channel_wait.set(wait)
+    try:
+        yield
+    finally:
+        _channel_wait.reset(token)
+
+
+@asynccontextmanager
+async def channel_wait() -> AsyncIterator[None]:
+    """As `inspect_sentinel._host.channel_wait`, which `human()` enters around each call to a channel."""
+    wait = _channel_wait.get()
+    if wait is None:
+        yield
+        return
+    async with wait():
+        yield
 
 
 # the registry name of inspect_sentinel's `human()`; a test registers the

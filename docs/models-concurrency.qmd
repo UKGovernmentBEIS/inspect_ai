@@ -129,13 +129,31 @@ inspect trace dump --filter "[connections]"
 
 ## Limiting Retries
 
-By default, Inspect will retry model API calls indefinitely (with exponential backoff) when a recoverable HTTP error occurs. The initial backoff is 3 seconds and exponentiation will result in a 25 minute wait for the 10th request (then 30 minutes for the 11th and subsequent requests). You can limit Inspect's retries using the `--max-retries` option:
+By default, Inspect will retry model API calls indefinitely (with exponential backoff) when a recoverable HTTP error occurs. The initial backoff is 3 seconds and exponentiation will result in a 25 minute wait for the 10th request (then 30 minutes for the 11th and subsequent requests). With the default backoff, authentication errors that are retried wait at most 10 minutes (see [API Key Override](extensions-hooks.qmd#api-key-override)). You can limit Inspect's retries using the `--max-retries` option:
 
 ``` bash
 inspect eval --model openai/gpt-6-luna --max-retries 10
 ```
 
-Note that model interfaces themselves may have internal retry behavior (for example, the `openai` and `anthropic` packages both retry twice by default).
+If you want to wait out rate limits but stop sooner on repeated server errors or timeouts, set a second limit with `--max-transient-retries` (`max_transient_retries` in Python).
+
+``` bash
+inspect eval --model openai/gpt-6-luna --max-retries 10 --max-transient-retries 2
+```
+
+With these settings, Inspect's retry loop allows each generation request up to ten retries, including at most two for transient failures. Providers and their SDKs can retry within a single attempt. A rate limit (such as HTTP 429) counts only toward the total and does not reset the transient count. Attempt and stream idle timeouts count as transient failures. Set the transient limit to zero to fail on the first transient error. A negative limit acts as zero. If you set only the transient limit, rate limits can still retry indefinitely. For token counting and native compaction, set `max_transient_retries` on the model itself, including when using a prebuilt model or model role.
+
+Inspect uses the provider's retry classification. Providers that return only `True` from `should_retry()` count every retry as transient. Retries that refresh credentials also count toward the transient limit. A model that replaces `Model.should_retry()` still decides what is retried. The transient limit then counts each retry that Inspect's own classification doesn't call a rate limit, and the replacement must return a `bool`. Inspect may call `should_retry()` more than once for the same failure, so its answer should depend only on the exception. Model SDKs may also retry internally (for example, the `openai` and `anthropic` packages both retry twice by default), and the Google provider can reconnect a dropped stream from its last checkpoint. Neither counts toward either limit.
+
+In an [eval set](eval-sets.qmd), set the transient limit for the eval, the eval's model or a model role so that you can change it and still resume. A limit passed to `generate()` is part of that solver's arguments, and so is the limit of a model passed to a task or solver. This includes a model that a task gets when it is created, such as `self_critique(model=get_model())`, which receives the eval's model. If the eval's model is given by name, it is created with the eval's settings, so the eval's limit is part of the identifier. If it is a `Model` you created, it keeps its own settings, so only the limit set on that `Model` counts. Changing such a limit changes the task identifier. The eval set then no longer matches its existing logs and refuses to run in that log directory, and a worker that runs a captured eval set must use the same limit as the capture. To keep the model out of the task identifier, let the solver get the model when it runs, as `self_critique()` does without a `model` argument.
+
+The transient limit does not apply to [batch processing](models-batch.qmd). A generation or native compaction that sets both fails with an error when it starts. An eval with both set still starts and writes a log, and its samples fail with that error at their first request. An eval-level limit also applies to model roles, so a role with batching on fails the same way. To use a limited primary model with a batched role, set the limit only on the primary model's config or its `--model-spec`. If batching is turned on later, the request is batched anyway. This happens when a `before_model_generate` hook enables batching, or when a provider reuses a batcher that an earlier batched request created. Shared batch creation, polling and result retrieval then use their own retry policies. The transient limit still applies if a retryable error reaches the request's own retry loop. OpenAI background response polling also uses its own retry policy.
+
+Some commands create models from a log, and the transient limit may not carry over:
+
+-   `eval_retry()` (`inspect eval-retry`) uses a model that the task sets for itself, with that model's retry settings, instead of the logged model. Pass `max_transient_retries` (`--max-transient-retries`) to the retry to restore the generation limit. For token counting and native compaction, set the limit on the model the task creates.
+-   `inspect log export-config` writes the model's settings under `model.config`, but `inspect eval --run-config` applies them at the eval level, where they also apply to model roles. If the eval set a transient limit on its model and a model role used batching, requests to that role fail with the batch error when the exported file is run with `inspect eval --run-config`. Remove the limit from the file, or run the eval with its original options.
+-   `score()` (`inspect score`) rebuilds the eval's model with the eval's settings by default, so that model keeps the eval's transient limit. A model name passed with `model` (`--model`) creates a model with fresh settings and no limit, even if it is the same name. A `Model` you create with a limit uses that limit. A model role keeps a limit set on the role itself. To apply a limit the role inherited from the eval, pass the role again with `model_roles` (`--model-role`) and set the limit on it.
 
 You can put a limit on the total time for retries using the `--timeout` option:
 
@@ -188,7 +206,7 @@ The defaults differ from the provider SDKs' in one respect that matters for long
 | Variable | Default | Effect |
 |-----------------|-----------------|--------------------------------------|
 | `INSPECT_HTTP_CONNECT_TIMEOUT` | 60 | Seconds allowed to establish a connection. |
-| `INSPECT_HTTP_REQUEST_TIMEOUT` | 600 | Seconds allowed for the rest of a request. |
+| `INSPECT_HTTP_REQUEST_TIMEOUT` | 600 (1800 for OpenAI) | Seconds allowed for the rest of a request. |
 | `INSPECT_HTTP_POOL_CONNECTIONS` | 1000 | Sockets in the HTTP connection pool. Distinct from `--max-connections`, which bounds requests in flight. |
 | `INSPECT_HTTP_POOL_KEEPALIVE_CONNECTIONS` | the connection pool size | Idle connections kept for reuse. |
 | `INSPECT_HTTP_KEEPALIVE_EXPIRY` | 5 | Seconds an idle connection is kept. |
@@ -198,7 +216,7 @@ Two of these interact with settings a provider may already have:
 
 - A request budget you set yourself, via `-M client_timeout`, `-M timeout` or `service_tier="flex"`, is kept. `INSPECT_HTTP_CONNECT_TIMEOUT` acts as a floor alongside it: it raises a connect deadline shorter than the floor, and leaves a longer one alone.
 
-- A provider whose SDK default is deliberately different keeps that default until you set the variable. Groq, for example, uses a tighter request budget and an unbounded connection pool; setting `INSPECT_HTTP_REQUEST_TIMEOUT` or `INSPECT_HTTP_POOL_CONNECTIONS` overrides it.
+- A provider whose SDK default is deliberately different keeps that default until you set the variable. The OpenAI family (OpenAI, Azure OpenAI, Bedrock's OpenAI-compatible client, and the `openai-api/` services) starts with a 1800s request budget so a long non-streaming response is not cut off by the SDK's 600s read deadline; `INSPECT_HTTP_REQUEST_TIMEOUT`, `-M client_timeout`, `-M timeout` or `service_tier="flex"` still wins. Groq, for example, uses a tighter request budget and an unbounded connection pool; setting `INSPECT_HTTP_REQUEST_TIMEOUT` or `INSPECT_HTTP_POOL_CONNECTIONS` overrides it.
 
 These settings reach the OpenAI, OpenAI-compatible (including vLLM, SGLang, Ollama, OpenRouter, Together and the other `openai-api/` services), Anthropic, Groq and Mistral providers.
 
