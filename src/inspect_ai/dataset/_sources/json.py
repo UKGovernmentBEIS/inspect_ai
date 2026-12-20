@@ -5,7 +5,6 @@ from typing import Any
 from urllib.parse import urlparse
 
 import jsonlines
-
 from inspect_ai._util.asyncfiles import is_s3_filename
 from inspect_ai._util.file import absolute_file_path, file
 
