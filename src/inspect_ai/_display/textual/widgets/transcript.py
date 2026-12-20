@@ -48,6 +48,7 @@ from inspect_ai.event._tool import ToolEvent
 from inspect_ai.log._samples import ActiveSample
 from inspect_ai.model._chat_message import (
     ChatMessage,
+    ChatMessageAssistant,
     ChatMessageTool,
     ChatMessageUser,
 )
@@ -505,9 +506,12 @@ def render_swarm_event(event: SwarmEvent) -> EventDisplay:
 
 
 def render_message_event(event: MessageEvent) -> EventDisplay:
-    return EventDisplay(
-        f"message: {event.message.role}", Group(*render_message(event.message))
-    )
+    message = event.message
+    content = render_message(message)
+    if isinstance(message, ChatMessageAssistant) and message.tool_calls:
+        content.append(Text())
+        content.extend(render_tool_calls(message.tool_calls))
+    return EventDisplay(f"message: {message.role}", Group(*content))
 
 
 def render_info_event(event: InfoEvent) -> EventDisplay:

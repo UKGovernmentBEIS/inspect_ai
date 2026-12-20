@@ -15,11 +15,13 @@ from inspect_ai.log._condense import ATTACHMENT_PROTOCOL
 from inspect_ai.log._transcript import transcript
 from inspect_ai.model import (
     ChatMessage,
+    ChatMessageAssistant,
     ChatMessageSystem,
     ChatMessageTool,
     ChatMessageUser,
 )
 from inspect_ai.solver import Generate, Solver, TaskState, solver
+from inspect_ai.tool import ToolCall
 
 LONG_CONTENT = "update " * 40
 
@@ -108,6 +110,16 @@ def _render(event: Event) -> tuple[str, str]:
             "message: tool",
             "42",
         ),
+        (
+            ChatMessageAssistant(
+                content="Let me look.",
+                tool_calls=[
+                    ToolCall(id="c1", function="bash", arguments={"cmd": "ls /data"})
+                ],
+            ),
+            "message: assistant",
+            "Assistant\n\nLet me look.\n\nbash(cmd='ls /data')",
+        ),
     ],
 )
 def test_message_event_renders_in_tui(
@@ -115,4 +127,6 @@ def test_message_event_renders_in_tui(
 ) -> None:
     rendered_title, output = _render(MessageEvent(message=message))
     assert rendered_title == title
-    assert output.strip() == body
+    # ignore whitespace: the padding around code blocks depends on whether an
+    # eval has already run in this process
+    assert output.split() == body.split()
