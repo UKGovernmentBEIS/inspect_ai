@@ -75,6 +75,7 @@ from inspect_ai.tool._tool_call import ToolCallError
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.tool._tool_params import ToolParams
+from inspect_ai.util._json import resolve_schema_references
 from inspect_ai.tool._tool_util import tool_to_tool_info
 from inspect_ai.tool._tools._code_execution import (
     CodeExecutionProviders,
@@ -419,7 +420,7 @@ def tools_from_anthropic_tools(
                     name=anthropic_tool["name"],
                     description=anthropic_tool["description"],
                     parameters=ToolParams.model_validate(
-                        anthropic_tool["input_schema"]
+                        resolve_schema_references(anthropic_tool["input_schema"])
                     ),
                     options=deferred_tool_options(anthropic_tool),
                 )
