@@ -77,6 +77,7 @@ from ._layout.sample_checkpoints_dir import (
     write_checkpoint_file,
 )
 from ._layout.schemas import Checkpoint, SnapshotDetails
+from ._layout.staging_dir import clear_sample_staging_dir
 from ._repo_ops import checkpoint_tag
 from ._snapshot import SandboxSnapshotSession
 from ._triggers import CheckpointTriggerKind, create_trigger
@@ -245,6 +246,26 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
         if self._cached is not None:
             self._cached.close()
             self._cached = None
+
+    async def cleanup_staging(self) -> None:
+        """Remove this sample's staging dir at teardown.
+
+        Keyed by sample, not entry: a retry attempt replaces the
+        setup without closing the previous one, so teardown may hold
+        a never-entered setup while earlier staging is on disk.
+        """
+        try:
+            await clear_sample_staging_dir(
+                self._log_location, self._sample_id, self._epoch
+            )
+        except Exception:
+            logger.warning(
+                "checkpoint: failed to remove sample staging dir for "
+                "sample %s epoch %s",
+                self._sample_id,
+                self._epoch,
+                exc_info=True,
+            )
 
 
 class CheckpointFailureLimitExceeded(RuntimeError):

@@ -80,11 +80,8 @@ async def clear_sample_staging_dir(
     """Delete the sample staging dir if it exists.
 
     Staging is a cache of the destination, never the committed state:
-    it is cleared before a resume repopulates it from the destination
-    (so restore and resume detection see the same checkpoint), and when
-    a sample that ran here is re-run from scratch. Sample-level
-    ``retry_on_error`` resumes also repopulate it from the destination;
-    uncommitted staging data must not become the resumed state.
+    cleared at sample teardown, before a resume repopulates it from
+    the destination, and on a fresh re-run.
 
     A link or a non-directory at the staging path raises
     ``UnsafePathError`` rather than being left in place.

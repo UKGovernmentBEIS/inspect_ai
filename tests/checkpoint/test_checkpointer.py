@@ -58,9 +58,13 @@ from inspect_ai.util._checkpoint import (
     checkpointer,
 )
 from inspect_ai.util._checkpoint._layout.schemas import Checkpoint, SnapshotDetails
+from inspect_ai.util._checkpoint._layout.staging_dir import ensure_sample_staging_dir
 from inspect_ai.util._checkpoint._restore_scope import remove_existing_symlinks_command
 from inspect_ai.util._checkpoint._triggers import CheckpointTriggerKind
 from inspect_ai.util._checkpoint.checkpointer import Checkpointer, ResumeCheckpoint
+from inspect_ai.util._checkpoint.checkpointer_factory import (
+    cleanup_checkpointer_staging,
+)
 from inspect_ai.util._checkpoint.checkpointer_impl import (
     CheckpointFailureLimitExceeded,
     _CheckpointerSetup,
@@ -195,13 +199,18 @@ class _CountingCheckpointer(_EnteredCheckpointer):
         return _snapshot_info(_fake_summary(checkpoint_id))
 
 
-def _fake_hydration(sample_checkpoints_dir: str, context_dir: str) -> HydrationResult:
-    # Local destination: sample root equals the sample checkpoints dir;
-    # no staging dir.
+def _fake_hydration(
+    sample_checkpoints_dir: str,
+    context_dir: str,
+    staging_dir: str | None = None,
+) -> HydrationResult:
+    # Local destination by default: sample root equals the sample
+    # checkpoints dir and there is no staging dir. Pass `staging_dir`
+    # for a remote destination, where the sample root is the staging dir.
     return HydrationResult(
         sample_checkpoints_dir=sample_checkpoints_dir,
-        sample_staging_dir=None,
-        sample_root=sample_checkpoints_dir,
+        sample_staging_dir=staging_dir,
+        sample_root=staging_dir or sample_checkpoints_dir,
         context_dir=context_dir,
         host_restic=Path("/fake/restic"),
         host_repo=f"{sample_checkpoints_dir}/restic/host",
@@ -2861,6 +2870,207 @@ async def test_checkpointer_setup_close_unsubscribes_and_closes_store(
         assert setup._cached is None
         fake_transcript._event(InfoEvent(data="after-close"))
         setup.close()
+
+
+@contextmanager
+def _patch_staging_cache_dir(tmp_path: Path) -> Iterator[None]:
+    """Redirect the staging dir's cache root to a tmp directory."""
+
+    def fake_cache_dir(subdir: str | None) -> Path:
+        d = tmp_path / "cache" / (subdir or "")
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    with patch(
+        "inspect_ai.util._checkpoint._layout.staging_dir.inspect_cache_dir",
+        side_effect=fake_cache_dir,
+    ):
+        yield
+
+
+async def _remote_setup_with_staging(
+    tmp_path: Path,
+) -> tuple[_CheckpointerSetup, Path]:
+    """A setup whose (faked) hydration staged through a real staging dir.
+
+    The staging dir holds a payload file, standing in for the restic
+    packs egress uploaded to the remote destination during the sample.
+    """
+    log_location = "s3://bucket/t.eval"
+    staging = Path(await ensure_sample_staging_dir(log_location, "s", 0))
+    (staging / "pack").write_bytes(b"x" * 1024)
+    hydration = _fake_hydration(
+        "s3://bucket/t.checkpoints/s__0",
+        str(staging / "context"),
+        staging_dir=str(staging),
+    )
+    Path(hydration.context_dir).mkdir(parents=True)
+    setup = _CheckpointerSetup(
+        config=ResolvedCheckpointConfig(trigger=TurnInterval(every=1)),
+        log_location=log_location,
+        sample_id="s",
+        epoch=0,
+    )
+    # Suppress the clean-exit finalize; staging teardown is what is
+    # under test, and finalize is covered by its own tests.
+    setup._finalized = True
+    return setup, staging
+
+
+async def _enter_remote(setup: _CheckpointerSetup, staging: Path) -> None:
+    hydration = _fake_hydration(
+        "s3://bucket/t.checkpoints/s__0",
+        str(staging / "context"),
+        staging_dir=str(staging),
+    )
+    with patch(
+        "inspect_ai.util._checkpoint.checkpointer_impl.hydrate",
+        return_value=hydration,
+    ):
+        await setup.__aenter__()
+
+
+async def _teardown(setup: _CheckpointerSetup) -> None:
+    """Sample teardown as `active_sample` runs it: close, then cleanup."""
+    setup.close()
+    await cleanup_checkpointer_staging(setup)
+
+
+async def test_cleanup_staging_removes_staging_dir_at_teardown(
+    tmp_path: Path,
+) -> None:
+    # Part 1 of #5954: staging must survive re-entry within the sample
+    # (only teardown knows the sample will not enter again) and be
+    # removed when the sample is fully done.
+    with _patch_staging_cache_dir(tmp_path):
+        setup, staging = await _remote_setup_with_staging(tmp_path)
+        await _enter_remote(setup, staging)
+        await setup.__aexit__(None, None, None)
+        assert staging.is_dir()
+        await _enter_remote(setup, staging)
+        await setup.__aexit__(None, None, None)
+        assert staging.is_dir()
+
+        await _teardown(setup)
+        assert not staging.exists()
+        # Idempotent: a second teardown is a no-op.
+        await _teardown(setup)
+
+
+async def test_cleanup_staging_removes_staging_dir_after_error(
+    tmp_path: Path,
+) -> None:
+    # An errored sample does not keep staging for `retry_on_error`:
+    # resume repopulates it from the destination, and uncommitted
+    # staging must not become the resumed state.
+    with _patch_staging_cache_dir(tmp_path):
+        setup, staging = await _remote_setup_with_staging(tmp_path)
+        await _enter_remote(setup, staging)
+        await setup.__aexit__(RuntimeError, RuntimeError("agent failed"), None)
+        assert staging.is_dir()
+
+        await _teardown(setup)
+        assert not staging.exists()
+
+
+async def test_cleanup_staging_removes_staging_after_attempt_replacement(
+    tmp_path: Path,
+) -> None:
+    # `retry_on_error` replaces the setup on `ActiveSample` without
+    # closing the previous attempt's. If attempt 1 staged and the
+    # replacement setup fails before entering, teardown holds a
+    # never-entered setup; cleanup is keyed by sample, so it still
+    # removes attempt 1's staging.
+    with _patch_staging_cache_dir(tmp_path):
+        attempt1, staging = await _remote_setup_with_staging(tmp_path)
+        await _enter_remote(attempt1, staging)
+        await attempt1.__aexit__(RuntimeError, RuntimeError("agent failed"), None)
+        assert staging.is_dir()
+
+        attempt2 = _CheckpointerSetup(
+            config=ResolvedCheckpointConfig(trigger=TurnInterval(every=1)),
+            log_location="s3://bucket/t.eval",
+            sample_id="s",
+            epoch=0,
+        )
+        await _teardown(attempt2)
+        assert not staging.exists()
+
+
+async def test_cleanup_staging_failure_does_not_raise(
+    tmp_path: Path,
+) -> None:
+    # Teardown must not mask the sample's own outcome; a leftover
+    # staging dir is cleared before any resume or fresh re-run.
+    with _patch_staging_cache_dir(tmp_path):
+        setup, staging = await _remote_setup_with_staging(tmp_path)
+        await _enter_remote(setup, staging)
+        with patch(
+            "inspect_ai.util._checkpoint.checkpointer_impl.clear_sample_staging_dir",
+            side_effect=OSError("disk busy"),
+        ):
+            await _teardown(setup)
+        assert setup._cached is None
+        assert staging.is_dir()
+
+
+async def test_active_sample_teardown_cleanup_survives_cancellation(
+    tmp_path: Path,
+) -> None:
+    # Staging cleanup at teardown is shielded: cancelling the sample
+    # must not skip it (teardown waits for the deletion, Ctrl-C
+    # included).
+    from inspect_ai.dataset import Sample
+    from inspect_ai.log._samples import active_sample
+
+    events: list[str] = []
+
+    class _FakeSetup:
+        async def __aenter__(self) -> Checkpointer:
+            raise AssertionError("not entered in this test")
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+        def close(self) -> None:
+            events.append("closed")
+
+        def current(self) -> Checkpointer | None:
+            return None
+
+    async def _slow_cleanup(setup: object) -> None:
+        await anyio.sleep(0)
+        events.append("cleaned")
+
+    with (
+        patch(
+            "inspect_ai.log._samples.create_checkpointer",
+            return_value=_FakeSetup(),
+        ),
+        patch(
+            "inspect_ai.log._samples.cleanup_checkpointer_staging",
+            side_effect=_slow_cleanup,
+        ),
+    ):
+        with anyio.CancelScope() as scope:
+            async with active_sample(
+                task="t",
+                log_location=str(tmp_path / "t.eval"),
+                model="mockllm/model",
+                sample=Sample(id=1, input="hi"),
+                epoch=0,
+                message_limit=None,
+                token_limit=None,
+                cost_limit=None,
+                time_limit=None,
+                working_limit=None,
+                fails_on_error=False,
+                transcript=Transcript(),
+                eval_id="eval-1",
+                sample_uuid="sample-uuid-1",
+            ):
+                scope.cancel()
+    assert events == ["closed", "cleaned"]
 
 
 async def test_checkpointer_setup_reconstruct_preserves_transcript_store(
