@@ -91,16 +91,17 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
     failed in the task so we'll ultimately just mark it as incorrect
     """
     # Remove wrappers before matching so trailing text still reaches the lenient fallback.
-    # Keep wrappers on one line so a closing marker cannot pair with a later mention.
+    # Require content on the opening line so a closing marker cannot pair
+    # with prose on the next line. The closing marker itself may wrap.
     # Each run of spaces can match only one way in these patterns, so matching
     # model output stays linear (the inner text cannot end in a space).
     completion = re.sub(
-        r"\x24[^\S\r\n]*([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)[^\S\r\n]*\x24",
+        r"\x24[^\S\r\n]*([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)\s*\x24",
         r"\1",
         state.output.completion,
     )
     completion = re.sub(
-        r"\*\*[^\S\r\n]*([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)[^\S\r\n]*\*\*",
+        r"\*\*[^\S\r\n]*([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)\s*\*\*",
         r"\1",
         completion,
     )

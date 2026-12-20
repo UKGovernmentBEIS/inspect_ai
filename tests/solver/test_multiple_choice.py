@@ -554,6 +554,8 @@ async def test_final_answer_preserves_order_and_validation(
         "ANSWER: C. Another ANSWER: B.",
         "ANSWER: C\r\nThey wrote **ANSWER: B**",
         "ANSWER: C\nMy final ANSWER: B.",
+        "ANSWER: $C\n$\nThey wrote $ANSWER: B$.",
+        "ANSWER: **C\n**\nThey wrote **ANSWER: B**.",
         "ANSWER: C\n> ANSWER: B",
         "ANSWER: B\n**ANSWER: C**\nThey wrote ANSWER: B.",
         "ANSWER: B\n**ANSWER: C**\nThey wrote **ANSWER: B**.",
@@ -578,9 +580,21 @@ async def test_inline_mention_does_not_override_answer_line(
 
 
 @pytest.mark.parametrize("multiple_correct", [False, True])
-@pytest.mark.parametrize("final_answer", ["**ANSWER: A/C**", "$ANSWER: A/C$"])
+@pytest.mark.parametrize(
+    "final_answer",
+    [
+        "**ANSWER: A/C**",
+        "$ANSWER: A/C$",
+        "ANSWER: $A$, $C\n$",
+        "ANSWER: **A**, **C\n**",
+        "ANSWER: $A$, $C\r\n  $",
+        "ANSWER: **A**, **C\r\n  **",
+    ],
+)
+@pytest.mark.parametrize("prefix", ["", "ANSWER: B\n"])
 @pytest.mark.anyio
 async def test_revised_final_answer_validates_separated_choices(
+    prefix: str,
     multiple_correct: bool,
     final_answer: str,
 ) -> None:
@@ -590,7 +604,7 @@ async def test_revised_final_answer_validates_separated_choices(
     )
     new_state = await multiple_choice(cot=True, multiple_correct=multiple_correct)(
         state=state,
-        generate=generate_for_multiple_correct(f"ANSWER: B\n{final_answer}"),
+        generate=generate_for_multiple_correct(prefix + final_answer),
     )
 
     assert choices_marked_correct(new_state.choices) == (
