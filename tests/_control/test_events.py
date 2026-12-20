@@ -463,6 +463,33 @@ def test_project_swarm_event() -> None:
     assert _project(event, content=False, full=True) == event.model_dump(mode="json")
 
 
+def test_message_event_summary() -> None:
+    """`inspect ctl sample events` says who sent a message and what it holds."""
+    from inspect_ai._cli.ctl._render import _event_summary
+    from inspect_ai.event import MessageEvent
+    from inspect_ai.model import ChatMessageAssistant
+    from inspect_ai.tool import ToolCall
+
+    event = MessageEvent(
+        message=ChatMessageAssistant(
+            content="Let me look.",
+            tool_calls=[ToolCall(id="c1", function="bash", arguments={"cmd": "ls"})],
+        )
+    )
+
+    summary = _event_summary(_project(event, content=True, full=False))
+    assert "assistant" in summary
+    assert "Let me look." in summary
+    assert "bash" in summary
+
+    # without --content, the role and tool name show but the text does not
+    projected = _project(event, content=False, full=False)
+    assert "Let me look." not in str(projected)
+    summary = _event_summary(projected)
+    assert "assistant" in summary
+    assert "bash" in summary
+
+
 def test_project_full_is_raw_dump() -> None:
     out = _project(_error_event("boom"), content=False, full=True)
     assert out["event"] == "error"

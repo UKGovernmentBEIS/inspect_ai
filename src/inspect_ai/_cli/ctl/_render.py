@@ -518,6 +518,13 @@ def _event_summary(e: dict[str, Any]) -> str:
         elif e.get("result"):
             s += f" → {_truncate(str(e['result']), 40)}"
         return _truncate(s, 80)
+    if t == "message":
+        message = e.get("message") or {}
+        bits = [
+            _sanitize_control(str(message.get("role") or "")),
+            _message_summary(message),
+        ]
+        return _truncate(" · ".join(b for b in bits if b), 80)
     if t == "error":
         return _truncate(str(e.get("error") or ""), 80)
     if t == "info":

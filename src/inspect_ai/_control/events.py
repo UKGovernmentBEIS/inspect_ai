@@ -543,6 +543,11 @@ def _project(event: "Event", *, content: bool, full: bool) -> dict[str, Any]:
             out["arguments"] = _truncate(_to_text(getattr(event, "arguments", None)))
             out["result"] = _truncate(_to_text(getattr(event, "result", None)))
             out["error"] = getattr(tool_error, "message", None) if tool_error else None
+    elif et == "message":
+        # imported here to avoid a circular import (messages.py imports from this module)
+        from inspect_ai._control.messages import compact_message
+
+        out["message"] = compact_message(getattr(event, "message"), content=content)
     elif et == "error":
         # the event type itself is the metadata-tier signal; only the
         # message is content
