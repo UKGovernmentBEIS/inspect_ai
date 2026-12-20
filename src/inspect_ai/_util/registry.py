@@ -945,13 +945,7 @@ def is_model_dict(o: object) -> TypeGuard[ModelDict]:
 
 def _param_as_plain(value: Any) -> Any:
     """A recorded parameter as plain data, with a callable recorded by its name."""
-    return to_jsonable_python(value, fallback=_callable_param_as_plain)
-
-
-def _callable_param_as_plain(value: Any) -> Any:
-    """A callable nested in a recorded parameter: its arguments for a converter, else its name."""
-    converter = value_to_float_dict(value)
-    return converter if converter is not None else getattr(value, "__name__", None)
+    return to_jsonable_python(value, fallback=lambda x: getattr(x, "__name__", None))
 
 
 def redact_model_dicts(value: Any) -> Any:
