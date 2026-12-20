@@ -767,11 +767,52 @@ def test_last_delimited_math_prefers_final_span(
             id="escaped_dollar_after_line_break",
         ),
         pytest.param(
-            r"Working ends \\$42$",
+            "The quantity is\n$$3$$\nThe total price is\n\\\\$42$",
             "42",
             "42",
             "correct",
             id="line_break_before_inline",
+        ),
+        # An escaped dollar consumes only itself, so the `$$` after it still
+        # closes the display.
+        pytest.param(
+            "The quantity is\n$$3$$\nThe total price is\n$$42\\$$$",
+            "42",
+            "42\\$",
+            "correct",
+            id="escaped_dollar_before_display_close",
+        ),
+        pytest.param(
+            "The quantity is\n$$42$$\nThe total price is\n$$43\\$$$",
+            "42",
+            "43\\$",
+            "incorrect",
+            id="escaped_dollar_before_display_close_wrong",
+        ),
+        # A display right after an inline span keeps the inline closer.
+        pytest.param(
+            r"$x=1$$$\frac{1}{2}$$",
+            "1/2",
+            r"\frac{1}{2}",
+            "correct",
+            id="display_right_after_inline",
+        ),
+        # A stray currency `$` must not turn a display's `$$$` closer into an
+        # inline closer.
+        pytest.param(
+            "I paid $5 for it.\n$$\\frac12$$$",
+            "1/2",
+            r"\frac12",
+            "correct",
+            id="currency_then_display_closed_by_triple_dollar",
+        ),
+        # Truncated check with no inline math in between.
+        pytest.param(
+            "We have\n$$x=42$$\nCheck: $$6 * 7 =",
+            "42",
+            "x=42",
+            "correct",
+            id="unterminated_display_without_inline",
         ),
     ],
 )

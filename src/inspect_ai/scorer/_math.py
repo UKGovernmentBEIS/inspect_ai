@@ -270,13 +270,16 @@ class _DollarTokens(NamedTuple):
 
 
 def _dollar_tokens(text: str) -> _DollarTokens:
-    """Locate unescaped `$` and `$$` delimiters.
+    r"""Locate unescaped `$` and `$$` delimiters.
 
-    A run of n unescaped `$` yields n // 2 non-overlapping `$$` tokens (so
-    `$$a$$$$b$$` has four), or one single `$` when n == 1. The odd leftover of
-    a longer run is not a delimiter and stays in the span text. A run preceded
-    by an odd number of backslashes is escaped and skipped entirely; an even
-    number (e.g. a LaTeX line break) does not escape it.
+    A `$` preceded by an odd number of backslashes is a literal dollar; only
+    that one character is consumed, so `42\$$$` still closes a display with
+    the `$$` that follows it. An even number of backslashes (e.g. a LaTeX line
+    break) does not escape it. A lone `$` is a single delimiter, and a run of n
+    yields n // 2 non-overlapping `$$` tokens (so `$$a$$$$b$$` has four). When
+    a run is odd, no display is open and an odd number of single `$` came
+    before it, its first `$` closes that inline span (`$x=1$$$y$$`);
+    otherwise the odd leftover stays in the span text.
     """
     singles: list[int] = []
     doubles: list[int] = []
@@ -285,19 +288,24 @@ def _dollar_tokens(text: str) -> _DollarTokens:
         if text[index] != "$":
             index += 1
             continue
+        backslashes = 0
+        while index - backslashes > 0 and text[index - backslashes - 1] == "\\":
+            backslashes += 1
+        if backslashes % 2 == 1:
+            index += 1
+            continue
         run_end = index
         while run_end < len(text) and text[run_end] == "$":
             run_end += 1
         run = run_end - index
-        backslashes = 0
-        while index - backslashes > 0 and text[index - backslashes - 1] == "\\":
-            backslashes += 1
-        escaped = backslashes % 2 == 1
-        if not escaped:
-            if run == 1:
+        if run == 1:
+            singles.append(index)
+        else:
+            if run % 2 == 1 and len(singles) % 2 == 1 and len(doubles) % 2 == 0:
                 singles.append(index)
-            else:
-                doubles.extend(index + 2 * n for n in range(run // 2))
+                index += 1
+                run -= 1
+            doubles.extend(index + 2 * n for n in range(run // 2))
         index = run_end
     return _DollarTokens(singles=singles, doubles=doubles)
 
