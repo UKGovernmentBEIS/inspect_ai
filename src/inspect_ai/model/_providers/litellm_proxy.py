@@ -1263,12 +1263,14 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
             return self._adaptive_thinking_error(message)
         if _PREFILL_REJECTED.search(primary):
             return PrefillNotSupportedError(self.service_model_name(), message)
+        is_denied = isinstance(ex, PermissionDeniedError)
         output = litellm_error_model_output(
             self.service_model_name(),
             message,
             xai=self._vendor == "grok",
-            code=ex.code,
-            error_type=ex.type,
+            code=None if is_denied else ex.code,
+            error_type=None if is_denied else ex.type,
+            openai_classification=not is_denied,
         )
         return output if output is not None else ex
 
@@ -1313,12 +1315,14 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
     def handle_stream_error(
         self, ex: APIError | OpenAIResponseError
     ) -> ModelOutput | None:
+        openai_classification = True
         if isinstance(ex, OpenAIResponseError):
             message, code, error_type = ex.message, ex.code, None
         elif isinstance(ex, PermissionDeniedError):
             # Responses sends HTTP 403 here. Only match LiteLLM/xAI markers:
             # a blocked API key, for example, is not a refusal.
             message, code, error_type = _error_message(ex), None, None
+            openai_classification = False
         elif isinstance(
             ex, APIStatusError | APIResponseValidationError | APIConnectionError
         ):
@@ -1332,6 +1336,7 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
             xai=self._vendor == "grok",
             code=code,
             error_type=error_type,
+            openai_classification=openai_classification,
         )
 
 

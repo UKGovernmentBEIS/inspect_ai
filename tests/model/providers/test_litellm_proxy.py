@@ -118,6 +118,7 @@ from inspect_ai.model._providers._litellm_proxy_caching import (
 )
 from inspect_ai.model._providers._litellm_proxy_errors import (
     litellm_error_model_output,
+    sanitize_litellm_error_response,
     upstream_message,
 )
 from inspect_ai.model._providers._litellm_proxy_model_info import (
@@ -2426,6 +2427,113 @@ def test_upstream_message_keeps_unparsed_message() -> None:
     assert upstream_message("litellm.BadRequestError: ") == "litellm.BadRequestError: "
 
 
+def test_upstream_message_strips_escaped_trailers() -> None:
+    json_trailer_only = (
+        'litellm.ContentPolicyViolationError: OpenAIException - {"error": '
+        '{"message": "\\nmodel=internal api_base=https://internal.example"}}'
+    )
+    assert upstream_message(json_trailer_only) == ""
+    doubly_escaped = (
+        'litellm.ContextWindowExceededError: OpenAIException - {"error": '
+        '{"message": "too long\\\\nmodel=internal api_base=https://internal.example"}}'
+    )
+    assert upstream_message(doubly_escaped) == "too long"
+    empty_json_message = 'litellm.ContextWindowExceededError: OpenAIException - {"error": {"message": ""}}'
+    assert (
+        upstream_message(empty_json_message, fallback=CONTEXT_LENGTH_EXCEEDED_MESSAGE)
+        == CONTEXT_LENGTH_EXCEEDED_MESSAGE
+    )
+    non_json_escaped = (
+        "litellm.BadRequestError: OpenAIException - {'error': 'line1\\nline2"
+        "\\nmodel=internal api_base=https://internal.example'}"
+    )
+    cleaned = upstream_message(non_json_escaped)
+    assert cleaned == "{'error': 'line1\\nline2"
+    sanitized = sanitize_litellm_error_response(
+        {"detail": json_trailer_only, "nested": doubly_escaped}
+    )
+    assert sanitized == {"detail": "", "nested": "too long"}
+    bytes_escaped = (
+        "litellm.ContextWindowExceededError: Vertex_ai_betaException - "
+        'b\'{"error": {"message": "too long"}}\'\\nmodel=internal'
+    )
+    assert upstream_message(bytes_escaped) == "too long"
+
+
+def test_litellm_error_model_output_primary_precedence_and_json_fields() -> None:
+    # Explicit ContentPolicyViolationError beats broad `"input length"` substring.
+    policy_with_input_length = (
+        "litellm.ContentPolicyViolationError: OpenAIException - "
+        "Refused due to policy on input length content"
+    )
+    output = litellm_error_model_output("model", policy_with_input_length)
+    assert output is not None
+    assert output.stop_reason == "content_filter"
+    assert output.error is None
+
+    # Primary JSON `cyber_policy` classifies consistently with or without a fallback.
+    cyber_body = (
+        'litellm.BadRequestError: OpenAIException - {"error": {"message": '
+        '"Disallowed cyber request", "type": "invalid_request_error", '
+        '"code": "cyber_policy"}}'
+    )
+    cyber_with_fallback = (
+        f"{cyber_body}\n\nLiteLLM: model group 'primary' failed with the error "
+        "above. Fallback to backup also failed: Requested input length 90000 "
+        "exceeds maximum 32768"
+    )
+    for msg, env_code in (
+        (cyber_body, "400"),
+        (cyber_with_fallback, "context_length_exceeded"),
+    ):
+        cyber_out = litellm_error_model_output("model", msg, code=env_code)
+        assert cyber_out is not None
+        assert cyber_out.stop_reason == "content_filter"
+        assert cyber_out.completion == "Disallowed cyber request"
+        details = cyber_out.choices[0].stop_details
+        assert details is not None and details.category == "cyber"
+
+    # Non-400 primary errors containing `"blocked"` (plain, prefixed, or JSON-wrapped)
+    # are never reclassified as refusals by a fallback's `invalid_request_error`.
+    for primary in (
+        "litellm.PermissionDeniedError: API key blocked",
+        "Error code: 403 - litellm.PermissionDeniedError: API key blocked",
+        "litellm.AuthenticationError: Account blocked",
+        'litellm.PermissionDeniedError: OpenAIException - {"error": {"message": '
+        '"API key blocked", "type": "invalid_request_error", "code": "403"}}',
+    ):
+        denied_msg = (
+            f"{primary}\n\nLiteLLM: model group 'primary' failed with the error "
+            "above. Fallback to backup also failed: Invalid tools"
+        )
+        assert (
+            litellm_error_model_output(
+                "model", denied_msg, error_type="invalid_request_error"
+            )
+            is None
+        )
+        denied_ex = _permission_denied(denied_msg, "invalid_request_error")
+        assert _provider().handle_bad_request(denied_ex) is denied_ex
+        assert _provider().handle_stream_error(denied_ex) is None
+
+    # JSON-wrapped fallback trailer with a tainted fallback code does not
+    # reclassify an unrelated primary error.
+    json_tainted_fallback = (
+        'litellm.BadRequestError: OpenAIException - {"error": '
+        '{"message": "Invalid tools\\nmodel=primary. Fallback to backup also '
+        'failed: Invalid prompt", "type": "invalid_request_error", '
+        '"code": "invalid_prompt"}}'
+    )
+    assert litellm_error_model_output("model", json_tainted_fallback) is None
+
+    # Non-400 errors mentioning broad `"input length"` are not turned into `model_length`.
+    rate_limit_input = "litellm.RateLimitError: input length quota exceeded for minute"
+    assert litellm_error_model_output("model", rate_limit_input) is None
+    denied_input = _permission_denied("Key policy input length limit reached")
+    assert _provider().handle_bad_request(denied_input) is denied_input
+    assert _provider().handle_stream_error(denied_input) is None
+
+
 @skip_if_no_openai_package
 @pytest.mark.parametrize(
     "message",
@@ -2526,6 +2634,11 @@ def test_provider_ignores_fallback_error(fallback: str) -> None:
     assert api.handle_stream_error(denied) is None
     stream = APIError(message, bad_request.request, body=bad_request.body)
     assert api.handle_stream_error(stream) is None
+    for fallback_code in ("context_length_exceeded", "invalid_prompt"):
+        fallback_coded = _bad_request(message, code=fallback_code)
+        assert api.handle_bad_request(fallback_coded) is fallback_coded
+        response_err = OpenAIResponseError(fallback_code, message)
+        assert api.handle_stream_error(response_err) is None
 
 
 @skip_if_no_openai_package
@@ -2662,6 +2775,7 @@ def test_provider_stream_error_xai_refusal() -> None:
     assert grok.handle_stream_error(_permission_denied("Key blocked")) is None
     blocked_key = _permission_denied("API key blocked", "invalid_request_error")
     assert grok.handle_stream_error(blocked_key) is None
+    assert grok.handle_bad_request(blocked_key) is blocked_key
     # as is an xAI-worded 403 for a model that isn't xAI's
     assert _provider().handle_stream_error(_permission_denied(XAI_SAFETY_CHECK)) is None
 
@@ -4798,6 +4912,15 @@ def _fallback_route(request: StubRequest) -> Any:
                 "invalid_request_error",
             ),
         )
+    if body["model"] == "invalid-tools":
+        return Reply(
+            400,
+            _openai_error(
+                "Invalid tools parameter",
+                "invalid_request_error",
+                None,
+            ),
+        )
     served = FALLBACK_SERVED[body["model"]]
     if served is None:
         return Reply(500, {"error": {"message": "unavailable", "type": "server_error"}})
@@ -4835,7 +4958,11 @@ def fallback_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Fallbac
         config = {
             "model_list": [
                 deployment("refusing", "refusing", "openai/gpt-4o"),
+                deployment("refusing-fallback", "refusing", "openai/gpt-4o-mini"),
                 deployment("short-context", "short-context", "openai/gpt-4o-mini"),
+                deployment("overflowing", "short-context", "openai/gpt-4o"),
+                deployment("invalid-tools", "invalid-tools", "openai/gpt-4o"),
+                deployment("invalid-tools-refusal", "invalid-tools", "openai/gpt-4o"),
                 deployment("primary", "fallback-primary", "openai/gpt-4o"),
                 deployment("backup", "fallback-backup", "openai/gpt-4o-mini"),
                 deployment("same", "fallback-same", "openai/gpt-4o"),
@@ -4856,6 +4983,9 @@ def fallback_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Fallbac
                     {"primary": ["backup"]},
                     {"pool-primary": ["pool"]},
                     {"refusing": ["short-context"]},
+                    {"overflowing": ["refusing-fallback"]},
+                    {"invalid-tools": ["short-context"]},
+                    {"invalid-tools-refusal": ["refusing-fallback"]},
                 ],
             },
         }
@@ -4903,6 +5033,78 @@ async def test_litellm_proxy_refusal_before_fallback_overflow(
     assert output.completion == (
         "Invalid prompt: your prompt was flagged as potentially violating our usage policy."
     )
+
+
+@skip_if_no_openai_package
+@skip_if_no_litellm_proxy
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("responses_api", [False, True])
+async def test_litellm_proxy_primary_overflow_before_fallback_refusal(
+    fallback_proxy: FallbackProxy,
+    stream: bool,
+    responses_api: bool,
+) -> None:
+    proxy, upstream = fallback_proxy
+    model = get_model(
+        "litellm-proxy/overflowing",
+        base_url=proxy.base_url,
+        api_key=proxy.api_key,
+        responses_api=responses_api,
+        stream=stream,
+        config=GenerateConfig(max_retries=0),
+        model_info=False,
+    )
+    start = len(upstream.requests)
+    output = await model.generate("Hello", config=GenerateConfig(fail_on_refusal=True))
+    assert [r.body["model"] for r in upstream.requests[start:]] == [
+        "short-context",
+        "refusing",
+    ]
+    assert output.stop_reason == "model_length"
+    assert (
+        output.error
+        == output.completion
+        == "Requested input length 90000 exceeds maximum 32768"
+    )
+
+
+@skip_if_no_openai_package
+@skip_if_no_litellm_proxy
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("responses_api", [False, True])
+@pytest.mark.parametrize(
+    "alias,fallback_model",
+    [
+        ("invalid-tools", "short-context"),
+        ("invalid-tools-refusal", "refusing"),
+    ],
+)
+async def test_litellm_proxy_unrelated_primary_error_ignores_fallback(
+    fallback_proxy: FallbackProxy,
+    stream: bool,
+    responses_api: bool,
+    alias: str,
+    fallback_model: str,
+) -> None:
+    proxy, upstream = fallback_proxy
+    model = get_model(
+        f"litellm-proxy/{alias}",
+        base_url=proxy.base_url,
+        api_key=proxy.api_key,
+        responses_api=responses_api,
+        stream=stream,
+        config=GenerateConfig(max_retries=0),
+        model_info=False,
+    )
+    start = len(upstream.requests)
+    with pytest.raises((ModelGenerateError, OpenAIResponseError)) as raised:
+        await model.generate("Hello", config=GenerateConfig(fail_on_refusal=True))
+    assert not isinstance(raised.value, ModelRefusalError)
+    assert [r.body["model"] for r in upstream.requests[start:]] == [
+        "invalid-tools",
+        fallback_model,
+    ]
+    assert "Invalid tools parameter" in str(raised.value)
 
 
 def _cost(rate: float) -> ModelCost:
