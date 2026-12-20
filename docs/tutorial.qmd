@@ -249,9 +249,12 @@ The built-in answer patterns strip recognized Markdown or LaTeX delimiters
 around an entire answer. Single and double underscores are stripped only
 around a single letter, so `_A_` matches `A` while `__init__` stays literal for
 `AnswerPattern.WORD` and `AnswerPattern.LINE`. A target that expects other
-delimiters literally (for example, `**yes**`) may no longer match the captured
-answer (`yes`). With `AnswerPattern.LINE`, whitespace inside a recognized
-wrapper is kept in the capture; whitespace after the closing wrapper is not.
+delimiters literally (for example, `**yes**` or `$x$`) may no longer match
+the bare answer. With `AnswerPattern.LINE`, plain answers can retain trailing
+whitespace on the answer line. Whitespace inside a recognized closed wrapper
+is kept in the capture, but whitespace after the closing delimiter is not.
+When a lone dollar sign precedes a single letter, LINE captures the letter
+alone, excluding trailing spaces and line endings.
 
 To run the scorer, pair it with a `prompt_template()` that asks the model to end its answer on a line the scorer can match with `AnswerPattern.LINE`:
 

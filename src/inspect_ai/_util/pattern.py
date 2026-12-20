@@ -115,6 +115,11 @@ ANSWER_PATTERN_LINE = (
     r"(?i)ANSWER\s*+:\s*+"
     + _optional_open_wrapper(r"[^\s*_\x60$][^\n*_\x60$]*+", _LINE_END)
     + r"((?:"
+    # A lone dollar precedes one letter. Unlike a closed wrapper, there is
+    # no closing delimiter, so any following whitespace is outside the capture.
+    + r"(?<=\$)[A-Za-z]"
+    + _LINE_END
+    + r"|"
     + _AFTER_OPEN_WRAPPER
     + r"[^\s*_\x60$][^\n*_\x60$]*+|"
     + _NOT_AFTER_OPEN_WRAPPER

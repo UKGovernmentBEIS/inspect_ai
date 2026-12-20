@@ -487,6 +487,29 @@ async def test_line_scores_wrapped_line(model_output: str, expected: str):
     assert result.text == CORRECT
 
 
+@pytest.mark.parametrize(
+    "model_output,expected",
+    [
+        ("ANSWER: $C \t", "C"),
+        ("ANSWER: $C\r\n", "C"),
+        ("ANSWER: $C \t\r\n", "C"),
+        ("ANSWER: $C \t$ \t\r\n", "C \t"),
+    ],
+)
+@pytest.mark.anyio
+async def test_line_distinguishes_lone_dollar_and_closed_wrapper_whitespace(
+    model_output: str, expected: str
+):
+    scorer = answer("line")
+    result = await scorer(
+        simple_task_state(model_output=model_output), Target([expected])
+    )
+
+    assert result is not None
+    assert result.answer == expected
+    assert result.text == CORRECT
+
+
 @pytest.mark.parametrize("kind", ["word", "line"])
 @pytest.mark.parametrize(
     "completion,target,expected",
