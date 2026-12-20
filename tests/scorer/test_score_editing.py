@@ -1822,14 +1822,33 @@ def test_value_to_float_option_dict_is_not_read_as_a_converter(type_name: str):
         pytest.param(("pass", "ok"), id="tuple"),
         pytest.param(["pass", "ok"], id="list"),
         pytest.param({"answers": ["pass", "ok"]}, id="nested-list"),
+        pytest.param({"answers": {"verdict": "pass"}}, id="nested-dict"),
+        pytest.param({"grade": "pass", "extra": float("nan")}, id="nan"),
+        pytest.param({"grade": "pass", "extra": float("inf")}, id="inf"),
+        pytest.param(None, id="null"),
         pytest.param(UserDict({"answers": "pass"}), id="userdict"),
     ],
 )
 def test_value_to_float_decoder_rejects_unreplayable_sentinels(sentinel: Any):
-    """A saved log lists tuple score values and drops mapping subclasses, so these cannot replay."""
+    """A saved log lists tuples, drops mapping subclasses and writes non-finite floats as null."""
     params = {"correct": "pass", "incorrect": "I", "partial": "P", "noanswer": "N"}
     with pytest.raises(ValueError, match="saved log"):
         registry_arg(_recorded_arg({**params, "correct": sentinel}))
+
+
+def test_value_to_float_decoder_accepts_flat_dictionary_markers():
+    """A flat dictionary of scalars, including null values, compares the same after a round trip."""
+    marker = {"grade": "pass", "note": None}
+    params = {
+        "correct": marker,
+        "incorrect": "I",
+        "partial": "P",
+        "noanswer": {"grade": "missing", "note": None},
+    }
+
+    converter = registry_arg(_recorded_arg(params))
+
+    assert converter(dict(marker)) == 1.0
 
 
 @scorer(metrics=[accuracy(to_float=value_to_float(correct=("pass", "ok")))])
@@ -2026,6 +2045,162 @@ async def test_userdict_marker_is_rejected_before_edit(tmp_path: Path):
     assert loaded.samples
     assert loaded.samples[0].scores
     assert loaded.samples[0].scores[scorer_name].explanation == "original"
+
+
+@scorer(
+    metrics=[
+        accuracy(
+            to_float=value_to_float(correct={"grade": "pass", "extra": float("nan")})
+        )
+    ]
+)
+def nan_marker_scorer() -> Scorer:
+    async def score(state: TaskState, target: Target):
+        return Score(
+            value={"grade": "pass", "extra": float("nan")}, explanation="original"
+        )
+
+    return score
+
+
+@pytest.mark.anyio
+async def test_nan_dictionary_marker_is_rejected_before_edit(tmp_path: Path):
+    """A dictionary marker containing NaN is recorded as unreplayable and refused before an edit."""
+    log = (
+        await eval_async(
+            Task(
+                dataset=MemoryDataset([Sample(id="a", input="")]),
+                scorer=nan_marker_scorer(),
+                epochs=Epochs(1, []),
+            ),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    def value(log: EvalLog) -> float:
+        assert log.results
+        return next(iter(log.results.scores[0].metrics.values())).value
+
+    assert value(log) == 0.0
+    log_file = tmp_path / "log.eval"
+    await write_eval_log_async(log, str(log_file))
+    loaded = await read_eval_log_async(str(log_file))
+    assert loaded.eval.scorers
+    metrics = cast(Any, loaded.eval.scorers[0].metrics)
+    assert metrics[0].options["to_float"]["params"]["correct"] == {
+        UNREPLAYABLE_SENTINEL_KEY: "dict"
+    }
+    scorer_name = loaded.eval.scorers[0].name
+
+    with pytest.raises(ValueError, match="saved log"):
+        recompute_metrics(loaded)
+    assert value(loaded) == 0.0
+    with pytest.raises(ValueError, match="saved log"):
+        edit_score(loaded, "a", scorer_name, ScoreEdit(explanation="checked"))
+    assert value(loaded) == 0.0
+    assert loaded.samples
+    assert loaded.samples[0].scores
+    assert loaded.samples[0].scores[scorer_name].explanation == "original"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "correct",
+    [
+        pytest.param(None, id="null"),
+        pytest.param({"grade": {"pass": "ok"}}, id="nested-dict"),
+    ],
+)
+async def test_non_flat_marker_parameters_are_rejected_before_edit(
+    correct: Any, tmp_path: Path
+):
+    """A saved log carrying a top-level null or nested dictionary marker refuses replay."""
+    log = (
+        await eval_async(
+            Task(
+                dataset=MemoryDataset(
+                    [Sample(id="a", input="", metadata={"value": "pass"})]
+                ),
+                scorer=pass_fail_scorer(),
+                epochs=Epochs(1, []),
+            ),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    def value(log: EvalLog) -> float:
+        assert log.results
+        return next(iter(log.results.scores[0].metrics.values())).value
+
+    assert value(log) == 1.0
+    assert log.eval.scorers
+    metrics = cast(Any, log.eval.scorers[0].metrics)
+    metrics[0].options["to_float"]["params"]["correct"] = correct
+
+    log_file = tmp_path / "log.eval"
+    await write_eval_log_async(log, str(log_file))
+    loaded = await read_eval_log_async(str(log_file))
+    assert loaded.eval.scorers
+    loaded_metrics = cast(Any, loaded.eval.scorers[0].metrics)
+    assert loaded_metrics[0].options["to_float"]["params"]["correct"] == correct
+    scorer_name = loaded.eval.scorers[0].name
+
+    with pytest.raises(ValueError, match="saved log"):
+        recompute_metrics(loaded)
+    assert value(loaded) == 1.0
+    with pytest.raises(ValueError, match="saved log"):
+        edit_score(loaded, "a", scorer_name, ScoreEdit(explanation="checked"))
+    assert value(loaded) == 1.0
+    assert loaded.samples
+    assert loaded.samples[0].scores
+    assert loaded.samples[0].scores[scorer_name].explanation == "original"
+
+
+@scorer(
+    metrics=[accuracy(to_float=value_to_float(correct={"grade": "pass", "note": None}))]
+)
+def flat_dict_marker_scorer() -> Scorer:
+    async def score(state: TaskState, target: Target):
+        return Score(value={"grade": "pass", "note": None}, explanation="original")
+
+    return score
+
+
+@pytest.mark.anyio
+async def test_flat_dictionary_marker_survives_saved_log_edit(tmp_path: Path):
+    """A flat dictionary marker, with null under a key, replays the same after a round trip."""
+    log = (
+        await eval_async(
+            Task(
+                dataset=MemoryDataset([Sample(id="a", input="")]),
+                scorer=flat_dict_marker_scorer(),
+                epochs=Epochs(1, []),
+            ),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+    )[0]
+
+    def value(log: EvalLog) -> float:
+        assert log.results
+        return next(iter(log.results.scores[0].metrics.values())).value
+
+    assert value(log) == 1.0
+    log_file = tmp_path / "log.eval"
+    await write_eval_log_async(log, str(log_file))
+    loaded = await read_eval_log_async(str(log_file))
+    assert loaded.eval.scorers
+    scorer_name = loaded.eval.scorers[0].name
+
+    recompute_metrics(loaded)
+    assert value(loaded) == 1.0
+    edit_score(loaded, "a", scorer_name, ScoreEdit(explanation="checked"))
+    assert value(loaded) == 1.0
+    assert loaded.samples
+    assert loaded.samples[0].scores
+    assert loaded.samples[0].scores[scorer_name].explanation == "checked"
 
 
 @pytest.mark.anyio

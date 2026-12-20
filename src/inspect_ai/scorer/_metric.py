@@ -419,15 +419,28 @@ UNREPLAYABLE_SENTINEL_KEY = "__inspect_unreplayable_sentinel__"
 """Recorded sentinel value whose original cannot be compared after a log round trip."""
 
 
+def _replayable_scalar(value: Any) -> bool:
+    """Whether a scalar sentinel compares the same after a saved log round trip."""
+    if type(value) in (str, int, bool):
+        return True
+    return type(value) is float and math.isfinite(value)
+
+
 def _replayable_sentinel(value: Any) -> bool:
-    """Whether a sentinel survives a saved log round trip with the same comparison."""
-    if value is None or type(value) in (str, int, float, bool):
+    """Whether a sentinel survives a saved log round trip with the same comparison.
+
+    Scalars and flat dictionaries of scalars are preserved by JSON. Null
+    compares the same only as a dictionary value, so a null sentinel, a
+    nested dictionary, or a non-finite float (which JSON may write as null)
+    cannot replay faithfully.
+    """
+    if _replayable_scalar(value):
         return True
     if type(value) is dict:
         if UNREPLAYABLE_SENTINEL_KEY in value:
             return False
         return all(
-            isinstance(key, str) and _replayable_sentinel(item)
+            isinstance(key, str) and (item is None or _replayable_scalar(item))
             for key, item in value.items()
         )
     return False
@@ -470,11 +483,12 @@ def value_to_float(
     so custom numeric sentinels also map matching elements
     inside those containers.
 
-    A list, tuple or mapping subclass sentinel is not rebuilt from a saved
-    log: score values are saved as JSON, where a tuple becomes a list and a
-    mapping subclass cannot be recorded. The sentinel is recorded as an
-    unreplayable marker and rebuilding such a converter raises
-    ``ValueError``.
+    A sentinel that cannot replay faithfully from a saved log is recorded as
+    an unreplayable marker, and rebuilding that converter raises
+    ``ValueError``. A saved log writes non-finite floats as null, lists a
+    tuple, cannot record a mapping subclass, and keeps null only as a
+    dictionary value: use scalar sentinels or flat dictionaries of scalars,
+    with ``None`` only as a dictionary value.
 
     Args:
        correct (Value): Value that represents a correct answer (1)
@@ -531,9 +545,11 @@ def _value_to_float_from_args(params: dict[str, Any]) -> ValueToFloat:
 
     Requires exactly the four recorded parameters and replayable sentinel
     values, so an untrusted log cannot pass anything else to the constructor.
-    A list, tuple or mapping subclass sentinel is rejected: score values are
-    saved as JSON, so replaying that comparison can change the metric in
-    either direction.
+    Sentinels that cannot compare the same after a saved log round trip are
+    rejected: a list, tuple or mapping subclass, a top-level null, a
+    dictionary that is not flat, and a non-finite float (which JSON may write
+    as null). Replaying such a comparison can change the metric in either
+    direction.
     """
     if set(params) != set(VALUE_TO_FLOAT_ARG_KEYS):
         raise ValueError(
@@ -545,9 +561,11 @@ def _value_to_float_from_args(params: dict[str, Any]) -> ValueToFloat:
             raise ValueError(
                 f"value_to_float() sentinel '{key}' cannot be compared faithfully "
                 "across a saved log round trip: score values and parameters are "
-                "saved as JSON, which does not preserve tuples, lists, or mapping "
-                "subclasses. Use scalar sentinels or plain dictionaries of "
-                "scalars, or recompute from the original task."
+                "saved as JSON, which does not preserve tuples, lists, mapping "
+                "subclasses, non-finite floats, top-level null or nested "
+                "dictionaries. Use scalar sentinels or flat dictionaries of "
+                "scalars (null only as a dictionary value), or recompute from "
+                "the original task."
             )
     return value_to_float(**params)
 
