@@ -28,7 +28,6 @@ from .util import (
     resolve_sample_files,
 )
 
-
 # s3fs treats a trailing `?versionId=<id>` as a version selector rather than
 # part of the object key, so it must not hide (or supply) the extension.
 _S3_VERSION_SELECTOR = re.compile(r"\?versionId=[^/?#]+$")
