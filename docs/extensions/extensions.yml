@@ -289,7 +289,7 @@
 
 - name: "[PC Place Sandbox](https://github.com/kay-pcplace/inspect-pcplace)"
   description: |
-    Runs each sample on its own PC Place VM (Ubuntu, Docker, open internet), deleted when the sample ends. Compose files and Dockerfiles run unchanged with Docker inside the VM.
+    Runs each sample on its own PC Place VM (Ubuntu, Docker, open internet), deleted when the sample ends. The VM runs supported Compose projects and Dockerfiles with Docker.
   author: "[PC Place](https://pc.place/?ref=inspect_ai)"
   categories: ["Sandboxes"]
 
