@@ -209,6 +209,12 @@ def _is_truthy(value: Any) -> bool:
 SAFETY_SETTINGS = "safety_settings"
 DEFAULT_GOOGLE_HTTP_TIMEOUT = 60 * 60
 
+# Gemini caps a request carrying inline data at 20 MB, including the
+# base64-encoded bytes (a third larger than the raw bytes) and the prompt.
+# Documents that fit are sent inline; larger documents are uploaded through the
+# Files API, which only the Gemini Developer API provides (Vertex AI has none).
+_INLINE_REQUEST_MAX_BYTES = 20 * 1024 * 1024
+
 
 # Key under ContentReasoning.internal that links a redacted reasoning block
 # to the function_call whose thought_signature it carries. Used to preserve
@@ -2216,11 +2222,16 @@ async def chat_content_to_part(
     if isinstance(content, ContentImage):
         content_bytes, mime_type = inline_media_data(content.image, "image")
         return Part.from_bytes(mime_type=mime_type, data=content_bytes)
+    elif isinstance(content, ContentDocument):
+        media = _content_media_data(content)
+        if client.vertexai or _fits_inline_request(media.content_bytes):
+            return Part.from_bytes(mime_type=media.mime_type, data=media.content_bytes)
+        file = await _upload_file(client, media.content_bytes, media.mime_type)
     else:
         file = await file_for_content(client, content)
-        if file.uri is None:
-            raise RuntimeError(f"Failed to get URI for file: {file.display_name}")
-        return Part.from_uri(file_uri=file.uri, mime_type=file.mime_type)
+    if file.uri is None:
+        raise RuntimeError(f"Failed to get URI for file: {file.display_name}")
+    return Part.from_uri(file_uri=file.uri, mime_type=file.mime_type)
 
 
 async def extract_system_message_as_parts(
@@ -3091,14 +3102,26 @@ def _files_cache_key(client: Client, content_bytes: bytes, mime_type: str) -> st
     return f"v2:{digest}"
 
 
-async def file_for_content(
-    client: Client, content: ContentAudio | ContentVideo | ContentDocument
-) -> File:
-    # helper to write trace messages
-    def trace(message: str) -> None:
-        trace_message(logger, "Google Files", message)
+def _fits_inline_request(content_bytes: bytes) -> bool:
+    """Whether base64-encoded `content_bytes` fit Gemini's inline request cap.
 
-    # get the file bytes and mime type
+    Documents that fit are sent inline: Vertex AI has no Files API, and a
+    generateContent proxy need not expose one either. Larger documents are
+    uploaded through the Files API, which only the Gemini Developer API has.
+    """
+    encoded_bytes = 4 * ((len(content_bytes) + 2) // 3)
+    return encoded_bytes <= _INLINE_REQUEST_MAX_BYTES
+
+
+class _MediaData(NamedTuple):
+    content_bytes: bytes
+    mime_type: str
+
+
+def _content_media_data(
+    content: ContentAudio | ContentVideo | ContentDocument,
+) -> _MediaData:
+    """Decode audio, video or document content to its bytes and MIME type."""
     if isinstance(content, ContentAudio):
         file = content.audio
     elif isinstance(content, ContentVideo):
@@ -3124,6 +3147,21 @@ async def file_for_content(
             else content.mime_type
         ),
     )
+    return _MediaData(content_bytes, mime_type)
+
+
+async def file_for_content(
+    client: Client, content: ContentAudio | ContentVideo | ContentDocument
+) -> File:
+    media = _content_media_data(content)
+    return await _upload_file(client, media.content_bytes, media.mime_type)
+
+
+async def _upload_file(client: Client, content_bytes: bytes, mime_type: str) -> File:
+    # helper to write trace messages
+    def trace(message: str) -> None:
+        trace_message(logger, "Google Files", message)
+
     cache_key = _files_cache_key(client, content_bytes, mime_type)
     # we cache uploads for re-use, open the db where we track that
     # (track up to 1 million previous uploads)
