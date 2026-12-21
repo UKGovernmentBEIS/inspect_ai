@@ -1472,11 +1472,19 @@ def messages_from_responses_input(
                 messages.append(ChatMessageSystem(content=content))
         elif is_function_call_output(item):
             call_id = item.get("call_id")
+            # a named output without a call id (e.g. codex's goal objective) is valid
+            # and must keep its name/namespace to replay in the shape it arrived in
+            output_metadata: dict[str, Any] = {}
+            if isinstance(item.get("name"), str):
+                output_metadata["responses_name"] = item["name"]
+            if isinstance(item.get("namespace"), str):
+                output_metadata["responses_namespace"] = item["namespace"]
             messages.append(
                 ChatMessageTool(
                     tool_call_id=call_id,
                     function=function_calls_by_id.get(call_id) if call_id else None,
                     content=_tool_content_from_openai_tool_output(item["output"]),
+                    metadata=output_metadata or None,
                 )
             )
         elif is_custom_tool_call_output(item):
