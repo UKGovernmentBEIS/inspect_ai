@@ -296,6 +296,29 @@ def test_capture_counts_the_samples_the_run_will_actually_have(
     assert capture.overrides.epochs == 3
 
 
+def test_capture_records_a_transient_retry_limit_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The capture records a transient retry limit override."""
+    manifest_path = tmp_path / "manifest.json"
+    monkeypatch.setenv(INSPECT_EVAL_SET_CAPTURE, str(manifest_path))
+    monkeypatch.setenv(
+        INSPECT_EVAL_SET_OVERRIDES,
+        written(tmp_path, {"generate_config": {"max_transient_retries": 0}}),
+    )
+
+    with pytest.raises(SystemExit):
+        eval_set(
+            tasks=[overridable_task()],
+            log_dir=str(tmp_path / "logs"),
+            model="mockllm/model",
+            display="plain",
+        )
+
+    document = json.loads(manifest_path.read_bytes())
+    assert document["overrides"]["generate_config"] == {"max_transient_retries": 0}
+
+
 def test_capture_counts_the_samples_a_sample_id_selects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -16,7 +16,11 @@ from pydantic import (
 from shortuuid import uuid
 from typing_extensions import TypedDict
 
-from inspect_ai._sentinel._config import SentinelConfig, SentinelProxy
+from inspect_ai._sentinel._config import (
+    SentinelConfig,
+    SentinelEndpointConfig,
+    SentinelProxy,
+)
 from inspect_ai._util.constants import DESERIALIZING
 from inspect_ai._util.dateutil import UtcDatetimeStr
 from inspect_ai._util.error import EvalError, exception_message
@@ -1082,7 +1086,7 @@ class EvalScorer(BaseModel):
     """Scorer name"""
 
     score_name: str | None = Field(default=None)
-    """Name of this scorer's scores, if recorded: its key in a dict of scorers passed to `score()`, or the name generated for it when appended to a log that records names."""
+    """Name of this scorer's scores, if recorded: its key in a dict of scorers passed to `Task` or `score()`, or the name generated for it when appended to a log that records names."""
 
     options: dict[str, Any] | None = Field(default=None)
     """Scorer arguments"""
@@ -1246,6 +1250,12 @@ class EvalSpec(BaseModel):
 
     model_roles: dict[str, ModelConfig | list[ModelConfig]] | None = Field(default=None)
     """Model roles (a role bound to a list of models holds a list of configs)."""
+
+    sentinel_endpoints: dict[str, SentinelEndpointConfig] | None = Field(default=None)
+    """The endpoints the eval's own host let sentinel monitors call through `Host.fetch`, by name. A sidecar's endpoints are in its record log, not here.
+
+    Experimental: not yet a stable API; may change without notice.
+    """
 
     config: EvalConfig
     """Configuration values for eval."""

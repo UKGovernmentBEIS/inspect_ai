@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from logging import getLogger
 from pathlib import PurePath
 from typing import (
+    TYPE_CHECKING,
     Any,
     Awaitable,
     Callable,
@@ -280,6 +281,7 @@ from .scheduler import (
     _SampleRun,
 )
 from .store import DiskSampleStore, maybe_page_to_disk
+from .task import task_score_names
 from .task_source import TaskSource
 from .util import (
     sample_id_filter,
@@ -288,6 +290,9 @@ from .util import (
     slice_dataset,
     task_run_dir,
 )
+
+if TYPE_CHECKING:
+    from inspect_sentinel._integration import HostEndpoints
 
 py_logger = getLogger(__name__)
 
@@ -369,6 +374,9 @@ class EvalSampleSource(NamedTuple):
     generated sample ids from repeating (see `dynamic_id_token`).
     `prior_eval_id` is the prior log's eval id: the eval a reused sample
     comes from (the tamper-evident store's start record holds it).
+    `prior_score_scorers` maps each score name the prior log's header records
+    to the name of the scorer that produced it, so a reused score is
+    attributed to its producer whatever the task's scorers are now.
     """
 
     lookup: SampleLookup
@@ -376,6 +384,7 @@ class EvalSampleSource(NamedTuple):
     prior_checkpoints_dir: str | None = None
     prior_created: str | None = None
     prior_eval_id: str | None = None
+    prior_score_scorers: dict[str, str] = {}
 
 
 # Bound on concurrent checkpoint-dir probes/deletes in `run_sample` (a retry
@@ -863,6 +872,8 @@ class TaskRunOptions:
     sentinel: "SentinelRoot | None" = field(default=None)
     sentinel_proxy: SentinelProxy | None = field(default=None)
     """Resolved root protocol of the task's sentinel."""
+    sentinel_endpoints: "HostEndpoints | None" = field(default=None)
+    """The endpoints the task's sentinel may call, which `eval_run` closes."""
     solver: Solver | None = field(default=None)
     scanner: "Scanners | None" = field(default=None)
     scan_id: str | None = field(default=None)
@@ -1119,6 +1130,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
         options.sentinel,
         options.task.metadata,
         options.task.description,
+        options.sentinel_endpoints,
     )
 
     # an attempt cancelled before it started (its abort was requested before
@@ -1458,9 +1470,16 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
     # and aggregation use the same names
     scorer_names: list[str] | None = None
     if scorers:
-        scorer_names = []
-        for s in scorers:
-            scorer_names.append(unique_scorer_name(s, scorer_names))
+        scorer_names = task_score_names(task)
+        if scorer_names is None:
+            scorer_names = []
+            for s in scorers:
+                scorer_names.append(unique_scorer_name(s, scorer_names))
+
+    # the scorer that produced each named score of the prior log: a reused
+    # sample's score is attributed to it (a score the prior header gives no
+    # name for keeps its key as the attribution, as before)
+    score_scorers = sample_source.prior_score_scorers if sample_source else {}
 
     scorer_profiles = (
         [registry_log_name(scorer) for scorer in scorers if is_registry_object(scorer)]
@@ -1885,7 +1904,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                                     score=score,
                                     sample_id=previous_sample.id,
                                     sample_metadata=previous_sample.metadata,
-                                    scorer=key,
+                                    scorer=score_scorers.get(key, key),
                                 )
                                 for key, score in previous_sample.scores.items()
                             }
@@ -3113,7 +3132,7 @@ async def _task_run_sample_attempt(
         sample_transcript._subscribe(on_sample_event)
         init_sample_record_writer(sample_record_writer)
         if scorers:
-            init_scoring_context(scorers, Target(sample.target))
+            init_scoring_context(scorers, Target(sample.target), scorer_names)
         init_sample_assistant_internal()
 
         # use sandbox if provided
@@ -4556,6 +4575,12 @@ def eval_log_sample_source(
             + "reusing prior samples by id and running only the newly added samples."
         )
 
+    prior_score_scorers = {
+        eval_scorer.score_name: eval_scorer.name
+        for eval_scorer in eval_log.eval.scorers or []
+        if eval_scorer.score_name is not None
+    }
+
     if eval_log_info:
         reader: AsyncZipReader | None = None
 
@@ -4585,6 +4610,7 @@ def eval_log_sample_source(
             prior_checkpoints_dir=eval_checkpoints_dir,
             prior_created=eval_log.eval.created,
             prior_eval_id=eval_log.eval.eval_id,
+            prior_score_scorers=prior_score_scorers,
         )
     else:
 
@@ -4609,6 +4635,7 @@ def eval_log_sample_source(
             prior_checkpoints_dir=eval_checkpoints_dir,
             prior_created=eval_log.eval.created,
             prior_eval_id=eval_log.eval.eval_id,
+            prior_score_scorers=prior_score_scorers,
         )
 
 

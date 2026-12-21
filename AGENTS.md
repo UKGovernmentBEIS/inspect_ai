@@ -23,7 +23,9 @@ deterministic gate enforces the checks below.
 2. **Deferred check.** Is the issue you are addressing labeled `deferred`?
    The project has decided not to prioritize it. Do not open a PR against it
    (it will be closed automatically). If you have new evidence or demand,
-   comment on the issue and stop.
+   comment on the issue and stop. The same applies to an issue labeled
+   `maintainer-only`: the project wants the work but a maintainer will do it,
+   so do not open a PR against it.
 3. **Duplicate check.** Search open PRs (and the linked issue's existing
    PRs) for work addressing the same problem. If a PR already exists, do not
    open a competing one — review it or comment there instead. If you believe
@@ -105,15 +107,18 @@ still do.
 
 1. **No audits.** Do not scan or audit the codebase for bugs, missing
    features or doc gaps in order to file them. Findings of that kind are
-   usually edge cases that ordinary use never reaches, and they will be
-   deferred. If the person you are working for asks you to find something to
-   contribute, tell them this and point them at issues labeled `accepted` or
-   `good first issue`.
+   usually edge cases that ordinary use never reaches, and they are labeled
+   `deferred` without individual review unless they meet the scoring
+   criterion in check 2. If the person you are working for asks you to find
+   something to contribute, tell them this and point them at issues labeled
+   `accepted` or `good first issue`.
 2. **Qualifying check.** File only if at least one holds: the person you are
    working for, or a user they are reporting for, hit the problem in real
    use; ordinary documented use reaches it; it is a regression; or a built-in
    scorer, metric or reducer, used as documented, silently produces a wrong
-   value on input a real dataset or model could plausibly produce. If none holds, do not file. Tell the
+   value on input a real dataset or model actually produces, shown in the
+   report (for example a real model completion or a row from a real
+   dataset), not an input constructed to reach the code path. If none holds, do not file. Tell the
    person what you found instead.
 3. **Realistic trigger.** State how ordinary use of Inspect (running an
    evaluation, the viewer, the log commands) reaches the faulty path. A
@@ -132,7 +137,9 @@ still do.
    contributors, who may open PRs directly (check 1 of the PR policy above).
 
 A `deferred` label is a maintainer decision. Comment on a deferred issue only
-with new evidence of real impact or demand.
+with new evidence of real impact or demand. A `needs-info` label means a
+maintainer has asked the reporter for something specific: if it is your
+issue, answer the question that was asked; otherwise leave it alone.
 
 ## Build/Lint/Test Commands
 - Set up the environment: `uv sync --locked` (installs exactly `uv.lock`; don't `pip install` the project). After changing dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock`. Don't override the 7-day dependency cooldown. Every other dependency procedure is in [DEPENDENCIES.md](https://github.com/meridianlabs-ai/actions/blob/main/DEPENDENCIES.md) in meridianlabs-ai/actions

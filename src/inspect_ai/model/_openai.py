@@ -62,6 +62,7 @@ from inspect_ai._util.content import (
     ContentImage,
     ContentReasoning,
     ContentText,
+    ContentVideo,
 )
 from inspect_ai._util.http import (
     is_retryable_http_status,
@@ -424,6 +425,9 @@ async def openai_chat_message(
     reasoning_handler: Callable[[ContentReasoning], dict[str, JsonValue] | str]
     | None = None,
     cache_breakpoints: bool = False,
+    *,
+    video_handler: Callable[[ContentVideo], ChatCompletionContentPartParam]
+    | None = None,
 ) -> ChatCompletionMessageParam:
     if message.role == "system":
         match system_role:
@@ -449,7 +453,9 @@ async def openai_chat_message(
                 message.content
                 if isinstance(message.content, str)
                 else [
-                    await openai_chat_completion_part(content, cache_breakpoints)
+                    video_handler(content)
+                    if isinstance(content, ContentVideo) and video_handler is not None
+                    else await openai_chat_completion_part(content, cache_breakpoints)
                     for content in message.content
                 ]
             ),
@@ -1882,7 +1888,7 @@ def openai_media_filter(key: JsonValue | None, value: JsonValue) -> JsonValue:
         for v in value:
             if isinstance(v, dict) and "image_url" in v:
                 v.update(image_url=BASE_64_DATA_REMOVED)
-    if key == "image_url" and isinstance(value, dict) and "url" in value:
+    if key in ("image_url", "video_url") and isinstance(value, dict) and "url" in value:
         url = str(value.get("url"))
         if url.startswith("data:"):
             value = copy(value)

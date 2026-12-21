@@ -316,6 +316,7 @@ _CACHE_KEY_DROPPED_FIELDS = {
     "max_connections",
     "adaptive_connections",
     "max_retries",
+    "max_transient_retries",
     "timeout",
     "stream_idle_timeout",
     "cache",
