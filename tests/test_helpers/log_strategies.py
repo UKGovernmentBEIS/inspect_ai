@@ -60,7 +60,6 @@ from inspect_ai.event import (
 )
 from inspect_ai.log import EvalSample
 from inspect_ai.log._condense import (
-    MAX_JSON_VALUE_DEPTH,
     WalkContext,
     events_attachment_fn,
     mark_attachments_resolved,
@@ -87,6 +86,16 @@ REF_PREFIXES = ("attachment://", "tc://")
 
 POOL_THRESHOLD = 100
 """Event text longer than this is pooled as an attachment (`events_attachment_fn`)."""
+
+MAX_JSON_DEPTH = 230
+"""Deepest JSON value drawn by default.
+
+Known bug: condensing replaces content nested deeper than
+`MAX_JSON_VALUE_DEPTH` (240), counted from the sample, even when the log
+writer could write it (test_writable_deep_content_survives_condensing). This
+leaves room for a value's own position in the sample. It is fixed here,
+not derived from that limit, so lowering the limit fails the properties.
+"""
 
 _PNG = base64.b64encode(b"\x89PNG\r\n\x1a\n" + bytes(range(40))).decode()
 DATA_URIS = (
@@ -187,7 +196,7 @@ def json_values(
     text: st.SearchStrategy[str],
     keys: st.SearchStrategy[str],
     floats: st.SearchStrategy[float],
-    max_depth: int = MAX_JSON_VALUE_DEPTH - 10,
+    max_depth: int = MAX_JSON_DEPTH,
 ) -> st.SearchStrategy[JsonValue]:
     """JSON values, with NaN and the infinities, and occasionally deep nesting.
 
@@ -195,11 +204,7 @@ def json_values(
         text: Strings.
         keys: Dict keys.
         floats: Floats.
-        max_depth: Deepest nesting drawn. Known bug: condensing replaces
-            content nested deeper than `MAX_JSON_VALUE_DEPTH`, counted from
-            the sample, even when the log writer could write it
-            (test_writable_deep_content_survives_condensing). The default
-            leaves room for a value's own position in the sample.
+        max_depth: Deepest nesting drawn.
     """
     scalars: st.SearchStrategy[JsonValue] = st.one_of(
         st.none(),
@@ -349,13 +354,14 @@ def _completion_not_a_reference_to_first_choice(output: ModelOutput) -> bool:
     # (test_completion_equal_to_a_reference_reads_back_as_written).
     if not output.choices:
         return True
-    text = output.choices[0].message.text
+    message = output.choices[0].message
+    # The walker gets a copy, so nothing it does reaches the sample.
     condensed = walk_chat_message(
-        output.choices[0].message,
+        message.model_copy(deep=True),
         events_attachment_fn({}, escape_refs=True),
         WalkContext(message_cache={}, only_core=False),
     ).text
-    return output.completion != condensed or condensed == text
+    return output.completion != condensed or condensed == message.text
 
 
 def scores(slots: Slots) -> st.SearchStrategy[Score]:
@@ -573,7 +579,7 @@ def _encodable(text: str) -> bool:
 def eval_samples(
     draw: st.DrawFn,
     max_events: int = 6,
-    max_depth: int = MAX_JSON_VALUE_DEPTH - 10,
+    max_depth: int = MAX_JSON_DEPTH,
     surrogates: bool = False,
     non_finite: bool = True,
 ) -> EvalSample:

@@ -33,14 +33,13 @@ from typing import Any, Literal
 import pytest
 from hypothesis import HealthCheck, example, given, settings
 from pydantic import ValidationError
-from test_helpers.log_strategies import eval_samples
+from test_helpers.log_strategies import MAX_JSON_DEPTH, eval_samples
 
 from inspect_ai._util.hash import content_key
 from inspect_ai.event import Event, InfoEvent, ModelEvent, SubtaskEvent
 from inspect_ai.log import EvalSample
 from inspect_ai.log._condense import (
     ATTACHMENT_PROTOCOL,
-    MAX_JSON_VALUE_DEPTH,
     SampleSerializationError,
     condense_sample,
     is_log_serializable,
@@ -178,6 +177,22 @@ def _finite_versions() -> EvalSample:
     )
 
 
+def _nested(depth: int) -> Any:
+    value: Any = None
+    for i in range(depth):
+        value = [value] if i % 2 else {"k": value}
+    return value
+
+
+def _deepest_info() -> EvalSample:
+    """An `InfoEvent` with data as deep as the strategies draw.
+
+    The strategies may not draw it in a run; this example always runs, so
+    lowering `MAX_JSON_VALUE_DEPTH` below it fails the properties.
+    """
+    return _sample(events=[InfoEvent(data=_nested(MAX_JSON_DEPTH))])
+
+
 def _condense(sample: EvalSample) -> EvalSample | None:
     """Condense the sample, or None when it is too deep for the log writer.
 
@@ -231,6 +246,7 @@ def _write_then_read(sample: EvalSample, expected: Any, log_file: str) -> None:
 
 @_settings
 @example(sample=_finite_versions())
+@example(sample=_deepest_info())
 @given(sample=eval_samples())
 def test_condense_then_resolve_full_returns_the_sample(sample: EvalSample) -> None:
     expected = _snapshot(sample)
@@ -242,6 +258,7 @@ def test_condense_then_resolve_full_returns_the_sample(sample: EvalSample) -> No
 
 @_settings
 @example(sample=_finite_versions())
+@example(sample=_deepest_info())
 @given(sample=eval_samples())
 def test_condense_then_resolve_core_then_full_returns_the_sample(
     sample: EvalSample,
@@ -383,13 +400,6 @@ def _known_bug(reason: str, error: type[Exception], match: str) -> pytest.MarkDe
     )
 
 
-def _nested(depth: int) -> Any:
-    value: Any = None
-    for i in range(depth):
-        value = [value] if i % 2 else {"k": value}
-    return value
-
-
 @_known_bug(
     "condensing replaces JSON nested past MAX_JSON_VALUE_DEPTH even when the "
     "log writer could write it",
@@ -397,7 +407,7 @@ def _nested(depth: int) -> Any:
     r"^\.events\[0\]\.data[.k\[0\]]*: read back '<max nesting depth exceeded>'",
 )
 def test_writable_deep_content_survives_condensing() -> None:
-    sample = _sample(events=[InfoEvent(data=_nested(MAX_JSON_VALUE_DEPTH + 1))])
+    sample = _sample(events=[InfoEvent(data=_nested(241))])
     assert is_log_serializable(sample)
     expected = _snapshot(sample)
     _assert_same(resolve_sample_attachments(condense_sample(sample), "full"), expected)
