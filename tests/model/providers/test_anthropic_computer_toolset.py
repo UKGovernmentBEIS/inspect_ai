@@ -186,7 +186,7 @@ def test_computer_toolset_model_arg_rejected_off_claude_api_and_vertex(
     with pytest.raises(PrerequisiteError) as exc_info:
         computer_param(model_name, computer_toolset=True)
     message = str(exc_info.value.message)
-    assert "only offered on the Claude API and Vertex" in message
+    assert "not offered for" in message
     assert "computer_toolset=true" in message
 
 

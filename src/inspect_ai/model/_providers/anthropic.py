@@ -2542,9 +2542,9 @@ class AnthropicAPI(ModelAPI):
                 if not self.computer_toolset_available():
                     raise PrerequisiteError(
                         f"Anthropic's computer toolset (computer_toolset_20260801) "
-                        f"is only offered on the Claude API and Vertex, not for "
-                        f"'{self.service_model_name()}' on this platform. Remove "
-                        "computer_toolset=true to use the legacy computer tool."
+                        f"is not offered for '{self.service_model_name()}' on this "
+                        "platform. Remove computer_toolset=true to use the legacy "
+                        "computer tool."
                     )
                 if computer.toolset is None:
                     raise PrerequisiteError(

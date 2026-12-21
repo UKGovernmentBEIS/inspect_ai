@@ -396,8 +396,8 @@ _CLAUDE_4_UNLISTED = replace(
 # reject `disabled` with a 400. A Claude 5 name with no row of its own is
 # assumed to do the same.
 # Claude 5 added server-side fallback; Sonnet 5 and Haiku 5.5 don't offer it.
-# Each release permits its own targets: Opus 4.8 for Fable, Opus 5 and Opus
-# 5.5, and Sonnet 5 for Sonnet 5.5, which rejects Opus 4.8. No target is
+# Each release permits its own targets: Opus 4.8 for Fable and Opus 5 to 5.6,
+# and Sonnet 5 for Sonnet 5.5 and 5.6, which reject Opus 4.8. No target is
 # assumed for Mythos, which is unverified, or for a Claude 5 line this table
 # doesn't list.
 # The toolset is GA for Fable and Mythos, so they use it where it is offered.
