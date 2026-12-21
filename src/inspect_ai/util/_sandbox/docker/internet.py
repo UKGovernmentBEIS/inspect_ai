@@ -9,10 +9,11 @@ logger = getLogger(__name__)
 
 _SETTING = "allow_internet"
 _GUIDANCE = (
-    f"To allow internet access, set top-level x-inspect_docker_sandbox.{_SETTING} "
-    "to true. To block it, set network_mode: none on the service, or attach it "
-    "only to internal networks (internal: true) without a custom name, driver, "
-    "driver options or external definition.\n\n"
+    "If internet access is acceptable, set top-level "
+    f"x-inspect_docker_sandbox.{_SETTING} to true, which turns off this check for "
+    "every service. To block internet access, set network_mode: none on the "
+    "service, or attach it only to internal networks (internal: true) without a "
+    "custom name, driver, driver options or external definition.\n\n"
     "See https://inspect.aisi.org.uk/sandboxing.html#internet-access"
 )
 
