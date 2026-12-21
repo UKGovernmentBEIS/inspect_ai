@@ -58,7 +58,7 @@ def cache_dir(tmp_path: Path) -> Iterator[Path]:
         yield tmp_path
 
 
-def test_eval_staging_dir_strips_eval_suffix(cache_dir: Path) -> None:
+def test_eval_staging_dir_strips_checkpoints_suffix(cache_dir: Path) -> None:
     assert _eval_staging_dir("/logs/foo.checkpoints") == str(
         cache_dir / "checkpoints/foo-60b5e5a34729"
     )
@@ -94,7 +94,7 @@ def test_eval_staging_dir_keyed_by_destination_not_log(cache_dir: Path) -> None:
 
 
 def test_eval_staging_dir_passthrough_when_no_suffix(cache_dir: Path) -> None:
-    """Basename without the `.eval` suffix is used as-is."""
+    """Destination basename is kept (minus `.checkpoints`) for recognizability."""
     assert _eval_staging_dir("/logs/raw_name.checkpoints") == str(
         cache_dir / "checkpoints/raw_name-80e511dab613"
     )

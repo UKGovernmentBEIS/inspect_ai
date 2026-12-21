@@ -13,7 +13,6 @@ import base64
 import json
 import logging
 import os
-import shutil
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -3013,32 +3012,30 @@ async def test_active_sample_teardown_leaves_other_evals_staging(
         assert other_staging.is_dir()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="chmod read-only dirs are POSIX-only")
 async def test_active_sample_teardown_staging_failure_warns(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     # Deletion errors reach the warning handler; teardown must not
     # mask the sample's own outcome.
+    if os.geteuid() == 0:
+        pytest.skip("read-only dirs do not block rmtree for root")
     with _patch_staging_cache_dir(tmp_path):
         log_location = "s3://bucket/t.eval"
         staging = await _staging_for("s3://bucket/t.checkpoints")
-        real_rmtree = shutil.rmtree
-
-        def failing_rmtree(path: str, **kw: object) -> None:
-            if str(path) == str(staging):
-                raise OSError("disk busy")
-            real_rmtree(path, **kw)  # type: ignore[arg-type]
-
-        with (
-            _remote_hydration(staging),
-            patch(
-                "inspect_ai.util._checkpoint._layout.staging_dir.shutil.rmtree",
-                side_effect=failing_rmtree,
-            ),
-            caplog.at_level(logging.WARNING),
-        ):
-            async with _active_sample(log_location) as active:
-                async with active.checkpointer:
-                    pass
+        # A read-only subdir makes the real rmtree fail; with
+        # ignore_errors=True it would silently leave staging behind.
+        locked = staging / "locked"
+        locked.mkdir()
+        (locked / "pack").write_text("pack")
+        locked.chmod(0o500)
+        try:
+            with _remote_hydration(staging), caplog.at_level(logging.WARNING):
+                async with _active_sample(log_location) as active:
+                    async with active.checkpointer:
+                        pass
+        finally:
+            locked.chmod(0o700)
         assert staging.is_dir()
         assert any(
             "failed to remove sample staging dir" in r.message for r in caplog.records
