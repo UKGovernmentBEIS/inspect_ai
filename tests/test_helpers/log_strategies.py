@@ -58,7 +58,6 @@ from inspect_ai.event import (
     SubtaskEvent,
     ToolEvent,
 )
-from inspect_ai.event._pool import _msg_hash
 from inspect_ai.log import EvalSample
 from inspect_ai.log._condense import (
     MAX_JSON_VALUE_DEPTH,
@@ -79,7 +78,6 @@ from inspect_ai.model import (
     ModelCall,
     ModelOutput,
 )
-from inspect_ai.model._chat_message import logged_json
 from inspect_ai.scorer import Score
 from inspect_ai.tool import ToolCall, ToolInfo
 from inspect_ai.tool._tool_call import ToolCallContent
@@ -530,20 +528,31 @@ def events(
     return leaves
 
 
-def _versions_pool_apart(events: list[Event]) -> bool:
-    """Whether the message pool keeps apart every version of a message.
+def _non_finite_as_none(value: object) -> object:
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: _non_finite_as_none(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_non_finite_as_none(item) for item in value]
+    return value
+
+
+def _no_versions_differ_only_in_null(events: list[Event]) -> bool:
+    """Whether no two model input messages differ only in NaN, infinity or None.
 
     Known bug: the pool key encodes NaN, the infinities and None alike, so a
     version that differs from another only there reads back as the other
-    (test_message_versions_with_one_pool_key_read_back).
+    (test_message_versions_with_one_pool_key_read_back). This is computed
+    apart from the pool's own key, so a regression in the key is not hidden.
     """
-    versions = {
-        (_msg_hash(message), logged_json(message))
+    dumps = {
+        repr(message.model_dump()): repr(_non_finite_as_none(message.model_dump()))
         for event in events
         if isinstance(event, ModelEvent)
         for message in event.input
     }
-    return len(versions) == len({key for key, _ in versions})
+    return len(dumps) == len(set(dumps.values()))
 
 
 def _eval_errors(slots: Slots) -> st.SearchStrategy[EvalError]:
@@ -602,7 +611,7 @@ def eval_samples(
         store=draw(json_dicts(slots)),
         events=draw(
             events(slots, conversation, max_size=max_events).filter(
-                _versions_pool_apart
+                _no_versions_differ_only_in_null
             )
         ),
         error=draw(st.none() | _eval_errors(slots)),

@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import pytest
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from pydantic import ValidationError
 from test_helpers.log_strategies import eval_samples
 
@@ -151,6 +151,33 @@ def _sample(**fields: Any) -> EvalSample:
     )
 
 
+def _model_event(
+    input: list[ChatMessage] | None = None, output: ModelOutput | None = None
+) -> ModelEvent:
+    return ModelEvent(
+        model="model",
+        input=input or [],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+        output=output or ModelOutput(),
+    )
+
+
+def _finite_versions() -> EvalSample:
+    """Two versions of a message under one id that differ in a finite value.
+
+    Each must read back as written. The strategies leave out versions that
+    differ only in NaN, the infinities or None (a known bug); this example
+    runs unfiltered.
+    """
+    message = ChatMessageUser(content=[ContentData(data={"k": 1})])
+    version = message.model_copy(update={"content": [ContentData(data={"k": 2})]})
+    return _sample(
+        events=[_model_event(input=[message]), _model_event(input=[version])]
+    )
+
+
 def _condense(sample: EvalSample) -> EvalSample | None:
     """Condense the sample, or None when it is too deep for the log writer.
 
@@ -203,6 +230,7 @@ def _write_then_read(sample: EvalSample, expected: Any, log_file: str) -> None:
 
 
 @_settings
+@example(sample=_finite_versions())
 @given(sample=eval_samples())
 def test_condense_then_resolve_full_returns_the_sample(sample: EvalSample) -> None:
     expected = _snapshot(sample)
@@ -213,6 +241,7 @@ def test_condense_then_resolve_full_returns_the_sample(sample: EvalSample) -> No
 
 
 @_settings
+@example(sample=_finite_versions())
 @given(sample=eval_samples())
 def test_condense_then_resolve_core_then_full_returns_the_sample(
     sample: EvalSample,
@@ -226,6 +255,7 @@ def test_condense_then_resolve_core_then_full_returns_the_sample(
 
 
 @_settings
+@example(sample=_finite_versions())
 @given(sample=eval_samples())
 def test_eval_log_write_then_read_returns_the_sample(
     tmp_path_factory: pytest.TempPathFactory, sample: EvalSample
@@ -237,6 +267,7 @@ def test_eval_log_write_then_read_returns_the_sample(
 
 
 @_settings
+@example(sample=_finite_versions())
 @given(sample=eval_samples(max_depth=_JSON_READ_DEPTH))
 def test_json_log_write_then_read_returns_the_sample(
     tmp_path_factory: pytest.TempPathFactory, sample: EvalSample
@@ -252,6 +283,7 @@ def test_json_log_write_then_read_returns_the_sample(
 
 @pytest.mark.parametrize("resolve", [False, "core", "full"])
 @_settings
+@example(sample=_finite_versions())
 @given(sample=eval_samples(max_depth=_JSON_READ_DEPTH))
 def test_rewriting_a_read_log_returns_the_sample(
     tmp_path_factory: pytest.TempPathFactory,
@@ -484,19 +516,6 @@ def test_sample_buffer_keeps_non_finite_floats(tmp_path: Path) -> None:
     assert isinstance(read_back, SubtaskEvent)
     assert isinstance(read_back.result, float) and math.isnan(read_back.result), (
         f"result read back as {read_back.result!r}"
-    )
-
-
-def _model_event(
-    input: list[ChatMessage] | None = None, output: ModelOutput | None = None
-) -> ModelEvent:
-    return ModelEvent(
-        model="model",
-        input=input or [],
-        tools=[],
-        tool_choice="auto",
-        config=GenerateConfig(),
-        output=output or ModelOutput(),
     )
 
 
