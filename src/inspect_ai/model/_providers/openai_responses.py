@@ -48,7 +48,6 @@ from inspect_ai.model._generate_config import has_image_output
 from inspect_ai.model._providers._openai_batch import OpenAIBatcher
 from inspect_ai.tool import ToolChoice, ToolInfo
 from inspect_ai.tool._mcp._remote import redact_responses_mcp_tools
-from inspect_ai.tool._tools._computer._computer import is_computer_tool_info
 from inspect_ai.util._json import json_schema_dump
 
 from .._chat_message import ChatMessage
@@ -67,8 +66,8 @@ from .._openai import (
 )
 from .._openai_models import cap_reasoning_effort
 from .._openai_responses import (
-    RESPONSES_VERBATIM,
     ResponsesModelInfo,
+    is_computer_tool_param,
     message_bypasses_content_conversion,
     model_usage_from_response_usage,
     openai_responses_chat_choices,
@@ -257,13 +256,10 @@ async def generate_responses(
                 responses_store=responses_store,
                 tools=len(tools) > 0,
                 tool_params=[] if isinstance(tool_params, NotGiven) else tool_params,
-                # a verbatim tool is sent as given (a function or custom tool),
-                # not as OpenAI's computer tool, which is what requires store
-                has_computer_tool=any(
-                    is_computer_tool_info(t)
-                    and RESPONSES_VERBATIM not in (t.options or {})
-                    for t in tools
-                ),
+                # only OpenAI's computer tool requires store, not a computer()
+                # tool that is sent as a function tool
+                has_computer_tool=isinstance(tool_params, list)
+                and any(is_computer_tool_param(param) for param in tool_params),
             ),
         )
         if isinstance(background, bool):
