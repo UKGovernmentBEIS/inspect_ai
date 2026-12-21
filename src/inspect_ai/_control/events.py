@@ -592,7 +592,7 @@ def _project(event: "Event", *, content: bool, full: bool) -> dict[str, Any]:
         out["member"] = getattr(event, "member", None)
         if content:
             out["data"] = _truncate(_to_text(getattr(event, "data", None)))
-    if et in ("communication", "swarm"):
+    if et in ("communication", "message", "swarm"):
         out = _escape_surrogates_in(out)
     return out
 
@@ -616,7 +616,7 @@ def _escape_surrogates(text: str) -> str:
 def _escape_surrogates_in(value: Any) -> Any:
     """Escape lone surrogates in every string of a projected value.
 
-    Producers record the strings of communication and swarm events as given
+    Producers record the strings of communication, message and swarm events as given
     (a refused record's text included), so any of them can hold one.
     """
     if isinstance(value, str):
