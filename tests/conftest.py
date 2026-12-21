@@ -33,9 +33,9 @@ if TYPE_CHECKING:
 
 sys.path.append(os.path.join(os.path.dirname(__file__), "helpers"))
 
-# Property tests run few examples by default, to keep the suite fast; set
-# HYPOTHESIS_PROFILE=long to search harder.
-settings.register_profile("ci", max_examples=25, deadline=None)
+# Property tests run few, fixed examples by default, so the suite stays fast
+# and a run's result doesn't vary; set HYPOTHESIS_PROFILE=long to search harder.
+settings.register_profile("ci", max_examples=25, deadline=None, derandomize=True)
 settings.register_profile("long", max_examples=2000, deadline=None)
 settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "ci"))
 
