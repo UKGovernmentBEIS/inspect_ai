@@ -594,7 +594,9 @@ def test_committed_package_data_globs_match_source_files(
         for p in package.rglob("*")
         if p.is_file() and "ts-mono" not in p.parts
     ]
-    globs = pypi_release.read_package_data_globs()
+    globs = pypi_release.read_package_data_globs(
+        Path(__file__).parents[3] / "pyproject.toml"
+    )
     assert "binaries/*" in globs
     for pattern in globs:
         if pattern != "binaries/*":
@@ -631,6 +633,41 @@ def test_pypi_verify_dist_accepts_matching_version(
 ) -> None:
     _write_dist(tmp_path / "dist", "0.3.278", "0.3.278")
     pypi_release.verify_dist(tmp_path / "dist", "0.3.278", "9")
+
+
+@pytest.mark.parametrize(
+    "tree_globs,error",
+    [
+        (_WHEEL_GLOBS, None),
+        (
+            [*_WHEEL_GLOBS, "log/_formats/LICENSE-harbor"],
+            "'log/_formats/LICENSE-harbor' matches no files",
+        ),
+    ],
+)
+def test_pypi_verify_dist_holds_the_build_to_its_own_package_data(
+    pypi_release: ModuleType,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tree_globs: list[str],
+    error: str | None,
+) -> None:
+    """The wheel gate reads the package-data list of the tree it verifies.
+
+    The parity check rebuilds an older tag with the current script, so a
+    file added to the list after that release must not fail its build.
+    """
+    globs = ", ".join(json.dumps(glob) for glob in tree_globs)
+    (tmp_path / "pyproject.toml").write_text(
+        f"[tool.setuptools.package-data]\ninspect_ai = [{globs}]\n"
+    )
+    _write_dist(tmp_path / "dist", "0.3.278", "0.3.278")
+    monkeypatch.chdir(tmp_path)
+    if error is None:
+        pypi_release.verify_dist(Path("dist"), "0.3.278", "9")
+    else:
+        with pytest.raises(RuntimeError, match=error):
+            pypi_release.verify_dist(Path("dist"), "0.3.278", "9")
 
 
 @pytest.mark.usefixtures("wheel_globs")
