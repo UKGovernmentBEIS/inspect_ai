@@ -60216,6 +60216,7 @@ var eventWalk = byKind("event", {
 		result: toolResult,
 		events: nestedEvents
 	}),
+	message: fields$1({ message: message$6 }),
 	info: fields$1({ data: json }),
 	communication: fields$1({
 		send: fields$1({
@@ -70405,6 +70406,12 @@ var insertAt = (state, index, m) => {
 		if (id) state.positions.set(id, i);
 	}
 };
+var appendIfNew = (state, m) => {
+	if (m?.id && !state.positions.has(m.id)) {
+		state.positions.set(m.id, state.messages.length);
+		state.messages.push(m);
+	}
+};
 var processEvent = (state, e) => {
 	let cursor = state.messages.length - 1;
 	const seenInEvent = /* @__PURE__ */ new Set();
@@ -70418,11 +70425,7 @@ var processEvent = (state, e) => {
 			insertAt(state, cursor, m);
 		}
 	}
-	const out = e.output.choices[0]?.message;
-	if (out?.id && !state.positions.has(out.id)) {
-		state.positions.set(out.id, state.messages.length);
-		state.messages.push(out);
-	}
+	appendIfNew(state, e.output.choices[0]?.message);
 };
 /**
 * Reconstruct the conversation message list shown in the running-sample
@@ -70453,7 +70456,9 @@ var processEvent = (state, e) => {
 	const priorLen = state.messages.length;
 	for (let i = startFrom; i < events.length; i++) {
 		const e = events[i];
-		if (e !== void 0 && isSuccessfulModelEvent(e)) processEvent(state, e);
+		if (e === void 0) continue;
+		if (e.event === "message") appendIfNew(state, e.message);
+		else if (isSuccessfulModelEvent(e)) processEvent(state, e);
 	}
 	state.events = events;
 	if (!canReuse || state.messages.length !== priorLen) state.lastResult = state.messages.slice();
@@ -72640,6 +72645,7 @@ var eventTypeValues = [
 	"state",
 	"store",
 	"model",
+	"message",
 	"logger",
 	"info",
 	"step",
@@ -76308,6 +76314,7 @@ var reviewDecisionLabels = {
 			});
 			return `Tool: ${title}`;
 		}
+		case "message": return `Message: ${event.message.role}`;
 		case "error": return "Error";
 		case "logger": return event.message.level;
 		case "info": return "Info" + (event.source ? ": " + event.source : "");
@@ -76977,6 +76984,13 @@ var drawnCall = (call) => {
 			if (toolEvent.error?.message) fields.push(["error", toolEvent.error.message]);
 			break;
 		}
+		case "message": {
+			const message = event.message;
+			for (const text of contentTexts(message.content)) fields.push([message.role, text]);
+			if (message.role === "tool" && message.error) fields.push(["error", message.error.message]);
+			if (find && message.role === "assistant") for (const call of message.tool_calls ?? []) fields.push(...drawnCall(call).fields);
+			break;
+		}
 		case "error": {
 			const errorEvent = event;
 			if (errorEvent.error.message) fields.push(["message", errorEvent.error.message]);
@@ -77158,7 +77172,7 @@ var drawnCall = (call) => {
 		if (fields.length === 0) return `## ${title}`;
 		return `## ${title}\n\n${fields.map(([key, value]) => {
 			const label = titleCase(key);
-			const prose = kProseFields.has(key);
+			const prose = event.event === "message" ? event.message.role !== "tool" : kProseFields.has(key);
 			if (value.includes("\n")) return `**${label}**\n\n${prose ? quoted(value) : fenced(value)}`;
 			if (!prose && looksLikeJson(value)) return `**${label}**\n\n${fenced(value)}`;
 			return `**${label}:** ${kCodeLikeFields.has(key) ? inlineCode(value) : value}`;
@@ -77853,6 +77867,75 @@ var LoggerEventView = (t0) => {
 		$[23] = t12;
 	} else t12 = $[23];
 	return t12;
+};
+// ../../packages/inspect-components/src/transcript/MessageEventView.tsx
+var MessageEventView = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(19);
+	const { eventNode, className, context } = t0;
+	const event = eventNode.event;
+	const messageLabels = context?.messageLabels;
+	const t1 = eventNode.id;
+	let t2;
+	if ($[0] !== event) {
+		t2 = eventTitle(event);
+		$[0] = event;
+		$[1] = t2;
+	} else t2 = $[1];
+	let t3;
+	if ($[2] !== event.timestamp) {
+		t3 = event.timestamp ? formatDateTime$1(new Date(event.timestamp)) : void 0;
+		$[2] = event.timestamp;
+		$[3] = t3;
+	} else t3 = $[3];
+	const t4 = `${eventNode.id}-message`;
+	let t5;
+	if ($[4] !== event.message) {
+		t5 = [event.message];
+		$[4] = event.message;
+		$[5] = t5;
+	} else t5 = $[5];
+	let t6;
+	if ($[6] !== messageLabels) {
+		t6 = messageLabels ? { messageLabels } : { show: false };
+		$[6] = messageLabels;
+		$[7] = t6;
+	} else t6 = $[7];
+	let t7;
+	if ($[8] === Symbol.for("react.memo_cache_sentinel")) {
+		t7 = { collapseToolMessages: false };
+		$[8] = t7;
+	} else t7 = $[8];
+	let t8;
+	if ($[9] !== t4 || $[10] !== t5 || $[11] !== t6) {
+		t8 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ChatView, {
+			id: t4,
+			messages: t5,
+			labels: t6,
+			tools: t7
+		});
+		$[9] = t4;
+		$[10] = t5;
+		$[11] = t6;
+		$[12] = t8;
+	} else t8 = $[12];
+	let t9;
+	if ($[13] !== className || $[14] !== eventNode.id || $[15] !== t2 || $[16] !== t3 || $[17] !== t8) {
+		t9 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EventPanel, {
+			eventNodeId: t1,
+			title: t2,
+			className,
+			subTitle: t3,
+			icon: "message",
+			children: t8
+		});
+		$[13] = className;
+		$[14] = eventNode.id;
+		$[15] = t2;
+		$[16] = t3;
+		$[17] = t8;
+		$[18] = t9;
+	} else t9 = $[18];
+	return t9;
 };
 var ModelTokenTable_module_default = {
 	wrapper: "_wrapper_14pl5_1",
@@ -87815,6 +87898,7 @@ var removeStepSpanNameVisitor = (name) => {
 */ var outlineFilterVisitors = () => [
 	removeNodeVisitor("logger"),
 	removeNodeVisitor("info"),
+	removeNodeVisitor("message"),
 	removeNodeVisitor("communication"),
 	removeNodeVisitor("swarm"),
 	removeNodeVisitor("state"),
@@ -87874,6 +87958,7 @@ var makeTurns = (eventNodes) => {
 	const kTurnPassthroughEvents = /* @__PURE__ */ new Set([
 		"logger",
 		"info",
+		"message",
 		"communication",
 		"swarm"
 	]);
@@ -88381,7 +88466,7 @@ function transcriptToolsRunning(eventNodes, recordsExecutions) {
 /**
 * Renders the event based on its type.
 */ var RenderedEventNodeInner = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(189);
+	const $ = (0, import_compiler_runtime.c)(195);
 	const { node, next, className, context, renderAgentCard, eventCallbacks } = t0;
 	const selectRow = useTimelineRowSelect();
 	switch (node.event.event) {
@@ -88578,63 +88663,84 @@ function transcriptToolsRunning(eventNodes, recordsExecutions) {
 			} else t6 = $[53];
 			return t6;
 		}
-		case "score": {
+		case "message": {
 			let t1;
 			if ($[54] !== node) {
-				t1 = eventNodeOf(node, "score");
+				t1 = eventNodeOf(node, "message");
 				$[54] = node;
 				$[55] = t1;
 			} else t1 = $[55];
 			let t2;
-			if ($[56] !== className || $[57] !== t1) {
+			if ($[56] !== className || $[57] !== context || $[58] !== t1) {
+				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MessageEventView, {
+					eventNode: t1,
+					className,
+					context
+				});
+				$[56] = className;
+				$[57] = context;
+				$[58] = t1;
+				$[59] = t2;
+			} else t2 = $[59];
+			return t2;
+		}
+		case "score": {
+			let t1;
+			if ($[60] !== node) {
+				t1 = eventNodeOf(node, "score");
+				$[60] = node;
+				$[61] = t1;
+			} else t1 = $[61];
+			let t2;
+			if ($[62] !== className || $[63] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ScoreEventView, {
 					eventNode: t1,
 					className
 				});
-				$[56] = className;
-				$[57] = t1;
-				$[58] = t2;
-			} else t2 = $[58];
+				$[62] = className;
+				$[63] = t1;
+				$[64] = t2;
+			} else t2 = $[64];
 			return t2;
 		}
 		case "score_edit": {
 			let t1;
-			if ($[59] !== node) {
+			if ($[65] !== node) {
 				t1 = eventNodeOf(node, "score_edit");
-				$[59] = node;
-				$[60] = t1;
-			} else t1 = $[60];
+				$[65] = node;
+				$[66] = t1;
+			} else t1 = $[66];
 			let t2;
-			if ($[61] !== className || $[62] !== t1) {
+			if ($[67] !== className || $[68] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ScoreEditEventView, {
 					eventNode: t1,
 					className
 				});
-				$[61] = className;
-				$[62] = t1;
-				$[63] = t2;
-			} else t2 = $[63];
+				$[67] = className;
+				$[68] = t1;
+				$[69] = t2;
+			} else t2 = $[69];
 			return t2;
 		}
 		case "state": {
 			let t1;
-			if ($[64] !== node) {
+			if ($[70] !== node) {
 				t1 = eventNodeOf(node, "state");
-				$[64] = node;
-				$[65] = t1;
-			} else t1 = $[65];
+				$[70] = node;
+				$[71] = t1;
+			} else t1 = $[71];
 			let t2;
-			if ($[66] !== className || $[67] !== eventCallbacks || $[68] !== t1) {
+			if ($[72] !== className || $[73] !== eventCallbacks || $[74] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StateEventView, {
 					eventNode: t1,
 					className,
 					eventCallbacks
 				});
-				$[66] = className;
-				$[67] = eventCallbacks;
-				$[68] = t1;
-				$[69] = t2;
-			} else t2 = $[69];
+				$[72] = className;
+				$[73] = eventCallbacks;
+				$[74] = t1;
+				$[75] = t2;
+			} else t2 = $[75];
 			return t2;
 		}
 		case "span_begin": {
@@ -88643,199 +88749,199 @@ function transcriptToolsRunning(eventNodes, recordsExecutions) {
 				const data = isRecord(metadata) ? metadata.fork_nav : void 0;
 				if (!isForkNavData(data)) return null;
 				let t1;
-				if ($[70] !== data) {
+				if ($[76] !== data) {
 					t1 = forkNavToBranchPointProps(data);
-					$[70] = data;
-					$[71] = t1;
-				} else t1 = $[71];
+					$[76] = data;
+					$[77] = t1;
+				} else t1 = $[77];
 				const props = t1;
 				if (!props) return null;
 				let t2;
-				if ($[72] !== data || $[73] !== selectRow) {
+				if ($[78] !== data || $[79] !== selectRow) {
 					t2 = (label, anchorEl) => {
 						const rowKey = findRowKeyForLabel(data, label);
 						if (rowKey) selectRow?.(rowKey, anchorEl);
 					};
-					$[72] = data;
-					$[73] = selectRow;
-					$[74] = t2;
-				} else t2 = $[74];
+					$[78] = data;
+					$[79] = selectRow;
+					$[80] = t2;
+				} else t2 = $[80];
 				let t3;
-				if ($[75] !== className || $[76] !== props || $[77] !== t2) {
+				if ($[81] !== className || $[82] !== props || $[83] !== t2) {
 					t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(BranchPoint, {
 						...props,
 						className,
 						onSelect: t2
 					});
-					$[75] = className;
-					$[76] = props;
-					$[77] = t2;
-					$[78] = t3;
-				} else t3 = $[78];
+					$[81] = className;
+					$[82] = props;
+					$[83] = t2;
+					$[84] = t3;
+				} else t3 = $[84];
 				return t3;
 			}
 			let t1;
-			if ($[79] !== context?.standaloneSentinels || $[80] !== node.id) {
+			if ($[85] !== context?.standaloneSentinels || $[86] !== node.id) {
 				t1 = context?.standaloneSentinels?.get(node.id);
-				$[79] = context?.standaloneSentinels;
-				$[80] = node.id;
-				$[81] = t1;
-			} else t1 = $[81];
+				$[85] = context?.standaloneSentinels;
+				$[86] = node.id;
+				$[87] = t1;
+			} else t1 = $[87];
 			const sentinelStep = t1;
 			if (sentinelStep) {
 				let t2;
-				if ($[82] !== className || $[83] !== context || $[84] !== node.id || $[85] !== sentinelStep) {
+				if ($[88] !== className || $[89] !== context || $[90] !== node.id || $[91] !== sentinelStep) {
 					t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SentinelStepRow, {
 						step: sentinelStep,
 						eventNodeId: node.id,
 						context,
 						className
 					});
-					$[82] = className;
-					$[83] = context;
-					$[84] = node.id;
-					$[85] = sentinelStep;
-					$[86] = t2;
-				} else t2 = $[86];
+					$[88] = className;
+					$[89] = context;
+					$[90] = node.id;
+					$[91] = sentinelStep;
+					$[92] = t2;
+				} else t2 = $[92];
 				return t2;
 			}
 			if (node.event.type === "empty_branch") {
 				let t2;
-				if ($[87] !== node) {
+				if ($[93] !== node) {
 					t2 = eventNodeOf(node, "span_begin");
-					$[87] = node;
-					$[88] = t2;
-				} else t2 = $[88];
+					$[93] = node;
+					$[94] = t2;
+				} else t2 = $[94];
 				let t3;
-				if ($[89] !== className || $[90] !== t2) {
+				if ($[95] !== className || $[96] !== t2) {
 					t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EmptyBranchView, {
 						eventNode: t2,
 						className
 					});
-					$[89] = className;
-					$[90] = t2;
-					$[91] = t3;
-				} else t3 = $[91];
+					$[95] = className;
+					$[96] = t2;
+					$[97] = t3;
+				} else t3 = $[97];
 				return t3;
 			}
 			if (renderAgentCard && node.sourceSpan) {
 				const spanType = node.sourceSpan.spanType;
 				if (spanType === "agent" || spanType === "branch") {
 					let t2;
-					if ($[92] !== className || $[93] !== node || $[94] !== renderAgentCard) {
+					if ($[98] !== className || $[99] !== node || $[100] !== renderAgentCard) {
 						t2 = renderAgentCard(node, className);
-						$[92] = className;
-						$[93] = node;
-						$[94] = renderAgentCard;
-						$[95] = t2;
-					} else t2 = $[95];
+						$[98] = className;
+						$[99] = node;
+						$[100] = renderAgentCard;
+						$[101] = t2;
+					} else t2 = $[101];
 					let t3;
-					if ($[96] !== t2) {
+					if ($[102] !== t2) {
 						t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(import_jsx_runtime.Fragment, { children: t2 });
-						$[96] = t2;
-						$[97] = t3;
-					} else t3 = $[97];
+						$[102] = t2;
+						$[103] = t3;
+					} else t3 = $[103];
 					return t3;
 				}
 			}
 			let t2;
-			if ($[98] !== node) {
+			if ($[104] !== node) {
 				t2 = eventNodeOf(node, "span_begin");
-				$[98] = node;
-				$[99] = t2;
-			} else t2 = $[99];
+				$[104] = node;
+				$[105] = t2;
+			} else t2 = $[105];
 			let t3;
-			if ($[100] !== className || $[101] !== eventCallbacks || $[102] !== node.children || $[103] !== t2) {
+			if ($[106] !== className || $[107] !== eventCallbacks || $[108] !== node.children || $[109] !== t2) {
 				t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SpanEventView, {
 					eventNode: t2,
 					childNodes: node.children,
 					className,
 					eventCallbacks
 				});
-				$[100] = className;
-				$[101] = eventCallbacks;
-				$[102] = node.children;
-				$[103] = t2;
-				$[104] = t3;
-			} else t3 = $[104];
+				$[106] = className;
+				$[107] = eventCallbacks;
+				$[108] = node.children;
+				$[109] = t2;
+				$[110] = t3;
+			} else t3 = $[110];
 			return t3;
 		}
 		case "step": {
 			let t1;
-			if ($[105] !== node) {
+			if ($[111] !== node) {
 				t1 = eventNodeOf(node, "step");
-				$[105] = node;
-				$[106] = t1;
-			} else t1 = $[106];
+				$[111] = node;
+				$[112] = t1;
+			} else t1 = $[112];
 			let t2;
-			if ($[107] !== className || $[108] !== eventCallbacks || $[109] !== node.children || $[110] !== t1) {
+			if ($[113] !== className || $[114] !== eventCallbacks || $[115] !== node.children || $[116] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SpanEventView, {
 					eventNode: t1,
 					childNodes: node.children,
 					className,
 					eventCallbacks
 				});
-				$[107] = className;
-				$[108] = eventCallbacks;
-				$[109] = node.children;
-				$[110] = t1;
-				$[111] = t2;
-			} else t2 = $[111];
-			return t2;
-		}
-		case "store": {
-			let t1;
-			if ($[112] !== node) {
-				t1 = eventNodeOf(node, "store");
-				$[112] = node;
-				$[113] = t1;
-			} else t1 = $[113];
-			let t2;
-			if ($[114] !== className || $[115] !== eventCallbacks || $[116] !== t1) {
-				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StateEventView, {
-					eventNode: t1,
-					className,
-					eventCallbacks
-				});
-				$[114] = className;
-				$[115] = eventCallbacks;
+				$[113] = className;
+				$[114] = eventCallbacks;
+				$[115] = node.children;
 				$[116] = t1;
 				$[117] = t2;
 			} else t2 = $[117];
 			return t2;
 		}
-		case "subtask": {
+		case "store": {
 			let t1;
 			if ($[118] !== node) {
-				t1 = eventNodeOf(node, "subtask");
+				t1 = eventNodeOf(node, "store");
 				$[118] = node;
 				$[119] = t1;
 			} else t1 = $[119];
 			let t2;
-			if ($[120] !== className || $[121] !== eventCallbacks || $[122] !== node.children || $[123] !== t1) {
+			if ($[120] !== className || $[121] !== eventCallbacks || $[122] !== t1) {
+				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StateEventView, {
+					eventNode: t1,
+					className,
+					eventCallbacks
+				});
+				$[120] = className;
+				$[121] = eventCallbacks;
+				$[122] = t1;
+				$[123] = t2;
+			} else t2 = $[123];
+			return t2;
+		}
+		case "subtask": {
+			let t1;
+			if ($[124] !== node) {
+				t1 = eventNodeOf(node, "subtask");
+				$[124] = node;
+				$[125] = t1;
+			} else t1 = $[125];
+			let t2;
+			if ($[126] !== className || $[127] !== eventCallbacks || $[128] !== node.children || $[129] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SubtaskEventView, {
 					eventNode: t1,
 					className,
 					childNodes: node.children,
 					eventCallbacks
 				});
-				$[120] = className;
-				$[121] = eventCallbacks;
-				$[122] = node.children;
-				$[123] = t1;
-				$[124] = t2;
-			} else t2 = $[124];
+				$[126] = className;
+				$[127] = eventCallbacks;
+				$[128] = node.children;
+				$[129] = t1;
+				$[130] = t2;
+			} else t2 = $[130];
 			return t2;
 		}
 		case "tool": {
 			let t1;
-			if ($[125] !== node) {
+			if ($[131] !== node) {
 				t1 = eventNodeOf(node, "tool");
-				$[125] = node;
-				$[126] = t1;
-			} else t1 = $[126];
+				$[131] = node;
+				$[132] = t1;
+			} else t1 = $[132];
 			let t2;
-			if ($[127] !== className || $[128] !== context || $[129] !== eventCallbacks || $[130] !== node.children || $[131] !== t1) {
+			if ($[133] !== className || $[134] !== context || $[135] !== eventCallbacks || $[136] !== node.children || $[137] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolEventView, {
 					eventNode: t1,
 					className,
@@ -88843,216 +88949,216 @@ function transcriptToolsRunning(eventNodes, recordsExecutions) {
 					context,
 					eventCallbacks
 				});
-				$[127] = className;
-				$[128] = context;
-				$[129] = eventCallbacks;
-				$[130] = node.children;
-				$[131] = t1;
-				$[132] = t2;
-			} else t2 = $[132];
+				$[133] = className;
+				$[134] = context;
+				$[135] = eventCallbacks;
+				$[136] = node.children;
+				$[137] = t1;
+				$[138] = t2;
+			} else t2 = $[138];
 			return t2;
 		}
 		case "input": {
 			let t1;
-			if ($[133] !== node) {
+			if ($[139] !== node) {
 				t1 = eventNodeOf(node, "input");
-				$[133] = node;
-				$[134] = t1;
-			} else t1 = $[134];
+				$[139] = node;
+				$[140] = t1;
+			} else t1 = $[140];
 			let t2;
-			if ($[135] !== className || $[136] !== t1) {
+			if ($[141] !== className || $[142] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(InputEventView, {
 					eventNode: t1,
 					className
 				});
-				$[135] = className;
-				$[136] = t1;
-				$[137] = t2;
-			} else t2 = $[137];
+				$[141] = className;
+				$[142] = t1;
+				$[143] = t2;
+			} else t2 = $[143];
 			return t2;
 		}
 		case "interrupt": {
 			let t1;
-			if ($[138] !== node) {
+			if ($[144] !== node) {
 				t1 = eventNodeOf(node, "interrupt");
-				$[138] = node;
-				$[139] = t1;
-			} else t1 = $[139];
+				$[144] = node;
+				$[145] = t1;
+			} else t1 = $[145];
 			let t2;
-			if ($[140] !== className || $[141] !== t1) {
+			if ($[146] !== className || $[147] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(InterruptEventView, {
 					eventNode: t1,
 					className
 				});
-				$[140] = className;
-				$[141] = t1;
-				$[142] = t2;
-			} else t2 = $[142];
+				$[146] = className;
+				$[147] = t1;
+				$[148] = t2;
+			} else t2 = $[148];
 			return t2;
 		}
 		case "error": {
 			let t1;
-			if ($[143] !== node) {
+			if ($[149] !== node) {
 				t1 = eventNodeOf(node, "error");
-				$[143] = node;
-				$[144] = t1;
-			} else t1 = $[144];
+				$[149] = node;
+				$[150] = t1;
+			} else t1 = $[150];
 			let t2;
-			if ($[145] !== className || $[146] !== t1) {
+			if ($[151] !== className || $[152] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ErrorEventView, {
 					eventNode: t1,
 					className
 				});
-				$[145] = className;
-				$[146] = t1;
-				$[147] = t2;
-			} else t2 = $[147];
+				$[151] = className;
+				$[152] = t1;
+				$[153] = t2;
+			} else t2 = $[153];
 			return t2;
 		}
 		case "approval": {
 			let t1;
-			if ($[148] !== node) {
+			if ($[154] !== node) {
 				t1 = eventNodeOf(node, "approval");
-				$[148] = node;
-				$[149] = t1;
-			} else t1 = $[149];
+				$[154] = node;
+				$[155] = t1;
+			} else t1 = $[155];
 			let t2;
-			if ($[150] !== className || $[151] !== t1) {
+			if ($[156] !== className || $[157] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ApprovalEventView, {
 					eventNode: t1,
 					className
 				});
-				$[150] = className;
-				$[151] = t1;
-				$[152] = t2;
-			} else t2 = $[152];
+				$[156] = className;
+				$[157] = t1;
+				$[158] = t2;
+			} else t2 = $[158];
 			return t2;
 		}
 		case "review": {
 			let t1;
-			if ($[153] !== node) {
+			if ($[159] !== node) {
 				t1 = eventNodeOf(node, "review");
-				$[153] = node;
-				$[154] = t1;
-			} else t1 = $[154];
+				$[159] = node;
+				$[160] = t1;
+			} else t1 = $[160];
 			let t2;
-			if ($[155] !== className || $[156] !== t1) {
+			if ($[161] !== className || $[162] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ReviewEventView, {
 					eventNode: t1,
 					className
 				});
-				$[155] = className;
-				$[156] = t1;
-				$[157] = t2;
-			} else t2 = $[157];
+				$[161] = className;
+				$[162] = t1;
+				$[163] = t2;
+			} else t2 = $[163];
 			return t2;
 		}
 		case "sentinel": {
 			let t1;
-			if ($[158] !== node) {
+			if ($[164] !== node) {
 				t1 = eventNodeOf(node, "sentinel");
-				$[158] = node;
-				$[159] = t1;
-			} else t1 = $[159];
+				$[164] = node;
+				$[165] = t1;
+			} else t1 = $[165];
 			let t2;
-			if ($[160] !== context?.standaloneSentinels || $[161] !== node.id) {
+			if ($[166] !== context?.standaloneSentinels || $[167] !== node.id) {
 				t2 = context?.standaloneSentinels?.get(node.id);
-				$[160] = context?.standaloneSentinels;
-				$[161] = node.id;
-				$[162] = t2;
-			} else t2 = $[162];
+				$[166] = context?.standaloneSentinels;
+				$[167] = node.id;
+				$[168] = t2;
+			} else t2 = $[168];
 			let t3;
-			if ($[163] !== className || $[164] !== context || $[165] !== t1 || $[166] !== t2) {
+			if ($[169] !== className || $[170] !== context || $[171] !== t1 || $[172] !== t2) {
 				t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SentinelEventView, {
 					eventNode: t1,
 					step: t2,
 					context,
 					className
 				});
-				$[163] = className;
-				$[164] = context;
-				$[165] = t1;
-				$[166] = t2;
-				$[167] = t3;
-			} else t3 = $[167];
+				$[169] = className;
+				$[170] = context;
+				$[171] = t1;
+				$[172] = t2;
+				$[173] = t3;
+			} else t3 = $[173];
 			return t3;
 		}
 		case "communication": {
 			let t1;
-			if ($[168] !== node) {
+			if ($[174] !== node) {
 				t1 = eventNodeOf(node, "communication");
-				$[168] = node;
-				$[169] = t1;
-			} else t1 = $[169];
+				$[174] = node;
+				$[175] = t1;
+			} else t1 = $[175];
 			let t2;
-			if ($[170] !== className || $[171] !== t1) {
+			if ($[176] !== className || $[177] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CommunicationEventView, {
 					eventNode: t1,
 					className
 				});
-				$[170] = className;
-				$[171] = t1;
-				$[172] = t2;
-			} else t2 = $[172];
+				$[176] = className;
+				$[177] = t1;
+				$[178] = t2;
+			} else t2 = $[178];
 			return t2;
 		}
 		case "swarm": {
 			let t1;
-			if ($[173] !== node) {
+			if ($[179] !== node) {
 				t1 = eventNodeOf(node, "swarm");
-				$[173] = node;
-				$[174] = t1;
-			} else t1 = $[174];
+				$[179] = node;
+				$[180] = t1;
+			} else t1 = $[180];
 			let t2;
-			if ($[175] !== className || $[176] !== t1) {
+			if ($[181] !== className || $[182] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SwarmEventView, {
 					eventNode: t1,
 					className
 				});
-				$[175] = className;
-				$[176] = t1;
-				$[177] = t2;
-			} else t2 = $[177];
+				$[181] = className;
+				$[182] = t1;
+				$[183] = t2;
+			} else t2 = $[183];
 			return t2;
 		}
 		case "sandbox": {
 			let t1;
-			if ($[178] !== node) {
+			if ($[184] !== node) {
 				t1 = eventNodeOf(node, "sandbox");
-				$[178] = node;
-				$[179] = t1;
-			} else t1 = $[179];
+				$[184] = node;
+				$[185] = t1;
+			} else t1 = $[185];
 			let t2;
-			if ($[180] !== className || $[181] !== t1) {
+			if ($[186] !== className || $[187] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(SandboxEventView, {
 					eventNode: t1,
 					className
 				});
-				$[180] = className;
-				$[181] = t1;
-				$[182] = t2;
-			} else t2 = $[182];
+				$[186] = className;
+				$[187] = t1;
+				$[188] = t2;
+			} else t2 = $[188];
 			return t2;
 		}
 		case "checkpoint": {
 			let t1;
-			if ($[183] !== node) {
+			if ($[189] !== node) {
 				t1 = eventNodeOf(node, "checkpoint");
-				$[183] = node;
-				$[184] = t1;
-			} else t1 = $[184];
+				$[189] = node;
+				$[190] = t1;
+			} else t1 = $[190];
 			let t2;
-			if ($[185] !== className || $[186] !== eventCallbacks || $[187] !== t1) {
+			if ($[191] !== className || $[192] !== eventCallbacks || $[193] !== t1) {
 				t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(CheckpointEventView, {
 					eventNode: t1,
 					className,
 					eventCallbacks
 				});
-				$[185] = className;
-				$[186] = eventCallbacks;
-				$[187] = t1;
-				$[188] = t2;
-			} else t2 = $[188];
+				$[191] = className;
+				$[192] = eventCallbacks;
+				$[193] = t1;
+				$[194] = t2;
+			} else t2 = $[194];
 			return t2;
 		}
 		default: return null;
@@ -89597,6 +89703,7 @@ function walkContentForEvent(eventId, content, agentContext) {
 var PRIORITY_MODEL_OUTPUT = 1;
 var PRIORITY_AGENT_CARD_RESULT = 2;
 var PRIORITY_TOOL_MESSAGE_ID = 3;
+var PRIORITY_MESSAGE_EVENT = 3;
 var PRIORITY_TOOL_CALL_BRIDGE = 3.5;
 var PRIORITY_MODEL_INPUT = 4;
 /**
@@ -89683,6 +89790,14 @@ var PRIORITY_MODEL_INPUT = 4;
 		});
 		else if (event.message_id === messageId) matches.push({
 			priority: PRIORITY_TOOL_MESSAGE_ID,
+			eventId: uuid,
+			agentSpanId: agentContext
+		});
+	} else if (event.event === "message") {
+		const uuid = event.uuid;
+		if (!uuid) return matches;
+		if (event.message.id === messageId) matches.push({
+			priority: PRIORITY_MESSAGE_EVENT,
 			eventId: uuid,
 			agentSpanId: agentContext
 		});
@@ -95003,6 +95118,7 @@ function _temp$64() {}
 		for (const message of event.input) if (message.id) present.add(message.id);
 		for (const choice of event.output.choices) if (choice.message.id) present.add(choice.message.id);
 	} else if (event.event === "tool" && event.message_id) present.add(event.message_id);
+	else if (event.event === "message" && event.message.id) present.add(event.message.id);
 	const scoped = {};
 	for (const [id, label] of Object.entries(messageLabels)) if (present.has(id)) scoped[id] = label;
 	return Object.keys(scoped).length > 0 ? scoped : void 0;
@@ -127316,7 +127432,7 @@ var TranscriptPreview = (t0) => {
 		if (event.event === "model") {
 			for (const msg of event.input) addMessage(msg);
 			for (const choice of event.output.choices) addMessage(choice.message);
-		}
+		} else if (event.event === "message") addMessage(event.message);
 	}
 	return table;
 }
@@ -131074,6 +131190,7 @@ var eventTypes = {
 	store: "Store",
 	model: "Model",
 	tool: "Tool",
+	message: "Message",
 	approval: "Approval",
 	review: "Review",
 	sentinel: "Sentinel",
