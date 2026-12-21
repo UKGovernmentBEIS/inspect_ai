@@ -409,7 +409,7 @@ You can use a [VNC](https://en.wikipedia.org/wiki/VNC) connection to the contain
 
 ``` {.yaml filename="compose.yaml"}
 # These ports need a network that is not internal, which also permits
-# outbound Internet access (see Internet Access in the sandboxing docs).
+# outbound internet access (see Internet Access in the sandboxing docs).
 x-inspect_docker_sandbox:
   allow_internet: true
 

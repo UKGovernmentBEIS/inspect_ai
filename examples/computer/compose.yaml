@@ -1,5 +1,5 @@
 # The VNC port mappings need a network that is not internal, which also
-# permits Internet access, although the tasks do not require it.
+# permits internet access, although the tasks do not require it.
 x-inspect_docker_sandbox:
   allow_internet: true
 

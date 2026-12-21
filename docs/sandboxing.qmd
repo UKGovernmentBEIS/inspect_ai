@@ -430,11 +430,11 @@ services:
     command: tail -f /dev/null
 ```
 
-Without `allow_internet: true`, Inspect currently logs a warning for such a Compose file, and a future release will not start its sandbox. Setting `allow_internet: false` makes this an error now.
+Without `allow_internet: true`, Inspect currently logs a warning for such a Compose file, and a future release will not start its sandbox. The warning is logged once for each task, when one of its samples starts. Setting `allow_internet: false` makes this an error now.
 
 The setting applies to the whole Compose project. It is not required when every service is without internet access, which means one of:
 
--   The service sets `network_mode: none`, which gives it no networking at all.
+-   The service sets `network_mode: none`, which leaves it only a loopback interface.
 -   The service attaches only to [internal networks](https://docs.docker.com/reference/compose-file/networks/#internal), which carry traffic between services but not to the internet. For example, to let two services reach each other only:
 
     ``` {.yaml filename="compose.yaml"}
@@ -450,13 +450,13 @@ The setting applies to the whole Compose project. It is not required when every 
     ```
 -   The service sets `network_mode: service:<name>`, and that service is itself without internet access.
 
-Any other networking requires the setting. That includes `network_mode: host` and `network_mode: bridge`, and networking that Inspect cannot check from the Compose file: an `external` network, a network with a custom name, driver or driver options, `network_mode: container:<name>` and `network_mode: <network name>`.
+Any other networking requires the setting. That includes `network_mode: host` and `network_mode: bridge`, and networking that Inspect cannot check from the Compose file: an `external` network, a network with a custom name, driver or driver options, a service's attachment to a network with driver options, `network_mode: container:<name>` and `network_mode: <network name>`.
 
 Docker does not publish `ports` on an internal network. A service that publishes ports to the host therefore needs a network that is not internal, and its Compose file needs the setting.
 
 `allow_internet: true` permits internet access. It does not provide it, and does not say that the evaluation needs it. The value must be a literal `true` or `false` (no environment or sample metadata interpolation). You can also set it in a `ComposeConfig`, as an `x-inspect_docker_sandbox` extension field.
 
-Inspect checks the Compose configuration when the sandbox starts, and Docker does the blocking. The check does not cover:
+Inspect checks the Compose configuration at task startup and again when each sample starts, and Docker does the blocking. At task startup, a setting that reads sample metadata may be checked with its default value, so make that default one that passes the check. The check does not cover:
 
 -   Services on the Docker host. On Linux with Docker Engine, a container on an internal network can still connect to host services that listen on all interfaces, through the network's gateway address. `network_mode: none` blocks this too.
 -   Settings that give a container control of the host, such as `privileged: true`.

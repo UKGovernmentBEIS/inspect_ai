@@ -215,6 +215,7 @@ class DockerSandboxEnvironment(SandboxEnvironment):
             sample_id=sample.sample.id if sample is not None else None,
             epoch=sample.epoch if sample is not None else None,
             env=env,
+            task_name=task_name,
         )
 
         # note that the project is running
