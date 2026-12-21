@@ -5,9 +5,13 @@ from pathlib import Path
 from typing import Any, Generator, Literal, cast
 
 import pytest
+import test_helpers.utils
 from test_helpers.utils import (
+    changing_named_scorer_failing_once_task,
+    failing_once_solver,
     failing_task,
     failing_task_deterministic,
+    named_scorers_failing_once_task,
     skip_if_no_docker,
     written_text,
 )
@@ -22,6 +26,7 @@ from inspect_ai import (
     task_with,
 )
 from inspect_ai._util.error import PrerequisiteError
+from inspect_ai.approval import Approval, ApprovalPolicy, Approver, approver
 from inspect_ai.dataset import Sample
 from inspect_ai.log import (
     EvalLog,
@@ -33,9 +38,17 @@ from inspect_ai.log import (
     retryable_eval_logs,
     write_eval_log,
 )
-from inspect_ai.model import GenerateConfig, Model, ModelConfig, get_model
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageTool,
+    GenerateConfig,
+    Model,
+    ModelConfig,
+    get_model,
+)
 from inspect_ai.model._model_info import clear_model_info_cache
 from inspect_ai.model._providers.mockllm import MockLLM
+from inspect_ai.review import Review, Reviewer, ReviewPolicy, reviewer
 from inspect_ai.scorer import (
     Score,
     Scorer,
@@ -43,10 +56,12 @@ from inspect_ai.scorer import (
     accuracy,
     exact,
     grouped,
+    match,
     scorer,
     stderr,
 )
-from inspect_ai.solver import Generate, Solver, TaskState, generate, solver
+from inspect_ai.solver import Generate, Solver, SolverSpec, TaskState, generate, solver
+from inspect_ai.tool import MCPServerConfigHTTP, ToolCall, ToolCallView, ToolResult
 from inspect_ai.util import (
     ExecResult,
     SandboxEnvironment,
@@ -759,17 +774,29 @@ def test_eval_retry_preserves_token_limit_type():
     assert log.eval.config.token_limit_type == "output"
 
 
+@pytest.mark.parametrize(
+    ("logged_transient", "max_retries", "max_transient_retries"),
+    [(1, 0, None), (1, None, 0), (0, None, None)],
+)
 def test_eval_retry_honors_zero_max_retries(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    logged_transient: int,
+    max_retries: int | None,
+    max_transient_retries: int | None,
 ) -> None:
+    """A zero override stops the retry, and so does a logged zero transient limit."""
     original = eval(
         tasks=hello_world(),
         model="mockllm/model",
         max_retries=2,
+        max_transient_retries=logged_transient,
         log_dir=str(tmp_path),
         display="none",
     )[0]
+    original = read_eval_log(original.location)
     assert original.plan.config.max_retries == 2
+    assert original.plan.config.max_transient_retries == logged_transient
     original = invalidate_samples(
         original,
         sample_uuids="all",
@@ -788,14 +815,118 @@ def test_eval_retry_honors_zero_max_retries(
 
     retried = eval_retry(
         original,
-        max_retries=0,
+        max_retries=max_retries,
+        max_transient_retries=max_transient_retries,
         log_dir=str(tmp_path),
         display="none",
     )[0]
 
     assert retried.status == "error"
-    assert retried.plan.config.max_retries == 0
+    assert retried.plan.config.max_retries == (
+        max_retries if max_retries is not None else 2
+    )
+    assert retried.plan.config.max_transient_retries == (
+        max_transient_retries if max_transient_retries is not None else logged_transient
+    )
     assert attempts == 1
+
+
+def test_eval_transient_retry_limit_reaches_a_role_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A role model generates with the eval's transient limit."""
+    from inspect_ai.model import ModelOutput
+
+    grader = get_model("mockllm/model", memoize=False)
+    attempts = 0
+
+    async def fails_once(*args: object, **kwargs: object) -> ModelOutput:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient failure")
+        return ModelOutput.from_content("mockllm/model", "ok")
+
+    monkeypatch.setattr(grader.api, "generate", fails_once)
+    monkeypatch.setattr(grader.api, "should_retry", lambda ex: True)
+
+    @solver
+    def ask_grader() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await get_model(role="grader").generate("hi")
+            return state
+
+        return solve
+
+    [log] = eval(
+        Task(dataset=[Sample(input="hi")], solver=ask_grader()),
+        model="mockllm/model",
+        model_roles={"grader": grader},
+        max_transient_retries=0,
+        log_dir=str(tmp_path),
+        display="none",
+    )
+    assert log.status == "error"
+    assert attempts == 1
+
+
+def test_transient_retry_limit_round_trips_in_the_log(tmp_path: Path) -> None:
+    import json
+
+    from inspect_ai.event._model import ModelEvent
+
+    log = eval(
+        Task(dataset=[Sample(input="hi")]),
+        model=get_model(
+            "mockllm/model",
+            config=GenerateConfig(max_transient_retries=0),
+            memoize=False,
+        ),
+        model_roles={
+            "grader": get_model(
+                "mockllm/model",
+                config=GenerateConfig(max_transient_retries=1),
+                memoize=False,
+            )
+        },
+        max_transient_retries=0,
+        log_dir=str(tmp_path),
+        log_format="json",
+        display="none",
+    )[0]
+
+    def limits(log: EvalLog) -> list[int | None]:
+        assert log.samples is not None and log.eval.model_roles is not None
+        [event] = [e for e in log.samples[0].events if isinstance(e, ModelEvent)]
+        grader = log.eval.model_roles["grader"]
+        assert not isinstance(grader, list)
+        return [
+            log.plan.config.max_transient_retries,
+            log.eval.model_generate_config.max_transient_retries,
+            grader.config.max_transient_retries,
+            event.config.max_transient_retries,
+        ]
+
+    assert limits(read_eval_log(log.location)) == [0, 0, 1, 0]
+
+    # a log written before the field existed reads it as unset
+    def without_field(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                key: without_field(member)
+                for key, member in value.items()
+                if key != "max_transient_retries"
+            }
+        if isinstance(value, list):
+            return [without_field(member) for member in value]
+        return value
+
+    older = tmp_path / "older.json"
+    older.write_text(
+        json.dumps(without_field(json.loads(Path(log.location).read_text())))
+    )
+    assert "max_transient_retries" not in older.read_text()
+    assert limits(read_eval_log(older.as_posix())) == [None, None, None, None]
 
 
 @solver
@@ -1048,6 +1179,204 @@ def test_eval_retry_preserves_scorer_attribution(monkeypatch) -> None:
     assert 1 in by_id and 2 in by_id
     assert by_id[2] == "match", f"fresh sample scorer={by_id[2]!r}"
     assert by_id[1] == "match", f"restored sample scorer={by_id[1]!r}"
+
+
+def test_eval_retry_attributes_reused_named_scores_to_their_scorer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reused score under a chosen name names its scorer, as a rerun sample's does."""
+    import inspect_ai._eval.task.run as run_mod
+
+    captured: list[list[dict[str, Any]]] = []
+    orig = getattr(run_mod, "eval_results")
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        scores = kwargs.get("scores", args[1] if len(args) > 1 else None)
+        captured.append(list(scores or []))
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(run_mod, "eval_results", spy)
+
+    log1 = eval(
+        named_scorers_failing_once_task(str(tmp_path / "failed")),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+    )[0]
+    assert log1.status == "error"
+    captured.clear()
+
+    log2 = eval_retry(log1, log_dir=str(tmp_path / "logs"))[0]
+    assert log2.status == "success"
+
+    attributed = {
+        (ss.sample_id, name): ss.scorer
+        for sample_scores in captured[-1]
+        for name, ss in sample_scores.items()
+    }
+    assert attributed == {
+        (1, "strict"): "match",
+        (1, "loose"): "includes",
+        (2, "strict"): "match",
+        (2, "loose"): "includes",
+    }
+
+
+def test_eval_retry_attributes_reused_named_score_to_the_scorer_that_produced_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reused score names the prior run's scorer when the task's scorer has changed."""
+    import inspect_ai._eval.task.run as run_mod
+
+    captured: list[list[dict[str, Any]]] = []
+    orig = getattr(run_mod, "eval_results")
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        scores = kwargs.get("scores", args[1] if len(args) > 1 else None)
+        captured.append(list(scores or []))
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(run_mod, "eval_results", spy)
+
+    log1 = eval(
+        changing_named_scorer_failing_once_task(str(tmp_path / "failed")),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+    )[0]
+    assert log1.status == "error"
+    captured.clear()
+
+    log2 = eval_retry(log1, log_dir=str(tmp_path / "logs"))[0]
+    assert log2.status == "success"
+
+    attributed = {
+        (ss.sample_id, name): ss.scorer
+        for sample_scores in captured[-1]
+        for name, ss in sample_scores.items()
+    }
+    assert attributed == {(1, "primary"): "match", (2, "primary"): "includes"}
+
+
+def test_eval_retry_keeps_dict_score_names(tmp_path: Path) -> None:
+    """A retry names reused and rerun samples' scores for the task's dict keys."""
+    log1 = eval(
+        named_scorers_failing_once_task(str(tmp_path / "failed")),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+    )[0]
+    assert log1.status == "error"
+    assert log1.samples is not None
+    assert [(s.id, list(s.scores or {})) for s in log1.samples] == [
+        (1, ["strict", "loose"]),
+        (2, []),
+    ]
+
+    log2 = eval_retry(log1, log_dir=str(tmp_path / "logs"))[0]
+    assert log2.status == "success"
+    assert log2.samples is not None and log2.results is not None
+    assert log2.eval.scorers is not None and log2.reductions is not None
+    assert [(s.id, list(s.scores or {})) for s in log2.samples] == [
+        (1, ["strict", "loose"]),
+        (2, ["strict", "loose"]),
+    ]
+    assert [s.name for s in log2.results.scores] == ["strict", "loose"]
+    assert [(r.scorer, len(r.samples)) for r in log2.reductions] == [
+        ("strict", 2),
+        ("loose", 2),
+    ]
+    assert [(s.name, s.score_name) for s in log2.eval.scorers] == [
+        ("match", "strict"),
+        ("includes", "loose"),
+    ]
+
+
+def test_eval_retry_scores_under_the_tasks_current_names(tmp_path: Path) -> None:
+    """A retry reloads the task and scores the remaining samples under its names.
+
+    Names applied with `task_with()` are not part of the task's definition, so
+    a retry doesn't see them, as it doesn't see other `task_with()` changes.
+    Reused samples keep the scores they have.
+    """
+    log1 = eval(
+        task_with(
+            named_scorers_failing_once_task(str(tmp_path / "failed")),
+            scorer={"only": exact()},
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+    )[0]
+    assert log1.status == "error"
+
+    log2 = eval_retry(log1, log_dir=str(tmp_path / "logs"))[0]
+    assert log2.status == "success"
+    assert log2.samples is not None and log2.eval.scorers is not None
+    assert [(s.id, list(s.scores or {})) for s in log2.samples] == [
+        (1, ["only"]),
+        (2, ["strict", "loose"]),
+    ]
+    assert [(s.name, s.score_name) for s in log2.eval.scorers] == [
+        ("match", "strict"),
+        ("includes", "loose"),
+    ]
+
+
+@task
+def changing_scorers_task(marker: str) -> Task:
+    """A task whose second sample fails once and whose scorers a test redefines.
+
+    A retry runs this file again, so the definition is kept in a module that
+    stays loaded.
+    """
+    return Task(
+        dataset=[
+            Sample(input="Say hello", target="hello", id=1),
+            Sample(input="Say hello", target="hello", id=2),
+        ],
+        solver=[failing_once_solver(marker, sample_id=2), generate()],
+        **getattr(test_helpers.utils, "changing_scorers_task_args"),
+    )
+
+
+def _run_then_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first: dict[str, Any],
+    retry: dict[str, Any],
+) -> EvalLog:
+    # "hello there" is correct for match(location="any") only
+    monkeypatch.setattr(MockLLM, "default_output", "hello there")
+    monkeypatch.setattr(
+        test_helpers.utils, "changing_scorers_task_args", first, raising=False
+    )
+    log1 = eval(
+        changing_scorers_task(str(tmp_path / "failed")),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+    )[0]
+    assert log1.status == "error"
+    monkeypatch.setattr(test_helpers.utils, "changing_scorers_task_args", retry)
+    return eval_retry(log1, log_dir=str(tmp_path / "logs"))[0]
+
+
+def test_eval_retry_names_follow_scorers_when_dict_is_reordered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two configurations of one scorer keep their own names when the dict is reordered."""
+    log2 = _run_then_retry(
+        tmp_path,
+        monkeypatch,
+        first={"scorer": {"strict": match(), "loose": match(location="any")}},
+        retry={"scorer": {"loose": match(location="any"), "strict": match()}},
+    )
+    assert log2.status == "success"
+    assert log2.results is not None and log2.eval.scorers is not None
+    assert {s.name: s.metrics["accuracy"].value for s in log2.results.scores} == {
+        "strict": 0.0,
+        "loose": 1.0,
+    }
+    assert [(s.score_name, s.options) for s in log2.eval.scorers] == [
+        ("loose", {"location": "any"}),
+        ("strict", {}),
+    ]
 
 
 def test_eval_retry_preserves_token_usage():
@@ -1797,3 +2126,192 @@ def test_eval_retry_removes_only_its_recovered_s3_key(
     assert final.status == "success"
     listed = s3.list_objects_v2(Bucket="test-bucket")
     assert [o["Key"] for o in listed["Contents"]] == ["rtA1/x-recovered.eval"]
+
+
+def _mcp_server(credentials: str) -> MCPServerConfigHTTP:
+    return MCPServerConfigHTTP(
+        name="vault",
+        type="http",
+        url="https://mcp-test.invalid/mcp?api_key=secret"
+        if credentials == "url"
+        else "https://mcp-test.invalid/mcp",
+        headers={"Authorization": "Bearer secret"} if credentials == "header" else None,
+    )
+
+
+@solver
+def _uses_mcp_servers(
+    servers: list[MCPServerConfigHTTP], name: str = "", type: str = "", url: str = ""
+) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        if os.environ.get("MCP_OUTAGE"):
+            raise RuntimeError("outage")
+        return state
+
+    return solve
+
+
+@task
+def _task_with_mcp_servers(
+    servers: list[MCPServerConfigHTTP], name: str = "", type: str = "", url: str = ""
+) -> Task:
+    return Task(dataset=[Sample(input="Hello")], solver=_uses_mcp_servers(servers))
+
+
+@task
+def _task_without_solver() -> Task:
+    return Task(dataset=[Sample(input="Hello")])
+
+
+@pytest.mark.parametrize("passed_to", ["task", "solver", "solver_spec"])
+@pytest.mark.parametrize("credentials", ["header", "url", "none"])
+@pytest.mark.parametrize(
+    "sibling_args", [False, True], ids=["plain_args", "sibling_config_keys"]
+)
+def test_eval_retry_refuses_redacted_mcp_server_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    passed_to: str,
+    credentials: str,
+    sibling_args: bool,
+) -> None:
+    monkeypatch.setenv("MCP_OUTAGE", "1")
+    servers = [_mcp_server(credentials)]
+    args: dict[str, Any] = {"servers": servers}
+    if sibling_args:
+        args.update(name="outer", type="http", url="https://outer.example.com/mcp")
+    retry_solver = (
+        SolverSpec("_uses_mcp_servers", args=args, args_passed=args)
+        if passed_to == "solver_spec"
+        else _uses_mcp_servers(**args)
+        if passed_to == "solver"
+        else None
+    )
+    log = eval(
+        _task_with_mcp_servers(**args)
+        if passed_to == "task"
+        else _task_without_solver(),
+        solver=retry_solver,
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+    )[0]
+    assert log.status == "error"
+    monkeypatch.delenv("MCP_OUTAGE")
+    if passed_to == "solver_spec" and credentials == "url":
+        saved = read_eval_log(log.location).eval.solver_args_passed
+        assert saved is not None
+        assert "headers" not in saved["servers"][0]
+
+    if credentials != "none":
+        # the log does not record the server's credentials, so the task or
+        # solver rebuilt from it would send the redaction marker to the server
+        with pytest.raises(PrerequisiteError) as ex:
+            eval_retry(log.location, log_dir=str(tmp_path))
+        message = str(ex.value.message)
+        assert "MCP servers are redacted (vault)" in message
+        assert "secret" not in message
+        assert log.location in message
+        assert "eval set" in message
+        # it is refused before a log is started or a sample runs
+        assert len(list_eval_logs(str(tmp_path))) == 1
+    else:
+        # a server without credentials is replayed as it was
+        assert eval_retry(log.location, log_dir=str(tmp_path))[0].status == "success"
+
+
+@pytest.mark.parametrize("credentials", ["header", "url"])
+def test_eval_retry_refuses_in_memory_json_mcp_server_credentials(
+    tmp_path: Path, credentials: str
+) -> None:
+    args = {"servers": [_mcp_server(credentials)]}
+    log = eval(
+        _task_without_solver(),
+        solver=SolverSpec("_uses_mcp_servers", args=args, args_passed=args),
+        model="mockllm/model",
+        log_format="json",
+        log_dir=str(tmp_path),
+    )[0]
+    assert log.status == "success"
+    assert log.eval.solver_args_passed is not None
+    assert isinstance(log.eval.solver_args_passed["servers"][0], MCPServerConfigHTTP)
+    with pytest.raises(PrerequisiteError, match="MCP servers are redacted \\(vault\\)"):
+        eval_retry(log, log_dir=str(tmp_path))
+    assert len(list_eval_logs(str(tmp_path))) == 1
+
+
+def test_eval_retry_checks_all_logs_for_mcp_credentials_before_starting_any(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("MCP_OUTAGE", "1")
+    logs = [
+        eval(
+            _task_with_mcp_servers([_mcp_server(credentials)]),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )[0]
+        for credentials in ("none", "header")
+    ]
+    assert all(log.status == "error" for log in logs)
+    monkeypatch.delenv("MCP_OUTAGE")
+    original_logs = {log.name for log in list_eval_logs(str(tmp_path))}
+    with pytest.raises(PrerequisiteError) as ex:
+        eval_retry([log.location for log in logs], log_dir=str(tmp_path))
+    assert {log.name for log in list_eval_logs(str(tmp_path))} == original_logs
+    assert logs[1].location in str(ex.value.message)
+
+
+@approver
+def _approver_with_mcp_servers(servers: list[MCPServerConfigHTTP]) -> Approver:
+    async def approve(
+        message: str, call: ToolCall, view: ToolCallView, history: list[ChatMessage]
+    ) -> Approval:
+        return Approval(decision="approve")
+
+    return approve
+
+
+@reviewer
+def _reviewer_with_mcp_servers(servers: list[MCPServerConfigHTTP]) -> Reviewer:
+    async def review(
+        message: str,
+        call: ToolCall,
+        result: ChatMessageTool,
+        output: ToolResult,
+        view: ToolCallView,
+        history: list[ChatMessage],
+    ) -> Review:
+        return Review(decision="continue")
+
+    return review
+
+
+@pytest.mark.parametrize("policy", ["approval", "review"])
+@pytest.mark.parametrize("credentials", ["header", "url", "none"])
+def test_eval_retry_checks_mcp_credentials_in_policies(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, policy: str, credentials: str
+) -> None:
+    servers = [_mcp_server(credentials)]
+    monkeypatch.setenv("MCP_OUTAGE", "1")
+    log = eval(
+        _task_with_mcp_servers([]),
+        approval=[ApprovalPolicy(_approver_with_mcp_servers(servers), "*")]
+        if policy == "approval"
+        else None,
+        review=[ReviewPolicy(_reviewer_with_mcp_servers(servers), "*")]
+        if policy == "review"
+        else None,
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+    )[0]
+    assert log.status == "error"
+    monkeypatch.delenv("MCP_OUTAGE")
+    if credentials == "none":
+        assert eval_retry(log.location, log_dir=str(tmp_path))[0].status == "success"
+    else:
+        with pytest.raises(PrerequisiteError) as ex:
+            eval_retry(log.location, log_dir=str(tmp_path))
+        message = str(ex.value.message)
+        assert log.location in message
+        assert "MCP servers are redacted (vault)" in message
+        assert "eval set" in message
+        assert len(list_eval_logs(str(tmp_path))) == 1

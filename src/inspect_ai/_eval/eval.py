@@ -113,6 +113,7 @@ from inspect_ai.review._policy import (
 from inspect_ai.scorer._reducer import reducer_log_names
 from inspect_ai.solver._chain import chain, is_solver_sequence
 from inspect_ai.solver._solver import Solver, SolverSpec
+from inspect_ai.tool._mcp._config import redacted_mcp_server_names
 from inspect_ai.util import SandboxEnvironmentType
 from inspect_ai.util._checkpoint import CheckpointConfig, normalize_checkpoint
 from inspect_ai.util._concurrency import AdaptiveConcurrency
@@ -1456,6 +1457,7 @@ def eval_retry(
     model_roles: ModelRoles | None = None,
     tamper_evident_store: str | None = None,
     sentinel_endpoints: SentinelEndpoints | None = None,
+    max_transient_retries: int | None = None,
     *,
     log_convert: list[Literal["atif"] | EEEOptions] | None = None,
     log_convert_dir: str | None = None,
@@ -1541,12 +1543,14 @@ def eval_retry(
             config raises `PrerequisiteError`.
         max_retries:
             Maximum number of times to retry request.
+        max_transient_retries:
+            Maximum retries per request for transient failures, excluding rate limits.
         timeout:
             Request timeout (in seconds)
         attempt_timeout:
-            Timeout (in seconds) for any given attempt (if exceeded, will abandon attempt and retry according to max_retries).
+            Timeout (in seconds) for any given attempt (if exceeded, will abandon attempt and retry according to max_retries and max_transient_retries).
         stream_idle_timeout:
-            Timeout (in seconds) on silence within a streaming response (if a streaming attempt delivers no chunk for this long, will abandon attempt and retry according to max_retries).
+            Timeout (in seconds) on silence within a streaming response (if a streaming attempt delivers no chunk for this long, will abandon attempt and retry according to max_retries and max_transient_retries).
         max_connections:
             Maximum number of concurrent connections to Model API (default is per Model API)
         adaptive_connections:
@@ -1641,6 +1645,7 @@ def eval_retry(
             ctl_server=ctl_server,
             scanner=scanner,
             max_retries=max_retries,
+            max_transient_retries=max_transient_retries,
             timeout=timeout,
             attempt_timeout=attempt_timeout,
             stream_idle_timeout=stream_idle_timeout,
@@ -1851,6 +1856,7 @@ async def eval_retry_async(
     model_roles: ModelRoles | None = None,
     tamper_evident_store: str | None = None,
     sentinel_endpoints: SentinelEndpoints | None = None,
+    max_transient_retries: int | None = None,
     *,
     log_convert: list[Literal["atif"] | EEEOptions] | None = None,
     log_convert_dir: str | None = None,
@@ -1925,9 +1931,10 @@ async def eval_retry_async(
             contract as `eval_set`: matching scanner config attaches, divergent
             config raises `PrerequisiteError`.
         max_retries: Maximum number of times to retry request.
+        max_transient_retries: Maximum retries per request for transient failures, excluding rate limits.
         timeout: Request timeout (in seconds)
-        attempt_timeout: Timeout (in seconds) for any given attempt (if exceeded, will abandon attempt and retry according to max_retries).
-        stream_idle_timeout: Timeout (in seconds) on silence within a streaming response (if a streaming attempt delivers no chunk for this long, will abandon attempt and retry according to max_retries).
+        attempt_timeout: Timeout (in seconds) for any given attempt (if exceeded, will abandon attempt and retry according to max_retries and max_transient_retries).
+        stream_idle_timeout: Timeout (in seconds) on silence within a streaming response (if a streaming attempt delivers no chunk for this long, will abandon attempt and retry according to max_retries and max_transient_retries).
         max_connections: Maximum number of concurrent connections to Model API (default is per Model API)
         adaptive_connections: Adaptive concurrency for Model API connections. Defaults to enabled (resolves to `AdaptiveConcurrency()` defaults: min=10, start=20, max=100). Pass `False` to opt out, an integer `N` as shorthand for `AdaptiveConcurrency(max=N)`, or an `AdaptiveConcurrency` to fully customize bounds and tuning (cooldown_seconds, decrease_factor, scale_up_percent). An explicit `max_connections` or `batch=True` takes precedence and uses static concurrency.
         checkpoint: Checkpoint configuration for this retry, or `True` to enable checkpointing with the default trigger (every 500k tokens). Must match the config used on the original eval for resume detection to find the checkpoint files (the original `--checkpoint` is not recorded in the log file).
@@ -1991,6 +1998,31 @@ async def eval_retry_async(
     ]
     for eval_log in retry_eval_logs:
         _check_merged_log_retry(eval_log)
+        # everything the retry rebuilds from arguments saved in the log: when
+        # it rebuilds something else from them, add it here
+        redacted_servers = redacted_mcp_server_names(
+            [
+                eval_log.eval.task_args_passed,
+                eval_log.eval.solver_args_passed,
+                eval_log.eval.config.approval.model_dump()
+                if eval_log.eval.config.approval
+                else None,
+                eval_log.eval.config.review.model_dump()
+                if eval_log.eval.config.review
+                else None,
+                eval_log.eval.config.sentinel.model_dump()
+                if eval_log.eval.config.sentinel
+                else None,
+            ]
+        )
+        if redacted_servers:
+            names = ", ".join(dict.fromkeys(redacted_servers))
+            raise PrerequisiteError(
+                f"Log '{eval_log.location}' can't be retried: the credentials of "
+                f"its MCP servers are redacted ({names}). Run the eval again with "
+                "the servers' credentials, or use an eval set, which takes its "
+                "configuration from the call instead of the log."
+            )
     # opportunistically recover crashed logs before retrying
     from inspect_ai.log._recover import (
         RecoveryNotAvailable,
@@ -2242,6 +2274,8 @@ async def eval_retry_async(
         config.max_retries = (
             max_retries if max_retries is not None else config.max_retries
         )
+        if max_transient_retries is not None:
+            config.max_transient_retries = max_transient_retries
         config.timeout = timeout or config.timeout
         config.attempt_timeout = attempt_timeout or config.attempt_timeout
         config.stream_idle_timeout = stream_idle_timeout or config.stream_idle_timeout

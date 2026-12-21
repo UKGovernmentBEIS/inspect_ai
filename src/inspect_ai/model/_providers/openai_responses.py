@@ -14,7 +14,7 @@ from openai import (
     BadRequestError,
     NotGiven,
 )
-from openai._types import NOT_GIVEN
+from openai._types import NOT_GIVEN  # noqa: PLC2701  # dec-17-2026 baseline
 from openai.types.responses import (
     Response,
     ResponseCompletedEvent,
@@ -58,7 +58,6 @@ from .._model_output import ModelOutput, ModelUsage
 from .._openai import (
     OpenAIResponseError,
     apply_initial_system_checkpoint,
-    count_cache_breakpoints,
     openai_handle_bad_request,
     openai_handle_stream_error,
     openai_media_filter,
@@ -69,7 +68,7 @@ from .._openai_models import cap_reasoning_effort
 from .._openai_responses import (
     RESPONSES_VERBATIM,
     ResponsesModelInfo,
-    message_bypasses_content_conversion,
+    has_bypassed_cache_breakpoint,
     model_usage_from_response_usage,
     openai_responses_chat_choices,
     openai_responses_inputs,
@@ -210,19 +209,17 @@ async def generate_responses(
 
         # explicit cache breakpoints (ContentText.cache_breakpoint): any
         # ineligible condition falls back to normal implicit caching for the
-        # whole request. Also reject a mark on a message replayed natively
-        # (compaction/agent_message) — resolve_explicit_prompt_cache only sees
-        # roles, not this bypass. supports_explicit_prompt_cache gates callers
-        # other than the direct OpenAI provider (e.g. OpenRouter), whose
-        # endpoints' support for these fields is unverified.
+        # whole request. Also reject a mark on a message that bypasses content
+        # conversion; resolve_explicit_prompt_cache only inspects roles and
+        # tool errors. supports_explicit_prompt_cache gates callers other than
+        # the direct OpenAI provider (e.g. OpenRouter), whose endpoints'
+        # support for these fields is unverified.
         explicit_cache = (
             supports_explicit_prompt_cache
-            and resolve_explicit_prompt_cache(input, model_name, config.cache_prompt)
-            and not any(
-                message_bypasses_content_conversion(m)
-                and count_cache_breakpoints([m]) > 0
-                for m in input
+            and resolve_explicit_prompt_cache(
+                input, model_name, config.cache_prompt, responses_api=True
             )
+            and not has_bypassed_cache_breakpoint(input)
         )
         if explicit_cache:
             # retain a checkpoint at the end of the initial system/developer

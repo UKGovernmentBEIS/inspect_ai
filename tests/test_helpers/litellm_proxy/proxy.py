@@ -24,6 +24,10 @@ Each proxy holds about 1 GB, so `proxy_slots()` test processes run proxies at
 a time and the rest wait. A process holds the proxies of one test module's
 fixtures, 7 for the largest module, so about `7 * proxy_slots()` run at once
 across one user's test runs that share a temp directory. Windows has no cap.
+
+`shared_litellm_proxy()` is outside that cap: the test processes that name
+one directory use one proxy between them, so none of them waits for a slot.
+That proxy belongs to all of them and is removed when the last one is gone.
 """
 
 import functools
@@ -214,10 +218,13 @@ def skip_if_no_litellm_proxy_database(func: F) -> F:
 OWNER_LABEL = "inspect-litellm-proxy-test.owner"
 
 # Waits until its stdin closes, which is when the owner exits, then removes the
-# owner's containers and networks. It ignores SIGTERM so that whatever
-# terminates the owner does not stop it first, and says so on stdout once it
-# does. A `docker run` the owner had in flight can finish after the owner is
-# gone, hence the later passes.
+# owner's containers and networks. Given a lock file, each pass waits instead
+# until no process holds that file's lock, and keeps the lock while it runs,
+# so that the next process to take it finds the containers gone. Processes
+# wait for a pass, so its Docker commands have a deadline. It ignores SIGTERM
+# so that whatever terminates the owner does not stop it first, and says so
+# on stdout once it does. A `docker run` the owner had in flight can finish
+# after the owner is gone, hence the later passes.
 _REAPER_SOURCE = """\
 import signal
 import subprocess
@@ -226,28 +233,53 @@ import time
 
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 print(flush=True)
-sys.stdin.read()
+users = None
+if len(sys.argv) > 2:
+    import fcntl
+
+    users = open(sys.argv[2])
+else:
+    sys.stdin.read()
 label = "label=" + sys.argv[1]
 for delay in (0, 5, 25):
     time.sleep(delay)
-    for list_args, remove_args in (
-        (["ps", "-aq"], ["rm", "-f", "-v"]),
-        (["network", "ls", "-q"], ["network", "rm"]),
-    ):
-        ids = subprocess.run(
-            ["docker", *list_args, "--filter", label], capture_output=True, text=True
-        ).stdout.split()
-        if ids:
-            subprocess.run(["docker", *remove_args, *ids], capture_output=True)
+    if users:
+        fcntl.flock(users, fcntl.LOCK_EX)
+    try:
+        for list_args, remove_args in (
+            (["ps", "-aq"], ["rm", "-f", "-v"]),
+            (["network", "ls", "-q"], ["network", "rm"]),
+        ):
+            ids = subprocess.run(
+                ["docker", *list_args, "--filter", label],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            ).stdout.split()
+            if ids:
+                subprocess.run(
+                    ["docker", *remove_args, *ids], capture_output=True, timeout=120
+                )
+    except subprocess.TimeoutExpired:
+        pass
+    if users:
+        fcntl.flock(users, fcntl.LOCK_UN)
 """
 
 _reapers: list[subprocess.Popen[bytes]] = []
 
 
-def start_reaper(label: str) -> subprocess.Popen[bytes]:
-    """Start a reaper for `label` and wait until it ignores SIGTERM."""
+def start_reaper(label: str, users: Path | None = None) -> subprocess.Popen[bytes]:
+    """Start a reaper for `label` and wait until it ignores SIGTERM.
+
+    Args:
+        label: Label of the containers and networks to remove.
+        users: Lock file that every process using them holds a shared lock
+            on. The reaper then acts when none holds it, not when this
+            process exits.
+    """
     reaper = subprocess.Popen(
-        [sys.executable, "-c", _REAPER_SOURCE, label],
+        [sys.executable, "-c", _REAPER_SOURCE, label, *([str(users)] if users else [])],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -365,18 +397,9 @@ def run_litellm_proxy(
         database: Back the proxy with a Postgres container, which virtual
             keys and teams (`/key/generate`, `/team/new`) require.
     """
-    config = _with_master_key(config)
     config_dir = work_dir / "config"
-    config_dir.mkdir()
-    capture_dir: Path | None = None
-    if capture:
-        capture_dir = work_dir / "capture"
-        capture_dir.mkdir()
-        # the image runs as a non-root user, which is not this directory's owner
-        capture_dir.chmod(0o777)
-        config = _with_capture(config)
-        (config_dir / "custom_callbacks.py").write_text(CAPTURE_CALLBACK_SOURCE)
-    (config_dir / "config.yaml").write_text(yaml.safe_dump(config))
+    capture_dir = work_dir / "capture" if capture else None
+    _write_config(config_dir, capture_dir, config)
 
     with proxy_slot(), _postgres() if database else nullcontext(None) as db:
         container = _start_proxy(config_dir, capture_dir, env_vars, db)
@@ -387,6 +410,80 @@ def run_litellm_proxy(
             )
         finally:
             _docker("rm", "-f", "-v", container)
+
+
+SHARED_LABEL = "inspect-litellm-proxy-test.shared"
+
+
+def shared_label(directory: Path) -> str:
+    """Label of the proxy that `shared_litellm_proxy(directory)` runs.
+
+    Kept in a file the first call writes, not derived from the path, so a
+    directory made again at the same path does not find an earlier one's
+    proxy.
+    """
+    file = directory / "label"
+    if not file.exists():
+        file.write_text(uuid.uuid4().hex)
+    return f"{SHARED_LABEL}={file.read_text()}"
+
+
+@contextmanager
+def shared_litellm_proxy(
+    directory: Path, config: dict[str, Any], *, env_vars: Sequence[str] = ()
+) -> Iterator[LiteLLMProxy]:
+    """Run one capturing LiteLLM proxy for every process that names `directory`.
+
+    The first process to enter starts the proxy and the others use it, so
+    xdist workers that run the same tests need no machine slot each. A reaper
+    removes the proxy once no process is inside, including when they were
+    killed. The next process to enter starts another. Windows has no file
+    locks to count the processes with, so each runs its own there.
+
+    Args:
+        directory: Directory the processes share, for the config, the capture
+            records and the locks. Every process must pass the same config.
+        config: Proxy config (`model_list` etc.). The master key is added.
+        env_vars: Host environment variables to pass through to the proxy
+            (e.g. provider API keys). Names that are unset are skipped.
+    """
+    directory.mkdir(exist_ok=True)
+    if sys.platform == "win32":
+        with run_litellm_proxy(
+            Path(tempfile.mkdtemp(dir=directory)),
+            config,
+            capture=True,
+            env_vars=env_vars,
+        ) as proxy:
+            yield proxy
+        return
+    import fcntl
+
+    config_dir, capture_dir = directory / "config", directory / "capture"
+    users_lock = directory / "users.lock"
+    with open(users_lock, "a") as users:
+        # shared, so the reaper's exclusive lock waits for every process inside
+        fcntl.flock(users, fcntl.LOCK_SH)
+        with open(directory / "start.lock", "a") as starting:
+            fcntl.flock(starting, fcntl.LOCK_EX)
+            shared = shared_label(directory)
+            running = _docker(
+                "ps", "-q", "--filter", f"label={shared}", check=True
+            ).stdout.split()
+            if running:
+                container = running[0]
+            else:
+                _write_config(config_dir, capture_dir, config)
+                # its own owner: the process that starts it may leave first
+                owner = f"{OWNER_LABEL}={uuid.uuid4().hex}"
+                _reapers.append(start_reaper(owner, users_lock))
+                container = _start_proxy(
+                    config_dir, capture_dir, env_vars, labels=(owner, shared)
+                )
+            base_url = _wait_for_proxy(container)
+        yield LiteLLMProxy(
+            base_url=f"{base_url}/v1", api_key=MASTER_KEY, capture_dir=capture_dir
+        )
 
 
 class _Database(NamedTuple):
@@ -429,6 +526,21 @@ def _postgres(timeout: float = 60) -> Iterator[_Database]:
         _docker("network", "rm", name)
 
 
+def _write_config(
+    config_dir: Path, capture_dir: Path | None, config: dict[str, Any]
+) -> None:
+    """Write the proxy's config, and the capture callback when there is a capture directory."""
+    config = _with_master_key(config)
+    config_dir.mkdir(exist_ok=True)
+    if capture_dir is not None:
+        capture_dir.mkdir(exist_ok=True)
+        # the image runs as a non-root user, which is not this directory's owner
+        capture_dir.chmod(0o777)
+        config = _with_capture(config)
+        (config_dir / "custom_callbacks.py").write_text(CAPTURE_CALLBACK_SOURCE)
+    (config_dir / "config.yaml").write_text(yaml.safe_dump(config))
+
+
 def _with_master_key(config: dict[str, Any]) -> dict[str, Any]:
     general_settings = dict(config.get("general_settings") or {})
     general_settings["master_key"] = MASTER_KEY
@@ -447,13 +559,13 @@ def _start_proxy(
     capture_dir: Path | None,
     env_vars: Sequence[str],
     database: "_Database | None" = None,
+    labels: Sequence[str] | None = None,
 ) -> str:
     args = [
         "run",
         "-d",
         "--pull=never",
-        "--label",
-        owner_label(),
+        *(f"--label={label}" for label in labels or [owner_label()]),
         "-p",
         "127.0.0.1::4000",
         f"--add-host={DOCKER_HOST_ALIAS}:host-gateway",

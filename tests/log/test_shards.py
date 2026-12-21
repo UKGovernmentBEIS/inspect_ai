@@ -778,6 +778,22 @@ def graded() -> Scorer:
     return score
 
 
+def test_a_dict_of_scorers_merges_under_its_score_names(tmp_path: Path) -> None:
+    task = _task()
+    task.scorer = {"strict": other(), "loose": other()}
+    merged, shards = _paths(tmp_path)
+    _run(shards, "0", task, sample_id=[1, 2, 3])
+    _run(shards, "1", task, sample_id=[4, 5, 6])
+    unsharded = eval(
+        task, model="mockllm/model", log_dir=str(tmp_path / "unsharded"), display="none"
+    )[0]
+    log = merge_eval_log_shards(merged, task).log
+    assert _metric_values(log) == _metric_values(unsharded)
+    assert {name for name, _ in _metric_values(log)} == {"strict", "loose"}
+    assert log.eval.scorers is not None
+    assert [s.score_name for s in log.eval.scorers] == ["strict", "loose"]
+
+
 def _doubled(value: Value) -> float:
     return 2 * value_to_float()(value)
 

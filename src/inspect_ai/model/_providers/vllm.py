@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 
 import anyio
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
+from openai.types.chat import ChatCompletionContentPartParam, ChatCompletionMessageParam
 from tenacity.wait import WaitBaseT, wait_fixed
 from typing_extensions import override
 
@@ -16,8 +17,10 @@ from inspect_ai._util.content import (
     ContentImage,
     ContentReasoning,
     ContentText,
+    ContentVideo,
 )
 from inspect_ai._util.error import pip_dependency_error
+from inspect_ai._util.images import inline_media_data_uri
 from inspect_ai._util.local_server import (
     DEFAULT_RETRY_DELAY,
     configure_devices,
@@ -41,6 +44,7 @@ from inspect_ai.model._model_info import (
     set_model_info,
 )
 from inspect_ai.model._model_output import ModelOutput
+from inspect_ai.model._openai import openai_chat_message
 from inspect_ai.tool._tool_choice import ToolChoice
 from inspect_ai.tool._tool_info import ToolInfo
 
@@ -665,6 +669,15 @@ class VLLMAPI(OpenAICompatibleAPI):
 
     # -- generation ----------------------------------------------------------
 
+    @override
+    async def messages_to_openai(
+        self, input: list[ChatMessage]
+    ) -> list[ChatCompletionMessageParam]:
+        return [
+            await openai_chat_message(message, video_handler=_video_part)
+            for message in input
+        ]
+
     async def generate(
         self,
         input: list[ChatMessage],
@@ -715,6 +728,23 @@ class VLLMAPI(OpenAICompatibleAPI):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _video_part(content: ContentVideo) -> ChatCompletionContentPartParam:
+    url = inline_media_data_uri(
+        content.video,
+        "video",
+        mime_type_hint={
+            "mp4": "video/mp4",
+            "mpeg": "video/mpeg",
+            "mov": "video/quicktime",
+        }[content.format],
+    )
+    # vLLM extends the OpenAI SDK's chat content types with video_url.
+    return cast(
+        ChatCompletionContentPartParam,
+        {"type": "video_url", "video_url": {"url": url}},
+    )
 
 
 def _server_context_length(

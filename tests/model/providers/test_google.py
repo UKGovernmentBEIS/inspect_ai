@@ -4969,6 +4969,9 @@ def google_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _GoogleFile
         "inspect_kvstore",
         lambda name, max_entries=None: KVStore(db_path.as_posix(), max_entries),
     )
+    # documents within the inline request cap are sent inline; force the
+    # Files API path these tests cover
+    monkeypatch.setattr(google_provider, "_MAX_INLINE_DOCUMENT_BYTES", 0)
     client = Client(api_key="test-key")
     fake = _FakeFiles()
     monkeypatch.setattr(client, "_files", fake)
@@ -4979,6 +4982,95 @@ def _document(mime_type: str, data: bytes = b"a,b\n1,2\n") -> ContentDocument:
     return ContentDocument(
         document=f"data:{mime_type};base64,{base64.b64encode(data).decode()}"
     )
+
+
+def _vertex_client() -> Client:
+    return Client(vertexai=True, project="test-project", location="us-central1")
+
+
+def _no_upload_cache(*args: Any, **kwargs: Any) -> Any:
+    pytest.fail("inline documents must not use the upload cache")
+
+
+async def test_google_document_inline_on_vertex(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _vertex_client()
+    monkeypatch.setattr(google_provider, "inspect_kvstore", _no_upload_cache)
+    data = b"%PDF-1.4 lab protocol"
+
+    part = await chat_content_to_part(client, _document("application/pdf", data))
+
+    assert part.file_data is None
+    assert part.inline_data is not None
+    assert part.inline_data.mime_type == "application/pdf"
+    assert part.inline_data.data == data
+
+
+async def test_google_document_inline_on_vertex_ignores_inline_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(google_provider, "_MAX_INLINE_DOCUMENT_BYTES", 0)
+    monkeypatch.setattr(google_provider, "inspect_kvstore", _no_upload_cache)
+    client = _vertex_client()
+
+    part = await chat_content_to_part(
+        client, _document("application/pdf", b"%PDF-1.4 lab protocol")
+    )
+
+    assert part.inline_data is not None
+
+
+async def test_google_document_inline_when_within_request_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = Client(api_key="test-key")
+    monkeypatch.setattr(google_provider, "inspect_kvstore", _no_upload_cache)
+    data = b"%PDF-1.4 lab protocol"
+
+    part = await chat_content_to_part(client, _document("application/pdf", data))
+
+    assert part.file_data is None
+    assert part.inline_data is not None
+    assert part.inline_data.mime_type == "application/pdf"
+    assert part.inline_data.data == data
+
+
+async def test_google_document_inline_request_cap_boundary(
+    google_files: _GoogleFiles, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, fake, _ = google_files
+    data = b"a,b\n1,2\n"
+    encoded_size = 4 * ((len(data) + 2) // 3)
+
+    monkeypatch.setattr(google_provider, "_MAX_INLINE_DOCUMENT_BYTES", encoded_size)
+    inline = await chat_content_to_part(client, _document("text/csv", data))
+
+    assert inline.inline_data is not None
+    assert fake.uploads == []
+
+    monkeypatch.setattr(google_provider, "_MAX_INLINE_DOCUMENT_BYTES", encoded_size - 1)
+    uploaded = await chat_content_to_part(client, _document("text/csv", data))
+
+    assert uploaded.file_data is not None
+    assert fake.uploads == ["text/csv"]
+
+
+async def test_google_vertex_message_document_is_inline() -> None:
+    messages: list[ChatMessage] = [
+        ChatMessageUser(
+            content=[
+                ContentText(text="What is the title of this document?"),
+                _document("application/pdf", b"%PDF-1.4 lab protocol"),
+            ]
+        )
+    ]
+
+    contents = await as_chat_messages(_vertex_client(), messages)
+
+    assert contents[0].parts is not None
+    assert contents[0].parts[0].text == "What is the title of this document?"
+    assert contents[0].parts[1].inline_data is not None
 
 
 async def test_google_files_cache_keys_on_mime_type(

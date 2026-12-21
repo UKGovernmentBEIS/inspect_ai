@@ -2515,6 +2515,7 @@ def validate_eval_set_prerequisites(
 # test_generate_config_fields_classified — it will fail until you classify it.
 GENERATE_CONFIG_FIELDS_TO_EXCLUDE = {
     "max_retries",
+    "max_transient_retries",
     "timeout",
     "attempt_timeout",
     "stream_idle_timeout",
@@ -2547,7 +2548,7 @@ def resolve_solver(
 # set) does not warrant a bump — prove it by exercising the new field in
 # tests/test_task_identifier_version.py against the current version's pinned
 # hash.
-TASK_IDENTIFIER_VERSION = 5
+TASK_IDENTIFIER_VERSION = 6
 
 
 def task_identifier(

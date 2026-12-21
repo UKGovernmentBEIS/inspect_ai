@@ -740,22 +740,6 @@ def test_openai_responses_effort_above_model_top(
     assert params["reasoning"]["effort"] == expected
 
 
-@pytest.mark.parametrize(
-    "model_name,expected", [("gpt-5.1", "high"), ("gpt-5.5", "xhigh")]
-)
-def test_openai_token_count_reasoning_effort_capped(
-    model_name: str, expected: str
-) -> None:
-    from inspect_ai.model._providers.openai import OpenAIAPI
-
-    api = OpenAIAPI(model_name=model_name, api_key="test-key")
-    reasoning = api._get_reasoning_params_for_config(
-        GenerateConfig(reasoning_effort="max")
-    )
-    assert reasoning is not None
-    assert reasoning.get("effort") == expected
-
-
 # -- OpenAI Responses reasoning.mode (pro mode) --
 
 

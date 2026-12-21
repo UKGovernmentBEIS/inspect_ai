@@ -16,6 +16,7 @@ from inspect_ai._util.content import (
     ContentData,
     ContentDocument,
     ContentImage,
+    ContentReasoning,
     ContentText,
 )
 from inspect_ai.dataset._dataset import Sample
@@ -81,6 +82,74 @@ async def test_openai_count_tokens_propagates_other_endpoint_errors() -> None:
     ) as model:
         with pytest.raises(openai.PermissionDeniedError):
             await model.count_tokens([ChatMessageUser(content="hello")])
+
+
+async def test_openai_count_tokens_omits_reasoning_parameter(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("inspect_ai._util.logger._warned", [])
+    captured_bodies: list[dict[str, Any]] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.method == "POST"
+        assert request.url.path == "/v1/responses/input_tokens"
+        captured_bodies.append(json.loads(request.content))
+        return httpx2.Response(
+            200,
+            json={"object": "response.input_tokens", "input_tokens": 42},
+            request=request,
+        )
+
+    messages: list[ChatMessage] = [
+        ChatMessageUser(content="Solve 2 + 2."),
+        ChatMessageAssistant(
+            content=[
+                ContentReasoning(
+                    reasoning="enc_reasoning_blob",
+                    redacted=True,
+                    signature="rs_1",
+                ),
+                ContentText(text="4"),
+            ],
+            model="gpt-5.4-mini",
+            source="generate",
+        ),
+    ]
+    model_config = GenerateConfig(
+        reasoning_effort="minimal",
+        reasoning_summary="auto",
+        reasoning_mode="pro",
+    )
+    call_config = GenerateConfig(
+        reasoning_effort="max",
+        reasoning_summary="detailed",
+        reasoning_mode="pro",
+    )
+
+    for model_name in ("openai/gpt-5.4-mini", "openai/gpt-4.1"):
+        http_client = DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler))
+        async with get_model(
+            model_name,
+            api_key="test",
+            base_url="http://test/v1",
+            config=model_config,
+            http_client=http_client,
+            responses_api=True,
+            memoize=False,
+        ) as model:
+            assert await model.count_tokens(messages) == 42
+            assert await model.count_tokens(messages, config=call_config) == 42
+
+    assert len(captured_bodies) == 4
+    for body in captured_bodies:
+        assert "reasoning" not in body
+        assert any(
+            item.get("type") == "reasoning"
+            and item.get("encrypted_content") == "enc_reasoning_blob"
+            for item in body["input"]
+        )
+    assert "reasoning options ignored" not in caplog.text
 
 
 @pytest.mark.parametrize("status_code", [404, 405])
