@@ -6093,7 +6093,7 @@ def _sdk_assistant_block_types() -> list[str]:
     return sorted(types)
 
 
-# Block types the conversion refuses rather than reads: Inspect never sends the
+# Block types the conversion skips with a warning: Inspect never sends the
 # request that produces them (a tool search tool, a container upload, or the MCP
 # connector beta that lists tools).
 _UNSUPPORTED_ASSISTANT_BLOCK_TYPES = {
@@ -6102,28 +6102,34 @@ _UNSUPPORTED_ASSISTANT_BLOCK_TYPES = {
     "tool_search_tool_result",
 }
 
-
 _UNKNOWN_BLOCK_TYPE = "a_block_type_from_the_future"
 
 
 @pytest.mark.parametrize(
     "block_type", [*_sdk_assistant_block_types(), _UNKNOWN_BLOCK_TYPE]
 )
-def test_anthropic_assistant_block_types_are_read_or_refused(block_type: str) -> None:
-    """Every assistant block type is either read or refused, never dropped.
+def test_anthropic_assistant_block_types_are_read_or_warned(
+    block_type: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every assistant block type reaches a handler or the warning fallback.
 
     The block is built as the non-beta client builds a response, which parses a
     type it doesn't know as a loose `TextBlock`. A new SDK block type fails here
-    until it is handled or listed in `_UNSUPPORTED_ASSISTANT_BLOCK_TYPES`.
+    until it is handled or listed in `_UNSUPPORTED_ASSISTANT_BLOCK_TYPES`. This
+    checks dispatch only; each handler's conversion has its own tests.
     """
     from anthropic._models import construct_type
     from anthropic.types import Message
 
+    from inspect_ai._util import logger as util_logger
     from inspect_ai.model._providers.anthropic import (
         content_and_tool_calls_from_assistant_content_blocks,
         init_sample_anthropic_assistant_internal,
     )
 
+    monkeypatch.setattr(util_logger, "_warned", [])
     message = cast(
         Message,
         construct_type(
@@ -6140,13 +6146,12 @@ def test_anthropic_assistant_block_types_are_read_or_refused(block_type: str) ->
         ),
     )
     init_sample_anthropic_assistant_internal()
-    error: Exception | None = None
     try:
         content_and_tool_calls_from_assistant_content_blocks(message.content, [])
-    except Exception as ex:
-        # a handled type may fail on the empty block; only the refusal matters
-        error = ex
+    except Exception:
+        # a handler may fail on the empty block; only the fallback matters
+        pass
 
-    refused = "Unsupported Anthropic assistant content block type" in str(error)
+    warned = f"'{block_type}' is not supported and was skipped" in caplog.text
     expected = block_type in {*_UNSUPPORTED_ASSISTANT_BLOCK_TYPES, _UNKNOWN_BLOCK_TYPE}
-    assert refused == expected, (block_type, error)
+    assert warned == expected, block_type

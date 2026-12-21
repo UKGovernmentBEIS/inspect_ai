@@ -5112,6 +5112,8 @@ def content_and_tool_calls_from_assistant_content_blocks(
                 content.append(_content_data_for_fallback(content_block))
 
             case "text":
+                if content_block.text is None:
+                    continue
                 # if this was a tool call then remove <result></result> tags that
                 # claude sometimes likes to insert!
                 content_text = content_block.text
@@ -5258,8 +5260,12 @@ def content_and_tool_calls_from_assistant_content_blocks(
                     )
                 )
             case _:
-                raise RuntimeError(
-                    f"Unsupported Anthropic assistant content block type: {content_block.type}"
+                # the block stays in the ModelCall log; a refusal here would
+                # break the public converters on replies Inspect didn't request
+                warn_once(
+                    logger,
+                    "Anthropic assistant content block type "
+                    f"'{content_block.type}' is not supported and was skipped.",
                 )
 
     # locally recorded spans (history re-parse) fill gaps in the tool use id
