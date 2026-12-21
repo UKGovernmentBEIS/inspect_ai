@@ -42,8 +42,8 @@ from inspect_ai.log._recorders.eval import (
     LogStart,
     _journal_path,
     _read_all_summaries_async,
+    _read_header_member_json,
     _read_journal_summaries,
-    _read_member_json,
 )
 from inspect_ai.log._shards._walk import AttemptSortKey, StrayFile
 
@@ -165,7 +165,7 @@ class LogicalTask:
     """Every attempt of one task in the directory; the newest is current.
 
     An unsharded attempt is current over the task's shard set (an
-    ``eval_set()`` retry seeded from the merged log), whatever the mtimes.
+    ``eval_retry`` of the merged log, for example), whatever the mtimes.
     """
 
     key: str
@@ -538,14 +538,14 @@ async def _plan_from(
         return replace(prior, central_directory=cd, version=version)
     if header_entry is not None:
         header = EvalLog.model_validate(
-            await _read_member_json(reader, HEADER_JSON),
+            await _read_header_member_json(reader, HEADER_JSON),
             context=get_deserializing_context(),
         )
         finished = True
         header_crc = header_entry.crc32
     elif start_entry is not None:
         start = LogStart.model_validate(
-            await _read_member_json(reader, _journal_path(START_JSON)),
+            await _read_header_member_json(reader, _journal_path(START_JSON)),
             context=get_deserializing_context(),
         )
         header = EvalLog(version=start.version, eval=start.eval, plan=start.plan)

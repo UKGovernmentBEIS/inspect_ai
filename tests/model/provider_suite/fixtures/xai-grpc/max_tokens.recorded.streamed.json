@@ -1,0 +1,294 @@
+{
+  "wire": "xai-grpc",
+  "case": "max_tokens",
+  "mode": "streamed",
+  "source": {
+    "kind": "recorded",
+    "date": "2026-12-07",
+    "model": "grok-4.3",
+    "sdk_version": "xai-sdk 1.21.0"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "x-ratelimit-limit-tokens": "10000000",
+      "x-ratelimit-remaining-tokens": "9997773",
+      "x-ratelimit-limit-requests": "1800",
+      "x-ratelimit-remaining-requests": "1792",
+      "x-request-id": "7ec739a9-1c96-4396-8773-e1142ef7ffe3"
+    },
+    "grpc": {
+      "chunks": [
+        {
+          "id": "7ec739a9-1c96-4396-8773-e1142ef7ffe3",
+          "outputs": [
+            {
+              "delta": {
+                "role": "ROLE_ASSISTANT",
+                "reasoningContent": "Counting from 1 to 50,"
+              }
+            }
+          ],
+          "created": "2026-12-07T17:23:37.472629882Z",
+          "model": "grok-4.3",
+          "systemFingerprint": "fp_eb3c003fc66c14ed",
+          "usage": {
+            "promptTokens": 204,
+            "promptTextTokens": 204,
+            "reasoningTokens": 66,
+            "cachedPromptTextTokens": 128,
+            "costInUsdTicks": "2856000"
+          }
+        },
+        {
+          "id": "7ec739a9-1c96-4396-8773-e1142ef7ffe3",
+          "outputs": [
+            {
+              "delta": {
+                "role": "ROLE_ASSISTANT",
+                "reasoningContent": " separated by spaces."
+              }
+            }
+          ],
+          "created": "2026-12-07T17:23:37.472629882Z",
+          "model": "grok-4.3",
+          "systemFingerprint": "fp_eb3c003fc66c14ed",
+          "usage": {
+            "promptTokens": 204,
+            "promptTextTokens": 204,
+            "reasoningTokens": 78,
+            "cachedPromptTextTokens": 128,
+            "costInUsdTicks": "3156000"
+          }
+        },
+        {
+          "id": "7ec739a9-1c96-4396-8773-e1142ef7ffe3",
+          "outputs": [
+            {
+              "delta": {
+                "content": "1",
+                "role": "ROLE_ASSISTANT",
+                "encryptedContent": "5CRo2Go9wMCznAlyCHjOlVRERMTr/ZqxoEjEZWNvp3pVsC33JTFhsKIFzC/2l9RwSP106AikLP6DZcxVJ2R6cDvx0iLWhDU14O4I+VsHRE3roUUTxUZrRkPGtyMGgKsrvQ35IHdyIWG+Upmaz1iuZxB9jdqtEaI7+J7JDfF35shiGcmfMhVFExUvG6PJwfgRg2pnAyzEvyoZivLRXXXQOSLBovkIbDssXfBtMUoeZM1xkFj4/xH670SAlXZLcNj6b2mTHi2n9Oq1kOgjZ9IeW289r1CwTzKoHF1HGU6IvCARMlrhxHzLVkGsjuUGxw+xH8wkqYosMZvQDndPOmIrQGjv90qXIgHTyadphbfGAS246GUrjYMplxzYfyQbXKuVilOefe8tc4mubeT6rNFYdjLhgso+jinlVvtwApryLS73fNh3fO3GMviSkUEukx7mHEuhebLhhotoPjJsMhlrNnyz+5NWuTCm8eh4mMqFfKcnh2TsgT6uOfjh3/yFHfsvc0YUDuQIgIAwlNUsu4ylh+J/hP3UMYvCygYxBvws7mmjzW6LvEIpGrosIHyV3D2aawFWRq8/YJY0wfC76t1cROLG7Elzr3rqgRs6ohcS+TU/yGDU8o/XH9oV49LnOXk+AcqpKmEnuUvHKkQ4nR9gBMls4yXrmPR6cf+gASwhAsEDgO9fzt48JZMN3WfeUCLy4aW7Jl/NFK6Ji7Th15hATeNlMUNDi+pa9Y+VcRz/FdWmalfb/1YslLYUOtV/bzpmjQnWkw3FDgoiL2D1VgnQ5d0r0FeP1rcKGoxSQDNnISPYJT79FZ7boeHB+H4PcK3Uo5PVS3leMCQWt9XmeUQ5X2f367l/f2zyHYfMGMpythp6/mMH3FURvRypw2tOUnIE1FJkPr2BMKTMfcwJyl0/r5hKy5LoybbImr3wXd9oeo8HMuzury/OTTViovFRv29u9qJ+jTOA4Rf+zjaxZqcbQDl3ZEGV2i5H/F9AsVydmuoHZlbVBJRReZGG4vmkVK24aV61SRWqC6CKqoal"
+              }
+            }
+          ],
+          "created": "2026-12-07T17:23:37.472629882Z",
+          "model": "grok-4.3",
+          "systemFingerprint": "fp_eb3c003fc66c14ed",
+          "usage": {
+            "completionTokens": 1,
+            "promptTokens": 204,
+            "promptTextTokens": 204,
+            "reasoningTokens": 241,
+            "cachedPromptTextTokens": 128,
+            "costInUsdTicks": "7256000"
+          }
+        },
+        {
+          "id": "7ec739a9-1c96-4396-8773-e1142ef7ffe3",
+          "outputs": [
+            {
+              "delta": {
+                "content": " ",
+                "role": "ROLE_ASSISTANT"
+              }
+            }
+          ],
+          "created": "2026-12-07T17:23:37.472629882Z",
+          "model": "grok-4.3",
+          "systemFingerprint": "fp_eb3c003fc66c14ed",
+          "usage": {
+            "completionTokens": 2,
+            "promptTokens": 204,
+            "promptTextTokens": 204,
+            "reasoningTokens": 241,
+            "cachedPromptTextTokens": 128,
+            "costInUsdTicks": "7281000"
+          }
+        },
+        {
+          "id": "7ec739a9-1c96-4396-8773-e1142ef7ffe3",
+          "outputs": [
+            {
+              "delta": {
+                "content": "2",
+                "role": "ROLE_ASSISTANT"
+              }
+            }
+          ],
+          "created": "2026-12-07T17:23:37.472629882Z",
+          "model": "grok-4.3",
+          "systemFingerprint": "fp_eb3c003fc66c14ed",
+          "usage": {
+            "completionTokens": 3,
+            "promptTokens": 204,
+            "promptTextTokens": 204,
+            "reasoningTokens": 241,
+            "cachedPromptTextTokens": 128,
+            "costInUsdTicks": "7306000"
+          }
+        },
+        {
+          "id": "7ec739a9-1c96-4396-8773-e1142ef7ffe3",
+          "outputs": [
+            {
+              "delta": {
+                "content": " ",
+                "role": "ROLE_ASSISTANT"
+              }
+            }
+          ],
+          "created": "2026-12-07T17:23:37.472629882Z",
+          "model": "grok-4.3",
+          "systemFingerprint": "fp_eb3c003fc66c14ed",
+          "usage": {
+            "completionTokens": 4,
+            "promptTokens": 204,
+            "promptTextTokens": 204,
+            "reasoningTokens": 241,
+            "cachedPromptTextTokens": 128,
+            "costInUsdTicks": "7331000"
+          }
+        },
+        {
+          "id": "7ec739a9-1c96-4396-8773-e1142ef7ffe3",
+          "outputs": [
+            {
+              "delta": {
+                "content": "3",
+                "role": "ROLE_ASSISTANT"
+              }
+            }
+          ],
+          "created": "2026-12-07T17:23:37.472629882Z",
+          "model": "grok-4.3",
+          "systemFingerprint": "fp_eb3c003fc66c14ed",
+          "usage": {
+            "completionTokens": 5,
+            "promptTokens": 204,
+            "promptTextTokens": 204,
+            "reasoningTokens": 241,
+            "cachedPromptTextTokens": 128,
+            "costInUsdTicks": "7356000"
+          }
+        },
+        {
+          "id": "7ec739a9-1c96-4396-8773-e1142ef7ffe3",
+          "outputs": [
+            {
+              "delta": {
+                "content": " ",
+                "role": "ROLE_ASSISTANT"
+              }
+            }
+          ],
+          "created": "2026-12-07T17:23:37.472629882Z",
+          "model": "grok-4.3",
+          "systemFingerprint": "fp_eb3c003fc66c14ed",
+          "usage": {
+            "completionTokens": 6,
+            "promptTokens": 204,
+            "promptTextTokens": 204,
+            "reasoningTokens": 241,
+            "cachedPromptTextTokens": 128,
+            "costInUsdTicks": "7381000"
+          }
+        },
+        {
+          "id": "7ec739a9-1c96-4396-8773-e1142ef7ffe3",
+          "outputs": [
+            {
+              "delta": {
+                "content": "4",
+                "role": "ROLE_ASSISTANT"
+              }
+            }
+          ],
+          "created": "2026-12-07T17:23:37.472629882Z",
+          "model": "grok-4.3",
+          "systemFingerprint": "fp_eb3c003fc66c14ed",
+          "usage": {
+            "completionTokens": 7,
+            "promptTokens": 204,
+            "promptTextTokens": 204,
+            "reasoningTokens": 241,
+            "cachedPromptTextTokens": 128,
+            "costInUsdTicks": "7406000"
+          }
+        },
+        {
+          "id": "7ec739a9-1c96-4396-8773-e1142ef7ffe3",
+          "outputs": [
+            {
+              "delta": {
+                "content": " ",
+                "role": "ROLE_ASSISTANT"
+              }
+            }
+          ],
+          "created": "2026-12-07T17:23:37.472629882Z",
+          "model": "grok-4.3",
+          "systemFingerprint": "fp_eb3c003fc66c14ed",
+          "usage": {
+            "completionTokens": 8,
+            "promptTokens": 204,
+            "promptTextTokens": 204,
+            "reasoningTokens": 241,
+            "cachedPromptTextTokens": 128,
+            "costInUsdTicks": "7431000"
+          }
+        },
+        {
+          "id": "7ec739a9-1c96-4396-8773-e1142ef7ffe3",
+          "outputs": [
+            {
+              "delta": {
+                "content": "5",
+                "role": "ROLE_ASSISTANT"
+              }
+            }
+          ],
+          "created": "2026-12-07T17:23:37.472629882Z",
+          "model": "grok-4.3",
+          "systemFingerprint": "fp_eb3c003fc66c14ed",
+          "usage": {
+            "completionTokens": 9,
+            "promptTokens": 204,
+            "promptTextTokens": 204,
+            "reasoningTokens": 241,
+            "cachedPromptTextTokens": 128,
+            "costInUsdTicks": "7456000"
+          }
+        },
+        {
+          "id": "7ec739a9-1c96-4396-8773-e1142ef7ffe3",
+          "outputs": [
+            {
+              "delta": {
+                "content": " ",
+                "role": "ROLE_ASSISTANT"
+              },
+              "finishReason": "REASON_MAX_LEN"
+            }
+          ],
+          "created": "2026-12-07T17:23:37.472629882Z",
+          "model": "grok-4.3",
+          "systemFingerprint": "fp_eb3c003fc66c14ed",
+          "usage": {
+            "completionTokens": 10,
+            "promptTokens": 204,
+            "totalTokens": 455,
+            "promptTextTokens": 204,
+            "reasoningTokens": 241,
+            "cachedPromptTextTokens": 128,
+            "costInUsdTicks": "7481000"
+          }
+        }
+      ],
+      "trailers": {
+        "x-ratelimit-limit-tokens": "10000000",
+        "x-ratelimit-remaining-tokens": "9997773"
+      }
+    }
+  }
+}

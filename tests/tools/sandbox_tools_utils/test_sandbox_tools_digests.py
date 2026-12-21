@@ -118,7 +118,9 @@ class _FakeStream:
     """Drop-in replacement for the context manager returned by httpx.stream."""
 
     def __init__(self, status_code: int, content: bytes):
-        self._status_code = status_code
+        self._response = httpx.Response(
+            status_code, request=httpx.Request("GET", "http://test.example")
+        )
         self._content = content
 
     def __enter__(self) -> "_FakeStream":
@@ -127,13 +129,9 @@ class _FakeStream:
     def __exit__(self, *_exc: object) -> None:
         return None
 
-    def raise_for_status(self) -> None:
-        if self._status_code >= 400:
-            request = httpx.Request("GET", "http://test.example")
-            response = httpx.Response(self._status_code, request=request)
-            raise httpx.HTTPStatusError(
-                f"HTTP {self._status_code}", request=request, response=response
-            )
+    def __getattr__(self, name: str) -> Any:
+        # status, URL and redirect history come from a real response
+        return getattr(self._response, name)
 
     def iter_bytes(self, chunk_size: int | None = None) -> Iterator[bytes]:
         size = chunk_size or 1024
@@ -690,21 +688,6 @@ def test_pypi_verify_dist_runs_wheel_gate(
         pypi_release.verify_dist(tmp_path / "dist", "0.3.278", "10")
 
 
-def test_pypi_remove_directories_removes_stale_build(
-    pypi_release: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    stale = tmp_path / "build" / "lib" / "inspect_ai" / "binaries" / "old-binary"
-    stale.parent.mkdir(parents=True)
-    stale.write_bytes(b"stale")
-    (tmp_path / "dist").mkdir()
-    monkeypatch.chdir(tmp_path)
-
-    pypi_release.remove_directories()
-
-    assert not (tmp_path / "build").exists()
-    assert not (tmp_path / "dist").exists()
-
-
 def _prepare_repo(tmp_path: Path, digests: dict[str, str]) -> Path:
     utils = tmp_path / "src" / "inspect_ai" / "tool" / "_sandbox_tools_utils"
     utils.mkdir(parents=True)
@@ -1184,7 +1167,6 @@ def test_pypi_verify_parity_rejects_digest_mismatch(
 
 _RELEASE_SCRIPT = Path(__file__).parents[3] / "scripts" / "pypi-release.py"
 _COMMANDS = [
-    "release",
     "sandbox-tools-download",
     "prepare",
     "verify-dist",
@@ -1219,13 +1201,19 @@ def test_pypi_read_package_data_globs_without_a_toml_library(
 
 
 @pytest.mark.skipif(shutil.which("python3.10") is None, reason="needs python3.10")
-@pytest.mark.parametrize("command", ["sandbox-tools-download", "release"])
-def test_pypi_release_script_runs_on_bare_python_310(command: str) -> None:
-    """Python 3.10 with no site-packages (so no tomli), as for local releases."""
+def test_pypi_release_script_runs_on_bare_python_310() -> None:
+    """Python 3.10 with no site-packages (so no tomli), as for a local download."""
     python310 = shutil.which("python3.10")
     assert python310
     result = subprocess.run(
-        [python310, "-I", "-S", str(_RELEASE_SCRIPT), command, "--help"],
+        [
+            python310,
+            "-I",
+            "-S",
+            str(_RELEASE_SCRIPT),
+            "sandbox-tools-download",
+            "--help",
+        ],
         capture_output=True,
         text=True,
     )

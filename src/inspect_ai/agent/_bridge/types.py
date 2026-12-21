@@ -16,7 +16,7 @@ from pydantic import BaseModel
 from shortuuid import uuid
 
 from inspect_ai._util.exception import TerminateSampleError
-from inspect_ai._util.hash import mm3_hash
+from inspect_ai._util.hash import content_key, mm3_hash
 from inspect_ai._util.json import jsonable_python
 from inspect_ai.agent._agent import AgentState
 from inspect_ai.log._condense import ATTACHMENT_PROTOCOL
@@ -409,9 +409,7 @@ class AgentBridge:
         # restores to the original input on checkpoint resume).
         initial_messages = [m for m in self._compaction_prefix if m.role != "system"]
         self._initial_fps = [_message_fingerprint(m) for m in initial_messages]
-        self._initial_fps_condensed = [
-            _condensed_fingerprint(fp) for fp in self._initial_fps
-        ]
+        self._initial_refs = [_condensed_refs(m) for m in initial_messages]
         self._initial_texts = [shown_text(m.content).strip() for m in initial_messages]
         self._tracked_fps: list[_MessageFingerprint] | None = None
         self._tracked_calls = 0
@@ -434,6 +432,8 @@ class AgentBridge:
         """Ids of handed replies none of whose executions links (`_unlink`)."""
         self._operator_keys: set[str] = set()
         self._warned_request_settings: set[str] = set()
+        self._responses_output_items: dict[str, dict[str, Any]] = {}
+        """Responses output items returned by this bridge, keyed by item id, to resolve `item_reference` inputs."""
 
     state: AgentState
     """State updated from messages traveling over the bridge."""
@@ -1467,13 +1467,13 @@ class AgentBridge:
             return _Descent.NO
         quoted = False
         contained = False
-        for (message, fp), initial, condensed, initial_text in zip(
+        for (message, fp), initial, refs, initial_text in zip(
             non_system,
             self._initial_fps,
-            self._initial_fps_condensed,
+            self._initial_refs,
             self._initial_texts,
         ):
-            position = _position_descent(message, fp, initial, condensed, initial_text)
+            position = _position_descent(message, fp, initial, refs, initial_text)
             if position is _Descent.NO:
                 return _Descent.NO
             quoted = quoted or position is _Descent.QUOTED
@@ -1676,7 +1676,7 @@ def _position_descent(
     message: ChatMessage,
     fp: _MessageFingerprint,
     initial: _MessageFingerprint,
-    condensed: _MessageFingerprint,
+    refs: tuple[str, ...],
     initial_text: str,
 ) -> "_Descent":
     """Grade how one aligned message anchors on its initial counterpart.
@@ -1701,35 +1701,37 @@ def _position_descent(
     hash). An attachment reference to other content is not a wildcard — only
     the exact reference to the initial content matches.
     """
-    if fp == initial or fp == condensed:
+    if fp == initial:
         return _Descent.EXACT
     if fp.role != initial.role:
         return _Descent.NO
     text = shown_text(message.content)
+    if text in refs:
+        return _Descent.EXACT
     stripped = text.strip()
     if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
         interior = stripped[1:-1].strip()
-        if interior == f"{ATTACHMENT_PROTOCOL}{initial.text_hash}" or (
-            initial_text and interior == initial_text
-        ):
+        if interior in refs or (initial_text and interior == initial_text):
             return _Descent.QUOTED
     if (
         len(initial_text) >= _ANCHOR_CONTAINMENT_MIN_CHARS and initial_text in text
-    ) or f"{ATTACHMENT_PROTOCOL}{initial.text_hash}" in text:
+    ) or any(ref in text for ref in refs):
         return _Descent.CONTAINED
     return _Descent.NO
 
 
-def _condensed_fingerprint(fp: _MessageFingerprint) -> _MessageFingerprint:
-    """Fingerprint of the same message condensed to an attachment reference.
+def _condensed_refs(message: ChatMessage) -> tuple[str, ...]:
+    """The attachment references a message condenses to.
 
     Transcript condensation replaces long text with
-    ``attachment://<mm3-hash-of-text>`` (see `inspect_ai.log._condense`);
-    since the attachment id is the same mm3 hash a fingerprint stores, the
-    condensed form is computable from the fingerprint alone.
+    ``attachment://<content_key-of-text>`` (see `inspect_ai.log._condense`).
+    Inspect versions before `content_key` used the text's `mm3_hash`, and a
+    scaffold's history restored from their checkpoints can still hold such a
+    reference, so both forms anchor.
     """
-    return _MessageFingerprint(
-        role=fp.role, text_hash=mm3_hash(f"{ATTACHMENT_PROTOCOL}{fp.text_hash}")
+    text = shown_text(message.content)
+    return tuple(
+        f"{ATTACHMENT_PROTOCOL}{key}" for key in (content_key(text), mm3_hash(text))
     )
 
 

@@ -1,17 +1,20 @@
 from contextvars import ContextVar
 from copy import deepcopy
-from typing import Any, Literal, Union
+from typing import Annotated, Any, Literal, Union
 
 from pydantic import (
     BaseModel,
     Field,
     ValidationInfo,
+    WrapSerializer,
     field_validator,
     model_validator,
 )
 from typing_extensions import TypedDict
 
 from inspect_ai._util.constants import DEFAULT_BATCH_SIZE, DESERIALIZING
+from inspect_ai._util.error import PrerequisiteError
+from inspect_ai._util.redact import redact_credentials
 from inspect_ai.model._cache import CachePolicy
 from inspect_ai.util._concurrency import AdaptiveConcurrency
 from inspect_ai.util._json import JSONSchema
@@ -81,14 +84,17 @@ class GenerateConfigArgs(TypedDict, total=False):
     max_retries: int | None
     """Maximum number of times to retry request, so e.g. 1 allows two attempts total (defaults to unlimited)."""
 
+    max_transient_retries: int | None
+    """Maximum retries per request for transient failures, excluding rate limits. The overall `max_retries` limit still applies."""
+
     timeout: int | None
     """Request timeout (in seconds)."""
 
     attempt_timeout: int | None
-    """Timeout (in seconds) for any given attempt (if exceeded, will abandon attempt and retry according to max_retries)."""
+    """Timeout (in seconds) for any given attempt (if exceeded, will abandon attempt and retry according to max_retries and max_transient_retries)."""
 
     stream_idle_timeout: int | None
-    """Timeout (in seconds) on silence within a streaming response — if a streaming attempt delivers no chunk for this long, the attempt is abandoned and retried according to max_retries. Setting it requests streaming (like on_stream); it has no effect on calls that do not stream."""
+    """Timeout (in seconds) on silence within a streaming response — if a streaming attempt delivers no chunk for this long, the attempt is abandoned and retried according to max_retries and max_transient_retries. Setting it requests streaming (like on_stream); it has no effect on calls that do not stream."""
 
     max_connections: int | None
     """Maximum number of concurrent connections to Model API (default is model specific)."""
@@ -207,14 +213,17 @@ class GenerateConfig(BaseModel):
     max_retries: int | None = Field(default=None)
     """Maximum number of times to retry request, so e.g. 1 allows two attempts total (defaults to unlimited)."""
 
+    max_transient_retries: int | None = Field(default=None)
+    """Maximum retries per request for transient failures, excluding rate limits. The overall `max_retries` limit still applies."""
+
     timeout: int | None = Field(default=None)
     """Timeout (in seconds) for an entire request (including retries)."""
 
     attempt_timeout: int | None = Field(default=None)
-    """Timeout (in seconds) for any given attempt (if exceeded, will abandon attempt and retry according to max_retries)."""
+    """Timeout (in seconds) for any given attempt (if exceeded, will abandon attempt and retry according to max_retries and max_transient_retries)."""
 
     stream_idle_timeout: int | None = Field(default=None)
-    """Timeout (in seconds) on silence within a streaming response — if a streaming attempt delivers no chunk for this long, the attempt is abandoned and retried according to max_retries. Setting it requests streaming (like on_stream); it has no effect on calls that do not stream."""
+    """Timeout (in seconds) on silence within a streaming response — if a streaming attempt delivers no chunk for this long, the attempt is abandoned and retried according to max_retries and max_transient_retries. Setting it requests streaming (like on_stream); it has no effect on calls that do not stream."""
 
     max_connections: int | None = Field(default=None)
     """Maximum number of concurrent connections to Model API (default is model specific)."""
@@ -411,6 +420,27 @@ def generate_config_dict(config: GenerateConfig) -> dict[str, Any]:
     return config_dict
 
 
+def generate_config_for_log(config: GenerateConfig) -> GenerateConfig:
+    """`config` as logs record it, with credentials in `extra_headers` redacted.
+
+    Types that record a config serialize it through this function. The config
+    itself keeps its headers, which are sent with requests.
+    """
+    if not config.extra_headers:
+        return config
+    return config.model_copy(
+        update={"extra_headers": redact_credentials(config.extra_headers)}
+    )
+
+
+GenerateConfigForLog = Annotated[
+    GenerateConfig,
+    # a lambda has no return annotation, which keeps the field's schema
+    WrapSerializer(lambda config, handler: handler(generate_config_for_log(config))),
+]
+"""A `GenerateConfig` field of a type that logs record (see `generate_config_for_log()`)."""
+
+
 def active_generate_config() -> GenerateConfig:
     return active_generate_config_context_var.get()
 
@@ -461,3 +491,20 @@ def normalized_batch_config(
         if not batch
         else BatchConfig(size=DEFAULT_BATCH_SIZE if batch is True else batch)
     )
+
+
+def refuse_batch_transient_retries(config: GenerateConfig) -> None:
+    """Refuse a transient retry limit together with batch mode.
+
+    Batch processing doesn't apply `max_transient_retries`.
+
+    Raises:
+        PrerequisiteError: If the config sets both.
+    """
+    if (
+        config.max_transient_retries is not None
+        and normalized_batch_config(config.batch) is not None
+    ):
+        raise PrerequisiteError(
+            "max_transient_retries doesn't apply to batch mode. Use one or the other."
+        )

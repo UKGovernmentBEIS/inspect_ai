@@ -1,9 +1,11 @@
+import copy
+from functools import partial
 from typing import TYPE_CHECKING, Awaitable, Callable
 
 import anyio
 from tenacity import (
     RetryCallState,
-    retry_if_exception,
+    TryAgain,
     wait_exponential_jitter,
 )
 from tenacity.retry import RetryBaseT
@@ -23,6 +25,10 @@ from inspect_ai.model._generate_overrides import generate_config_override
 if TYPE_CHECKING:
     from inspect_ai.model._generate_config import GenerateConfig
     from inspect_ai.model._model import RetryDecision
+
+
+# The longest wait after an authentication failure. The retry log warns from it.
+AUTH_FAILURE_MAX_WAIT = 10 * 60
 
 
 class ModelRetryConfig(TypedDict):
@@ -58,7 +64,18 @@ def model_retry_config(
     report_retry_wait: bool = True,
     qualified_model_name: str | None = None,
     attempts: ModelAttempts | None = None,
+    record_attempt_wait: Callable[[float, float], None] = partial(
+        add_sample_wait, completed=False
+    ),
+    is_auth_failure: Callable[[Exception], bool] | None = None,
+    max_transient_retries: int | None = None,
+    is_rate_limit: Callable[[BaseException], bool] | None = None,
 ) -> ModelRetryConfig:
+    # like max_retries the field has no lower bound: a negative cap allows no
+    # transient retries, as 0 does
+    if max_transient_retries is not None:
+        max_transient_retries = max(max_transient_retries, 0)
+
     # `model_name` is the bare provider model name and is display-oriented
     # (trace retry lines, the ctl retry_wait activity view keep showing it);
     # `qualified_model_name` is the full `provider/model` string that keys
@@ -67,7 +84,7 @@ def model_retry_config(
     # retries/backoff simply go unattributed in the registry.
     #
     # retry for transient http errors:
-    # - use config.max_retries and config.timeout if specified, otherwise retry forever
+    # - stop at the first applicable retry limit or timeout
     # - exponential backoff starting at 3 seconds (will wait 25 minutes
     #   on the 10th retry,then will wait no longer than 30 minutes on
     #   subsequent retries)
@@ -129,40 +146,66 @@ def model_retry_config(
             await res
 
     # resolve wait
-    wait = (
-        wait
-        if wait is not None
-        else wait_exponential_jitter(**backoff_multiplier(3), max=(30 * 60), jitter=3)
-    )
+    if wait is None:
+        backoff = wait_exponential_jitter(
+            **backoff_multiplier(3), max=(30 * 60), jitter=3
+        )
+        auth_failures = 0
 
-    # tenacity's retry_if_exception expects a bool predicate; coerce
-    # RetryDecision returns to bool here so providers can pass their classifier
-    # directly without a wrapper at every callsite.
-    #
-    # When the predicate is a provider's `api.should_retry` (returning
-    # RetryDecision), this wrapper is the only place the decision is observed —
-    # provider-internal retry loops (batchers, etc.) bypass `Model.should_retry`,
-    # so without firing report_http_retry here, rate-limit retries inside those
-    # loops would never reach the adaptive controller.
-    #
-    # When the predicate is `Model.should_retry` (returning plain bool),
-    # `Model.should_retry` already calls `report_http_retry` itself based on
-    # the underlying RetryDecision — and returns bool, so this branch is a
-    # pure pass-through that doesn't double-report.
-    def _retry_predicate(ex: BaseException) -> bool:
-        from inspect_ai._util.retry import report_http_retry
+        def default_wait(rs: RetryCallState) -> float:
+            # Auth failures back off on their own count. The key hooks are asked again
+            # only after this wait, so a long one delays the new key or outlasts it.
+            nonlocal auth_failures
+            ex = rs.outcome.exception() if rs.outcome else None
+            if not (
+                isinstance(ex, Exception) and is_auth_failure and is_auth_failure(ex)
+            ):
+                auth_failures = 0
+                return backoff(rs)
+            auth_failures += 1
+            # With max_retries a call keeps its pace, so its retries outlast an outage.
+            if generate_config_override("max_retries", max_retries) is None:
+                rs = copy.copy(rs)
+                rs.attempt_number = auth_failures
+            return min(backoff(rs), AUTH_FAILURE_MAX_WAIT)
+
+        wait = default_wait
+
+    def _retry_predicate(rs: RetryCallState) -> bool:
         from inspect_ai.model._model import RetryDecision
 
+        ex = rs.outcome.exception() if rs.outcome else None
+        if ex is None:
+            return False
         result = should_retry(ex)
+        # with `is_rate_limit` the policy is `Model.should_retry`, which
+        # returns a bool; `is_rate_limit` classifies its retries
+        if (
+            max_transient_retries is not None
+            and is_rate_limit is not None
+            and not isinstance(result, bool)
+        ):
+            raise RuntimeError(
+                "max_transient_retries needs Model.should_retry() to return a "
+                f"bool, not {type(result).__name__}. Return a RetryDecision from "
+                "the model API's should_retry() instead."
+            )
+        if not result:
+            return False
         if isinstance(result, RetryDecision):
-            if result.retry:
-                report_http_retry(
-                    kind=result.kind,
-                    retry_after=result.retry_after,
-                    model=qualified_model_name,
-                )
-            return result.retry
-        return bool(result)
+            result._report(qualified_model_name)
+            if result.kind == "rate_limit":
+                return True
+        if max_transient_retries is not None:
+            # a boolean retry policy (`Model.should_retry`) says nothing of the
+            # kind, so `is_rate_limit` tells rate limits apart
+            if is_rate_limit is not None and is_rate_limit(ex):
+                return True
+            # Tenacity gives each call its own statistics, even for concurrent
+            # calls to the same function.
+            stats = rs.retry_object.statistics
+            stats["transient_failures"] = stats.get("transient_failures", 0) + 1
+        return True
 
     # The stop condition reads the live `inspect ctl config` overrides on
     # every post-attempt check (not just at decoration time) so a mid-flight
@@ -172,6 +215,16 @@ def model_retry_config(
     # N retries allow N+1 total attempts (0 = fail after the first attempt).
     # Timeout semantics match tenacity's stop_after_delay.
     def stop(retry_state: RetryCallState) -> bool:
+        # tenacity retries TryAgain without asking the retry predicate, so
+        # the transient count can't see it
+        if max_transient_retries is not None and retry_state.outcome is not None:
+            ex = retry_state.outcome.exception()
+            if isinstance(ex, TryAgain):
+                raise RuntimeError(
+                    "max_transient_retries can't count a retry the model API asks "
+                    "for by raising tenacity.TryAgain. Raise an error that the "
+                    "API's should_retry() classifies instead."
+                ) from ex
         if live_overrides:
             effective_max_retries = generate_config_override("max_retries", max_retries)
             effective_timeout = generate_config_override("timeout", timeout)
@@ -180,6 +233,12 @@ def model_retry_config(
         if (
             effective_max_retries is not None
             and retry_state.attempt_number > effective_max_retries
+        ):
+            return True
+        if (
+            max_transient_retries is not None
+            and retry_state.retry_object.statistics.get("transient_failures", 0)
+            > max_transient_retries
         ):
             return True
         if (
@@ -206,7 +265,7 @@ def model_retry_config(
 
     config: ModelRetryConfig = {
         "wait": wait,
-        "retry": retry_if_exception(_retry_predicate),
+        "retry": _retry_predicate,
         "before_sleep": on_before_sleep,
         "stop": stop,
     }
@@ -223,7 +282,7 @@ def model_retry_config(
         # every retried attempt, including the last one of a call that runs
         # out of retries
         def after_retryable_attempt(rs: RetryCallState) -> None:
-            add_sample_wait(attempt_start, sample_clock(), completed=False)
+            record_attempt_wait(attempt_start, sample_clock())
             if attempts is not None:
                 attempts.retried()
 
@@ -256,6 +315,8 @@ def batch_admin_retry_config(
     (``report_retry_wait=False``): the batch worker inherits an arbitrary
     sample's context, and an admin-op backoff is not that sample's wait
     (see the gate comment in :func:`model_retry_config`).
+
+    Leaves out ``config.max_transient_retries``: batch mode doesn't apply it.
     """
     from functools import partial
 

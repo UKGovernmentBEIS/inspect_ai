@@ -387,6 +387,65 @@ async def test_mistral_chat_forwards_reasoning_effort() -> None:
     assert await request_effort(GenerateConfig()) == "OMITTED"
 
 
+@skip_if_no_mistral_package
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_mistral_chat_forwards_sampling_config(streaming: bool) -> None:
+    """Stop sequences, penalties and num_choices must reach the chat request."""
+    from unittest import mock
+    from unittest.mock import AsyncMock
+
+    from inspect_ai.model._providers.mistral import MistralAPI
+
+    api = MistralAPI(
+        model_name="mistral/mistral-small-latest",
+        api_key="test-key",
+        conversation_api=False,
+        streaming=streaming,
+    )
+
+    async def request_params(config: GenerateConfig) -> dict[str, object]:
+        captured: dict[str, object] = {}
+
+        async def _capture(**kwargs: object) -> object:
+            captured.update(kwargs)
+            raise RuntimeError("stop after capture")
+
+        client = _mock_mistral_client()
+        if streaming:
+            client.chat.stream_async = AsyncMock(side_effect=_capture)
+        else:
+            client.chat.complete_async = AsyncMock(side_effect=_capture)
+
+        with mock.patch(
+            "inspect_ai.model._providers.mistral.Mistral", return_value=client
+        ):
+            with pytest.raises(RuntimeError, match="stop after capture"):
+                await api.generate(
+                    input=[ChatMessageUser(content="hi")],
+                    tools=[],
+                    tool_choice="none",
+                    config=config,
+                )
+        return captured
+
+    params = await request_params(
+        GenerateConfig(
+            stop_seqs=["END"],
+            presence_penalty=0.5,
+            frequency_penalty=0.25,
+            num_choices=2,
+        )
+    )
+    assert params["stop"] == ["END"]
+    assert params["presence_penalty"] == 0.5
+    assert params["frequency_penalty"] == 0.25
+    assert params["n"] == 2
+
+    params = await request_params(GenerateConfig())
+    for key in ("stop", "presence_penalty", "frequency_penalty", "n"):
+        assert key not in params
+
+
 # -- Streaming (on_stream) ------------------------------------------------------
 
 
@@ -1079,6 +1138,50 @@ async def test_mistral_conversation_output_records_conversation_id() -> None:
 
     assert isinstance(output, ModelOutput)
     assert output.response_id == "conv_response"
+
+
+@skip_if_no_mistral_package
+@pytest.mark.parametrize("conversation_api", [False, True])
+async def test_mistral_converted_status_error_is_a_rejection(
+    conversation_api: bool,
+) -> None:
+    """A 400 converted to output arrives before any output or usage."""
+    from unittest import mock
+    from unittest.mock import AsyncMock
+
+    from mistralai.client.errors import SDKError
+
+    from inspect_ai.model._providers.mistral import MistralAPI
+
+    body = '{"message": "Prompt contains 40000 tokens, too large for model with maximum context length 32000"}'
+    error = SDKError(
+        "API error occurred",
+        httpx2.Response(
+            400, request=httpx2.Request("POST", "https://api.mistral.ai"), text=body
+        ),
+        body,
+    )
+    api = MistralAPI(
+        model_name="mistral/mistral-small-latest",
+        api_key="test-key",
+        conversation_api=conversation_api,
+        streaming=False,
+    )
+    client = _mock_mistral_client()
+    client.chat.complete_async = AsyncMock(side_effect=error)
+    client.beta.conversations.start_async = AsyncMock(side_effect=error)
+
+    with mock.patch("inspect_ai.model._providers.mistral.Mistral", return_value=client):
+        output, _ = await api.generate(
+            input=[ChatMessageUser(content="hi")],
+            tools=[],
+            tool_choice="none",
+            config=GenerateConfig(),
+        )
+
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "model_length"
+    assert output._rejection is True
 
 
 @skip_if_no_mistral_package

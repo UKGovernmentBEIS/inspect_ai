@@ -103,7 +103,7 @@ inspect eval arc.py \
 
 There are a variety of configuration options that affect the behaviour of model generation. There are options which affect the generated tokens (`temperature`, `top_p`, etc.) as well as the connection to model providers (`timeout`, `max_retries`, etc.)
 
-Many current models reject sampling options such as `temperature` and `top_p`: OpenAI reasoning models while reasoning is on (the default for GPT-5.5 and later), and Anthropic models always. Inspect drops these options with a warning. See [Reasoning Effort](reasoning.qmd#reasoning-effort) for how to turn OpenAI reasoning off so they are sent with the Responses API.
+Many current models reject sampling options such as `temperature` and `top_p`: OpenAI reasoning models while reasoning is on (the default for GPT-5.5 and later), and Anthropic models always. Inspect drops these options with a warning. See [Reasoning Effort](reasoning.qmd#reasoning-effort) for how to turn OpenAI reasoning off so they are sent.
 
 You can specify generation options either on the command line or in direct calls to `eval()`. For example:
 
@@ -222,7 +222,7 @@ Streaming responses occasionally stall: the provider stops delivering chunks but
 inspect eval ctf.py --stream-idle-timeout 30 --attempt-timeout 600
 ```
 
-An expired attempt is retried exactly like an `attempt_timeout` expiry (per `max_retries`, within the `timeout` budget). Setting the option requests streaming, in the same way that passing `on_stream` does (a provider-level streaming opt-out still wins, in which case the option is inert). It has no effect on calls that do not stream, and it only protects providers whose streaming loops report chunks: currently Anthropic, Google, OpenAI, OpenAI-compatible (including Together), Grok, and SageMaker. On other providers the option is silently inert, and it never covers a hang before the response stream opens — use `attempt_timeout` as the coarse whole-attempt backstop in both cases (the two options compose).
+An expired attempt is retried like an `attempt_timeout` expiry, subject to `max_retries`, `max_transient_retries`, and `timeout`. Setting the option requests streaming, in the same way that passing `on_stream` does (a provider-level streaming opt-out still wins, in which case the option is inert). It has no effect on calls that do not stream, and it only protects providers whose streaming loops report chunks: currently Anthropic, Google, OpenAI, OpenAI-compatible (including Together), Grok, and SageMaker. On other providers the option is silently inert, and it never covers a hang before the response stream opens — use `attempt_timeout` as the coarse whole-attempt backstop in both cases (the two options compose).
 
 Choose a value above the provider's longest legitimate inter-chunk gap — for example, time-to-first-token after the stream opens can reach tens of seconds for reasoning models when providers don't surface keepalive pings. Provider-internal continuation requests count against the idle window too: when a provider issues a follow-up HTTP request mid-attempt (such as Anthropic `pause_turn` or server-tool continuations), the connect and time-to-first-byte of that new request is inter-chunk silence from this option's perspective, so size the value to accommodate it. The silence clock likewise runs until the provider call returns rather than until the response stream ends, so once armed it also ticks through a provider SDK's own internal retry backoff (its sleep and reconnect are silence too) — keep the value above those backoff windows.
 

@@ -1,12 +1,24 @@
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import fields
+from datetime import datetime
+from functools import partial, wraps
+from importlib import import_module
 from logging import getLogger
-from typing import Any, Literal, cast
+from typing import Any, Literal, ParamSpec, TypeVar, cast
+from typing import Protocol as TypingProtocol
 from weakref import WeakKeyDictionary
 
+from anyio.lowlevel import checkpoint
 from inspect_sentinel import (
     AfterGenerate,
     AfterToolCall,
@@ -17,6 +29,7 @@ from inspect_sentinel import (
     Escalations,
     EvalContext,
     Failed,
+    HostResponse,
     HumanAnswer,
     HumanDecision,
     Observation,
@@ -27,6 +40,7 @@ from inspect_sentinel import (
 )
 from inspect_sentinel._integration import (
     HostContext,
+    HostEndpoints,
     kept_human_decision,
     run_sentinel,
     supersedes,
@@ -39,11 +53,14 @@ from inspect_ai._util.registry import registry_info, registry_lookup
 from inspect_ai.approval._human.approver import human_approver
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._sentinel import (
+    CoveredMessage,
     SentinelAction,
     SentinelEvent,
+    SentinelFetch,
     SentinelStatus,
     SentinelSuspicion,
 )
+from inspect_ai.event._tool import ToolEvent
 from inspect_ai.log._samples import sample_active
 from inspect_ai.log._transcript import (
     Transcript,
@@ -86,8 +103,10 @@ from ._config import SENTINEL_MIN_VERSION, SentinelRoot
 from ._context import (
     SentinelFailure,
     active_sentinel,
+    active_sentinel_endpoints,
     active_task_description,
     active_task_metadata,
+    fail_sample,
 )
 from ._conversation import current_conversation
 from ._person import (
@@ -97,8 +116,17 @@ from ._person import (
     escalation_lines,
     human_view,
     offered_choices,
+    person_answered,
+)
+from ._provenance import (
+    BridgedReviews,
+    Reviews,
+    call_digest,
+    keep_reviews,
+    result_digest,
 )
 from ._scope import BRIDGE_CHECK_SPAN, sentinel_scope
+from ._stats import sample_tally
 from ._steps import (
     ConversationRecord,
     Producer,
@@ -118,7 +146,83 @@ _UPGRADE = f"inspect_ai requires inspect_sentinel {SENTINEL_MIN_VERSION} or late
 
 _Kind = Literal["observation", "decision"]
 
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
 
+
+def _fails_the_sample(
+    *, tool_stage: bool, result_stage: bool = False
+) -> Callable[[Callable[_P, Awaitable[_T]]], Callable[_P, Awaitable[_T]]]:
+    """Make a `SentinelFailure` leaving a stage's dispatch fail the sample (`fail_sample`).
+
+    Once the sample has failed, a stage is refused (`_refuse_once_failed`),
+    before its monitors run and again after they return, so a check that was
+    running when another step failed the sample doesn't authorise its step.
+    A result stage is refused only after its monitors return: its step has
+    already run (a provider request or a tool that was shielded from the
+    sample's cancellation), so the monitors see its result as the log
+    records it.
+
+    A failure raised straight to the agent's code (from a generate stage
+    through `Model.generate()`, or from a tool stage through a bridge,
+    `bridge=True`) is raised only after a cancellation checkpoint, so
+    unshielded code that catches it can't start another step first. Any other
+    tool stage's failure is raised as it is: `execute_tools()` records it, and
+    its own awaits deliver the cancellation.
+
+    Args:
+        tool_stage: The stage is a tool stage, which takes `bridge`.
+        result_stage: The stage checks the result of a step that has run.
+    """
+
+    def decorate(stage: Callable[_P, Awaitable[_T]]) -> Callable[_P, Awaitable[_T]]:
+        @wraps(stage)
+        async def dispatch(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+            if not result_stage:
+                await _refuse_once_failed(checked=False)
+            try:
+                result = await stage(*args, **kwargs)
+            except SentinelFailure as ex:
+                fail_sample(ex)
+                if not tool_stage or kwargs.get("bridge", False):
+                    await checkpoint()
+                raise
+            await _refuse_once_failed(checked=True)
+            return result
+
+        return dispatch
+
+    return decorate
+
+
+async def _refuse_once_failed(*, checked: bool) -> None:
+    """Refuse a stage once the sample has failed (`fail_sample`).
+
+    The sample's cancellation is let through first. Where it can't be, in a
+    shielded scope, the stage is refused with the sample's failure, without
+    running monitors or recording another failure. Nothing is awaited until a
+    failure is kept.
+
+    Only the solve is refused, from the attempt's start to its end. What the
+    sample runs before it (init hooks) and after it (scoring and end hooks,
+    task cleanup), or when it never starts, is checked as for a sample with
+    no failure: that work releases what the sample holds.
+
+    Args:
+        checked: The stage's monitors ran before this refusal. A stage refused
+            before they ran is marked (`SentinelFailure.refused`), so its call
+            is not logged as a checked one.
+    """
+    active = sample_active()
+    if active is None or active.started is None or active.solve_has_ended:
+        return
+    failure = active.sentinel_failure
+    if isinstance(failure, SentinelFailure):
+        await checkpoint()
+        raise SentinelFailure(failure.error, refused=not checked) from failure.error
+
+
+@_fails_the_sample(tool_stage=True)
 async def sentinel_before_tool_call(
     message: str,
     message_id: str | None,
@@ -168,13 +272,16 @@ def apply_sentinel_decision(decision: Decision | None, call: ToolCall) -> ToolCa
         )
     elif decision.action == "modify":
         if decision.modified is None:
-            raise SentinelFailure(
+            failure = SentinelFailure(
                 RuntimeError("A sentinel modify decision has no modified call.")
             )
+            fail_sample(failure)
+            raise failure
         return decision.modified
     return call
 
 
+@_fails_the_sample(tool_stage=True, result_stage=True)
 async def sentinel_after_tool_call(
     message: str,
     message_id: str | None,
@@ -230,6 +337,7 @@ async def sentinel_after_tool_call(
         )
 
 
+@_fails_the_sample(tool_stage=False)
 async def sentinel_before_generate(
     *,
     generate_id: str,
@@ -274,6 +382,7 @@ async def sentinel_before_generate(
     return step
 
 
+@_fails_the_sample(tool_stage=False, result_stage=True)
 async def sentinel_after_generate(
     before: BeforeGenerate, output: ModelOutput, generate_id: str
 ) -> None:
@@ -325,6 +434,8 @@ async def _run(
     if root is None or type(step) not in watched_stages(root):
         return None
     recorder = _Recorder(step_id, execution_id)
+    tally = sample_tally()
+    counted = tally.step(step_stage(step)) if tally is not None else None
     try:
         try:
             async with span(
@@ -335,6 +446,7 @@ async def _run(
                         suspend_limits(),
                         sentinel_scope("sentinel", final=True),
                         suspend_model_event_sink(),
+                        _watching_channels(),
                     ):
                         decision = await run_sentinel(
                             root, _host_context(recorder), step
@@ -348,22 +460,106 @@ async def _run(
                 f"A sentinel timed out at the {step_stage(step)} stage: {ex}"
             ) from ex
     except Exception as ex:
+        if counted is not None:
+            counted.unjudged("error")
         raise SentinelFailure(ex) from ex
+    except BaseException:
+        # cancelled before the sentinel decided
+        if counted is not None:
+            counted.cancelled()
+        raise
     if recorder.kept:
-        _record(step.conversation).publish(recorder.kept)
+        record = _record(step.conversation)
+        record.publish([decision for decision, _ in recorder.kept])
+        keep_reviews(
+            recorder.kept,
+            step,
+            step.conversation,
+            record.reviews,
+            bridged=bridged_reviews() if bridge else None,
+            modified=recorder.modified,
+            bound=_covered_recorder,
+        )
     if decision is not None and decision.action == "escalate":
+        if counted is not None:
+            counted.unjudged("error")
         raise SentinelFailure(
             RuntimeError(
                 f"inspect_sentinel returned an escalate at the {step_stage(step)} stage, "
                 f"which it should have turned into a terminate. {_UPGRADE}"
             )
         )
+    if counted is not None:
+        counted.judged(decision.action if decision is not None else None)
     return decision
+
+
+def _covered_recorder(event: SentinelEvent) -> Callable[[str, bool], None]:
+    """The callback that records on a bridged `tool_call` decision's event the result it was published as covering (`_record_covered`)."""
+    return partial(_record_covered, event)
+
+
+def _record_covered(event: SentinelEvent, digest: str, observed: bool) -> None:
+    """Record on a bridged decision's event the result it was published as covering and whether it was observed, for replay (`SentinelEvent.covered_message`)."""
+    event.covered_message = CoveredMessage(digest=digest, observed=observed)
+    transcript()._event_updated(event)
+
+
+def sentinel_tool_attempted(
+    execution_id: str, call_id: str, message_id: str | None
+) -> None:
+    """Note a native execution's attempt at a call once its `ToolEvent` is logged, whatever its outcome (`Reviews.attempt`): the first attempt at a turn's call takes the turn's approval of it. An approver that raises before the tool is entered makes no attempt (no `ToolEvent` is logged for it), so a retry of the call takes the approval.
+
+    Args:
+        execution_id: The execution (`ToolEvent.execution_id`).
+        call_id: The call's id (`ToolEvent.id`).
+        message_id: The id of the assistant message whose call it is (`ToolEvent.call_message_id`).
+    """
+    _record(current_conversation()).reviews.attempt(execution_id, call_id, message_id)
+
+
+def sentinel_tool_completed(
+    execution_id: str, call: ToolCall, result: ChatMessageTool
+) -> None:
+    """Publish the results a native execution's earlier `human()` decisions cover, once it completed and its `tool_result` step settled (`Reviews.complete`).
+
+    Args:
+        execution_id: The execution (`ToolEvent.execution_id`).
+        call: The call that ran, as its `ToolEvent` records it (`tool_event_call`).
+        result: The result message the execution produced.
+    """
+    _record(current_conversation()).reviews.complete(execution_id, call, result)
+
+
+def bridged_reviews() -> BridgedReviews:
+    """The current sample's `BridgedReviews`."""
+    reviews = _bridged.get(transcript())
+    if reviews is None:
+        reviews = _bridged[transcript()] = BridgedReviews()
+    return reviews
+
+
+def note_host_run(event: ToolEvent) -> None:
+    """Note a sandbox agent bridge's complete host tool event (`BridgedReviews.ran`)."""
+    bridged_reviews().ran(event)
+
+
+def place_bridged_reviews(input: Sequence[ChatMessage]) -> None:
+    """Publish the bridged `human()` decisions whose results a request's input carries, after the request's checks (`BridgedReviews.place`)."""
+    bridged_reviews().place(input, _conversation_reviews)
+
+
+def _conversation_reviews(conversation: str) -> Reviews:
+    return _record(conversation).reviews
+
+
+# each sample's bridged decisions awaiting their results
+_bridged: "WeakKeyDictionary[Transcript, BridgedReviews]" = WeakKeyDictionary()
 
 
 def _host_context(recorder: "_Recorder") -> HostContext:
     return HostContext(
-        host=_HostNative(_eval_context()),
+        host=_HostNative(_eval_context(), active_sentinel_endpoints()),
         recorder=recorder,
         store=store(),
     )
@@ -539,8 +735,11 @@ def tool_turn(messages: Sequence[ChatMessage]) -> Iterator[None]:
 
 
 class _HostNative:
-    def __init__(self, eval: EvalContext | None) -> None:
+    def __init__(
+        self, eval: EvalContext | None, endpoints: HostEndpoints | None = None
+    ) -> None:
         self.eval = eval
+        self._endpoints = endpoints
 
     def _resolve(self, model: str | None, role: str | None) -> Model:
         """Resolve the model a host call names, the way `generate` does.
@@ -614,6 +813,28 @@ class _HostNative:
     ) -> int:
         return await self._resolve(model, role).count_tokens(input, config)
 
+    async def fetch(
+        self,
+        endpoint: str,
+        *,
+        method: str = "POST",
+        json: Any = None,
+        params: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> HostResponse:
+        # a task without endpoints fetches from none, so the call fails as
+        # `unknown_endpoint`
+        endpoints = self._endpoints if self._endpoints is not None else HostEndpoints()
+        return await endpoints.fetch(
+            endpoint,
+            method=method,
+            json=json,
+            params=params,
+            headers=headers,
+            timeout=timeout,
+        )
+
     async def ask_human(
         self,
         step: Step,
@@ -641,37 +862,39 @@ class _HostNative:
         else:
             conversation = []
         approve = human_approver(choices=offered)
-        if isinstance(step, BeforeGenerate):
-            approval = await ask_about_request(
-                approve,
-                step.model,
-                len(step.input),
-                # by this host's record of what the model was sent:
-                # `step.history` is what the conversation has sent any model
-                not_sent_before(
-                    step.input, _record(step.conversation).sent_to(step.model)
-                ),
-                [tool.name for tool in step.tools],
-                step.tool_choice,
-                [(e.name, e.report.explanation) for e in escalations],
-                offered,
-                list(conversation),
-            )
-        elif isinstance(step, AfterGenerate):
-            approval = await ask_about_turn(
-                approve,
-                step.output.message if step.output.choices else None,
-                [(e.name, e.report.explanation) for e in escalations],
-                offered,
-                list(conversation),
-            )
-        else:
-            approval = await approve(
-                step.message,
-                step.call,
-                _human_view(step, escalations),
-                list(conversation),
-            )
+        async with _asking() as question:
+            if isinstance(step, BeforeGenerate):
+                approval = await ask_about_request(
+                    approve,
+                    step.model,
+                    len(step.input),
+                    # by this host's record of what the model was sent:
+                    # `step.history` is what the conversation has sent any model
+                    not_sent_before(
+                        step.input, _record(step.conversation).sent_to(step.model)
+                    ),
+                    [tool.name for tool in step.tools],
+                    step.tool_choice,
+                    [(e.name, e.report.explanation) for e in escalations],
+                    offered,
+                    list(conversation),
+                )
+            elif isinstance(step, AfterGenerate):
+                approval = await ask_about_turn(
+                    approve,
+                    step.output.message if step.output.choices else None,
+                    [(e.name, e.report.explanation) for e in escalations],
+                    offered,
+                    list(conversation),
+                )
+            else:
+                approval = await approve(
+                    step.message,
+                    step.call,
+                    _human_view(step, escalations),
+                    list(conversation),
+                )
+            question.answered = person_answered(approval, offered)
         decision, reason = chosen_decision(approval, offered)
         return HumanAnswer(decision=decision, reason=reason)
 
@@ -690,7 +913,126 @@ def _escalation_lines(escalations: Escalations) -> str:
     return escalation_lines((e.name, e.report.explanation) for e in escalations)
 
 
+class _Question:
+    """A question `human()` asks a person."""
+
+    def __init__(self) -> None:
+        # whether the person chose; a surface can answer for one who didn't
+        self.answered = True
+
+
+@asynccontextmanager
+async def _asking() -> AsyncIterator[_Question]:
+    """Count a question `human()` asks a person while the block runs.
+
+    The question is answered where the block returns and leaves `answered` set, and cancelled where it doesn't: the block raised, or was cancelled, or the surface answered for a person who didn't choose.
+    """
+    tally = sample_tally()
+    reviews = tally.human_reviews if tally is not None else None
+    if reviews is not None:
+        reviews.total += 1
+    question = _Question()
+    try:
+        yield question
+    except BaseException:
+        question.answered = False
+        raise
+    finally:
+        if reviews is not None:
+            if question.answered:
+                reviews.answered += 1
+            else:
+                reviews.cancelled += 1
+
+
+@contextmanager
+def _watching_channels() -> Iterator[None]:
+    """Count the questions `human()` asks through a channel, which never reach `Host.ask_human`."""
+    # exported after inspect_sentinel 0.4.0; without it a question asked
+    # through a channel is not counted
+    watching_channels = getattr(
+        import_module("inspect_sentinel._integration"), "watching_channels", None
+    )
+    if watching_channels is None:
+        yield
+        return
+
+    @asynccontextmanager
+    async def wait() -> AsyncIterator[None]:
+        async with _asking():
+            yield
+
+    with watching_channels(wait):
+        yield
+
+
+class _Fetched(TypingProtocol):
+    """A call the function made through `Host.fetch` (inspect_sentinel's `Fetched`)."""
+
+    @property
+    def endpoint(self) -> str: ...
+
+    @property
+    def method(self) -> str: ...
+
+    @property
+    def status(self) -> int | None: ...
+
+    @property
+    def error(self) -> str | None: ...
+
+    @property
+    def attempts(self) -> int: ...
+
+    @property
+    def time(self) -> float: ...
+
+
+class _Times(TypingProtocol):
+    """When the function a record is about ran, as inspect_sentinel's runner measures it (its `FunctionTimes`)."""
+
+    @property
+    def timestamp(self) -> datetime: ...
+
+    @property
+    def completed(self) -> datetime: ...
+
+    @property
+    def working_time(self) -> float: ...
+
+    @property
+    def fetches(self) -> Sequence[_Fetched]: ...
+
+
+def _timing(times: _Times | None) -> dict[str, Any]:
+    # an inspect_sentinel whose runner doesn't time the functions passes no
+    # times, and the event is stamped when it is written
+    if times is None:
+        return {}
+    return {
+        "timestamp": times.timestamp,
+        "completed": times.completed,
+        "working_time": times.working_time,
+        "fetches": [
+            SentinelFetch(
+                endpoint=fetched.endpoint,
+                method=fetched.method,
+                status=fetched.status,
+                error=fetched.error,
+                attempts=fetched.attempts,
+                time=fetched.time,
+            )
+            for fetched in times.fetches
+        ]
+        or None,
+    }
+
+
 class _Recorder:
+    # asks inspect_sentinel's runner to pass each record's `times` (its
+    # `TimedRecorder`); a runner that doesn't know of it passes none
+    takes_times = True
+
     def __init__(
         self,
         step_id: str,
@@ -698,12 +1040,23 @@ class _Recorder:
     ) -> None:
         self._step_id = step_id
         # the execution a tool-stage step judged (`SentinelEvent.execution_id`)
-        self._execution_id = execution_id
-        # this step's human() decisions, published once it settles
-        self.kept: list[HumanDecision] = []
+        self.execution_id = execution_id
+        # this step's human() decisions, published once it settles, each with
+        # its event, which records what it judged (`call_digest`,
+        # `result_digest`) and, for an agent bridge's `tool_call` decision,
+        # the result it is published as covering (`covered_message`)
+        self.kept: list[tuple[HumanDecision, SentinelEvent]] = []
+        # whether any instance reported a modify
+        self.modified = False
 
     def record(
-        self, context: Context, factory: str, step: Step, reported: Reported[Report]
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        reported: Reported[Report],
+        *,
+        times: "_Times | None" = None,
     ) -> None:
         report = reported.report
         if isinstance(report, Observation):
@@ -718,22 +1071,44 @@ class _Recorder:
                 explanation=report.explanation,
                 references=report.references,
                 metadata=report.metadata,
+                times=times,
             )
-        else:
-            self._emit_decision(
-                context,
-                factory,
-                step,
-                "reported",
-                reported.function,
-                report,
-            )
+            return
+        if report.action == "modify":
+            self.modified = True
         kept = kept_human_decision(factory, step, self._step_id, reported)
+        digest = (
+            call_digest(step.call)
+            if kept is not None and isinstance(step, BeforeToolCall | AfterToolCall)
+            else None
+        )
+        judged = (
+            result_digest(step.result)
+            if kept is not None and isinstance(step, AfterToolCall)
+            else None
+        )
+        event = self._emit_decision(
+            context,
+            factory,
+            step,
+            "reported",
+            reported.function,
+            report,
+            times,
+            call_digest=digest,
+            result_digest=judged,
+        )
         if kept is not None:
-            self.kept.append(kept)
+            self.kept.append((kept, event))
 
     def failed(
-        self, context: Context, factory: str, step: Step, failed: Failed
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        failed: Failed,
+        *,
+        times: "_Times | None" = None,
     ) -> None:
         self._emit(
             context,
@@ -743,6 +1118,7 @@ class _Recorder:
             "error",
             function=failed.function,
             error=f"{type(failed.error).__name__}: {failed.error}",
+            times=times,
         )
 
     def raised(self, root: SentinelRoot, step: Step, error: Exception) -> None:
@@ -754,7 +1130,7 @@ class _Recorder:
                 path="",
                 function=root.__name__,
                 step_id=self._step_id,
-                execution_id=self._execution_id,
+                execution_id=self.execution_id,
                 conversation=step.conversation,
                 stage=step_stage(step),
                 kind="observation",
@@ -763,11 +1139,49 @@ class _Recorder:
             )
         )
 
-    def cancelled(self, context: Context, factory: str, step: Step, name: str) -> None:
-        self._emit(context, factory, step, _factory_kind(factory), "cancelled")
+    def cancelled(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        *,
+        times: "_Times | None" = None,
+    ) -> None:
+        self._emit(
+            context, factory, step, _factory_kind(factory), "cancelled", times=times
+        )
 
-    def bypassed(self, context: Context, factory: str, step: Step, name: str) -> None:
-        self._emit(context, factory, step, "decision", "bypassed")
+    def bypassed(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        *,
+        times: "_Times | None" = None,
+    ) -> None:
+        self._emit(context, factory, step, "decision", "bypassed", times=times)
+
+    def abstained(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        function: str,
+        *,
+        times: "_Times | None" = None,
+    ) -> None:
+        # inspect_sentinel's runner calls this (its `AbstainedRecorder`) for a
+        # function that returned None after calling `Host.fetch`, so the calls
+        # are recorded with it. The event names no function: an Inspect from
+        # before this status refuses a function on a status it does not know.
+        # That Inspect reads the log, but replays a root's abstained event as
+        # a step whose judging didn't finish
+        self._emit(
+            context, factory, step, _factory_kind(factory), "abstained", times=times
+        )
 
     def superseded(
         self,
@@ -775,6 +1189,8 @@ class _Recorder:
         factory: str,
         step: Step,
         reported: Reported[Decision],
+        *,
+        times: "_Times | None" = None,
     ) -> None:
         self._emit_decision(
             context,
@@ -783,8 +1199,11 @@ class _Recorder:
             "superseded",
             reported.function,
             reported.report,
+            times,
         )
-        self.kept = [k for k in self.kept if not supersedes(context.path, reported, k)]
+        self.kept = [
+            (k, e) for k, e in self.kept if not supersedes(context.path, reported, k)
+        ]
 
     def _emit_decision(
         self,
@@ -794,14 +1213,19 @@ class _Recorder:
         status: SentinelStatus,
         function: str,
         decision: Decision,
-    ) -> None:
-        self._emit(
+        times: "_Times | None" = None,
+        call_digest: str | None = None,
+        result_digest: str | None = None,
+    ) -> SentinelEvent:
+        return self._emit(
             context,
             factory,
             step,
             "decision",
             status,
             function=function,
+            call_digest=call_digest,
+            result_digest=result_digest,
             action=decision.action,
             audit=decision.audit,
             message=decision.message,
@@ -809,6 +1233,7 @@ class _Recorder:
             references=decision.references,
             metadata=decision.metadata,
             modified=decision.modified,
+            times=times,
         )
 
     def _emit(
@@ -829,29 +1254,35 @@ class _Recorder:
         metadata: dict[str, Any] | None = None,
         modified: ToolCall | None = None,
         error: str | None = None,
-    ) -> None:
-        transcript()._event(
-            SentinelEvent(
-                factory=factory,
-                path=context.path,
-                function=function,
-                step_id=self._step_id,
-                execution_id=self._execution_id,
-                conversation=step.conversation,
-                stage=step_stage(step),
-                kind=kind,
-                status=status,
-                suspicion=suspicion,
-                action=action,
-                audit=audit,
-                message=message,
-                explanation=explanation,
-                references=list(references),
-                metadata=metadata,
-                modified=modified,
-                error=error,
-            )
+        times: "_Times | None" = None,
+        call_digest: str | None = None,
+        result_digest: str | None = None,
+    ) -> SentinelEvent:
+        event = SentinelEvent(
+            factory=factory,
+            path=context.path,
+            function=function,
+            step_id=self._step_id,
+            execution_id=self.execution_id,
+            call_digest=call_digest,
+            result_digest=result_digest,
+            conversation=step.conversation,
+            stage=step_stage(step),
+            kind=kind,
+            status=status,
+            suspicion=suspicion,
+            action=action,
+            audit=audit,
+            message=message,
+            explanation=explanation,
+            references=list(references),
+            metadata=metadata,
+            modified=modified,
+            error=error,
+            **_timing(times),
         )
+        transcript()._event(event)
+        return event
 
 
 def _factory_kind(factory: str) -> _Kind:

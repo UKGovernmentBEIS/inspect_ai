@@ -16,12 +16,18 @@ updates:
   # Bumps uv.lock. The cooldown matches `exclude-newer` in pyproject.toml,
   # and its exclude list matches the "6 hours" and `false` entries in
   # `exclude-newer-package` there (dated entries stay out): Dependabot's
-  # cooldown counts whole days, so those packages' cooldown is left to uv. They get their own group, so a new SDK release is proposed the next day
+  # cooldown counts whole days, so those packages' cooldown is left to uv.
+  # They get their own group, so a new SDK release is proposed the next day
   # and a broken update elsewhere can't hold it up. It comes first: a package
   # in both groups goes to the first match (and to the more specific pattern).
   - package-ecosystem: uv
     versioning-strategy: lockfile-only
     directory: "/"
+    # Without `allow`, version updates bump only direct dependencies, so the
+    # transitive packages in uv.lock never get one. Security updates are fine
+    # for uv.lock, because uv applies the project's exclude-newer cooldown.
+    allow:
+      - dependency-type: "all"
     schedule:
       interval: daily
       time: "13:00"
@@ -76,3 +82,11 @@ updates:
       build-toolchain:
         patterns:
           - "*"
+  # Bumps the LiteLLM proxy and Postgres images that the litellm-proxy tests
+  # run, tag and digest together.
+  - package-ecosystem: docker-compose
+    directory: "/tests/test_helpers/litellm_proxy"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

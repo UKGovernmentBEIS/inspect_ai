@@ -3,15 +3,18 @@ import logging
 import os
 from contextlib import ExitStack, asynccontextmanager
 from contextvars import Context, copy_context
-from copy import copy
+from copy import copy, deepcopy
 from dataclasses import replace
 from typing import (
+    TYPE_CHECKING,
     Any,
     AsyncIterator,
     Awaitable,
     Callable,
     Iterable,
+    Mapping,
     NamedTuple,
+    Sequence,
     Set,
     cast,
 )
@@ -55,8 +58,11 @@ from inspect_ai._eval.task.scan import Scanners
 from inspect_ai._sentinel._config import (
     SentinelProxy,
     Sentinels,
+    merge_sentinel_endpoints,
     resolve_sentinel_root,
     sentinel_config,
+    sentinel_endpoints_config,
+    sentinel_host_endpoints,
 )
 from inspect_ai._util._async import unwrap_exception_group
 from inspect_ai._util.error import PrerequisiteError, exception_message
@@ -70,8 +76,15 @@ from inspect_ai.dataset._dataset import Dataset, Sample
 from inspect_ai.log import EvalConfig, EvalLog
 from inspect_ai.log._file import EvalLogInfo
 from inspect_ai.log._recorders import Recorder
+from inspect_ai.log._tamper_evident._supported import check_supported
 from inspect_ai.model import GenerateConfigArgs
-from inspect_ai.model._model import Model, ModelName, ensure_model_controller
+from inspect_ai.model._model import (
+    Model,
+    ModelName,
+    ensure_model_controller,
+    model_usage,
+    role_usage,
+)
 from inspect_ai.review._policy import ReviewPolicy, config_from_review_policies
 from inspect_ai.scorer._metric import to_metric_specs
 from inspect_ai.scorer._reducer import ScoreReducer, reducer_log_names
@@ -83,6 +96,7 @@ from inspect_ai.util._checkpoint import CheckpointConfig
 from inspect_ai.util._checkpoint._layout import (
     eval_checkpoints_dir_from_config,
 )
+from inspect_ai.util._checkpoint.config import merge_checkpoint_configs
 from inspect_ai.util._display import display_type
 from inspect_ai.util._sandbox.environment import (
     SandboxEnvironmentConfigType,
@@ -99,6 +113,7 @@ from .loader import (
     as_solver_spec,
     solver_from_spec,
 )
+from .log_convert import LogConvert, convert_task_log
 from .task.enqueue import RunQueue, TaskAttempt, TaskRecord, attempt_scope, is_fed
 from .task.log import TaskLogger
 from .task.resolved import ResolvedTask
@@ -121,9 +136,12 @@ from .task.sandbox import (
     resolve_sandbox,
     resolve_sandbox_for_task_and_sample,
 )
-from .task.task import Task
+from .task.task import Task, task_score_names
 from .task.task_source import TaskSource
 from .task.util import resolve_task_sample_ids, task_run_dir
+
+if TYPE_CHECKING:
+    from inspect_sentinel._integration import HostEndpoints
 
 log = logging.getLogger(__name__)
 
@@ -143,6 +161,8 @@ async def eval_run(
     review: list[ReviewPolicy] | None = None,
     sentinel: Sentinels | None = None,
     sentinel_proxy: SentinelProxy | None = None,
+    sentinel_endpoints: Mapping[str, Any] | None = None,
+    tamper_evident_store: str | None = None,
     solver: Solver | SolverSpec | None = None,
     scanner: "Scanners | None" = None,
     scan_id: str | None = None,
@@ -153,6 +173,7 @@ async def eval_run(
     score: bool = True,
     task_retry_attempts: int | None = 0,
     task_source: "TaskSource | None" = None,
+    log_convert: LogConvert | None = None,
     **kwargs: Unpack[GenerateConfigArgs],
 ) -> list[EvalLog]:
     """Run the seed `tasks` and every task added to `queue`, under one dispatcher.
@@ -182,6 +203,9 @@ async def eval_run(
         eval_config.sandbox_cleanup is not False,
         launch_dir=eval_wd,
     )
+
+    # every task's endpoints, which this run made and so closes
+    host_endpoints: list["HostEndpoints"] = []
 
     def configure_task(
         resolved_tasks: list[ResolvedTask], task_names: list[str]
@@ -376,16 +400,39 @@ async def eval_run(
                 elif task.review:
                     task_eval_config.review = config_from_review_policies(task.review)
 
+                # every way a task enters the run is configured here
+                if tamper_evident_store is not None:
+                    check_supported(
+                        checkpoint=merge_checkpoint_configs(
+                            task.checkpoint, None, eval_checkpoint
+                        ),
+                        sentinel=task.sentinel,
+                    )
+
                 # sentinel (eval_config already reflects an eval-level one)
                 if sentinel is not None:
                     task.sentinel = sentinel
                 elif task.sentinel is not None:
-                    task_eval_config.sentinel = sentinel_config(task.sentinel)
+                    task_eval_config.sentinel = sentinel_config(
+                        task.sentinel, relative_to=eval_wd
+                    )
                 sentinel_root = (
                     resolve_sentinel_root(task.sentinel)
                     if task.sentinel is not None
                     else None
                 )
+
+                # sentinel endpoints (the eval's merged over the task's)
+                task_endpoints = merge_sentinel_endpoints(
+                    task.sentinel_endpoints, sentinel_endpoints
+                )
+                endpoints = (
+                    sentinel_host_endpoints(task_endpoints)
+                    if task_endpoints is not None
+                    else None
+                )
+                if endpoints is not None:
+                    host_endpoints.append(endpoints)
 
                 # merge eval-level and task-level tags
                 merged_tags = list(set(tags or []) | set(task.tags or [])) or None
@@ -407,6 +454,7 @@ async def eval_run(
                     model_roles=resolved_task.model_roles,
                     dataset=task.dataset,
                     scorer=eval_scorer_specs,
+                    score_names=task_score_names(task),
                     metrics=eval_metrics,
                     headline_metric=task.headline_metric,
                     sandbox=resolved_task.sandbox,
@@ -417,11 +465,15 @@ async def eval_run(
                     task_args_passed=resolved_task.task_args,
                     model_args=resolved_task.model.model_args,
                     eval_config=task_eval_config,
-                    metadata=((metadata or {}) | (task.metadata or {})) or None,
+                    metadata=((task.metadata or {}) | (metadata or {})) or None,
                     viewer=task.viewer,
                     recorder=recorder,
                     header_only=header_only,
                     dynamic_dataset=task.sample_source is not None,
+                    tamper_evident_store=tamper_evident_store,
+                    sentinel_endpoints=sentinel_endpoints_config(endpoints)
+                    if endpoints is not None
+                    else None,
                     prior_created=resolved_task.sample_source.prior_created
                     if resolved_task.sample_source is not None
                     else None,
@@ -433,9 +485,21 @@ async def eval_run(
                 startup_sandboxes: (
                     Callable[[Iterable[Sample]], Awaitable[None]] | None
                 ) = None
+                startup_added_sandboxes: (
+                    Callable[[Sequence[Sample]], Awaitable[list[Exception | None]]]
+                    | None
+                ) = None
                 if run_samples:
+                    resolutions: dict[
+                        SandboxEnvironmentSpec, TaskSandboxEnvironment
+                    ] = {}
                     startup_sandboxes = functools.partial(
-                        sandbox_manager.start_for_samples, resolved_task, {}
+                        sandbox_manager.start_for_samples, resolved_task, resolutions
+                    )
+                    startup_added_sandboxes = functools.partial(
+                        sandbox_manager.start_for_added_samples,
+                        resolved_task,
+                        resolutions,
                     )
 
                 # append task
@@ -452,6 +516,7 @@ async def eval_run(
                         config=task_eval_config,
                         sentinel=sentinel_root,
                         sentinel_proxy=sentinel_proxy,
+                        sentinel_endpoints=endpoints,
                         solver=eval_solver,
                         scanner=scanner,
                         scan_id=scan_id,
@@ -465,6 +530,7 @@ async def eval_run(
                         initial_role_usage=resolved_task.initial_role_usage,
                         task_source=task_source,
                         startup_sandboxes=startup_sandboxes,
+                        startup_added_sandboxes=startup_added_sandboxes,
                         apply_sandbox_bindings=functools.partial(
                             sandbox_manager.bindings.apply,
                             task_dir=task_run_dir(resolved_task.task, eval_wd),
@@ -499,6 +565,7 @@ async def eval_run(
             parallel=parallel,
             task_source=task_source,
             debug_errors=debug_errors,
+            log_convert=log_convert,
         )
 
     finally:
@@ -513,6 +580,17 @@ async def eval_run(
             log.warning(
                 f"Error occurred shutting down sandbox environments: {exception_message(ex)}"
             )
+
+        # close the tasks' sentinel endpoints, shielded so that a cancelled
+        # run still closes every pool
+        with anyio.CancelScope(shield=True):
+            for endpoints in host_endpoints:
+                try:
+                    await endpoints.aclose()
+                except Exception as ex:
+                    log.warning(
+                        f"Error closing sentinel endpoints: {exception_message(ex)}"
+                    )
 
         # clean up cached S3 sessions to prevent "Unclosed connector" warnings
         try:
@@ -707,6 +785,10 @@ async def _run_task(
                                     f"{inner}"
                                 )
                                 result = unwritten_task_log(options.logger, inner)
+                                # task_run ran in this context, so its usage
+                                # is available even when the final write fails.
+                                result.stats.model_usage = deepcopy(model_usage())
+                                result.stats.role_usage = deepcopy(role_usage())
                     written_log = options.logger.pop_finished_log()
                     # task_scope swallows only its own cancellation (a
                     # run-level one propagates), so no log here means the
@@ -859,6 +941,7 @@ async def dispatch_tasks(
     parallel: int,
     task_source: "TaskSource | None",
     debug_errors: bool,
+    log_convert: LogConvert | None = None,
 ) -> list[EvalLog]:
     """Run the queue's tasks with bounded, model-balanced concurrency and retries.
 
@@ -1191,6 +1274,16 @@ async def dispatch_tasks(
                                     options,
                                     sample_source=sample_source,
                                     display_name=retry_display_name,
+                                    # An unwritten attempt can have empty stats.
+                                    # Keep its inherited usage in that case.
+                                    initial_model_usage=deepcopy(
+                                        result.stats.model_usage
+                                        or options.initial_model_usage
+                                    ),
+                                    initial_role_usage=deepcopy(
+                                        result.stats.role_usage
+                                        or options.initial_role_usage
+                                    ),
                                 )
                         elif result is not None:
                             # no retry follows — unwind the runner's pre-mark, which
@@ -1210,12 +1303,24 @@ async def dispatch_tasks(
                                     keep_destination=True, keep_buffer=True
                                 )
 
+                        # held before conversion, so a run cancellation during
+                        # conversion still ends the record with this log
+                        if result is not None:
+                            record.log = result
+
+                        # a final log, outside the attempt's cancel scope; ahead
+                        # of release() so the run can't end while it converts
+                        if (
+                            retry_options is None
+                            and result is not None
+                            and log_convert is not None
+                        ):
+                            await convert_task_log(result, log_convert)
+
                         # finalize atomically (no awaits below) so the dispatcher sees
                         # a consistent (in_flight, pending) snapshot
                         release()
                         attempt.end()
-                        if result is not None:
-                            record.log = result
                         if retry_options is not None:
                             record.options = retry_options
                             record.retries_remaining -= 1
@@ -1391,6 +1496,9 @@ class SandboxManager:
         # a setup's bindings and its samples' lookup use the same key
         self._launch_dir = launch_dir
         self._started: Set[TaskSandboxEnvironment] = set()
+        # configurations whose `task_init` failed for an added sample; not
+        # set up again within the run, for added or seed samples
+        self._failed: dict[TaskSandboxEnvironment, Exception] = {}
         self._cleanups: list[
             tuple[TaskCleanup, SandboxEnvironmentConfigType | None, Context]
         ] = []
@@ -1426,20 +1534,72 @@ class SandboxManager:
         cache: dict[SandboxEnvironmentSpec, TaskSandboxEnvironment],
         samples: Iterable[Sample],
     ) -> None:
-        """Initialize the sandboxenvs of a task's samples before they run.
+        """Initialize the sandboxenvs of a task's seed samples before they run.
 
-        Called by a task's attempt for its seed samples and by a
-        `SampleSource` task's feeder for the samples it adds: a sandbox config
+        Called by a task's attempt for its seed samples (a `SampleSource`
+        task's feeder uses :meth:`start_for_added_samples`): a sandbox config
         not yet started in the run gets its `task_init` startup — up-front
         image build/pull, fail-fast validation, and a registered
         `task_cleanup` — before the samples run. Configs already started are a
-        no-op. `cache` holds the task's metadata-free resolutions (see
-        :meth:`_resolve_sandboxenvs`); it is the task's own, so it goes with
-        the task when the task ends.
+        no-op. A failure raises and fails the attempt, as does a config whose
+        `task_init` already failed for an added sample (it is not set up again
+        in the run). `cache` holds the
+        task's metadata-free resolutions (see :meth:`_resolve_sandboxenvs`);
+        it is the task's own, so it goes with the task when the task ends.
         """
         await self._start_sandboxenvs(
             await self._resolve_sandboxenvs(task, samples, cache)
         )
+
+    async def start_for_added_samples(
+        self,
+        task: ResolvedTask,
+        cache: dict[SandboxEnvironmentSpec, TaskSandboxEnvironment],
+        samples: Sequence[Sample],
+    ) -> list[Exception | None]:
+        """Initialize the sandboxenvs of samples a `SampleSource` adds.
+
+        As :meth:`start_for_samples`, but a failure to resolve a sample's
+        sandboxenv or to run its configuration's `task_init` is returned as
+        that sample's error (one entry per sample, `None` when its setup
+        succeeded or it has no sandbox) instead of raised, so it fails the
+        sample rather than the task. A failed configuration is not set up
+        again in the run: later samples that need it get its error at once.
+        """
+        resolved = [
+            await self._resolve_added_sandboxenv(task, sample, cache)
+            for sample in samples
+        ]
+        await self._start_sandboxenvs(
+            {env for env in resolved if isinstance(env, TaskSandboxEnvironment)},
+            isolate_failures=True,
+        )
+        errors: list[Exception | None] = []
+        for env in resolved:
+            if env is None or isinstance(env, Exception):
+                errors.append(env)
+            else:
+                errors.append(None if env in self._started else self._failed.get(env))
+        return errors
+
+    async def _resolve_added_sandboxenv(
+        self,
+        task: ResolvedTask,
+        sample: Sample,
+        cache: dict[SandboxEnvironmentSpec, TaskSandboxEnvironment],
+    ) -> TaskSandboxEnvironment | Exception | None:
+        """Resolve an added sample's sandboxenv, returning a failure as its error.
+
+        The error is caught here rather than in the caller so its traceback
+        holds this sample only, not the batch: the error is kept while the
+        sample stays requeueable, and must not keep its completed siblings
+        alive.
+        """
+        try:
+            sandboxenvs = await self._resolve_sandboxenvs(task, [sample], cache)
+        except Exception as ex:
+            return ex
+        return next(iter(sandboxenvs), None)
 
     async def _resolve_sandboxenvs(
         self,
@@ -1482,7 +1642,7 @@ class SandboxManager:
         return sandboxenvs
 
     async def _start_sandboxenvs(
-        self, sandboxenvs: Set[TaskSandboxEnvironment]
+        self, sandboxenvs: Set[TaskSandboxEnvironment], isolate_failures: bool = False
     ) -> None:
         """Run `task_init` for sandboxenvs not already started.
 
@@ -1492,13 +1652,34 @@ class SandboxManager:
         caller whose configs are all already started return without waiting
         out another caller's (possibly minutes-long) image pull — safe
         because the started set only ever grows.
+
+        With `isolate_failures` (added samples), a failed `task_init` is
+        recorded in `_failed` rather than raised. Without it (a task's seed
+        samples), a failure raises and is not recorded, so a task retry sets
+        it up again. Either way a configuration recorded in `_failed` is not
+        set up again: added samples skip it, and seed samples raise its error.
         """
-        sandboxenvs = {env for env in sandboxenvs if env not in self._started}
+
+        def pending() -> Set[TaskSandboxEnvironment]:
+            if not isolate_failures:
+                for env in sandboxenvs:
+                    failed = self._failed.get(env)
+                    if failed is not None:
+                        raise RuntimeError(
+                            f"Sandbox setup failed: {exception_message(failed)}"
+                        ) from failed
+            return {
+                env
+                for env in sandboxenvs
+                if env not in self._started and env not in self._failed
+            }
+
+        sandboxenvs = pending()
         if not sandboxenvs:
             return
 
         async with self._init_lock:
-            sandboxenvs = {env for env in sandboxenvs if env not in self._started}
+            sandboxenvs = pending()
             if not sandboxenvs:
                 return
 
@@ -1524,18 +1705,23 @@ class SandboxManager:
                     task_cleanup = cast(
                         TaskCleanup, getattr(sandboxenv_type, "task_cleanup")
                     )
-                    await _run_in_context(
-                        self._chain,
-                        functools.partial(
-                            _task_init_startup,
-                            task_init,
-                            sandboxenv.sandbox.config,
-                            dict(sandboxenv.env),
-                        ),
-                        on_return=functools.partial(
-                            self._register_setup, sandboxenv, task_cleanup
-                        ),
-                    )
+                    try:
+                        await _run_in_context(
+                            self._chain,
+                            functools.partial(
+                                _task_init_startup,
+                                task_init,
+                                sandboxenv.sandbox.config,
+                                dict(sandboxenv.env),
+                            ),
+                            on_return=functools.partial(
+                                self._register_setup, sandboxenv, task_cleanup
+                            ),
+                        )
+                    except Exception as ex:
+                        if not isolate_failures:
+                            raise
+                        self._failed[sandboxenv] = ex
 
                 # provide some space above task display ("none" has no task
                 # display and must keep stdout machine-readable, e.g. --json)

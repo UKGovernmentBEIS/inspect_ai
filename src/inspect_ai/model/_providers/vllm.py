@@ -3,11 +3,12 @@ import logging
 import os
 import socket
 from subprocess import Popen
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlparse
 
 import anyio
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
+from openai.types.chat import ChatCompletionContentPartParam, ChatCompletionMessageParam
 from tenacity.wait import WaitBaseT, wait_fixed
 from typing_extensions import override
 
@@ -16,8 +17,10 @@ from inspect_ai._util.content import (
     ContentImage,
     ContentReasoning,
     ContentText,
+    ContentVideo,
 )
 from inspect_ai._util.error import pip_dependency_error
+from inspect_ai._util.images import inline_media_data_uri
 from inspect_ai._util.local_server import (
     DEFAULT_RETRY_DELAY,
     configure_devices,
@@ -25,6 +28,7 @@ from inspect_ai._util.local_server import (
     start_local_server,
     terminate_process,
 )
+from inspect_ai._util.redact import is_redacted_url
 from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageTool,
@@ -40,6 +44,7 @@ from inspect_ai.model._model_info import (
     set_model_info,
 )
 from inspect_ai.model._model_output import ModelOutput
+from inspect_ai.model._openai import openai_chat_message
 from inspect_ai.tool._tool_choice import ToolChoice
 from inspect_ai.tool._tool_info import ToolInfo
 
@@ -181,6 +186,7 @@ class VLLMAPI(OpenAICompatibleAPI):
         self.api_key_vars = ["VLLM_API_KEY"]
         self.model_name = model_name
         self.base_url: str | None = None
+        self._init_client_requests()
 
         # Store for deferred OpenAICompatibleAPI.__init__()
         self._init_config = config
@@ -217,7 +223,13 @@ class VLLMAPI(OpenAICompatibleAPI):
             if rank is not None:
                 self._server.max_lora_rank = max(self._server.max_lora_rank or 0, rank)
 
-        if not lazy_init:
+        # a base URL read back from an eval log is redacted, and the model
+        # refuses to send requests. The server is left unresolved, so that
+        # nothing is sent to it first, and the URL is kept, so that a log of
+        # this model records it again.
+        if is_redacted_url(self._init_base_url):
+            self.base_url = self._init_base_url
+        elif not lazy_init:
             self._resolve_server()
 
     # -- server lifecycle ----------------------------------------------------
@@ -484,8 +496,10 @@ class VLLMAPI(OpenAICompatibleAPI):
         )
 
         timeout = server_args.pop("timeout", None)
-        host = server_args.pop("host", "0.0.0.0")
+        host: str = server_args.pop("host", "0.0.0.0")
 
+        # the key is a str here: __init__ and the override paths set only strs
+        api_key = cast(str, self.api_key)
         cmd = [
             "vllm",
             "serve",
@@ -493,7 +507,7 @@ class VLLMAPI(OpenAICompatibleAPI):
             "--host",
             host,
             "--api-key",
-            self.api_key,
+            api_key,
         ]
 
         base_url, process, found_port = start_local_server(
@@ -655,6 +669,15 @@ class VLLMAPI(OpenAICompatibleAPI):
 
     # -- generation ----------------------------------------------------------
 
+    @override
+    async def messages_to_openai(
+        self, input: list[ChatMessage]
+    ) -> list[ChatCompletionMessageParam]:
+        return [
+            await openai_chat_message(message, video_handler=_video_part)
+            for message in input
+        ]
+
     async def generate(
         self,
         input: list[ChatMessage],
@@ -705,6 +728,23 @@ class VLLMAPI(OpenAICompatibleAPI):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _video_part(content: ContentVideo) -> ChatCompletionContentPartParam:
+    url = inline_media_data_uri(
+        content.video,
+        "video",
+        mime_type_hint={
+            "mp4": "video/mp4",
+            "mpeg": "video/mpeg",
+            "mov": "video/quicktime",
+        }[content.format],
+    )
+    # vLLM extends the OpenAI SDK's chat content types with video_url.
+    return cast(
+        ChatCompletionContentPartParam,
+        {"type": "video_url", "video_url": {"url": url}},
+    )
 
 
 def _server_context_length(

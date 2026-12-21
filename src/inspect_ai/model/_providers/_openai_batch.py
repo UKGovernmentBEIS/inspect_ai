@@ -4,7 +4,7 @@ from typing import IO, Any, Generic, Literal, TypeVar
 import httpx2
 import pydantic
 from openai import AsyncOpenAI
-from openai._types import NOT_GIVEN
+from openai._types import NOT_GIVEN  # noqa: PLC2701  # dec-17-2026 baseline
 from openai.types import Batch as OpenAIBatch
 from openai.types.batch import Errors as OpenAIErrors
 from openai.types.batch_error import BatchError
@@ -170,7 +170,7 @@ class OpenAIBatcher(FileBatcher[ResponseT, CompletedBatchInfo], Generic[Response
                 )
             status_code = int(code)
             error_text = error["message"]
-        return request_id, self._openai_client._make_status_error_from_response(  # pyright: ignore[reportPrivateUsage]
+        return request_id, self._openai_client._make_status_error_from_response(  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001  # openai has no public factory from status code to its error class; without it batch errors lose the class that retry and error handling use
             httpx2.Response(
                 status_code=status_code,
                 text=error_text,

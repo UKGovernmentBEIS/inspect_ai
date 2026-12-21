@@ -98,7 +98,7 @@ def _detected_settings(console: Console) -> dict[str, Any]:
     detected = Console(
         file=console._file,
         stderr=console.stderr,
-        force_terminal=console._force_terminal,
+        force_terminal=console._force_terminal,  # noqa: SLF001  # rich exposes the override only merged into is_terminal; passing that would pin a detected value as forced
         force_jupyter=console.is_jupyter,
         legacy_windows=console.legacy_windows,
         _environ=console._environ,
@@ -317,7 +317,7 @@ def input_screen_capture_suspended(console: Console) -> Iterator[None]:
         yield
         return
 
-    thread_locals = console._thread_locals
+    thread_locals = console._thread_locals  # noqa: SLF001  # rich has no public way to set aside a capture's pending output; without it the capture hides the input screen's prompt
     pending, pending_index = thread_locals.buffer, thread_locals.buffer_index
     thread_locals.buffer, thread_locals.buffer_index = [], 0
     try:
@@ -340,23 +340,23 @@ def input_screen_recording(console: Console, record_event: bool) -> Iterator[Non
     from inspect_ai.log._transcript import transcript
 
     isolate = _reconfigure_in_place
-    with console._record_buffer_lock:
-        caller_record, caller_buffer = console.record, console._record_buffer
+    with console._record_buffer_lock:  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
+        caller_record, caller_buffer = console.record, console._record_buffer  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
         if isolate:
-            console._record_buffer = []
+            console._record_buffer = []  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
     console.record = True
     try:
         yield
     finally:
         if isolate:
-            with console._record_buffer_lock:
-                interaction = list(console._record_buffer)
+            with console._record_buffer_lock:  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
+                interaction = list(console._record_buffer)  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
             input = console.export_text(clear=False, styles=False)
             input_ansi = console.export_text(clear=False, styles=True)
-            with console._record_buffer_lock:
+            with console._record_buffer_lock:  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
                 if caller_record:
                     caller_buffer.extend(interaction)
-                console._record_buffer = caller_buffer
+                console._record_buffer = caller_buffer  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
             console.record = caller_record
         else:
             input = console.export_text(clear=False, styles=False)
@@ -372,8 +372,8 @@ def record_console_line(console: Console, line: str) -> None:
     For input read without `Console.input`, which `record_console_input` records.
     """
     if console.record:
-        with console._record_buffer_lock:
-            console._record_buffer.append(Segment(line))
+        with console._record_buffer_lock:  # noqa: SLF001  # rich has no public way to append to the record buffer; without it typed input is missing from the recorded console text, and the append must hold rich's lock
+            console._record_buffer.append(Segment(line))  # noqa: SLF001  # rich has no public way to append to the record buffer; without it typed input is missing from the recorded console text
 
 
 @contextmanager

@@ -24,6 +24,13 @@ from .util import (
     render_tool_approval,
 )
 
+_EXPLANATIONS: dict[ApprovalDecision, str] = {
+    "approve": HUMAN_APPROVED,
+    "reject": HUMAN_REJECTED,
+    "terminate": HUMAN_TERMINATED,
+    "escalate": HUMAN_ESCALATED,
+}
+
 
 async def console_approval(
     message: str,
@@ -47,53 +54,30 @@ async def console_approval(
                 )
             )
 
-            # provide choices
-            prompts: dict[str, str] = {}
-            for choice in choices:
-                prompts[choice[0]] = f"{choice.capitalize()} ({choice[0]})"
-            values = list(prompts.values())
-            prompt_text = ", ".join(values[:-1])
-            prompt_text = f"{prompt_text}, or {values[-1]}"
-            prompt = Prompt(prompt_text, console=console, choices=list(prompts.keys()))
-
-            def render_approval(approval: Approval) -> Approval:
-                console.print(f"Decision: {approval.decision.capitalize()}")
-                return approval
-
+            by_key = {choice[0]: choice for choice in choices}
+            prompt_text = " / ".join(
+                f"{choice.capitalize()} ({key})" for key, choice in by_key.items()
+            )
+            prompt = Prompt(
+                prompt_text, choices=list(by_key), show_choices=False, console=console
+            )
             while True:
-                # the loop `Prompt.ask` runs, with the line read off the loop
-                console.print(prompt.make_prompt("a"), end="")
+                console.print(prompt.make_prompt(...), end="")
                 try:
                     line = await _read_answer(console)
                 except anyio.get_cancelled_exc_class():
                     console.print("")
                     console.print("Approval withdrawn.")
                     raise
-                if line == "":
-                    decision = "a"
-                else:
-                    try:
-                        decision = prompt.process_response(line)
-                    except InvalidResponse as error:
-                        prompt.on_validate_error(line, error)
-                        continue
+                try:
+                    key = prompt.process_response(line)
+                except InvalidResponse as error:
+                    prompt.on_validate_error(line, error)
+                    continue
 
-                if decision == "a":
-                    return render_approval(
-                        Approval(decision="approve", explanation=HUMAN_APPROVED)
-                    )
-                elif decision == "r":
-                    return render_approval(
-                        Approval(decision="reject", explanation=HUMAN_REJECTED)
-                    )
-                elif decision == "t":
-                    return render_approval(
-                        Approval(decision="terminate", explanation=HUMAN_TERMINATED)
-                    )
-                elif decision == "e":
-                    return render_approval(
-                        Approval(decision="escalate", explanation=HUMAN_ESCALATED)
-                    )
+                decision = by_key[key]
+                console.print(f"Decision: {decision.capitalize()}")
+                return Approval(decision=decision, explanation=_EXPLANATIONS[decision])
 
 
 async def _read_answer(console: Console) -> str:

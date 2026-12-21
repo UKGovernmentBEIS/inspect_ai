@@ -5,6 +5,8 @@ name: Release PR checks
 #   - the manifest version is newer than PyPI's latest and not yet tagged;
 #   - every sandbox-tools artifact pinned in SHA256SUMS is published on S3
 #     with its pinned digest;
+#   - the committed viewer bundle is a build of the pinned ts-mono commit
+#     (the shared check-viewer-dist action, in a job of its own);
 #   - the release PR head builds, and passes the pre-build sandbox tools gate
 #     and the post-build wheel gate (the shared build-dist action).
 #
@@ -26,8 +28,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The wheel ships the committed viewer bundle, so this job builds the viewer
+  # from the pinned ts-mono commit and fails unless the bundle is that build.
+  # That build runs npm code, so it has a job of its own: the checks job below
+  # takes only this job's result and the commit it checked.
+  viewer:
+    name: Check viewer bundle
+    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'release-please--branches--main'
+    runs-on: ubuntu-latest
+    # No cache: a pull request could have written one, and a restored package
+    # store could make the build emit the committed bundle.
+    cache-mode: none
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.check.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - id: check
+        uses: ./.github/actions/check-viewer-dist
+
   checks:
     name: Version, sandbox tools and build gate
+    needs: viewer
     if: github.event_name == 'workflow_dispatch' || github.head_ref == 'release-please--branches--main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -68,3 +96,4 @@ jobs:
       - uses: ./.github/actions/build-dist
         with:
           version: ${{ env.VERSION }}
+          viewer-commit: ${{ needs.viewer.outputs.commit }}

@@ -3,6 +3,7 @@ project:
   resources:
     - CNAME
     - listing/
+    - tamper-evident-store-openapi.json
 
 inspect-docs:
   title: Inspect
@@ -113,6 +114,7 @@ inspect-docs:
         - href: sandboxing.qmd
         - href: approval.qmd
         - href: review.qmd
+        - href: sentinel.qmd
     - text: Running
       href: running.qmd
       contents:
@@ -130,6 +132,7 @@ inspect-docs:
       href: analysis.qmd
       contents:
         - href: eval-logs.qmd
+        - href: tamper-evident-logs.qmd
         - text: Dataframes
           href: dataframe.qmd
         - href: scanners.qmd

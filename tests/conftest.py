@@ -292,11 +292,13 @@ def disable_ctl_server(request, monkeypatch):
 def isolate_active_model():
     """Keep the active-model contextvar from leaking across tests.
 
-    `eval` sets the process `active_model` contextvar. A test that runs `eval`
-    or `eval_set` *synchronously* in its own context (not a background thread)
-    keeps that value after the call, so it leaks into later tests. A later test
-    that resolves a bare model then gets the leaked model instead of
-    `INSPECT_EVAL_MODEL`. Restore the contextvar after each test.
+    `eval` and `eval_set` leave the caller's context unchanged, but other code
+    sets the `active_model` contextvar *synchronously* in the test's own
+    context: `inspect log merge-shards` run in-process keeps the task's model
+    active for the merge, and some tests call `init_active_model()` directly.
+    The value then leaks into later tests, and a later test that resolves a
+    bare model gets the leaked model instead of `INSPECT_EVAL_MODEL`. Restore
+    the contextvar after each test.
     """
     from inspect_ai.model._model import active_model_context_var
 
@@ -305,6 +307,18 @@ def isolate_active_model():
         yield
     finally:
         active_model_context_var.reset(token)
+
+
+@pytest.fixture(autouse=True)
+def isolate_process_display_type():
+    """Keep the process display type an in-process CLI run sets from leaking.
+
+    See `preserve_process_display_type()`.
+    """
+    from test_helpers.utils import preserve_process_display_type
+
+    with preserve_process_display_type():
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -463,6 +477,7 @@ def fresh_display(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(active, "_active_display", None)
     monkeypatch.setattr(_display, "_display_type", None)
+    monkeypatch.setattr(_display, "_process_display_type", None)
     monkeypatch.setattr(display_rich, "_console_settings", None)
     monkeypatch.setattr(display_rich, "_reconfigure_in_place", False)
     monkeypatch.setenv("COLUMNS", "1000")
@@ -1010,6 +1025,7 @@ def fake_sentinel(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setitem(sys.modules, "inspect_sentinel", fake)
     monkeypatch.setitem(sys.modules, "inspect_sentinel._integration", fake)
     fake.report_version(monkeypatch)
+    fake.host_endpoints.clear()
     yield
     # _dispatch binds the fake's names when it is imported, so forget it: a
     # later import meets the block on inspect_sentinel again
@@ -1112,7 +1128,8 @@ def pytest_collection_modifyitems(config, items):
     # Auto-apply a 5-minute per-attempt timeout to every async test, then
     # flaky_retry(max_retries=3) for tests that hit external services (model
     # providers or Docker). The timeout is wrapped first so it sits inside the
-    # retry — each attempt gets its own fresh budget. The item is passed so the
+    # retry — each attempt gets its own fresh budget, capped by the retry's
+    # total deadline (flaky_retry's default). The item is passed so the
     # retry can honor xfail markers, including ones added during fixture setup
     # (as the sandbox self-check suite does): expected failures run once, and a
     # flaky pass on a retry can't turn into a hard XPASS(strict) failure.

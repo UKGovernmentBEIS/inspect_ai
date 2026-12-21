@@ -20,8 +20,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
+import anyio
 import pytest
 from pydantic import JsonValue
 from test_helpers.checkpoint import RecordingCheckpointer
@@ -48,7 +49,7 @@ from inspect_ai.model._chat_message import (
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_output import ModelOutput
-from inspect_ai.util import current_checkpointer
+from inspect_ai.util import Limit, current_checkpointer
 from inspect_ai.util._checkpoint import (
     Manual,
     TimeInterval,
@@ -718,6 +719,473 @@ def test_wrap_prior_run_reparents_existing_wraps_across_resumes() -> None:
     assert first_child.id == "checkpoint-2"
     assert first_child.parent_id == new_wrap.id
     _assert_spans_balanced(wrapped)
+
+
+def test_wrap_prior_run_reparents_only_references_outside_the_wrap() -> None:
+    """Pins the full output for nested, non-interleaved checkpoint spans.
+
+    Scaffolding before the first checkpoint span is dropped. Checkpoint spans
+    and events whose span began before the slice (or that carry no span) are
+    moved under the new wrap. Nested spans and the events inside them keep
+    their ids, as does a late event naming a span that already ended.
+    """
+    from inspect_ai.util._checkpoint.hydrate import _wrap_prior_run
+
+    def ckpt_event(checkpoint_id: int) -> CheckpointEvent:
+        return CheckpointEvent.from_details(_make_checkpoint(checkpoint_id)).model_copy(
+            update={"span_id": "agent0"}
+        )
+
+    ckpt_1, no_span, ckpt_2 = ckpt_event(1), InfoEvent(data="no span"), ckpt_event(2)
+    restored_events: list[Event] = [
+        SpanBeginEvent(id="agent0", name="react", type="agent"),
+        InfoEvent(data="setup", span_id="agent0"),
+        SpanBeginEvent(
+            id="checkpoint-1",
+            name="checkpoint 1",
+            type="checkpoint",
+            parent_id="agent0",
+        ),
+        InfoEvent(data="work 1", span_id="checkpoint-1"),
+        SpanBeginEvent(id="tool-1", name="bash", type="tool", parent_id="checkpoint-1"),
+        SpanBeginEvent(id="inner-1", name="inner", parent_id="tool-1"),
+        InfoEvent(data="inner work", span_id="inner-1"),
+        SpanEndEvent(id="inner-1"),
+        InfoEvent(data="tool work", span_id="tool-1"),
+        SpanEndEvent(id="tool-1"),
+        SpanEndEvent(id="checkpoint-1"),
+        InfoEvent(data="late approval", span_id="tool-1"),
+        ckpt_1,
+        no_span,
+        SpanBeginEvent(
+            id="checkpoint-2",
+            name="checkpoint 2",
+            type="checkpoint",
+            parent_id="agent0",
+        ),
+        InfoEvent(data="work 2", span_id="checkpoint-2"),
+        SpanEndEvent(id="checkpoint-2"),
+        ckpt_2,
+    ]
+
+    wrapped = _wrap_prior_run(restored_events, parent_span_id="current")
+
+    wrap, *inside, wrap_end = wrapped
+    assert isinstance(wrap, SpanBeginEvent)
+    assert (wrap.type, wrap.name, wrap.parent_id) == (
+        "prior_run",
+        "checkpoint restore 1",
+        "current",
+    )
+    assert isinstance(wrap_end, SpanEndEvent) and wrap_end.id == wrap.id
+
+    moved_to_wrap = (ckpt_1, no_span, ckpt_2)
+    expected = [
+        e.model_copy(update={"parent_id": wrap.id})
+        if isinstance(e, SpanBeginEvent) and e.type == "checkpoint"
+        else e.model_copy(update={"span_id": wrap.id})
+        if any(e is m for m in moved_to_wrap)
+        else e
+        for e in restored_events[2:]
+    ]
+    assert [e.model_dump() for e in inside] == [e.model_dump() for e in expected]
+
+
+def test_wrap_prior_run_reparents_checkpoint_spans_rotated_inside_a_tool() -> None:
+    """A checkpoint fired inside a tool rotates spans while the tool span is open.
+
+    ``checkpoint 2`` begins before ``tool-1`` ends, so the span events
+    interleave. Its stale parent (the prior attempt's agent span, which is
+    sliced away) must still be rewritten to the wrap.
+    """
+    from inspect_ai.util._checkpoint.hydrate import _wrap_prior_run
+
+    restored_events: list[Event] = [
+        SpanBeginEvent(id="agent0", name="react", type="agent"),
+        SpanBeginEvent(
+            id="checkpoint-1",
+            name="checkpoint 1",
+            type="checkpoint",
+            parent_id="agent0",
+        ),
+        SpanBeginEvent(
+            id="tool-1", name="save_point", type="tool", parent_id="checkpoint-1"
+        ),
+        SpanEndEvent(id="checkpoint-1"),
+        SpanBeginEvent(
+            id="checkpoint-2",
+            name="checkpoint 2",
+            type="checkpoint",
+            parent_id="agent0",
+        ),
+        SpanEndEvent(id="tool-1"),
+        SpanBeginEvent(
+            id="tool-2", name="save_point", type="tool", parent_id="checkpoint-2"
+        ),
+        SpanEndEvent(id="checkpoint-2"),
+    ]
+
+    wrapped = _wrap_prior_run(restored_events, parent_span_id="current")
+
+    wrap = next(
+        e for e in wrapped if isinstance(e, SpanBeginEvent) and e.type == "prior_run"
+    )
+    checkpoint_parents = {
+        e.id: e.parent_id
+        for e in wrapped
+        if isinstance(e, SpanBeginEvent) and e.type == "checkpoint"
+    }
+    assert checkpoint_parents == {"checkpoint-1": wrap.id, "checkpoint-2": wrap.id}
+    tool_parents = {
+        e.id: e.parent_id
+        for e in wrapped
+        if isinstance(e, SpanBeginEvent) and e.type == "tool"
+    }
+    assert tool_parents == {"tool-1": "checkpoint-1", "tool-2": "checkpoint-2"}
+
+
+def _tree_shape(nodes: list[Any]) -> list[Any]:
+    """Summarize an event tree as nested ``(span name, children)`` tuples."""
+    from inspect_ai.event._tree import EventTreeSpan
+
+    shape: list[Any] = []
+    for node in nodes:
+        if isinstance(node, EventTreeSpan):
+            shape.append((node.name, _tree_shape(node.children)))
+        elif isinstance(node, CheckpointEvent):
+            shape.append(f"checkpoint event {node.checkpoint_id}")
+        elif isinstance(node, InfoEvent):
+            shape.append(node.data)
+        else:
+            shape.append(node.event)
+    return shape
+
+
+def _resumed_tree_shape(wrapped: list[Event]) -> list[Any]:
+    """Tree shape of ``wrapped`` as pushed under the resuming session's span."""
+    from inspect_ai.event._tree import event_tree
+
+    return _tree_shape(
+        event_tree(
+            [
+                SpanBeginEvent(id="current", name="current", type="agent"),
+                *wrapped,
+                SpanEndEvent(id="current"),
+            ]
+        )
+    )
+
+
+def _straddling_subagent_events(open_across: int, first: int = 1) -> list[Event]:
+    """Buffer of a session where a subagent span stays open across fires.
+
+    Uses the order the checkpointer writes: each fire ends ``checkpoint N``,
+    emits ``CheckpointEvent N`` in the agent span, then begins
+    ``checkpoint N+1``. The session's checkpoints start at ``first``. The
+    subagent span opens in the session's second checkpoint and ends after
+    ``open_across`` fires have begun new checkpoint spans. One more
+    checkpoint follows. The trailing ``CheckpointEvent`` is included, as
+    hydrate synthesizes it.
+    """
+    opens_in = first + 1
+    closes_in = opens_in + open_across
+    last = closes_in + 1
+    events: list[Event] = [
+        SpanBeginEvent(id="solvers1", name="solvers"),
+        SpanBeginEvent(id="agent1", name="react", type="agent", parent_id="solvers1"),
+        SpanBeginEvent(
+            id=f"checkpoint-{first}",
+            name=f"checkpoint {first}",
+            type="checkpoint",
+            parent_id="agent1",
+        ),
+    ]
+    for n in range(first, last + 1):
+        events.append(InfoEvent(data=f"main-{n}", span_id=f"checkpoint-{n}"))
+        if n == opens_in:
+            events.extend(
+                [
+                    SpanBeginEvent(
+                        id="sub",
+                        name="sub",
+                        type="agent",
+                        parent_id=f"checkpoint-{n}",
+                    ),
+                    InfoEvent(data=f"sub-{n}", span_id="sub"),
+                ]
+            )
+        elif opens_in < n <= closes_in:
+            events.append(InfoEvent(data=f"sub-{n}", span_id="sub"))
+            if n == closes_in:
+                events.append(SpanEndEvent(id="sub"))
+        events.extend(
+            [
+                SpanEndEvent(id=f"checkpoint-{n}"),
+                CheckpointEvent.from_details(_make_checkpoint(n)).model_copy(
+                    update={"span_id": "agent1"}
+                ),
+            ]
+        )
+        if n < last:
+            events.append(
+                SpanBeginEvent(
+                    id=f"checkpoint-{n + 1}",
+                    name=f"checkpoint {n + 1}",
+                    type="checkpoint",
+                    parent_id="agent1",
+                )
+            )
+    return events
+
+
+def _seeded_prior_run_wrap() -> list[Event]:
+    """A ``checkpoint restore 1`` wrap as an earlier resume seeds it.
+
+    It holds checkpoints 1 and 2, with a subagent span opened in checkpoint 1
+    and ended in checkpoint 2. The wrap's parent is the earlier resume's
+    agent span, which is gone in the next attempt.
+    """
+    return [
+        SpanBeginEvent(
+            id="restore-1",
+            name="checkpoint restore 1",
+            type="prior_run",
+            parent_id="agent0",
+        ),
+        SpanBeginEvent(
+            id="checkpoint-1",
+            name="checkpoint 1",
+            type="checkpoint",
+            parent_id="restore-1",
+        ),
+        InfoEvent(data="main-1", span_id="checkpoint-1"),
+        SpanBeginEvent(id="sub0", name="sub0", type="agent", parent_id="checkpoint-1"),
+        InfoEvent(data="sub0-1", span_id="sub0"),
+        SpanEndEvent(id="checkpoint-1"),
+        CheckpointEvent.from_details(_make_checkpoint(1)).model_copy(
+            update={"span_id": "restore-1"}
+        ),
+        SpanBeginEvent(
+            id="checkpoint-2",
+            name="checkpoint 2",
+            type="checkpoint",
+            parent_id="restore-1",
+        ),
+        InfoEvent(data="sub0-2", span_id="sub0"),
+        SpanEndEvent(id="sub0"),
+        InfoEvent(data="main-2", span_id="checkpoint-2"),
+        SpanEndEvent(id="checkpoint-2"),
+        CheckpointEvent.from_details(_make_checkpoint(2)).model_copy(
+            update={"span_id": "restore-1"}
+        ),
+        SpanEndEvent(id="restore-1"),
+    ]
+
+
+@pytest.mark.parametrize("seeded_wrap", [False, True])
+@pytest.mark.parametrize("open_across", [1, 3])
+def test_wrap_prior_run_keeps_checkpoints_in_wrap_while_subagent_span_open(
+    tmp_path: Path, open_across: int, seeded_wrap: bool
+) -> None:
+    """A span open across checkpoint fires doesn't push checkpoints out of the wrap.
+
+    Every checkpoint span and ``CheckpointEvent`` stays a direct child of the
+    ``prior_run`` wrap, and the subagent's events stay in its span, as in the
+    live transcript. With ``seeded_wrap``, the sample was already resumed
+    once, and the earlier wrap stays as it was.
+    """
+    from inspect_ai.util._checkpoint.hydrate import (
+        _validate_resume_state,
+        _wrap_prior_run,
+    )
+
+    first = 3 if seeded_wrap else 1
+    events = _straddling_subagent_events(open_across, first)
+    if seeded_wrap:
+        events = _seeded_prior_run_wrap() + events
+    wrapped = _wrap_prior_run(events, parent_span_id="current")
+
+    opens_in = first + 1
+    closes_in = opens_in + open_across
+    sub_children = [f"sub-{n}" for n in range(opens_in, closes_in + 1)]
+    wrap_children: list[Any] = []
+    for n in range(first, closes_in + 2):
+        children: list[Any] = [f"main-{n}"]
+        if n == opens_in:
+            children.append(("sub", sub_children))
+        wrap_children.extend([(f"checkpoint {n}", children), f"checkpoint event {n}"])
+    wraps: list[Any] = []
+    if seeded_wrap:
+        wraps.append(
+            (
+                "checkpoint restore 1",
+                [
+                    ("checkpoint 1", ["main-1", ("sub0", ["sub0-1", "sub0-2"])]),
+                    "checkpoint event 1",
+                    ("checkpoint 2", ["main-2"]),
+                    "checkpoint event 2",
+                ],
+            )
+        )
+    wraps.append((f"checkpoint restore {len(wraps) + 1}", wrap_children))
+    assert _resumed_tree_shape(wrapped) == [("current", wraps)]
+
+    sample_root = tmp_path / "sample"
+    _write_checkpoint_files(sample_root, closes_in + 1)
+    _validate_resume_state(wrapped, str(sample_root), closes_in + 1)
+
+
+async def test_resume_with_span_open_at_latest_checkpoint_keeps_checkpoint_event_in_wrap(
+    tmp_path: Path,
+) -> None:
+    """The synthesized trailing ``CheckpointEvent`` lands in the wrap, not the open span.
+
+    A subagent span still open when the latest checkpoint fires is the
+    innermost open span in the restored events, but the live
+    ``CheckpointEvent`` was emitted in the agent span the checkpoints fire in.
+    """
+    from types import SimpleNamespace
+
+    from inspect_ai.util._checkpoint.hydrate import _load_host_state, _push_host_state
+
+    sample_root = tmp_path / "sample"
+    context_dir = sample_root / "context"
+    context_dir.mkdir(parents=True)
+    first_attempt: list[Event] = [
+        SpanBeginEvent(id="agent1", name="react", type="agent"),
+        SpanBeginEvent(
+            id="checkpoint-1",
+            name="checkpoint 1",
+            type="checkpoint",
+            parent_id="agent1",
+        ),
+        InfoEvent(data="main-1", span_id="checkpoint-1"),
+        SpanBeginEvent(id="sub", name="sub", type="agent", parent_id="checkpoint-1"),
+        InfoEvent(data="sub-1", span_id="sub"),
+        SpanEndEvent(id="checkpoint-1"),
+    ]
+    writer = _make_cp()
+    for event in first_attempt:
+        writer._track_transcript_event(event, {})
+    await writer._write_host_context(str(context_dir), Store())
+    writer.close()
+    _write_checkpoint_files(sample_root, 1)
+
+    live = Transcript(bounded=False)
+    init_transcript(live)
+    host = _load_host_state(str(context_dir), str(sample_root), 1, "current")
+    with patch(
+        "inspect_ai.util._checkpoint.hydrate.sample_state",
+        return_value=SimpleNamespace(store=Store()),
+    ):
+        _push_host_state(host, str(sample_root), 1)
+
+    assert _resumed_tree_shape(host.condensed_events) == [
+        (
+            "current",
+            [
+                (
+                    "checkpoint restore 1",
+                    [
+                        ("checkpoint 1", ["main-1", ("sub", ["sub-1"])]),
+                        "checkpoint event 1",
+                    ],
+                )
+            ],
+        )
+    ]
+
+
+async def test_resume_fire_inside_span_keeps_latest_marker_in_firing_span(
+    tmp_path: Path,
+) -> None:
+    """Restore keeps markers in the span they fired from.
+
+    A live fire from inside an agent's own span (``cp.checkpoint()`` or
+    ``cp.tick()`` under ``span()``) stamps its ``CheckpointEvent`` with that
+    span. Hydrate rebuilds the latest marker from the checkpoint file and
+    must place it in the same span, read from the ``span_id`` of the last
+    checkpoint span's ``SpanEndEvent``.
+    """
+    from types import SimpleNamespace
+
+    from inspect_ai.event._tree import event_tree
+    from inspect_ai.util._checkpoint.hydrate import _load_host_state, _push_host_state
+    from inspect_ai.util._span import span
+
+    live = Transcript(bounded=False)
+    init_transcript(live)
+    sample_root = tmp_path / "sample"
+    context_dir = sample_root / "context"
+    context_dir.mkdir(parents=True)
+    cp = _CountingCheckpointer(
+        config=ResolvedCheckpointConfig(trigger=Manual()),
+        hydration=_fake_hydration(str(sample_root), str(context_dir)),
+        resume_checkpoint=None,
+    )
+    with patch(
+        "inspect_ai.util._checkpoint.checkpointer_impl.sample_state",
+        return_value=SimpleNamespace(store=Store()),
+    ):
+        cp._ensure_transcript_subscription()
+        try:
+            async with span("react", type="agent"):
+                async with cp.span_session():
+                    for n in (1, 2):
+                        async with span("turn"):
+                            live._event(InfoEvent(data=f"work-{n}"))
+                            await cp.checkpoint()
+                            live._event(InfoEvent(data=f"after-fire-{n}"))
+                        if n == 1:
+                            live._event(InfoEvent(data="between-turns"))
+        finally:
+            cp.close()
+    assert cp.fire_count == 2
+
+    turn_1 = ("turn", ["work-1", "checkpoint event 1", "after-fire-1"])
+    turn_2 = ("turn", ["work-2", "checkpoint event 2", "after-fire-2"])
+    # live: each marker sits in the turn span it fired from
+    assert _tree_shape(event_tree(list(live.events))) == [
+        (
+            "react",
+            [
+                ("checkpoint 1", [turn_1]),
+                ("checkpoint 2", ["between-turns", turn_2]),
+                ("checkpoint 3", []),
+            ],
+        )
+    ]
+
+    init_transcript(Transcript(bounded=False))
+    host = _load_host_state(str(context_dir), str(sample_root), 2, "current")
+    with patch(
+        "inspect_ai.util._checkpoint.hydrate.sample_state",
+        return_value=SimpleNamespace(store=Store()),
+    ):
+        _push_host_state(host, str(sample_root), 2)
+
+    # restored: both markers keep their live placement; fire 2's `turn` span
+    # was still open when its host context was written
+    assert _resumed_tree_shape(host.condensed_events) == [
+        (
+            "current",
+            [
+                (
+                    "checkpoint restore 1",
+                    [
+                        ("checkpoint 1", [turn_1]),
+                        (
+                            "checkpoint 2",
+                            [
+                                "between-turns",
+                                ("turn", ["work-2", "checkpoint event 2"]),
+                            ],
+                        ),
+                    ],
+                )
+            ],
+        )
+    ]
 
 
 def test_validate_resume_state_accepts_wrapped_checkpoint_shape(tmp_path: Path) -> None:
@@ -1866,40 +2334,105 @@ async def test_resume_for_scoring_over_limit_does_not_raise(tmp_path: Path) -> N
         setup.close()
 
 
-async def test_resume_over_limit_raises(tmp_path: Path) -> None:
-    """Normal resume calls check() after restore and raises when already over limit."""
+def _resume_over_limit(
+    tmp_path: Path, on_resume: AsyncMock, kind: Literal["token", "time"] = "token"
+) -> tuple[_CheckpointerSetup, HydrationResult, Limit]:
+    """A normal resume whose checkpoint restores more than the returned limit allows."""
     from inspect_ai.model._model_output import ModelUsage
-    from inspect_ai.util._limit import (
-        LimitExceededError,
-        record_model_usage,
-        token_limit,
-    )
+    from inspect_ai.util._checkpoint.sample_runtime import dump_sample_runtime
+    from inspect_ai.util._limit import record_model_usage, time_limit, token_limit
 
-    with token_limit(10):
-        record_model_usage(ModelUsage(total_tokens=11))
-        from inspect_ai.util._checkpoint.sample_runtime import dump_sample_runtime
-
-        payload = dump_sample_runtime()
+    payload: JsonValue
+    limit: Limit
+    if kind == "token":
+        with token_limit(10):
+            record_model_usage(ModelUsage(total_tokens=11))
+            payload = dump_sample_runtime()
+        limit = token_limit(10)
+    else:
+        payload = {"time_elapsed": 45.0}
+        limit = time_limit(30)
 
     hydration = _fake_hydration(str(tmp_path / "ckpts"), str(tmp_path / "work"))
     hydration.host.sample_runtime = payload
     setup = _CheckpointerSetup(
-        config=ResolvedCheckpointConfig(trigger=TurnInterval(every=1)),
+        config=ResolvedCheckpointConfig(
+            trigger=TurnInterval(every=1), on_resume=on_resume
+        ),
         log_location=str(tmp_path / "t.eval"),
         sample_id="s",
         epoch=0,
         resume_checkpoint=ResumeCheckpoint(attempt="resume"),
     )
+    return setup, hydration, limit
+
+
+@pytest.mark.parametrize("kind", ["token", "time"])
+async def test_resume_over_limit_is_a_scoring_resume_that_ends_on_the_limit(
+    tmp_path: Path, kind: Literal["token", "time"]
+) -> None:
+    """The agent is told to restore and return; the limit is raised as it leaves."""
+    from inspect_ai.event._sample_limit import SampleLimitEvent
+    from inspect_ai.util._limit import LimitExceededError
+
+    on_resume = AsyncMock(return_value=None)
+    setup, hydration, limit_scope = _resume_over_limit(tmp_path, on_resume, kind)
+    recorded = Transcript()
+    init_transcript(recorded)
     with (
-        token_limit(10),
+        limit_scope,
         patch(
             "inspect_ai.util._checkpoint.checkpointer_impl.hydrate",
             return_value=hydration,
         ),
-        pytest.raises(LimitExceededError) as exc_info,
+        patch(
+            "inspect_ai.util._checkpoint.checkpointer_impl.sample_state",
+            return_value=MagicMock(),
+        ),
+    ):
+        cp = await setup.__aenter__()
+        assert cp.attempt == "resume_for_scoring"
+        # a spent deadline left armed would cancel the scope here
+        await anyio.sleep(0.05)
+        with pytest.raises(LimitExceededError) as exc_info:
+            await setup.__aexit__(None, None, None)
+        # raised once
+        await setup.__aexit__(None, None, None)
+    assert exc_info.value.type == kind
+    limit, resume = [
+        e for e in recorded.events if isinstance(e, (SampleLimitEvent, InfoEvent))
+    ]
+    assert isinstance(limit, SampleLimitEvent) and limit.type == kind
+    assert isinstance(resume, InfoEvent) and resume.source == "checkpoint"
+    assert resume.data == {
+        "event": "resume",
+        "attempt": "resume_for_scoring",
+        "report": None,
+    }
+    on_resume.assert_awaited_once_with(ANY, "resume_for_scoring")
+    setup.close()
+
+
+async def test_resume_over_limit_does_not_replace_the_agents_own_error(
+    tmp_path: Path,
+) -> None:
+    setup, hydration, limit_scope = _resume_over_limit(
+        tmp_path, AsyncMock(return_value=None)
+    )
+    init_transcript(Transcript())
+    with (
+        limit_scope,
+        patch(
+            "inspect_ai.util._checkpoint.checkpointer_impl.hydrate",
+            return_value=hydration,
+        ),
+        patch(
+            "inspect_ai.util._checkpoint.checkpointer_impl.sample_state",
+            return_value=MagicMock(),
+        ),
     ):
         await setup.__aenter__()
-    assert exc_info.value.type == "token"
+        await setup.__aexit__(RuntimeError, RuntimeError("agent failed"), None)
     setup.close()
 
 
@@ -2908,7 +3441,7 @@ async def test_resume_keeps_literal_reference_text(tmp_path: Path) -> None:
     """
     from types import SimpleNamespace
 
-    from inspect_ai._util.hash import mm3_hash
+    from inspect_ai._util.hash import content_key
     from inspect_ai.event._pool import materialize_pooled_events
     from inspect_ai.log._condense import (
         ATTACHMENT_PROTOCOL,
@@ -2927,7 +3460,7 @@ async def test_resume_keeps_literal_reference_text(tmp_path: Path) -> None:
     from inspect_ai.util._checkpoint.hydrate import _load_host_state, _push_host_state
 
     prompt = "You are a careful assistant who answers in full. " * 4
-    literal = f"{ATTACHMENT_PROTOCOL}{mm3_hash(prompt)}"
+    literal = f"{ATTACHMENT_PROTOCOL}{content_key(prompt)}"
     model = get_model(
         "mockllm/model",
         custom_outputs=[ModelOutput.from_content("mockllm/model", literal)],
@@ -2964,6 +3497,7 @@ async def test_resume_keeps_literal_reference_text(tmp_path: Path) -> None:
         await model.generate(
             [ChatMessageSystem(content=prompt), ChatMessageUser(content=literal)]
         )
+        assert live.attachments[content_key(prompt)] == prompt
         live._event(SpanEndEvent(id="checkpoint-1"))
     finally:
         _transcript.reset(token)
@@ -3051,7 +3585,7 @@ async def test_checkpoint_seed_keeps_literal_reference_text(
     The store is seeded from the transcript's resident events, or from the
     sample buffer once a bounded transcript has evicted events.
     """
-    from inspect_ai._util.hash import mm3_hash
+    from inspect_ai._util.hash import content_key
     from inspect_ai.event._pool import materialize_pooled_events
     from inspect_ai.log._condense import (
         ATTACHMENT_PROTOCOL,
@@ -3068,7 +3602,7 @@ async def test_checkpoint_seed_keeps_literal_reference_text(
     from inspect_ai.util._checkpoint._layout import host_context
 
     prompt = "You are a careful assistant who answers in full. " * 4
-    literal = f"{ATTACHMENT_PROTOCOL}{mm3_hash(prompt)}"
+    literal = f"{ATTACHMENT_PROTOCOL}{content_key(prompt)}"
     model = get_model(
         "mockllm/model",
         custom_outputs=[ModelOutput.from_content("mockllm/model", literal)],
@@ -3093,6 +3627,7 @@ async def test_checkpoint_seed_keeps_literal_reference_text(
         await model.generate(
             [ChatMessageSystem(content=prompt), ChatMessageUser(content=literal)]
         )
+        assert live.attachments[content_key(prompt)] == prompt
         live._event(InfoEvent(data="later"))
         assert live.history.resident_events_truncated == (source == "buffer")
 
@@ -3687,3 +4222,63 @@ async def test_hydrate_sandbox_keeps_recorded_ownership_for_configured_paths() -
     assert strategy.calls == ["setup", "discard_orphans", "restore"]
     assert env.commands == [_symlink_pass("/data", "/srv")]
     assert strategy.commands_before_setup == env.commands
+
+
+@pytest.mark.parametrize("new_event", ["event", "evicted_call"])
+@pytest.mark.parametrize("conflict", [True, False])
+async def test_resume_refuses_restored_key_with_other_content(
+    tmp_path: Path, conflict: bool, new_event: str
+) -> None:
+    """A new event whose attachment key a restored attachment holds with other content fails the next checkpoint.
+
+    With "evicted_call", the restored event and its attachment have left a
+    bounded transcript before a model call uses the key. The same content
+    under the same key is accepted.
+    """
+    from inspect_ai._util.hash import content_key
+    from inspect_ai.log._condense import AttachmentKeyConflictError
+    from inspect_ai.log._transcript import _transcript
+    from inspect_ai.util._checkpoint._layout import host_context
+
+    new_text = "new tool output " * 20
+    key = content_key(new_text)
+    restored_body = "restored body " * 20 if conflict else new_text
+    live = Transcript(
+        log_model_api=True, bounded=new_event == "evicted_call", resident_tail=1
+    )
+    token = _transcript.set(None)
+    try:
+        init_transcript(live)
+        live._extend_restored_events(
+            [InfoEvent(uuid="restored", data=f"attachment://{key}")],
+            {key: restored_body},
+        )
+        cp = _make_cp()
+        try:
+            if new_event == "evicted_call":
+                live._event(InfoEvent(data="later"))
+                live._event(InfoEvent(data="later again"))
+                assert key not in live.attachments
+                live._event(
+                    make_model_event(
+                        [ChatMessageUser(content="hello")],
+                        call=ModelCall.create(
+                            {"messages": [{"role": "user", "content": new_text}]},
+                            None,
+                        ),
+                    )
+                )
+            else:
+                live._event(InfoEvent(data=new_text))
+            snapshot = tmp_path / "snapshot"
+            snapshot.mkdir()
+            if conflict:
+                with pytest.raises(AttachmentKeyConflictError):
+                    await cp._write_host_context(str(snapshot), Store())
+            else:
+                await cp._write_host_context(str(snapshot), Store())
+                assert host_context.read(str(snapshot)).attachments[key] == new_text
+        finally:
+            cp.close()
+    finally:
+        _transcript.reset(token)

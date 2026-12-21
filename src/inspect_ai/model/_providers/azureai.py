@@ -42,7 +42,7 @@ from azure.core.exceptions import (
 )
 
 # azure.core.pipeline.transport resolves this name lazily, which hides its type
-from azure.core.pipeline.transport._aiohttp import AioHttpTransport
+from azure.core.pipeline.transport._aiohttp import AioHttpTransport  # noqa: PLC2701  # dec-17-2026 baseline
 from typing_extensions import override
 
 from inspect_ai._util.constants import DEFAULT_MAX_TOKENS
@@ -387,7 +387,16 @@ class AzureAIAPI(ModelAPI):
 
         except AzureError as ex:
             model_call.set_error({"error": {"message": str(ex.message)}})
-            return self.handle_azure_error(ex), model_call
+            converted = self.handle_azure_error(ex)
+            if (
+                isinstance(converted, ModelOutput)
+                and isinstance(ex, HttpResponseError)
+                and ex.status_code is not None
+            ):
+                # an error status arrives before any output or usage; an error
+                # without one (IncompleteReadError) broke off a response body
+                converted._rejection = True
+            return converted, model_call
         except AzureAIStreamError as ex:
             model_call.set_error({"error": {"message": str(ex)}})
             raise

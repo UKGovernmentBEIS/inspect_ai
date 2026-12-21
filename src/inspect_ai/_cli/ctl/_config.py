@@ -392,7 +392,14 @@ def _applied_knob_names(
             (
                 "--max-connections",
                 max_connections,
-                bool(limits_view.get("adaptive")),
+                # applied to a matching live controller, or stored for
+                # controllers created later (an older server rejects a
+                # retune that matches no controller instead of storing it)
+                bool(limits_view.get("adaptive"))
+                or any(
+                    warning.startswith("max_connections is stored")
+                    for warning in limits_view.get("warnings") or []
+                ),
             ),
             (
                 "--key",
@@ -805,8 +812,8 @@ def _process_scope_note(global_knobs: list[str], siblings: int) -> str | None:
     ``global_knobs`` is the set (``--max-connections`` / ``--max-sandboxes``
     / ``--max-subprocesses`` / the retry overrides) supplied on this
     invocation; ``siblings`` counts the tasks the retune can
-    reach (the process's active tasks, plus the named target when it is
-    completed). Returns ``None`` when there's nothing to flag — no such knob
+    reach (the process's running, pending and queued tasks, plus the named
+    target when it is completed). Returns ``None`` when there's nothing to flag — no such knob
     was set, or the target task is the only one the change can reach, so
     "process-wide" is invisible.
     """
