@@ -545,13 +545,13 @@ def named_claude_capabilities(name: str) -> ClaudeCapabilities:
             return _CLAUDE_4_UNLISTED
         case ClaudeModel(line="opus", major=5, minor=minor) if (minor or 0) >= 6:
             return _OPUS_5_6
-        case ClaudeModel(line="opus", major=5, minor=minor) if (minor or 0) >= 5:
+        case ClaudeModel(line="opus", major=5, minor=5):
             return _OPUS_5_5
         case ClaudeModel(line="opus", major=5):
             return _OPUS_5
         case ClaudeModel(line="sonnet", major=5, minor=minor) if (minor or 0) >= 6:
             return _SONNET_5_6
-        case ClaudeModel(line="sonnet", major=5, minor=minor) if (minor or 0) >= 5:
+        case ClaudeModel(line="sonnet", major=5, minor=5):
             return _SONNET_5_5
         case ClaudeModel(line="sonnet", major=5):
             return _SONNET_5
