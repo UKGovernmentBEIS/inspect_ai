@@ -58,8 +58,15 @@ from inspect_ai.event import (
     SubtaskEvent,
     ToolEvent,
 )
+from inspect_ai.event._pool import _msg_hash
 from inspect_ai.log import EvalSample
-from inspect_ai.log._condense import MAX_JSON_VALUE_DEPTH, mark_attachments_resolved
+from inspect_ai.log._condense import (
+    MAX_JSON_VALUE_DEPTH,
+    WalkContext,
+    events_attachment_fn,
+    mark_attachments_resolved,
+    walk_chat_message,
+)
 from inspect_ai.log._log import EvalRetryError
 from inspect_ai.model import (
     ChatCompletionChoice,
@@ -72,6 +79,7 @@ from inspect_ai.model import (
     ModelCall,
     ModelOutput,
 )
+from inspect_ai.model._chat_message import logged_json
 from inspect_ai.scorer import Score
 from inspect_ai.tool import ToolCall, ToolInfo
 from inspect_ai.tool._tool_call import ToolCallContent
@@ -326,11 +334,18 @@ def model_outputs(slots: Slots) -> st.SearchStrategy[ModelOutput]:
 
 
 def _completion_not_a_reference_to_first_choice(output: ModelOutput) -> bool:
-    # Known bug: such a completion reads back as the choice's text
+    # Known bug: a completion equal to the first choice's text as an event
+    # condenses it, where that differs from the text, reads back as the text
     # (test_completion_equal_to_a_reference_reads_back_as_written).
-    return not output.choices or output.completion != (
-        f"attachment://{content_key(output.choices[0].message.text)}"
-    )
+    if not output.choices:
+        return True
+    text = output.choices[0].message.text
+    condensed = walk_chat_message(
+        output.choices[0].message,
+        events_attachment_fn({}, escape_refs=True),
+        WalkContext(message_cache={}, only_core=False),
+    ).text
+    return output.completion != condensed or condensed == text
 
 
 def scores(slots: Slots) -> st.SearchStrategy[Score]:
@@ -503,6 +518,22 @@ def events(
     return leaves
 
 
+def _versions_pool_apart(events: list[Event]) -> bool:
+    """Whether the message pool keeps apart every version of a message.
+
+    Known bug: the pool key encodes NaN, the infinities and None alike, so a
+    version that differs from another only there reads back as the other
+    (test_message_versions_with_one_pool_key_read_back).
+    """
+    versions = {
+        (_msg_hash(message), logged_json(message))
+        for event in events
+        if isinstance(event, ModelEvent)
+        for message in event.input
+    }
+    return len(versions) == len({key for key, _ in versions})
+
+
 def _eval_errors(slots: Slots) -> st.SearchStrategy[EvalError]:
     return st.builds(
         EvalError, message=slots.text, traceback=slots.text, traceback_ansi=slots.text
@@ -557,7 +588,11 @@ def eval_samples(
         scores=draw(st.none() | st.dictionaries(_ascii, scores(slots), max_size=2)),
         metadata=draw(json_dicts(slots)),
         store=draw(json_dicts(slots)),
-        events=draw(events(slots, conversation, max_size=max_events)),
+        events=draw(
+            events(slots, conversation, max_size=max_events).filter(
+                _versions_pool_apart
+            )
+        ),
         error=draw(st.none() | _eval_errors(slots)),
         error_retries=draw(
             st.none()

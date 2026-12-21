@@ -66,7 +66,11 @@ from inspect_ai.log._recorders.types import SampleEvent
 from inspect_ai.log._recover._reconstruct import reconstruct_events
 from inspect_ai.model import (
     ChatCompletionChoice,
+    ChatMessage,
     ChatMessageAssistant,
+    ChatMessageUser,
+    Content,
+    ContentData,
     ContentText,
     GenerateConfig,
     ModelCall,
@@ -426,25 +430,64 @@ def test_sample_buffer_keeps_non_finite_floats(tmp_path: Path) -> None:
     assert isinstance(read_back.result, float) and math.isnan(read_back.result)
 
 
+def _model_event(
+    input: list[ChatMessage] | None = None, output: ModelOutput | None = None
+) -> ModelEvent:
+    return ModelEvent(
+        model="model",
+        input=input or [],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+        output=output or ModelOutput(),
+    )
+
+
+_LONG_TEXT = "x" * 150
+_POOLED_BLOCK = "x" * 110
+
+
 @pytest.mark.xfail(
     strict=True,
     raises=AssertionError,
     reason="resolving takes a stored completion equal to the condensed text of "
     "the first choice for one derived from it (logs before 0.3.123)",
 )
-def test_completion_equal_to_a_reference_reads_back_as_written() -> None:
-    text = "x" * 150
+@pytest.mark.parametrize(
+    "content, completion",
+    [
+        (_LONG_TEXT, f"{ATTACHMENT_PROTOCOL}{content_key(_LONG_TEXT)}"),
+        # the first block is pooled; the text joins the blocks with a newline
+        (
+            [ContentText(text=_POOLED_BLOCK), ContentText(text="")],
+            f"{ATTACHMENT_PROTOCOL}{content_key(_POOLED_BLOCK)}\n",
+        ),
+    ],
+    ids=["one-block", "pooled-block-then-empty"],
+)
+def test_completion_equal_to_a_reference_reads_back_as_written(
+    content: str | list[Content], completion: str
+) -> None:
     output = ModelOutput(
-        choices=[ChatCompletionChoice(message=ChatMessageAssistant(content=text))],
-        completion=f"{ATTACHMENT_PROTOCOL}{content_key(text)}",
+        choices=[ChatCompletionChoice(message=ChatMessageAssistant(content=content))],
+        completion=completion,
     )
-    event = ModelEvent(
-        model="model",
-        input=[],
-        tools=[],
-        tool_choice="auto",
-        config=GenerateConfig(),
-        output=output,
+    sample = _sample(events=[_model_event(output=output)])
+    _assert_same(resolve_sample_attachments(condense_sample(sample), "full"), sample)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="the message pool key encodes NaN and None alike, so a version of a "
+    "message that changes one to the other reads back as the earlier version",
+)
+def test_message_versions_with_one_pool_key_read_back() -> None:
+    message = ChatMessageUser(content=[ContentData(data={"k": None})])
+    version = message.model_copy(
+        update={"content": [ContentData(data={"k": math.nan})]}
     )
-    sample = _sample(events=[event])
+    sample = _sample(
+        events=[_model_event(input=[message]), _model_event(input=[version])]
+    )
     _assert_same(resolve_sample_attachments(condense_sample(sample), "full"), sample)
