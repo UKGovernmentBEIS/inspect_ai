@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import ssl
+from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -279,8 +280,53 @@ class _ContinuationChain:
     request_id: str | None = None
     """Request id the requests are sent with."""
 
+    record_sdk_responses: bool = False
+    """Whether to record HTTP status and headers from SDK responses and errors.
+
+    True on the `aiohttp` (`asyncio`) path where `HttpxHooks` sees no traffic,
+    and False when `httpx_async_client` or a custom httpx `transport` carries
+    requests.
+    """
+
     time: float = 0
     """Time spent on the requests that returned responses."""
+
+    def record_response(self, status: int, headers: Mapping[str, str] | None) -> bool:
+        """Record a response's HTTP status and headers when SDK recording is enabled."""
+        if (
+            not self.record_sdk_responses
+            or self.http_hooks is None
+            or self.request_id is None
+            or not isinstance(headers, Mapping)
+        ):
+            return False
+        self.http_hooks.record_response(self.request_id, status, headers)
+        return True
+
+    def record_sdk_response(self, response: GenerateContentResponse) -> bool:
+        """Record HTTP 200 status and headers attached to an SDK response.
+
+        `google.genai.types.HttpResponse` carries only headers and body;
+        non-200 responses raise `APIError` and go through `record_api_error`.
+        """
+        sdk_response = response.sdk_http_response
+        if sdk_response is None:
+            return False
+        return self.record_response(200, sdk_response.headers)
+
+    def record_api_error(self, ex: APIError) -> bool:
+        """Record HTTP status and headers attached to an SDK `APIError`."""
+        headers = getattr(ex.response, "headers", None)
+        if not isinstance(headers, Mapping):
+            return False
+        for raw_status in (
+            getattr(ex.response, "status", None),
+            getattr(ex.response, "status_code", None),
+            ex.code,
+        ):
+            if isinstance(raw_status, int) and not isinstance(raw_status, bool):
+                return self.record_response(raw_status, headers)
+        return False
 
     def add(
         self, response: GenerateContentResponse, delivered: bool | None = None
@@ -940,7 +986,15 @@ class GoogleGenAIAPI(ModelAPI):
                 # every request of the retry loop below (and every continuation
                 # of each) is billed; the first one is the request built from
                 # the input
-                chain = _ContinuationChain(http_hooks=http_hooks, request_id=request_id)
+                record_sdk_responses = (
+                    http_options.httpx_async_client is None
+                    and (http_options.async_client_args or {}).get("transport") is None
+                )
+                chain = _ContinuationChain(
+                    http_hooks=http_hooks,
+                    request_id=request_id,
+                    record_sdk_responses=record_sdk_responses,
+                )
 
                 try:
                     # google sometimes requires retries for malformed function calls
@@ -1071,11 +1125,16 @@ class GoogleGenAIAPI(ModelAPI):
                     batch_request_dict(leg_parameters, contents)
                 )
             else:
-                response = await client.aio.models.generate_content(
-                    model=self.service_model_name(),
-                    contents=contents,  # type: ignore[arg-type]
-                    config=leg_parameters,
-                )
+                try:
+                    response = await client.aio.models.generate_content(
+                        model=self.service_model_name(),
+                        contents=contents,  # type: ignore[arg-type]
+                        config=leg_parameters,
+                    )
+                except APIError as ex:
+                    chain.record_api_error(ex)
+                    raise
+                chain.record_sdk_response(response)
             legs.append(response)
             chain.add(response)
             continuation_token = _continuation_token(response, parameters)
@@ -1122,6 +1181,7 @@ class GoogleGenAIAPI(ModelAPI):
                 request_config.model_copy(update={"automatic_continuation": False}),
                 state,
                 leg,
+                chain,
             )
             try:
                 # several candidates are never continued (see
@@ -1170,8 +1230,10 @@ class GoogleGenAIAPI(ModelAPI):
         config: GenerateContentConfig,
         state: StreamContinuation,
         leg: _StreamedLeg,
+        chain: _ContinuationChain,
     ) -> Exception | None:
         """Stream one request into `leg`, returning the error that ended it (if any)."""
+        recorded_response = False
         try:
             stream = await client.aio.models.generate_content_stream(
                 model=self.service_model_name(),
@@ -1180,6 +1242,8 @@ class GoogleGenAIAPI(ModelAPI):
             )
             iterator = aiter(stream)
         except Exception as ex:
+            if isinstance(ex, APIError):
+                chain.record_api_error(ex)
             return ex
 
         report_model_stream_start()
@@ -1189,7 +1253,11 @@ class GoogleGenAIAPI(ModelAPI):
             except StopAsyncIteration:
                 return None
             except Exception as ex:
+                if not recorded_response and isinstance(ex, APIError):
+                    chain.record_api_error(ex)
                 return ex
+            if not recorded_response and chain.record_sdk_response(chunk):
+                recorded_response = True
             state.observe(chunk)
             await leg.add(chunk)
 

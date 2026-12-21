@@ -1935,19 +1935,15 @@ class AnthropicAPI(ModelAPI):
     def computer_toolset_available(self) -> bool:
         """Whether this platform offers the computer toolset for this model.
 
-        Per Anthropic's computer-use docs, platforms other than the Claude API
-        and Google Cloud (Vertex) currently offer only the earlier tool
-        versions. (Claude Platform on AWS also offers only those, but this
-        provider has no client for it, so it needs no case here.) The
-        exception is Fable 5.2 on Foundry: it rejects the earlier tool
-        everywhere except Bedrock and takes computer use through the toolset.
+        The Claude API and Google Cloud (Vertex) offer it for every model that
+        supports it. Bedrock and Foundry offer it only for the models whose
+        `ComputerUse` row says so: those that reject the earlier tool there
+        (Fable 5.2 on Foundry, the 5.6 releases on both).
         """
+        computer = self.claude_capabilities().computer
         if self.is_bedrock():
-            return False
-        return (
-            not self.is_azure()
-            or self.claude_capabilities().computer.toolset_on_foundry
-        )
+            return computer.toolset_on_bedrock
+        return not self.is_azure() or computer.toolset_on_foundry
 
     def computer_toolset_required(self) -> bool:
         """Whether the legacy computer tool is rejected for this model/platform.
@@ -2546,9 +2542,9 @@ class AnthropicAPI(ModelAPI):
                 if not self.computer_toolset_available():
                     raise PrerequisiteError(
                         f"Anthropic's computer toolset (computer_toolset_20260801) "
-                        f"is only offered on the Claude API and Vertex, not for "
-                        f"'{self.service_model_name()}' on this platform. Remove "
-                        "computer_toolset=true to use the legacy computer tool."
+                        f"is not offered for '{self.service_model_name()}' on this "
+                        "platform. Remove computer_toolset=true to use the legacy "
+                        "computer tool."
                     )
                 if computer.toolset is None:
                     raise PrerequisiteError(
@@ -2564,7 +2560,7 @@ class AnthropicAPI(ModelAPI):
                 return BetaComputerToolset20260801Param(type=COMPUTER_TOOLSET_TYPE)
             # legacy path forced (computer_toolset=false) where the legacy tool
             # is rejected (Opus/Sonnet/Haiku 5.5 on the Claude API / Vertex;
-            # Fable 5.2 everywhere but Bedrock)
+            # Fable 5.2 everywhere but Bedrock; Opus/Sonnet 5.6 everywhere)
             if self.computer_toolset_required():
                 raise PrerequisiteError(
                     f"The legacy computer tool (computer_20251124) is not supported "
