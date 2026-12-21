@@ -397,8 +397,9 @@ class SampleBufferFilestore(SampleBuffer):
     def read_manifest(self) -> Manifest | None:
         if self._local is not None:
             return self._local.read_manifest()
+        # `open_file` expands '?' and '*' in a key on some fsspec releases
         try:
-            with open_file(self._manifest_file(), "r") as f:
+            with self._fs.fs.open(self._manifest_file(), "r") as f:
                 contents = f.read()
                 return Manifest.model_validate_json(contents)
         except FileNotFoundError:
@@ -420,7 +421,7 @@ class SampleBufferFilestore(SampleBuffer):
         self, id: int, sample_id: str | int, epoch_id: int
     ) -> SampleData:
         segment_file = f"{self._dir}{segment_name(id)}"
-        with open_file(segment_file, "rb") as f:
+        with self._fs.fs.open(segment_file, "rb") as f:
             return segment_sample_data(f, sample_id, epoch_id)
 
     async def read_segment_data_async(
@@ -453,7 +454,7 @@ class SampleBufferFilestore(SampleBuffer):
         if sample.metadata_hash == SAMPLE_METADATA_IN_SUMMARY:
             return sample.summary.metadata
         try:
-            with open_file(
+            with self._fs.fs.open(
                 self._sample_sidecar_file("metadata", id, epoch, sample.metadata_hash),
                 "rb",
             ) as f:
@@ -488,7 +489,7 @@ class SampleBufferFilestore(SampleBuffer):
         if sample.store_hash == SAMPLE_STORE_EMPTY:
             return {}
         try:
-            with open_file(
+            with self._fs.fs.open(
                 self._sample_sidecar_file("store", id, epoch, sample.store_hash), "rb"
             ) as f:
                 contents = f.read()

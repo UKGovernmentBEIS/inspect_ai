@@ -2504,3 +2504,41 @@ async def test_recover_s3_refuses_a_leading_slash_key_with_a_selector_character(
     assert sorted(_s3_keys(s3, f"{root}/") + _s3_keys(s3, f"/{root}/")) == sorted(keys)
     for key, body in before.items():
         assert s3.get_object(Bucket="test-bucket", Key=key)["Body"].read() == body
+
+
+# fsspec 2024.2.0 expands '?' in the key it opens, so `jobs?1` read the
+# buffer of `jobs-1`, which sorts first, and then deleted its own
+@skip_if_trio
+async def test_recover_s3_buffer_reads_only_its_own_question_mark_key(
+    mock_s3: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import boto3
+    import shortuuid
+
+    # `fsspec.open` on later releases expands as 2024.2.0 does by default
+    monkeypatch.setattr("fsspec.core.DEFAULT_EXPAND", True, raising=False)
+    s3 = boto3.client("s3")
+    root = f"qm-{shortuuid.uuid()}"
+    own, other = tmp_path / "own", tmp_path / "other"
+    for path, sample_id, num_segments in ((own, "own", 2), (other, "other", 3)):
+        path.mkdir()
+        eval_path, _ = _create_filestore_fixture(
+            str(path), num_segments=num_segments, sample_id=sample_id
+        )
+        _write_crashed_eval(eval_path, sample_ids=[sample_id])
+    _upload_tree(s3, str(own), f"{root}/jobs?1")
+    neighbor = _upload_tree(s3, str(other), f"{root}/jobs-1")
+
+    async with AsyncFilesystem():
+        log = await recover_eval_log_async(
+            f"s3://test-bucket/{root}/jobs?1/test.eval",
+            output=str(tmp_path / "recovered.eval"),
+            cleanup=True,
+            _db_dir=tmp_path / "empty_db_dir",
+        )
+
+    assert log.samples is not None
+    assert [sample.id for sample in log.samples] == ["own"]
+    assert len(log.samples[0].events) == 2
+    assert _s3_keys(s3, f"{root}/jobs?1/.buffer/") == []
+    assert _s3_keys(s3, f"{root}/jobs-1/") == neighbor

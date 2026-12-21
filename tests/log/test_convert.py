@@ -2519,6 +2519,44 @@ def test_chunked_sample_keeps_existing_attachment_keys() -> None:
     assert len(chunked.messages) == 4
 
 
+# fsspec 2024.2.0 expands '?' in the key it opens, so `run?1.json` read the
+# header of `run-1.json`, which sorts first
+def test_stream_convert_of_a_question_mark_s3_key_keeps_its_own_header(
+    mock_s3: None, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shortuuid
+
+    # `fsspec.open` on later releases expands as 2024.2.0 does by default
+    monkeypatch.setattr("fsspec.core.DEFAULT_EXPAND", True, raising=False)
+    root = f"expand-{shortuuid.uuid()}"
+    s3 = boto3.client("s3")
+    for name in ("neighbor", "own"):
+        log = inspect_eval(
+            Task(name=name, dataset=[Sample(input=name, target="x")]),
+            model="mockllm/model",
+            log_dir=str(tmp_path / name),
+            log_format="json",
+            display="none",
+        )[0]
+        key = f"{root}/run{'-' if name == 'neighbor' else '?'}1.json"
+        s3.put_object(
+            Bucket="test-bucket", Key=key, Body=pathlib.Path(log.location).read_bytes()
+        )
+
+    output_dir = tmp_path / "out"
+    convert_eval_logs(
+        f"s3://test-bucket/{root}/run?1.json", "eval", str(output_dir), stream=1
+    )
+
+    converted = read_eval_log(str(output_dir / "run?1.eval"))
+    assert converted.eval.task == "own"
+    assert converted.samples is not None and converted.samples[0].input == "own"
+    s3.delete_objects(
+        Bucket="test-bucket",
+        Delete={"Objects": [{"Key": f"{root}/run{c}1.json"} for c in "-?"]},
+    )
+
+
 @pytest.mark.parametrize("suffix", ["#", "?", "?x=1"])
 def test_stream_convert_s3_to_a_key_with_a_fragment_or_query_keeps_the_input(
     mock_s3: None, suffix: str

@@ -596,7 +596,8 @@ def _decimals_to_float(value: Any) -> Any:
 
 
 def _read_header_streaming(log_file: str) -> EvalLog:
-    with file(log_file, "rb") as f:
+    # `file` expands '?' and '*' in a key on some fsspec releases
+    with filesystem(log_file).fs.open(log_file, "rb") as f:
         # Do low-level parsing to get the version number and also
         # detect the presence of results or error sections
         version, last_header_field = _scan_header_keys(f)

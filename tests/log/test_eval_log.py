@@ -4205,6 +4205,45 @@ def test_eval_log_with_a_hash_or_query_in_the_s3_key_round_trips(
     assert current.samples == log.samples
 
 
+# fsspec 2024.2.0 expands '?' in the key it opens, so `run?1.json` read the
+# header of `run-1.json`, which sorts first
+def test_json_header_edit_at_a_question_mark_s3_key_keeps_its_own_header(
+    mock_s3: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import boto3
+
+    # `fsspec.open` on later releases expands as 2024.2.0 does by default
+    monkeypatch.setattr("fsspec.core.DEFAULT_EXPAND", True, raising=False)
+    prefix = f"expand-{uuid.uuid4().hex[:8]}"
+    s3 = boto3.client("s3")
+    for name in ("neighbor", "own"):
+        log = eval(
+            Task(name=name, dataset=[Sample(input=name, target="x")]),
+            model="mockllm/model",
+            log_dir=str(tmp_path / name),
+            log_format="json",
+            display="none",
+        )[0]
+        key = f"{prefix}/run{'-' if name == 'neighbor' else '?'}1.json"
+        s3.put_object(
+            Bucket="test-bucket", Key=key, Body=Path(log.location).read_bytes()
+        )
+    location = f"s3://test-bucket/{prefix}/run?1.json"
+    header = read_eval_log(location, header_only=True)
+    assert header.eval.task == "own"
+
+    header.eval.metadata = {"edited": "header"}
+    write_eval_log(header, location, if_match_etag=header.etag, header_only=True)
+
+    current = read_eval_log(location)
+    assert (current.eval.task, current.eval.metadata) == ("own", {"edited": "header"})
+    assert current.samples is not None and current.samples[0].input == "own"
+    s3.delete_objects(
+        Bucket="test-bucket",
+        Delete={"Objects": [{"Key": f"{prefix}/run{c}1.json"} for c in "-?"]},
+    )
+
+
 # s3a:// log I/O routes as on main: a header write with a stale ETag is refused
 @pytest.mark.parametrize("log_format", ["eval", "json"])
 def test_s3a_header_write_with_a_stale_etag_is_refused(
