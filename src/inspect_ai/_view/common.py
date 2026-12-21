@@ -56,8 +56,9 @@ def normalize_uri(uri: str) -> str:
     parsed = urllib.parse.urlparse(urllib.parse.unquote(uri))
 
     if parsed.scheme != "file":
-        # If this isn't a file uri, just unquote it
-        return urllib.parse.unquote(uri)
+        # FastAPI has already decoded it; a second decode would turn a `%3F`
+        # in an S3 key into `?` and name another log
+        return uri
 
     else:
         # If this is a file uri, see whether we should process triple slashes

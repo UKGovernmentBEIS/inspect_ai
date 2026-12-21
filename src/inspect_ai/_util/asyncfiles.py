@@ -2632,7 +2632,7 @@ def s3_bucket_and_key(filename: str) -> tuple[str, str]:
 
     Raises:
         ValueError: The URL has a ``?versionId=``, which Inspect's S3 I/O does
-            not support.
+            not support, or is an ARN URL with a CR or LF.
     """
     if "?versionId=" in filename:
         raise ValueError(
@@ -2640,6 +2640,9 @@ def s3_bucket_and_key(filename: str) -> tuple[str, str]:
             "supported only for reading a JSON log."
         )
     bucket, key, _ = s3_path_parser().split_path(filename)
+    if bucket.startswith("arn:") and any(c in filename for c in "\r\n"):
+        # s3fs's ARN pattern drops a final line break and splits at an inner one
+        raise ValueError(f"{filename!r} cannot be used: an ARN key has a line break.")
     key = key.strip("/")
     return bucket, key and key + filename[len(filename.rstrip("/")) :]
 

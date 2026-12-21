@@ -4328,3 +4328,38 @@ def test_s3a_read_at_a_leading_slash_reads_the_key_main_reads(
         )
     log = read_eval_log(f"s3a://test-bucket//{prefix}/run.eval")
     assert log.eval.task == "normalized"
+
+
+# s3fs's ARN pattern drops a final line break and splits at an inner one, so
+# the write would land on `logs/run.json` or elsewhere in the bucket
+@pytest.mark.parametrize("name", ["run.json\n", "run.json\r", "ru\nn.json"])
+@pytest.mark.parametrize("fmt", ["json", "eval"])
+def test_write_eval_log_refuses_an_s3_arn_key_with_a_line_break(
+    s3_access_point: tuple[str, str], name: str, fmt: Literal["json", "eval"]
+) -> None:
+    import boto3
+    import shortuuid
+
+    from inspect_ai.log import EvalConfig, EvalDataset
+
+    access_point, bucket = s3_access_point
+    root = f"arn-{shortuuid.uuid()}"
+    s3 = boto3.client("s3")
+    s3.put_object(Bucket=bucket, Key=f"{root}/run.json", Body=b"neighbor")
+    log = EvalLog(
+        eval=EvalSpec(
+            created="2025-01-01T00:00:00Z",
+            task="task",
+            dataset=EvalDataset(),
+            model="model",
+            config=EvalConfig(),
+        )
+    )
+
+    with pytest.raises(ValueError, match="line break"):
+        write_eval_log(log, f"s3://{access_point}/{root}/{name}", format=fmt)
+
+    listed = s3.list_objects_v2(Bucket=bucket, Prefix=f"{root}/")
+    assert [obj["Key"] for obj in listed["Contents"]] == [f"{root}/run.json"]
+    body = s3.get_object(Bucket=bucket, Key=f"{root}/run.json")["Body"].read()
+    assert body == b"neighbor"

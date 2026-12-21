@@ -4109,3 +4109,107 @@ def test_log_delete_refuses_an_s3_version(
     finally:
         boto3.resource("s3").Bucket(bucket).object_versions.delete()
         s3.delete_bucket(Bucket=bucket)
+
+
+# FastAPI decodes the path once; a second decode would turn `%3F` into `?`.
+# Starlette's TestClient decodes twice, so these use httpx's ASGITransport.
+@pytest.mark.parametrize("ext", [".eval", ".json"])
+@pytest.mark.parametrize("encoded,decoded", [("%3F", "?"), ("%2A", "*")])
+async def test_log_delete_removes_the_listed_s3_name(
+    mock_s3: None, ext: str, encoded: str, decoded: str
+) -> None:
+    import boto3
+    import shortuuid
+
+    root = f"delete-{shortuuid.uuid()}"
+    s3 = boto3.client("s3")
+    target, neighbor = (f"{root}/run{c}1{ext}" for c in (encoded, decoded))
+    for key in (target, neighbor):
+        s3.put_object(Bucket="test-bucket", Key=key, Body=key.encode())
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=fastapi_server.view_server_app()),
+        base_url="http://test",
+    ) as client:
+        path = urllib.parse.quote(f"s3://test-bucket/{target}", safe="")
+        response = await client.delete(
+            f"/log-delete/{path}", headers=FRONTEND_REQUEST_HEADERS
+        )
+
+    assert response.status_code == 200
+    listed = s3.list_objects_v2(Bucket="test-bucket", Prefix=f"{root}/")
+    assert [obj["Key"] for obj in listed["Contents"]] == [neighbor]
+    assert s3.get_object(Bucket="test-bucket", Key=neighbor)["Body"].read() == (
+        neighbor.encode()
+    )
+
+
+@skip_if_trio
+@pytest.mark.parametrize("scheme", ["s3", "s3a"])
+@pytest.mark.parametrize("ext", [".eval", ".json"])
+@pytest.mark.parametrize("encoded,decoded", [("%23", "#"), ("%3F", "?")])
+async def test_log_edit_after_log_info_edits_the_listed_s3_name(
+    mock_s3: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scheme: str,
+    ext: str,
+    encoded: str,
+    decoded: str,
+) -> None:
+    import boto3
+    import shortuuid
+
+    # cached async S3 filesystems keep the event loop they were created on
+    monkeypatch.setattr(inspect_ai._view.common, "_async_connections", {})
+    fsspec.get_filesystem_class("s3").clear_instance_cache()
+    root = f"edit-{shortuuid.uuid()}"
+    s3 = boto3.client("s3")
+    target, neighbor = (f"{root}/run{c}1{ext}" for c in (encoded, decoded))
+    for key in (target, neighbor):
+        log = inspect_ai.log.EvalLog(
+            eval=inspect_ai.log.EvalSpec(
+                created="2025-01-01T00:00:00Z",
+                task=key,
+                task_id="task_id",
+                dataset=inspect_ai.log.EvalDataset(),
+                model="model",
+                config=inspect_ai.log.EvalConfig(),
+            ),
+            status="success",
+        )
+        local = tmp_path / f"{shortuuid.uuid()}{ext}"
+        await inspect_ai.log.write_eval_log_async(log, str(local))
+        s3.put_object(Bucket="test-bucket", Key=key, Body=local.read_bytes())
+    etags = [
+        s3.head_object(Bucket="test-bucket", Key=key)["ETag"].strip('"')
+        for key in (target, neighbor)
+    ]
+    assert etags[0] != etags[1]
+    neighbor_body = s3.get_object(Bucket="test-bucket", Key=neighbor)["Body"].read()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=fastapi_server.view_server_app()),
+        base_url="http://test",
+    ) as client:
+        path = urllib.parse.quote(f"{scheme}://test-bucket/{target}", safe="")
+        info = await client.get(f"/log-info/{path}")
+        etag = info.json()["etag"]
+        response = await client.post(
+            f"/log-edit/{path}",
+            headers={**FRONTEND_REQUEST_HEADERS, "If-Match": etag},
+            json={
+                "edits": [{"type": "tags", "tags_add": ["qa"], "tags_remove": []}],
+                "provenance": {"author": "alice"},
+            },
+        )
+
+    assert etag.strip('"') == etags[0]
+    assert response.status_code == 200
+    assert s3.get_object(Bucket="test-bucket", Key=neighbor)["Body"].read() == (
+        neighbor_body
+    )
+    edited = await inspect_ai.log.read_eval_log_async(
+        f"s3://test-bucket/{target}", header_only=True
+    )
+    assert edited.eval.task == target and edited.tags == ["qa"]
