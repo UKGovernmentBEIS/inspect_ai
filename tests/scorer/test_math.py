@@ -806,6 +806,21 @@ def test_last_delimited_math_prefers_final_span(
             "correct",
             id="currency_then_display_closed_by_triple_dollar",
         ),
+        # An inline span right after a display keeps its opener.
+        pytest.param(
+            "We get\n$$\\frac{1}{2}$$$43$ is the total.",
+            "43",
+            "43",
+            "correct",
+            id="inline_after_display_correct",
+        ),
+        pytest.param(
+            "$$2x=1$$$x=1/2$$$\\frac{1}{2}$$",
+            "1/2",
+            r"\frac{1}{2}",
+            "correct",
+            id="display_inline_display_chain",
+        ),
         # Truncated check with no inline math in between.
         pytest.param(
             "We have\n$$x=42$$\nCheck: $$6 * 7 =",
@@ -822,6 +837,23 @@ def test_last_delimited_math_ignores_unterminated_display(
     result = _score_answer(output, (target,))
     assert result.answer == expected_answer
     assert result.status == expected_status
+
+
+@pytest.mark.parametrize(
+    "output,target,expected_extracted",
+    [
+        # The inline `$43$` after the display is the answer, not the display.
+        ("We get\n$$\\frac{1}{2}$$$43$ is the total.", "1/2", "43"),
+        # A stray currency `$` earlier must not make the `$` after the
+        # display's closer an inline opener.
+        ("I paid $5 for it.\n$$\\frac12$$$", "5", r"\frac12"),
+    ],
+)
+def test_inline_after_display_extraction_does_not_earn_display_credit(
+    output: str, target: str, expected_extracted: str
+) -> None:
+    assert math_module._last_delimited_math(output) == expected_extracted
+    assert _score_answer(output, (target,)).status == "incorrect"
 
 
 @pytest.mark.parametrize(

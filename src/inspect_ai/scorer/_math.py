@@ -279,7 +279,9 @@ def _dollar_tokens(text: str) -> _DollarTokens:
     yields n // 2 non-overlapping `$$` tokens (so `$$a$$$$b$$` has four). When
     a run is odd, no display is open and an odd number of single `$` came
     before it, its first `$` closes that inline span (`$x=1$$$y$$`);
-    otherwise the odd leftover stays in the span text.
+    otherwise the odd leftover stays in the span text. When a display is open
+    and no inline span is, an odd run closes the display and its last `$`
+    opens an inline span (`$$x$$$y$`).
     """
     singles: list[int] = []
     doubles: list[int] = []
@@ -301,9 +303,15 @@ def _dollar_tokens(text: str) -> _DollarTokens:
         if run == 1:
             singles.append(index)
         else:
-            if run % 2 == 1 and len(singles) % 2 == 1 and len(doubles) % 2 == 0:
+            display_open = len(doubles) % 2 == 1
+            inline_open = len(singles) % 2 == 1
+            if run % 2 == 1 and inline_open and not display_open:
                 singles.append(index)
                 index += 1
+                run -= 1
+            elif run % 2 == 1 and display_open and not inline_open:
+                # `$$x$$$y$`: the display closes, the last `$` opens an inline span.
+                singles.append(run_end - 1)
                 run -= 1
             doubles.extend(index + 2 * n for n in range(run // 2))
         index = run_end
