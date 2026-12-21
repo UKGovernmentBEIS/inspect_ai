@@ -133,10 +133,14 @@ def _first_difference(actual: Any, expected: Any, path: str = "") -> str | None:
     return None
 
 
-def _assert_same(actual: EvalSample, expected: EvalSample) -> None:
-    difference = _first_difference(
-        _comparable(actual.model_dump()), _comparable(expected.model_dump())
-    )
+def _snapshot(sample: EvalSample) -> Any:
+    """The comparable dump of a sample, taken before any call can change it."""
+    return _comparable(sample.model_dump())
+
+
+def _assert_same(actual: EvalSample, expected: Any) -> None:
+    """Assert a sample matches a `_snapshot` of the one written."""
+    difference = _first_difference(_snapshot(actual), expected)
     assert difference is None, difference
 
 
@@ -174,33 +178,34 @@ def _log_file(tmp_path_factory: pytest.TempPathFactory, log_format: str) -> str:
     return os.fspath(Path(tmp_path_factory.mktemp("roundtrip")) / f"log.{log_format}")
 
 
-def _write_then_read(sample: EvalSample, log_file: str) -> None:
+def _write_then_read(sample: EvalSample, expected: Any, log_file: str) -> None:
     write_eval_log(_eval_log(sample), log_file)
 
     log = read_eval_log(log_file, resolve_attachments="full")
     assert log.samples is not None and len(log.samples) == 1
-    _assert_same(log.samples[0], sample)
+    _assert_same(log.samples[0], expected)
 
     _assert_same(
         read_eval_log_sample(
             log_file, id=sample.id, epoch=sample.epoch, resolve_attachments="full"
         ),
-        sample,
+        expected,
     )
 
     [streamed] = read_eval_log_samples(
         log_file, all_samples_required=False, resolve_attachments="full"
     )
-    _assert_same(streamed, sample)
+    _assert_same(streamed, expected)
 
 
 @_settings
 @given(sample=eval_samples())
 def test_condense_then_resolve_full_returns_the_sample(sample: EvalSample) -> None:
+    expected = _snapshot(sample)
     condensed = _condense(sample)
     if condensed is None:
         return
-    _assert_same(resolve_sample_attachments(condensed, "full"), sample)
+    _assert_same(resolve_sample_attachments(condensed, "full"), expected)
 
 
 @_settings
@@ -208,11 +213,12 @@ def test_condense_then_resolve_full_returns_the_sample(sample: EvalSample) -> No
 def test_condense_then_resolve_core_then_full_returns_the_sample(
     sample: EvalSample,
 ) -> None:
+    expected = _snapshot(sample)
     condensed = _condense(sample)
     if condensed is None:
         return
     core = resolve_sample_attachments(condensed, "core")
-    _assert_same(resolve_sample_attachments(core, "full"), sample)
+    _assert_same(resolve_sample_attachments(core, "full"), expected)
 
 
 @_settings
@@ -220,9 +226,10 @@ def test_condense_then_resolve_core_then_full_returns_the_sample(
 def test_eval_log_write_then_read_returns_the_sample(
     tmp_path_factory: pytest.TempPathFactory, sample: EvalSample
 ) -> None:
+    expected = _snapshot(sample)
     if _condense(sample) is None:
         return
-    _write_then_read(sample, _log_file(tmp_path_factory, "eval"))
+    _write_then_read(sample, expected, _log_file(tmp_path_factory, "eval"))
 
 
 @_settings
@@ -230,9 +237,10 @@ def test_eval_log_write_then_read_returns_the_sample(
 def test_json_log_write_then_read_returns_the_sample(
     tmp_path_factory: pytest.TempPathFactory, sample: EvalSample
 ) -> None:
+    expected = _snapshot(sample)
     if _condense(sample) is None:
         return
-    _write_then_read(sample, _log_file(tmp_path_factory, "json"))
+    _write_then_read(sample, expected, _log_file(tmp_path_factory, "json"))
 
 
 @pytest.mark.parametrize("resolve", [False, "core", "full"])
@@ -244,6 +252,7 @@ def test_rewriting_a_read_log_returns_the_sample(
     sample: EvalSample,
 ) -> None:
     """A log read at any resolve level and written again reads back the same."""
+    expected = _snapshot(sample)
     if _condense(sample) is None:
         return
     log_file = _log_file(tmp_path_factory, "eval")
@@ -252,7 +261,7 @@ def test_rewriting_a_read_log_returns_the_sample(
     write_eval_log(read_eval_log(log_file, resolve_attachments=resolve), rewritten)
     log = read_eval_log(rewritten, resolve_attachments="full")
     assert log.samples is not None and len(log.samples) == 1
-    _assert_same(log.samples[0], sample)
+    _assert_same(log.samples[0], expected)
 
 
 @pytest.mark.parametrize("log_format", ["eval", "json"])
@@ -292,9 +301,10 @@ def test_sample_buffer_returns_the_events(
     The buffer is given model calls condensed by the transcript, so the
     events here have none; the sample properties above cover model calls.
     """
+    events = _without_calls(sample.events)
+    expected = _snapshot(_sample(events=events))
     if _condense(sample) is None:
         return
-    events = _without_calls(sample.events)
     buffer_dir = tmp_path_factory.mktemp("buffer")
     buffer = SampleBufferDatabase(str(buffer_dir / "log.eval"), db_dir=buffer_dir)
     buffer.start_sample(
@@ -313,7 +323,7 @@ def test_sample_buffer_returns_the_events(
     read_back = resolve_events_attachments(
         reconstruct_events(data), attachments, "full"
     )
-    _assert_same(_sample(events=read_back), _sample(events=events))
+    _assert_same(_sample(events=read_back), expected)
 
 
 def test_comparable_tells_apart_what_the_log_keeps() -> None:
@@ -342,7 +352,8 @@ def _nested(depth: int) -> Any:
 def test_writable_deep_content_survives_condensing() -> None:
     sample = _sample(events=[InfoEvent(data=_nested(MAX_JSON_VALUE_DEPTH + 1))])
     assert is_log_serializable(sample)
-    _assert_same(resolve_sample_attachments(condense_sample(sample), "full"), sample)
+    expected = _snapshot(sample)
+    _assert_same(resolve_sample_attachments(condense_sample(sample), "full"), expected)
 
 
 @pytest.mark.xfail(
@@ -353,7 +364,9 @@ def test_writable_deep_content_survives_condensing() -> None:
 @pytest.mark.parametrize("log_format", ["eval", "json"])
 def test_info_event_with_none_data_reads_back(tmp_path: Path, log_format: str) -> None:
     sample = _sample(events=[InfoEvent(data=None)])
-    _write_then_read(sample, os.fspath(tmp_path / f"log.{log_format}"))
+    _write_then_read(
+        sample, _snapshot(sample), os.fspath(tmp_path / f"log.{log_format}")
+    )
 
 
 @pytest.mark.xfail(
@@ -364,7 +377,7 @@ def test_info_event_with_none_data_reads_back(tmp_path: Path, log_format: str) -
 def test_json_log_with_deep_content_reads(tmp_path: Path) -> None:
     sample = _sample(metadata={"k": _nested(200)})
     assert is_log_serializable(sample)
-    _write_then_read(sample, os.fspath(tmp_path / "log.json"))
+    _write_then_read(sample, _snapshot(sample), os.fspath(tmp_path / "log.json"))
 
 
 @pytest.mark.xfail(
@@ -397,7 +410,8 @@ def test_model_call_empty_response_reads_back_as_written() -> None:
         call=ModelCall(request={}, response={}),
     )
     sample = _sample(events=[event])
-    _assert_same(resolve_sample_attachments(condense_sample(sample), "full"), sample)
+    expected = _snapshot(sample)
+    _assert_same(resolve_sample_attachments(condense_sample(sample), "full"), expected)
 
 
 @pytest.mark.xfail(
@@ -408,7 +422,8 @@ def test_model_call_empty_response_reads_back_as_written() -> None:
 def test_assistant_empty_tool_calls_read_back_as_written() -> None:
     message = ChatMessageAssistant(content=[ContentText(text="text")], tool_calls=[])
     sample = _sample(messages=[message])
-    _assert_same(resolve_sample_attachments(condense_sample(sample), "full"), sample)
+    expected = _snapshot(sample)
+    _assert_same(resolve_sample_attachments(condense_sample(sample), "full"), expected)
 
 
 @pytest.mark.xfail(
@@ -423,7 +438,7 @@ def test_document_with_empty_filename_reads_back_as_written(tmp_path: Path) -> N
     document = ContentDocument(document="/" * 101, mime_type="application/octet-stream")
     assert document.filename == ""
     sample = _sample(events=[_model_event(input=[ChatMessageUser(content=[document])])])
-    _write_then_read(sample, os.fspath(tmp_path / "log.eval"))
+    _write_then_read(sample, _snapshot(sample), os.fspath(tmp_path / "log.eval"))
 
 
 @pytest.mark.xfail(
@@ -489,7 +504,8 @@ def test_completion_equal_to_a_reference_reads_back_as_written(
         completion=completion,
     )
     sample = _sample(events=[_model_event(output=output)])
-    _assert_same(resolve_sample_attachments(condense_sample(sample), "full"), sample)
+    expected = _snapshot(sample)
+    _assert_same(resolve_sample_attachments(condense_sample(sample), "full"), expected)
 
 
 @pytest.mark.xfail(
@@ -506,4 +522,5 @@ def test_message_versions_with_one_pool_key_read_back() -> None:
     sample = _sample(
         events=[_model_event(input=[message]), _model_event(input=[version])]
     )
-    _assert_same(resolve_sample_attachments(condense_sample(sample), "full"), sample)
+    expected = _snapshot(sample)
+    _assert_same(resolve_sample_attachments(condense_sample(sample), "full"), expected)
