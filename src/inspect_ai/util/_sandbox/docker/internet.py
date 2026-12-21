@@ -17,9 +17,9 @@ _GUIDANCE = (
     "See https://inspect.aisi.org.uk/sandboxing.html#internet-access"
 )
 
-# (task, finding) pairs already reported. The Compose file is not part of the
-# finding, as a task can use one file per sample.
-_warned: set[tuple[str, str]] = set()
+# Tasks already warned. One warning covers a task, which can use a Compose
+# file per sample.
+_warned: set[str] = set()
 
 
 class _Finding(NamedTuple):
@@ -50,8 +50,8 @@ def validate_compose_internet_access(
     ``x-inspect_docker_sandbox.allow_internet: true``. That includes networking
     defined outside the Compose file, which cannot be checked from the config.
 
-    Without the setting this warns once for each task and distinct finding, and
-    a future release will raise instead. An explicit ``false`` already raises,
+    Without the setting this warns once for each task, and a future release
+    will raise instead. An explicit ``false`` already raises,
     so that it never runs with internet access.
 
     This reads the Compose config only. Docker enforces the isolation, and
@@ -61,15 +61,18 @@ def validate_compose_internet_access(
         config: The config as resolved by ``docker compose config``.
         project_name: Compose project name, which prefixes its network names.
         compose_file: The user's Compose file, named in the warning or error.
-        task_name: The task whose sample is starting. Without one nothing is
-            logged: a run's tasks share their startup, so each task warns when
-            its own samples start.
+        task_name: The task whose sample is starting, named when there is no
+            Compose file. Without one nothing is logged: a run's tasks share
+            their startup, so each task warns when its own samples start.
 
     Raises:
         PrerequisiteError: ``allow_internet`` is not a literal boolean, or is
             false while a service is not shown to be without internet access.
     """
-    location = f" in {compose_file}" if compose_file else ""
+    if compose_file:
+        location = f" in {compose_file}"
+    else:
+        location = f" of task '{task_name}'" if task_name else ""
     allow = _allow_internet(config, location)
     if allow is True:
         return
@@ -81,23 +84,21 @@ def validate_compose_internet_access(
     }
     if not findings:
         return
+    description = _describe(findings, location)
     if allow is False:
         raise PrerequisiteError(
-            f"{_describe(findings, location)} This is not permitted because "
+            f"{description} This is not permitted because "
             f"x-inspect_docker_sandbox.{_SETTING} is false. {_GUIDANCE}"
         )
-    if task_name is None:
+    if task_name is None or task_name in _warned:
         return
-    key = (task_name, _describe(findings, ""))
-    if key not in _warned:
-        _warned.add(key)
-        description = _describe(findings, location or f" of task '{task_name}'")
-        logger.warning(
-            f"{description} A future release of Inspect will not start this "
-            "sandbox unless internet access is allowed. This is reported once for "
-            "each task, so the task's other Compose files may need the same "
-            f"change. {_GUIDANCE}"
-        )
+    _warned.add(task_name)
+    logger.warning(
+        f"{description} A future release of Inspect will not start this sandbox "
+        "unless internet access is allowed. This is reported once for each task, "
+        "so the task's other Compose configurations may need the same change. "
+        f"{_GUIDANCE}"
+    )
 
 
 def _describe(findings: dict[str, _Finding], location: str) -> str:

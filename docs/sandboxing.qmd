@@ -442,7 +442,7 @@ services:
 -   The setting changes Inspect's check only, not the network. `true` does not connect a service to the internet, and `false` does not disconnect one: each service's `network_mode` and `networks` do that.
 -   The value must be a literal `true` or `false` (no environment or sample metadata interpolation). In a `ComposeConfig`, set it as an `x-inspect_docker_sandbox` extension field.
 
-The warning is logged once for each task, when one of its samples starts.
+The warning is logged once for each task, when one of its samples starts. If the task uses more than one Compose file, the others may need the same change.
 
 Inspect finds no internet access, and needs no setting, when each service meets one of these conditions:
 
@@ -462,7 +462,7 @@ Inspect finds no internet access, and needs no setting, when each service meets 
     ```
 -   The service sets `network_mode: service:<name>`, and that service is itself without internet access.
 
-Inspect treats any other networking as possible internet access. That includes `network_mode: host` and `network_mode: bridge`, and networking that Inspect cannot check from the Compose file: an `external` network, a network with a custom name, driver or driver options, a service's attachment to a network with driver options, `network_mode: container:<name>` and `network_mode: <network name>`.
+Inspect treats any other networking as possible internet access. That includes `network_mode: host` and `network_mode: bridge`, and networking that Inspect cannot check from the Compose file: an `external` network, a network with a custom name, driver or driver options, driver options on a service's attachment to a network, `network_mode: container:<name>` and `network_mode: <network name>`.
 
 Docker does not publish `ports` on an internal network. A service that publishes ports to the host therefore needs a network that is not internal, and its Compose file needs the setting.
 
