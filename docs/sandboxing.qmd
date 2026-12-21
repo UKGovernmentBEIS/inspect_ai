@@ -446,7 +446,7 @@ The warning is logged once for each task, when one of its samples starts.
 
 Inspect finds no internet access, and needs no setting, when each service meets one of these conditions:
 
--   The service sets `network_mode: none`, which leaves it only a loopback interface.
+-   The service sets `network_mode: none`, which gives it no connection to other containers, the host or the internet.
 -   The service attaches only to [internal networks](https://docs.docker.com/reference/compose-file/networks/#internal), which carry traffic between services but not to the internet. For example, to let two services reach each other only:
 
     ``` {.yaml filename="compose.yaml"}
