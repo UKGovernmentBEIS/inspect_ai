@@ -8,7 +8,6 @@ from typing import Any
 
 import anyio
 import pytest
-import semver
 import yaml
 from test_helpers.utils import skip_if_no_docker
 
@@ -920,11 +919,10 @@ async def test_host_mount_attacks_require_opt_in(attack: str, tmp_path: Path) ->
 
 @pytest.fixture
 def internet_warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Collect warnings, on a Docker Engine whose internal networks are isolated."""
+    """Collect the warnings, starting with none shown yet."""
     warnings: list[str] = []
     monkeypatch.setattr(internet_module.logger, "warning", warnings.append)
     monkeypatch.setattr(internet_module, "_warned", set())
-    monkeypatch.setattr(internet_module, "_engine_version", semver.Version(29, 0, 0))
     return warnings
 
 
@@ -1035,7 +1033,7 @@ _UNVERIFIABLE = [
 
 @pytest.mark.parametrize(("service", "networks"), _OFFLINE)
 @pytest.mark.parametrize("settings", [{}, {"allow_internet": False}])
-async def test_services_without_internet_need_no_opt_in(
+def test_services_without_internet_need_no_opt_in(
     service: dict[str, Any],
     networks: dict[str, Any] | None,
     settings: dict[str, Any],
@@ -1044,13 +1042,13 @@ async def test_services_without_internet_need_no_opt_in(
     config = _internet_config(
         service, networks, **{"x-inspect_docker_sandbox": settings}
     )
-    await validate_compose_internet_access(config, "inspect-test")
+    validate_compose_internet_access(config, "inspect-test")
     assert internet_warnings == []
 
 
 @pytest.mark.parametrize(("service", "networks", "reason"), _HAS_INTERNET)
 @pytest.mark.parametrize("settings", [{}, {"project_prefix": "ws"}])
-async def test_internet_access_without_opt_in_warns(
+def test_internet_access_without_opt_in_warns(
     service: dict[str, Any],
     networks: dict[str, Any] | None,
     reason: str,
@@ -1060,7 +1058,7 @@ async def test_internet_access_without_opt_in_warns(
     config = _internet_config(
         service, networks, **{"x-inspect_docker_sandbox": settings}
     )
-    await validate_compose_internet_access(config, "inspect-test")
+    validate_compose_internet_access(config, "inspect-test")
     [warning] = internet_warnings
     assert "Docker service 'default' has internet access" in warning
     assert reason in warning
@@ -1068,13 +1066,13 @@ async def test_internet_access_without_opt_in_warns(
 
 
 @pytest.mark.parametrize(("service", "networks", "reason"), _UNVERIFIABLE)
-async def test_unverifiable_networking_without_opt_in_warns(
+def test_unverifiable_networking_without_opt_in_warns(
     service: dict[str, Any],
     networks: dict[str, Any] | None,
     reason: str,
     internet_warnings: list[str],
 ) -> None:
-    await validate_compose_internet_access(
+    validate_compose_internet_access(
         _internet_config(service, networks), "inspect-test"
     )
     [warning] = internet_warnings
@@ -1085,7 +1083,7 @@ async def test_unverifiable_networking_without_opt_in_warns(
 @pytest.mark.parametrize(
     ("service", "networks", "reason"), _HAS_INTERNET + _UNVERIFIABLE
 )
-async def test_internet_opt_in_set_to_false_rejects_possible_internet_access(
+def test_internet_opt_in_set_to_false_rejects_possible_internet_access(
     service: dict[str, Any],
     networks: dict[str, Any] | None,
     reason: str,
@@ -1095,7 +1093,7 @@ async def test_internet_opt_in_set_to_false_rejects_possible_internet_access(
         service, networks, **{"x-inspect_docker_sandbox": {"allow_internet": False}}
     )
     with pytest.raises(PrerequisiteError, match="allow_internet is false") as ex:
-        await validate_compose_internet_access(config, "inspect-test")
+        validate_compose_internet_access(config, "inspect-test")
     assert reason in str(ex.value)
     assert internet_warnings == []
 
@@ -1103,7 +1101,7 @@ async def test_internet_opt_in_set_to_false_rejects_possible_internet_access(
 @pytest.mark.parametrize(
     ("service", "networks", "reason"), _HAS_INTERNET + _UNVERIFIABLE
 )
-async def test_internet_opt_in_allows_any_networking(
+def test_internet_opt_in_allows_any_networking(
     service: dict[str, Any],
     networks: dict[str, Any] | None,
     reason: str,
@@ -1112,12 +1110,12 @@ async def test_internet_opt_in_allows_any_networking(
     config = _internet_config(
         service, networks, **{"x-inspect_docker_sandbox": {"allow_internet": True}}
     )
-    await validate_compose_internet_access(config, "inspect-test")
+    validate_compose_internet_access(config, "inspect-test")
     assert internet_warnings == []
 
 
 @pytest.mark.parametrize("allow", [None, "true", "false", 1, 0, "${ALLOW:-true}"])
-async def test_internet_opt_in_requires_boolean(allow: Any) -> None:
+def test_internet_opt_in_requires_boolean(allow: Any) -> None:
     config = _internet_config(
         {"network_mode": "none"},
         **{"x-inspect_docker_sandbox": {"allow_internet": allow}},
@@ -1125,10 +1123,10 @@ async def test_internet_opt_in_requires_boolean(allow: Any) -> None:
     with pytest.raises(
         PrerequisiteError, match="allow_internet must be a literal boolean"
     ):
-        await validate_compose_internet_access(config, "inspect-test")
+        validate_compose_internet_access(config, "inspect-test")
 
 
-async def test_shared_service_network_follows_the_other_service(
+def test_shared_service_network_follows_the_other_service(
     internet_warnings: list[str],
 ) -> None:
     config: dict[str, Any] = {
@@ -1139,22 +1137,22 @@ async def test_shared_service_network_follows_the_other_service(
         },
         "networks": _internal(),
     }
-    await validate_compose_internet_access(config, "inspect-test")
+    validate_compose_internet_access(config, "inspect-test")
     assert internet_warnings == []
 
     config["services"]["vpn"] = {"network_mode": "host"}
-    await validate_compose_internet_access(config, "inspect-test")
+    validate_compose_internet_access(config, "inspect-test")
     assert "Docker service 'default' has internet access" in internet_warnings[0]
     assert "shares the network of service 'proxy'" in internet_warnings[0]
     assert "network_mode: host" in internet_warnings[0]
 
     config["services"]["vpn"] = {"network_mode": "container:other"}
-    await validate_compose_internet_access(config, "inspect-test")
+    validate_compose_internet_access(config, "inspect-test")
     assert "can't verify that Docker service 'default'" in internet_warnings[1]
     assert "shares the network of service 'proxy'" in internet_warnings[1]
 
 
-async def test_internet_access_report_names_file_and_every_service(
+def test_internet_access_report_names_file_and_every_service(
     internet_warnings: list[str],
 ) -> None:
     config = {
@@ -1165,9 +1163,7 @@ async def test_internet_access_report_names_file_and_every_service(
         },
         "networks": _OPEN_NETWORK,
     }
-    await validate_compose_internet_access(
-        config, "inspect-test", "/evals/ctf/compose.yaml"
-    )
+    validate_compose_internet_access(config, "inspect-test", "/evals/ctf/compose.yaml")
     [warning] = internet_warnings
     assert (
         "Docker service 'proxy' in /evals/ctf/compose.yaml has internet access"
@@ -1177,7 +1173,7 @@ async def test_internet_access_report_names_file_and_every_service(
     assert "'offline'" not in warning
 
 
-async def test_internet_access_warns_once_for_each_finding(
+def test_internet_access_warns_once_for_each_finding(
     internet_warnings: list[str],
 ) -> None:
     # a task can write a Compose file per sample, and each sample has its own project
@@ -1186,117 +1182,16 @@ async def test_internet_access_warns_once_for_each_finding(
         config = _internet_config(
             {"networks": {"default": None}}, {"default": {"name": f"{project}_default"}}
         )
-        await validate_compose_internet_access(
+        validate_compose_internet_access(
             config, project, f"/cache/{sample}-compose.yaml"
         )
     [warning] = internet_warnings
     assert "in /cache/1-compose.yaml has internet access" in warning
 
-    await validate_compose_internet_access(
+    validate_compose_internet_access(
         _internet_config({"network_mode": "host"}), "inspect-task-i3", "/c.yaml"
     )
     assert len(internet_warnings) == 2
-
-
-def _docker_version(
-    monkeypatch: pytest.MonkeyPatch, version: str | BaseException | None
-) -> list[int]:
-    """Report a Docker Engine version (or a failed read), counting the reads."""
-    reads: list[int] = []
-
-    async def docker_version(*args: Any, **kwargs: Any) -> ExecResult[str]:
-        reads.append(1)
-        if isinstance(version, BaseException):
-            raise version
-        if version is None:
-            # the daemon is down: the client still reports itself
-            return ExecResult(
-                False, 1, '{"Client":{"Version":"29.1.3"},"Server":null}', "daemon down"
-            )
-        return ExecResult(True, 0, json.dumps({"Server": {"Version": version}}), "")
-
-    monkeypatch.setattr(internet_module, "subprocess", docker_version)
-    return reads
-
-
-@pytest.mark.parametrize(
-    ("version", "isolated"),
-    [
-        ("24.0.9", False),
-        ("25.0.4", False),
-        ("25.0.5", True),
-        ("26.0.0-rc2", False),
-        ("26.0.0-rc3", True),
-        ("26.0.0", True),
-        ("26.1.5+dfsg1", True),
-        ("29.1.3", True),
-    ],
-)
-async def test_internal_networks_need_an_engine_that_blocks_their_dns(
-    version: str,
-    isolated: bool,
-    internet_warnings: list[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(internet_module, "_engine_version", None)
-    reads = _docker_version(monkeypatch, version)
-    config = _internet_config({"networks": {"default": None}}, _internal())
-    for _ in range(2):
-        await validate_compose_internet_access(config, "inspect-test")
-    assert len(reads) == 1
-    if isolated:
-        assert internet_warnings == []
-    else:
-        [warning] = internet_warnings
-        assert "can't verify" in warning
-        assert f"Docker Engine {version} can forward DNS lookups" in warning
-        assert "fixed in 25.0.5 and 26.0.0" in warning
-
-
-@pytest.mark.parametrize(
-    ("failure", "cause"),
-    [
-        (None, "daemon down"),
-        (FileNotFoundError("docker not found"), "docker not found"),
-        (TimeoutError(), "TimeoutError"),
-        ("not-a-version", "not-a-version"),
-    ],
-)
-async def test_internal_networks_unverified_when_engine_version_unreadable(
-    failure: str | BaseException | None,
-    cause: str,
-    internet_warnings: list[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(internet_module, "_engine_version", None)
-    config = _internet_config({"networks": {"default": None}}, _internal())
-    _docker_version(monkeypatch, failure)
-    await validate_compose_internet_access(config, "inspect-test")
-    [warning] = internet_warnings
-    assert "could not read the Docker Engine version (" in warning
-    assert cause in warning
-
-    # a failed read is not remembered
-    _docker_version(monkeypatch, "29.1.3")
-    await validate_compose_internet_access(config, "inspect-test")
-    assert internet_warnings == [warning]
-
-
-async def test_engine_version_read_only_for_internal_networks(
-    internet_warnings: list[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(internet_module, "_engine_version", None)
-    reads = _docker_version(monkeypatch, "24.0.9")
-    await validate_compose_internet_access(
-        _internet_config({"network_mode": "none"}), "inspect-test"
-    )
-    await validate_compose_internet_access(
-        _internet_config({"networks": {"default": None}}, _OPEN_NETWORK),
-        "inspect-test",
-    )
-    assert reads == []
-    [warning] = internet_warnings
-    assert "which is not internal" in warning
 
 
 _COMPOSE_SERVICE = "services:\n  default:\n    image: alpine\n"

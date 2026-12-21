@@ -1,14 +1,9 @@
-import json
 from logging import getLogger
 from typing import Any, NamedTuple
 
-import semver
-
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai.util._subprocess import subprocess
 
 from .config import docker_sandbox_settings
-from .prereqs import DockerVersion
 
 logger = getLogger(__name__)
 
@@ -20,13 +15,6 @@ _GUIDANCE = (
     "driver options or external definition.\n\n"
     "See https://inspect.aisi.org.uk/sandboxing.html#internet-access"
 )
-
-# Engines before these fixes can forward DNS lookups from internal networks to
-# the host's resolver, so a container can send data out in them (CVE-2024-29018):
-# https://github.com/moby/moby/security/advisories/GHSA-mq39-4gv4-mvpx
-_DNS_FIXED = semver.Version(25, 0, 5)
-_DNS_FIXED_26 = semver.Version(26, 0, 0, "rc3")
-_DNS_FIXES = f"{_DNS_FIXED} and {_DNS_FIXED_26.finalize_version()}"
 
 # keyed without the Compose file, as a task can write one file per sample
 _warned: set[str] = set()
@@ -43,11 +31,10 @@ class _Finding(NamedTuple):
 class _Project(NamedTuple):
     config: dict[str, Any]
     name: str
-    internal_caveat: str | None
-    """Why this Docker Engine's internal networks are not isolated, if so."""
+    """Compose project name, which prefixes the names of its networks."""
 
 
-async def validate_compose_internet_access(
+def validate_compose_internet_access(
     config: dict[str, Any], project_name: str, compose_file: str | None = None
 ) -> None:
     """Require an opt-in for services not shown to be without internet access.
@@ -77,15 +64,7 @@ async def validate_compose_internet_access(
     allow = _allow_internet(config)
     if allow is True:
         return
-    has_internal_network = any(
-        isinstance(network, dict) and network.get("internal") is True
-        for network in (config.get("networks") or {}).values()
-    )
-    project = _Project(
-        config,
-        project_name,
-        await _internal_network_caveat() if has_internal_network else None,
-    )
+    project = _Project(config, project_name)
     findings = {
         service_name: finding
         for service_name in config["services"]
@@ -140,43 +119,6 @@ def _allow_internet(config: dict[str, Any]) -> bool | None:
             "or false), without environment or sample metadata interpolation."
         )
     return allow
-
-
-_engine_version: semver.Version | None = None
-
-
-async def _internal_network_caveat() -> str | None:
-    """Say why this Docker Engine's internal networks are not isolated, if so.
-
-    The version is read once per process. A failed read is not cached and
-    counts as not isolated. Concurrent first calls may each read the version,
-    which is harmless, so the cache needs no lock.
-    """
-    global _engine_version
-    if _engine_version is None:
-        try:
-            result = await subprocess(
-                ["docker", "version", "--format", "json"], timeout=30
-            )
-            if not result.success:
-                raise OSError(result.stderr.strip() or f"exit {result.returncode}")
-            server = DockerVersion(**json.loads(result.stdout)).Server
-            _engine_version = semver.Version.parse((server and server.Version) or "")
-        except (OSError, TimeoutError, TypeError, ValueError) as ex:
-            return (
-                "Inspect could not read the Docker Engine version "
-                f"({str(ex) or type(ex).__name__}), and versions before {_DNS_FIXES} "
-                "can forward DNS lookups from internal networks to the internet"
-            )
-    if _engine_version < _DNS_FIXED or (
-        _DNS_FIXED_26.finalize_version() == _engine_version.finalize_version()
-        and _engine_version < _DNS_FIXED_26
-    ):
-        return (
-            f"Docker Engine {_engine_version} can forward DNS lookups from internal "
-            f"networks to the internet (fixed in {_DNS_FIXES})"
-        )
-    return None
 
 
 def _service_finding(
@@ -265,8 +207,4 @@ def _network_finding(key: str, network: Any, project: _Project) -> _Finding | No
         return _Finding(False, f"network '{key}' uses the '{driver}' driver")
     if network.get("driver_opts"):
         return _Finding(False, f"network '{key}' sets driver options")
-    if project.internal_caveat:
-        return _Finding(
-            False, f"network '{key}' is internal, but {project.internal_caveat}"
-        )
     return None

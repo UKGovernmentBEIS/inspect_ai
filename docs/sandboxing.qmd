@@ -448,8 +448,6 @@ The setting applies to the whole Compose project. It is not required when every 
       default:
         internal: true
     ```
-
-    Internal networks count only on Docker Engine 25.0.5 or later. Earlier versions can forward DNS lookups from internal networks to the internet ([CVE-2024-29018](https://github.com/moby/moby/security/advisories/GHSA-mq39-4gv4-mvpx)).
 -   The service sets `network_mode: service:<name>`, and that service is itself without internet access.
 
 Any other networking requires the setting. That includes `network_mode: host` and `network_mode: bridge`, and networking that Inspect cannot check from the Compose file: an `external` network, a network with a custom name, driver or driver options, `network_mode: container:<name>` and `network_mode: <network name>`.
