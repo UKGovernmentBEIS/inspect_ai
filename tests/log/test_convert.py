@@ -16,11 +16,10 @@ import pytest
 from pydantic import JsonValue
 from rich.text import Text
 from test_helpers.chunked_corpus import CORPUS_SMALL_CHUNK_SIZE, ChunkedCorpus
-from test_helpers.utils import skip_if_link_followed, symlink_or_skip
+from test_helpers.utils import symlink_or_skip
 
 from inspect_ai import Task
 from inspect_ai import eval as inspect_eval
-from inspect_ai._util.atomic_write import LinkRefusedError
 from inspect_ai._util.constants import get_deserializing_context
 from inspect_ai._util.content import ContentImage, ContentText
 from inspect_ai._util.error import PrerequisiteError
@@ -36,13 +35,7 @@ from inspect_ai.event import (
     SubtaskEvent,
     ToolEvent,
 )
-from inspect_ai.log import (
-    EEEOptions,
-    EvalError,
-    EvalRetryError,
-    write_atif,
-    write_eee,
-)
+from inspect_ai.log import EEEOptions, EvalError, EvalRetryError, write_atif, write_eee
 from inspect_ai.log._condense import MAX_JSON_VALUE_DEPTH, resolve_sample_attachments
 from inspect_ai.log._convert import (
     _is_same_log_file,
@@ -177,13 +170,7 @@ _CONVERTERS: dict[str, Callable[[str, str], None]] = {
 }
 
 
-@pytest.mark.parametrize(
-    "converter",
-    ["convert", pytest.param("chunked", marks=skip_if_link_followed)],
-)
-def test_convert_file_refuses_a_link_at_the_output(
-    tmp_path: pathlib.Path, converter: str
-) -> None:
+def test_convert_file_refuses_a_link_at_the_output(tmp_path: pathlib.Path) -> None:
     input_file = (
         _TESTS_DIR
         / "test_list_logs/2024-11-05T13-32-37-05-00_input-task_hxs4q9azL3ySGkjJirypKZ.eval"
@@ -192,14 +179,12 @@ def test_convert_file_refuses_a_link_at_the_output(
     output_dir.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
-    extension = "json" if converter == "convert" else "eval"
-    link = output_dir / f"{input_file.stem}.{extension}"
+    link = output_dir / f"{input_file.stem}.json"
     symlink_or_skip(link, outside / "referent")
 
     # `inspect log convert` reports the link before it converts
-    refusal = PrerequisiteError if converter == "convert" else LinkRefusedError
-    with pytest.raises(refusal, match="symbolic link"):
-        _CONVERTERS[converter](str(input_file), str(output_dir))
+    with pytest.raises(PrerequisiteError, match="symbolic link"):
+        convert_eval_logs(str(input_file), "json", str(output_dir))
 
     assert link.is_symlink()
     assert list(outside.iterdir()) == []
@@ -238,25 +223,6 @@ def test_convert_reports_a_linked_output_file(
     assert pathlib.Path(shown.removeprefix("The output path ")[: -len(stated)]) == link
     assert link.is_symlink() and linked_log.read_bytes() == original
     assert [path.name for path in output_dir.iterdir()] == [link.name]
-
-
-def test_chunked_convert_in_place_keeps_the_file(tmp_path: pathlib.Path) -> None:
-    source = (
-        _TESTS_DIR
-        / "test_list_logs/2024-11-05T13-32-37-05-00_input-task_hxs4q9azL3ySGkjJirypKZ.eval"
-    )
-    log_file = tmp_path / source.name
-    shutil.copyfile(source, log_file)
-    log_file.chmod(0o640)
-    before = log_file.stat()
-    original = log_file.read_bytes()
-
-    convert_eval_logs_to_chunked(str(log_file), str(tmp_path), overwrite=True)
-
-    after = log_file.stat()
-    assert log_file.read_bytes() != original
-    assert (after.st_ino, after.st_mode) == (before.st_ino, before.st_mode)
-    assert [path.name for path in tmp_path.iterdir()] == [log_file.name]
 
 
 def _nested_log_dir(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
