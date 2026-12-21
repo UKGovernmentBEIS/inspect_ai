@@ -6073,3 +6073,80 @@ def test_anthropic_version_first_name_keeps_its_line() -> None:
     assert api.max_tokens_for_config(GenerateConfig(reasoning_effort="high")) == 32_000
     api = AnthropicAPI(model_name="claude-4-sonnet-20250514", api_key="test-key")
     assert api.max_tokens_for_config(GenerateConfig(reasoning_effort="high")) == 48_000
+
+
+def _sdk_assistant_block_types() -> list[str]:
+    """The `type` of every block in the SDK's assistant content unions.
+
+    The provider calls the non-beta client, which also receives beta-only block
+    types (under the beta headers it sends), so both unions count.
+    """
+    from typing import get_args
+
+    from anthropic.types import ContentBlock
+    from anthropic.types.beta import BetaContentBlock
+
+    types: set[str] = set()
+    for union in (ContentBlock, BetaContentBlock):
+        for block_cls in get_args(get_args(union)[0]):
+            types.update(get_args(block_cls.model_fields["type"].annotation))
+    return sorted(types)
+
+
+# Block types the conversion refuses rather than reads: Inspect never sends the
+# request that produces them (a tool search tool, a container upload, or the MCP
+# connector beta that lists tools).
+_UNSUPPORTED_ASSISTANT_BLOCK_TYPES = {
+    "container_upload",
+    "mcp_tool_listing",
+    "tool_search_tool_result",
+}
+
+
+_UNKNOWN_BLOCK_TYPE = "a_block_type_from_the_future"
+
+
+@pytest.mark.parametrize(
+    "block_type", [*_sdk_assistant_block_types(), _UNKNOWN_BLOCK_TYPE]
+)
+def test_anthropic_assistant_block_types_are_read_or_refused(block_type: str) -> None:
+    """Every assistant block type is either read or refused, never dropped.
+
+    The block is built as the non-beta client builds a response, which parses a
+    type it doesn't know as a loose `TextBlock`. A new SDK block type fails here
+    until it is handled or listed in `_UNSUPPORTED_ASSISTANT_BLOCK_TYPES`.
+    """
+    from anthropic._models import construct_type
+    from anthropic.types import Message
+
+    from inspect_ai.model._providers.anthropic import (
+        content_and_tool_calls_from_assistant_content_blocks,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    message = cast(
+        Message,
+        construct_type(
+            type_=Message,
+            value={
+                "id": "msg",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude",
+                "content": [{"type": block_type}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        ),
+    )
+    init_sample_anthropic_assistant_internal()
+    error: Exception | None = None
+    try:
+        content_and_tool_calls_from_assistant_content_blocks(message.content, [])
+    except Exception as ex:
+        # a handled type may fail on the empty block; only the refusal matters
+        error = ex
+
+    refused = "Unsupported Anthropic assistant content block type" in str(error)
+    expected = block_type in {*_UNSUPPORTED_ASSISTANT_BLOCK_TYPES, _UNKNOWN_BLOCK_TYPE}
+    assert refused == expected, (block_type, error)
