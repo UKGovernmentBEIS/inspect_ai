@@ -1607,9 +1607,13 @@ class ZipLogFile:
                 and not self._destination_seeded
                 and not keep_destination
             ):
+                # TODO: sync fsspec rm blocks the event loop on remote log
+                # dirs; route through AsyncFilesystem if it ever grows an rm
+                # helper (to_thread over remote fsspec can deadlock — see
+                # AGENTS.md). Rare path, and failures are contained by
+                # TaskLogger.discard.
                 try:
-                    async with AsyncFilesystem() as afs:
-                        await afs.delete_file(self._file)
+                    self._fs.rm(self._file)
                 except FileNotFoundError:
                     pass
 

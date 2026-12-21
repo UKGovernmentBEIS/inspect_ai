@@ -64,7 +64,6 @@ from inspect_ai._util.file import (
     file,
     filesystem,
     local_path,
-    s3_path_parser,
     to_uri,
 )
 from inspect_ai._util.nofollow import temp_name
@@ -2623,32 +2622,36 @@ def s3_exists(s3: Any, bucket: str, key: str) -> bool:
 
 
 def s3_bucket_and_key(filename: str) -> tuple[str, str]:
-    """The bucket and key of an ``s3://`` or ``s3a://`` URL, as s3fs reads them.
+    """The bucket and key of an S3 URL, with the key taken literally.
 
-    Takes them from s3fs ``split_path``, so the key keeps ``#`` and ``?``,
-    and an access point, Outposts or Object Lambda ARN is the bucket. The
-    key keeps its trailing slashes, which s3fs before 2026.2.0 drops. Unlike
-    s3fs, slashes at the start of the key are dropped.
-
-    Raises:
-        ValueError: The URL has a ``?versionId=``, which Inspect's S3 I/O does
-            not support, or is an ARN URL with a CR or LF.
+    The key keeps a `#` or `?` (s3fs reads `s3://bucket/run?1.eval` as the key
+    `run?1.eval`). As in s3fs, a `?versionId=` and the text after it are not
+    part of the key. Slashes at the start of the key are dropped.
     """
-    if "?versionId=" in filename:
-        raise ValueError(
-            f"{filename} cannot be used: an S3 URL with '?versionId=' is "
-            "supported only for reading a JSON log."
-        )
-    bucket, key, _ = s3_path_parser().split_path(filename)
-    if bucket.startswith("arn:") and any(c in filename for c in "\r\n"):
-        # s3fs's ARN pattern drops a final line break and splits at an inner one
-        raise ValueError(f"{filename!r} cannot be used: an ARN key has a line break.")
-    key = key.strip("/")
-    return bucket, key and key + filename[len(filename.rstrip("/")) :]
+    bucket, _, key = filename.partition("://")[2].partition("/")
+    return bucket, key.partition("?versionId=")[0].lstrip("/")
 
 
 def is_s3_filename(filename: str) -> bool:
     return filename.startswith("s3://")
+
+
+async def read_s3_file_misparsed_by_url(fsw: FileSystem, filename: str) -> bytes | None:
+    """Read an S3 file through s3fs if it parses its bucket or key differently.
+
+    s3fs keeps an access point ARN as the bucket and slashes at the start of
+    the key, which :func:`s3_bucket_and_key` (and so :class:`AsyncFilesystem`)
+    would not. ``fsw`` is the filesystem of ``filename``. Returns ``None`` when
+    the two agree, or for a non-S3 ``filename``, so the caller reads the file
+    its usual way.
+    """
+    if not is_s3_filename(filename):
+        return None
+    s3 = fsw.fs
+    if s3.split_path(filename)[:2] == s3_bucket_and_key(filename):
+        return None
+    data: bytes = await _run_on_fsspec_loop(s3, s3._cat_file(filename))
+    return data
 
 
 _current_async_fs: ContextVar[AsyncFilesystem | None] = ContextVar(

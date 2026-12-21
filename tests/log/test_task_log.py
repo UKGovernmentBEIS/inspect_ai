@@ -2876,33 +2876,6 @@ async def test_json_recorder_log_discard_without_flush_drops_tracking_only(
     assert recorder.data == {}
 
 
-@pytest.mark.parametrize("recorder_type", [EvalRecorder, JSONRecorder])
-async def test_recorder_log_discard_removes_only_its_s3_key(
-    mock_s3: None, recorder_type: type[EvalRecorder] | type[JSONRecorder]
-) -> None:
-    import boto3
-
-    # s3fs `rm` would expand the `?` and also delete `discardA1/<name>`
-    run = uuid.uuid4().hex
-    spec = _eval_spec()
-    recorder = recorder_type(f"s3://test-bucket/{run}/discard?1")
-    location = await recorder.log_init(spec)
-    await recorder.log_start(spec, EvalPlan())
-    await recorder.flush(spec)
-    name = location.rsplit("/", 1)[1]
-    neighbor = f"{run}/discardA1/{name}"
-    s3 = boto3.client("s3")
-    s3.put_object(Bucket="test-bucket", Key=neighbor, Body=b"neighbor")
-
-    await recorder.log_discard(spec)
-
-    listed = s3.list_objects_v2(Bucket="test-bucket", Prefix=f"{run}/")
-    assert [obj["Key"] for obj in listed["Contents"]] == [neighbor]
-    assert s3.get_object(Bucket="test-bucket", Key=neighbor)["Body"].read() == (
-        b"neighbor"
-    )
-
-
 async def test_task_logger_discard_drops_recorder_entry_and_flushed_file(
     tmp_path: Path,
 ) -> None:

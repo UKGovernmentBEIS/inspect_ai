@@ -10,24 +10,14 @@ from pydantic import BaseModel, Field
 from pydantic_core import from_json
 from typing_extensions import override
 
-from inspect_ai._util.asyncfiles import (
-    AsyncFilesystem,
-    is_s3_filename,
-    s3_bucket_and_key,
-)
+from inspect_ai._util.asyncfiles import AsyncFilesystem, s3_bucket_and_key
 from inspect_ai._util.atomic_write import atomic_write_bytes
 from inspect_ai._util.constants import (
     LOG_SCHEMA_VERSION,
     get_deserializing_context,
 )
 from inspect_ai._util.error import EvalError
-from inspect_ai._util.file import (
-    absolute_file_path,
-    file,
-    filesystem,
-    local_path,
-    open_literal_path,
-)
+from inspect_ai._util.file import absolute_file_path, file, filesystem, local_path
 from inspect_ai._util.json import (
     is_ijson_float_overflow_error,
     is_ijson_int_overflow_error,
@@ -294,10 +284,12 @@ class JSONRecorder(FileRecorder):
         # `written` only becomes true via this process's own flush, and
         # TaskLogger.init() never passes a pre-existing location to log_init,
         # so the rm below can only remove a file this attempt itself wrote.
+        # TODO: sync fsspec rm blocks the event loop on remote log dirs; route
+        # through AsyncFilesystem if it ever grows an rm helper (to_thread
+        # over remote fsspec can deadlock — see AGENTS.md).
         if log is not None and log.written and not keep_destination:
             try:
-                async with AsyncFilesystem() as afs:
-                    await afs.delete_file(log.file)
+                self.fs.rm(log.file)
             except FileNotFoundError:
                 pass
 
@@ -317,15 +309,6 @@ class JSONRecorder(FileRecorder):
         exclude_fields: set[str] | None = None,
     ) -> EvalLog:
         fs = filesystem(location)
-        if (
-            is_s3_filename(location)
-            and "?versionId=" in location
-            and fs.fs.split_path(location)[1].startswith("/")
-        ):
-            raise ValueError(
-                f"{location} cannot be used: an S3 URL with '?versionId=' is "
-                "not supported for a key that starts with '/'."
-            )
 
         if header_only:
             # Fast path: header only
@@ -404,19 +387,6 @@ class JSONRecorder(FileRecorder):
         ``write_local_snapshot``).
         """
         from inspect_ai.log._file import eval_log_json
-
-        if is_s3_filename(location):
-            # look up, merge and upload the key the S3 write goes to: s3fs
-            # keeps slashes at the start of a key that it drops
-            literal = location
-            location = "s3://{}/{}".format(*s3_bucket_and_key(location))
-            fs = filesystem(location)
-            if header_only and fs.fs.split_path(literal)[1].startswith("/"):
-                if fs.exists(literal):
-                    # the header was read at the literal key, which is not written
-                    raise ValueError(
-                        f"{literal} cannot be edited: its S3 key starts with '/'."
-                    )
 
         if header_only:
             # header_only contract: do not let sample-level state from the
@@ -536,15 +506,11 @@ async def _s3_read_with_etag(
     Returns:
         (content, etag) - etag is guaranteed to match content
     """
-    # read the version the header read reads: fsspec opens the path without
-    # trailing slashes, and s3fs takes the version only when version aware
-    version_id = filesystem(location).fs.split_path(location.rstrip("/"))[2]
-    version = {"VersionId": version_id} if version_id else {}
-    bucket, key = s3_bucket_and_key(location.partition("?versionId=")[0])
+    bucket, key = s3_bucket_and_key(location)
 
     async with AsyncFilesystem() as async_fs:
         s3_client = await async_fs.s3_client_async()
-        response = await s3_client.get_object(Bucket=bucket, Key=key, **version)
+        response = await s3_client.get_object(Bucket=bucket, Key=key)
         content = await response["Body"].read()
         content = content.decode("utf-8")
         etag = response["ETag"].strip('"')  # S3 returns ETag with quotes
@@ -602,7 +568,7 @@ def _decimals_to_float(value: Any) -> Any:
 
 
 def _read_header_streaming(log_file: str) -> EvalLog:
-    with open_literal_path(log_file) as f:
+    with file(log_file, "rb") as f:
         # Do low-level parsing to get the version number and also
         # detect the presence of results or error sections
         version, last_header_field = _scan_header_keys(f)

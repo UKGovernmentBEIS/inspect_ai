@@ -1,13 +1,6 @@
-import contextlib
-import os
-import socket
-from typing import TYPE_CHECKING, Iterator
-from urllib.parse import urlsplit
+from typing import TYPE_CHECKING
 
-import boto3
 import pytest
-
-from inspect_ai._util.file import filesystem
 
 if TYPE_CHECKING:
     from test_helpers.chunked_corpus import ChunkedCorpus
@@ -46,36 +39,3 @@ def chunked_corpus_small_chunks(
     return build_chunked_corpus(
         tmp_path_factory.mktemp("chunked_corpus_small"), CORPUS_SMALL_CHUNK_SIZE
     )
-
-
-def _resolves(host: str) -> bool:
-    try:
-        socket.getaddrinfo(host, None)
-    except OSError:
-        return False
-    return True
-
-
-@pytest.fixture
-def s3_access_point(
-    mock_s3: None, monkeypatch: pytest.MonkeyPatch
-) -> Iterator[tuple[str, str]]:
-    """An access point ARN and the moto bucket it reaches.
-
-    botocore sends an access point's requests to `<name>-<account>.<endpoint
-    host>`, which moto serves as the bucket `<name>-<account>`.
-    """
-    if not _resolves("ap-123456789012.localhost"):
-        pytest.skip("needs *.localhost")
-    port = urlsplit(os.environ["AWS_ENDPOINT_URL"]).port
-    monkeypatch.setenv("AWS_ENDPOINT_URL", f"http://localhost:{port}")
-    s3fs = filesystem("s3://test-bucket").fs
-    s3fs.clear_instance_cache()
-    s3 = boto3.client("s3")
-    with contextlib.suppress(s3.exceptions.BucketAlreadyOwnedByYou):
-        s3.create_bucket(
-            Bucket="ap-123456789012",
-            CreateBucketConfiguration={"LocationConstraint": "us-west-1"},
-        )
-    yield "arn:aws:s3:us-west-1:123456789012:accesspoint/ap", "ap-123456789012"
-    s3fs.clear_instance_cache()

@@ -56,9 +56,8 @@ def normalize_uri(uri: str) -> str:
     parsed = urllib.parse.urlparse(urllib.parse.unquote(uri))
 
     if parsed.scheme != "file":
-        # FastAPI has already decoded it; a second decode would turn a `%3F`
-        # in an S3 key into `?` and name another log
-        return uri
+        # If this isn't a file uri, just unquote it
+        return urllib.parse.unquote(uri)
 
     else:
         # If this is a file uri, see whether we should process triple slashes
@@ -377,11 +376,6 @@ async def apply_log_edits(
         LogInProgressError: If the log's status is "started" (the recorder
             is still running). The caller should surface this as a 409.
     """
-    fs = filesystem(file)
-    if fs.is_s3() and file.endswith(".json"):
-        if fs.fs.split_path(file)[1].startswith("/"):
-            # the JSON header is read at this key, but written without its '/'
-            raise ValueError(f"{file} cannot be edited: its S3 key starts with '/'.")
     log = await read_eval_log_async(file, header_only=True)
     # Refuse to write while the recorder is still appending — any header
     # we write would race the recorder's own header flush at end-of-eval.
@@ -525,21 +519,7 @@ async def get_log_info(
 
 async def delete_log(log_file: str) -> None:
     fs = filesystem(log_file)
-    if fs.is_s3():
-        if "?versionId=" in log_file:
-            # rm_file drops the version and would put a delete marker on the log
-            raise ValueError(f"{log_file} cannot be deleted: it names an S3 version.")
-        bucket, key, _ = fs.fs.split_path(log_file)
-        if key.startswith("/") and fs.fs.exists(f"{bucket}/{key.lstrip('/')}"):
-            # a full-log read drops the '/', so the viewer may have shown that log
-            raise ValueError(
-                f"{log_file} cannot be deleted: its S3 key starts with '/' and "
-                f"{bucket}/{key.lstrip('/')} also exists."
-            )
-        # s3fs `rm` expands `?` and `*` in the key
-        fs.fs.rm_file(log_file)
-    else:
-        fs.rm(log_file)
+    fs.rm(log_file)
 
 
 async def get_log_bytes(

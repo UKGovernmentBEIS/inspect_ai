@@ -24,8 +24,7 @@ from inspect_ai._display.core.display import TaskDisplayMetric
 from inspect_ai._util._async import tg_collect, unwrap_exception_group
 from inspect_ai._util.asyncfiles import (
     AsyncFilesystem,
-    is_s3_filename,
-    s3_bucket_and_key,
+    read_s3_file_misparsed_by_url,
 )
 from inspect_ai._util.constants import DEFAULT_LOG_SHARED, EVAL_LOG_FORMAT
 from inspect_ai._util.file import FileSystem, basename, dirname, filesystem, open_file
@@ -397,9 +396,8 @@ class SampleBufferFilestore(SampleBuffer):
     def read_manifest(self) -> Manifest | None:
         if self._local is not None:
             return self._local.read_manifest()
-        # `open_file` expands '?' and '*' in a key on some fsspec releases
         try:
-            with self._fs.fs.open(self._manifest_file(), "rb") as f:
+            with open_file(self._manifest_file(), "r") as f:
                 contents = f.read()
                 return Manifest.model_validate_json(contents)
         except FileNotFoundError:
@@ -421,7 +419,7 @@ class SampleBufferFilestore(SampleBuffer):
         self, id: int, sample_id: str | int, epoch_id: int
     ) -> SampleData:
         segment_file = f"{self._dir}{segment_name(id)}"
-        with self._fs.fs.open(segment_file, "rb") as f:
+        with open_file(segment_file, "rb") as f:
             return segment_sample_data(f, sample_id, epoch_id)
 
     async def read_segment_data_async(
@@ -454,7 +452,7 @@ class SampleBufferFilestore(SampleBuffer):
         if sample.metadata_hash == SAMPLE_METADATA_IN_SUMMARY:
             return sample.summary.metadata
         try:
-            with self._fs.fs.open(
+            with open_file(
                 self._sample_sidecar_file("metadata", id, epoch, sample.metadata_hash),
                 "rb",
             ) as f:
@@ -489,7 +487,7 @@ class SampleBufferFilestore(SampleBuffer):
         if sample.store_hash == SAMPLE_STORE_EMPTY:
             return {}
         try:
-            with self._fs.fs.open(
+            with open_file(
                 self._sample_sidecar_file("store", id, epoch, sample.store_hash), "rb"
             ) as f:
                 contents = f.read()
@@ -770,6 +768,8 @@ class SampleBufferFilestore(SampleBuffer):
         )
 
     async def _read_file(self, path: str, fs: AsyncFilesystem | None) -> bytes:
+        if (data := await read_s3_file_misparsed_by_url(self._fs, path)) is not None:
+            return data
         if fs is not None:
             return await fs.read_file(path)
         async with AsyncFilesystem() as afs:
@@ -843,27 +843,6 @@ def cleanup_sample_buffer_filestore(
                         Path(fs.fs._strip_protocol(buffer_dir)), create=False
                     )
                 directory.cleanup()
-        elif fs.is_s3():
-            if fs.fs.split_path(buffer_dir)[1].startswith("/"):
-                # s3fs `find` drops the '/' and would list another run's buffer
-                logger.warning(
-                    "Shared buffer at %s was not removed: its S3 key starts with '/'.",
-                    buffer_dir,
-                )
-                return False
-            # s3fs `rm` expands `?` and `*` in the literal buffer path
-            bucket = fs.fs.split_path(buffer_dir)[0]
-            keys = [fs.fs.split_path(path)[1] for path in fs.fs.find(buffer_dir)]
-            for i in range(0, len(keys), 1000):
-                objects = [{"Key": key} for key in keys[i : i + 1000]]
-                out = fs.fs.call_s3(
-                    "delete_objects",
-                    Bucket=bucket,
-                    Delete={"Objects": objects, "Quiet": True},
-                )
-                if out.get("Errors"):
-                    raise OSError(f"S3 delete failed: {out['Errors'][0]}")
-            fs.fs.invalidate_cache(buffer_dir)
         else:
             fs.rm(buffer_dir, recursive=True)
     except Exception as ex:
@@ -909,10 +888,6 @@ def sample_buffer_dir(log_dir: str, fs: FileSystem | None = None) -> str:
     fs = fs or filesystem(log_dir)
     if uses_pinned_buffer_directory(fs):
         return str(Path(fs.fs._strip_protocol(log_dir)) / ".buffer")
-    if is_s3_filename(log_dir):
-        # s3fs writes the buffer and AsyncFilesystem reads it, so give them
-        # one key: s3fs keeps slashes at the start of a key that it drops
-        log_dir = "s3://{}/{}".format(*s3_bucket_and_key(log_dir))
     log_dir = log_dir.rstrip("/\\")
     return f"{log_dir}{fs.sep}.buffer"
 

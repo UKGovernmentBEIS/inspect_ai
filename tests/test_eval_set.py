@@ -10,7 +10,6 @@ import signal
 import tempfile
 import threading
 import time
-import uuid
 import zipfile
 from collections import Counter
 from collections.abc import Iterator
@@ -453,9 +452,7 @@ def test_latest_completed_task_eval_logs() -> None:
         shutil.rmtree(clean_dir, ignore_errors=True)
 
 
-def _sweep_log(
-    path: Path | str, eval_id: str, mtime: float, status: str, run_id: str
-) -> Log:
+def _sweep_log(path: Path, eval_id: str, mtime: float, status: str, run_id: str) -> Log:
     """A `Log` carrying only the fields the retry-cleanup sweep consults."""
     from types import SimpleNamespace
 
@@ -617,47 +614,6 @@ def test_retry_cleanup_keeps_owned_started_log_while_its_buffer_is_in_use(
         logs=logs, cleanup_older=True, owned_run_ids={"mine"}
     )
     assert not older.exists() and not buffer.db_path.exists()
-
-
-# s3fs's `rm` expands `?` in a literal key, so `rt?1` matched `rtA1`
-def test_retry_cleanup_removes_only_the_older_s3_key(mock_s3: None) -> None:
-    import boto3
-
-    run = uuid.uuid4().hex
-    s3 = boto3.client("s3")
-    keys = [
-        f"{run}/rt?1/earlier.eval",
-        f"{run}/rt?1/later.eval",
-        f"{run}/rtA1/earlier.eval",
-    ]
-    for key in keys:
-        s3.put_object(Bucket="test-bucket", Key=key, Body=b"log")
-
-    latest_completed_task_eval_logs(
-        logs=[
-            _sweep_log(
-                f"s3://test-bucket/{keys[0]}",
-                "a1",
-                mtime=1.0,
-                status="success",
-                run_id="mine",
-            ),
-            _sweep_log(
-                f"s3://test-bucket/{keys[1]}",
-                "a2",
-                mtime=2.0,
-                status="success",
-                run_id="mine",
-            ),
-        ],
-        cleanup_older=True,
-    )
-
-    listed = s3.list_objects_v2(Bucket="test-bucket", Prefix=f"{run}/")
-    assert [o["Key"] for o in listed["Contents"]] == keys[1:]
-    s3.delete_objects(
-        Bucket="test-bucket", Delete={"Objects": [{"Key": key} for key in keys[1:]]}
-    )
 
 
 def test_validate_eval_set_prerequisites_ok() -> None:

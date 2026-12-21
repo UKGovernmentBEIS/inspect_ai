@@ -109,8 +109,7 @@ def convert_eval_logs(
         path_is_dir = fs.info(path).type == "directory"
         if path_is_dir:
             target_dir = f"{output_dir}{output_fs.sep}{input_dir}"
-            root = path.rstrip(fs.sep) if fs.is_s3() else path
-            input_file = f"{root}{fs.sep}{input_file}"
+            input_file = f"{path}{fs.sep}{input_file}"
             output_file_basename = input_name
         else:
             target_dir = output_dir
@@ -121,12 +120,7 @@ def convert_eval_logs(
         # compute full output file and enforce overwrite
         if output_file is None:
             output_file = f"{output_dir}{output_fs.sep}{output_file_basename}.{to}"
-        written = (
-            "s3://{}/{}".format(*s3_bucket_and_key(output_file))
-            if is_s3_filename(output_file)
-            else output_file
-        )
-        if exists(written) and not overwrite:
+        if exists(output_file) and not overwrite:
             raise FileExistsError(
                 f"Output file {output_file} already exists (use --overwrite to overwrite existing files)"
             )
@@ -263,7 +257,7 @@ def _is_same_log_file(input_file: str, output_file: str) -> bool:
         return False
     if not _remote_paths(input_file, input_fs.fs) & _remote_paths(
         output_file, output_fs.fs
-    ) and not _may_be_one_s3_object(input_file, output_file):
+    ):
         return False
     return _same_remote_store(input_file, input_fs.fs, output_file, output_fs.fs)
 
@@ -272,34 +266,15 @@ def _remote_paths(url: str, fs: Any) -> set[str]:
     """The paths a remote URL may name, compared with `_comparable_path()`.
 
     One is the path fsspec reads and writes. For S3 there is also the bucket
-    and key from `s3_bucket_and_key()`, which inspect's own S3 I/O uses.
-    URLs that share any path count as the same file.
+    and key from `s3_bucket_and_key()`, which inspect's own S3 I/O uses and
+    which leaves out a `?versionId=` that fsspec keeps (so
+    `s3://bucket/x?versionId=v` and `s3://bucket/x` are one object to that
+    I/O). URLs that share any path count as the same file.
     """
     paths = {_comparable_path(fs._strip_protocol(url))}
     if is_s3_filename(url):
         paths.add(_comparable_path("/".join(s3_bucket_and_key(url))))
     return paths
-
-
-def _may_be_one_s3_object(input_file: str, output_file: str) -> bool:
-    """Whether two S3 URLs with one key may name one object.
-
-    An access point reaches its bucket under an ARN, a `-s3alias` alias, an
-    S3 Express access point name (`--xa-s3`), an Outposts alias (`--op-s3`)
-    or an Object Lambda alias (`--ol-s3`), so the same key under one of these
-    and under a bucket, or under two access points, may be one object.
-    """
-    urls = (input_file, output_file)
-    if not all(url.startswith(("s3://", "s3a://")) for url in urls):
-        return False
-    (input_bucket, input_key), (output_bucket, output_key) = map(
-        s3_bucket_and_key, urls
-    )
-    return input_key == output_key and any(
-        bucket.startswith("arn:")
-        or bucket.endswith(("-s3alias", "--xa-s3", "--op-s3", "--ol-s3"))
-        for bucket in (input_bucket, output_bucket)
-    )
 
 
 def _comparable_path(path: str) -> str:

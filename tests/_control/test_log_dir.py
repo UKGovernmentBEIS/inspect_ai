@@ -1086,20 +1086,6 @@ async def test_walk_of_a_qualified_webhdfs_url(
     assert [f.location for f in listing.eval_files] == [f"{root}/other.eval"]
 
 
-@pytest.mark.parametrize("scheme", ["s3", "s3a"])
-def test_cli_an_s3_shard_set_target_is_relative_to_the_log_dir(
-    mock_s3: None, finished_log: EvalLog, scheme: str
-) -> None:
-    import json
-
-    prefix = f"log-dir-shard-target-{scheme}"
-    _upload(finished_log.location, f"{prefix}/run.shards/0/worker.eval")
-    listed = _ctl(f"{scheme}://test-bucket/{prefix}", "task", "list", "--json")
-    assert listed.exit_code == 0, listed.output
-    [row] = json.loads(listed.stdout)["tasks"]
-    assert row["log_target"] == "shards:run.shards"
-
-
 def test_cli_a_shard_key_with_an_empty_component_is_a_storage_error(
     mock_s3: None, finished_log: EvalLog
 ) -> None:

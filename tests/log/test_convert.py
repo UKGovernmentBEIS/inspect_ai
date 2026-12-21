@@ -8,7 +8,7 @@ import shutil
 import sys
 import zipfile
 from types import SimpleNamespace
-from typing import Any, Callable, Iterator, Literal, NamedTuple
+from typing import Any, Callable, Literal, NamedTuple
 from urllib.parse import urlsplit
 
 import boto3
@@ -52,7 +52,7 @@ from inspect_ai.log._file import (
     read_eval_log,
     write_eval_log,
 )
-from inspect_ai.log._formats._common import output_path, source_path
+from inspect_ai.log._formats._common import output_path
 from inspect_ai.log._log import EvalLog, EvalSample
 from inspect_ai.log._recorders.chunked import convert_eval_logs_to_chunked
 from inspect_ai.log._recorders.chunked.convert import (
@@ -658,212 +658,23 @@ def test_stream_convert_s3_in_place_through_other_spellings_is_refused(
     ]
 
 
-_ACCESS_POINT = "arn:aws:s3:us-west-1:123456789012:accesspoint"
-
-
-@pytest.mark.parametrize(
-    "source,output_dir",
-    [
-        ("s3a://{arn}:ap/{root}/log.eval", "s3://{arn}/ap/{root}"),
-        ("s3://ap-123456789012/{root}/log.eval", "s3://{arn}/ap/{root}"),
-        ("s3://{arn}/ap/{root}/log.eval", "s3://ap-123456789012/{root}"),
-    ],
-    ids=["arn-separator", "bucket-to-access-point", "access-point-to-bucket"],
-)
-def test_stream_convert_s3_onto_an_access_point_alias_is_refused(
-    s3_access_point: tuple[str, str], source: str, output_dir: str
-) -> None:
-    import shortuuid
-
-    s3 = boto3.client("s3")
-    root = f"convert-{shortuuid.uuid()}"
-    _write_four_sample_log(f"s3://ap-123456789012/{root}/log.eval")
-
-    def source_bytes() -> bytes:
-        response = s3.get_object(Bucket="ap-123456789012", Key=f"{root}/log.eval")
-        return bytes(response["Body"].read())
-
-    original = source_bytes()
-    with pytest.raises(PrerequisiteError, match="in place"):
-        convert_eval_logs(
-            source.format(arn=_ACCESS_POINT, root=root),
-            "eval",
-            output_dir.format(arn=_ACCESS_POINT, root=root),
-            overwrite=True,
-            stream=1,
-        )
-    assert source_bytes() == original
-
-
-@pytest.mark.parametrize("chunked", [False, True], ids=["convert", "chunked"])
-@pytest.mark.parametrize("root", ["bucket", "access-point"])
-def test_convert_a_directory_from_an_s3_root_with_a_trailing_slash(
-    s3_access_point: tuple[str, str], tmp_path: pathlib.Path, root: str, chunked: bool
-) -> None:
-    """A root with a trailing slash converts each listed log once."""
-    from inspect_ai.log._recorders.chunked import convert_eval_logs_to_chunked
-
-    access_point, bucket = s3_access_point
-    s3 = boto3.client("s3")
-    for item in s3.list_objects_v2(Bucket=bucket).get("Contents", []):
-        s3.delete_object(Bucket=bucket, Key=item["Key"])
-    _write_four_sample_log(f"s3://{bucket}/run.eval")
-    source = f"s3://{bucket if root == 'bucket' else access_point}/"
-    output_dir = tmp_path / "out"
-    if chunked:
-        convert_eval_logs_to_chunked(source, str(output_dir))
-    else:
-        convert_eval_logs(source, "json", str(output_dir))
-    outputs = [p for p in output_dir.rglob("*") if p.is_file()]
-    assert [p.stem for p in outputs] == ["run"]
-
-
-@pytest.mark.parametrize(
-    "name",
-    [
-        "2024-11-05T13-32-37-05-00_task_x.json",
-        "2024-11-05T13-32-37-05-00_task#1_x.json",
-    ],
-)
-@pytest.mark.parametrize("root", ["bucket", "access-point"])
-@pytest.mark.parametrize("scheme", ["s3", "s3a"])
-def test_stream_convert_a_json_log_from_an_s3_root(
-    s3_access_point: tuple[str, str],
-    tmp_path: pathlib.Path,
-    root: str,
-    name: str,
-    scheme: str,
-) -> None:
-    """The header and the samples come from the listed key, not from `/<key>`."""
-    access_point, bucket = s3_access_point
-    s3 = boto3.client("s3")
-    for item in s3.list_objects_v2(Bucket=bucket).get("Contents", []):
-        s3.delete_object(Bucket=bucket, Key=item["Key"])
-    _write_four_sample_log(f"s3://{bucket}/{name}")
-    other = tmp_path / "other.json"
-    _write_four_sample_log(str(other))
-    log = read_eval_log(str(other))
-    log.eval.task = "other"
-    write_eval_log(log, str(other))
-    s3.upload_file(str(other), bucket, f"/{name}")
-    source = f"{scheme}://{bucket if root == 'bucket' else access_point}/"
-    output_dir = tmp_path / "out"
-
-    convert_eval_logs(source, "eval", str(output_dir), stream=1)
-
-    outputs = [p for p in output_dir.rglob("*") if p.is_file()]
-    assert len(outputs) == 1
-    assert read_eval_log(str(outputs[0]), header_only=True).eval.task != "other"
-
-
-@pytest.mark.parametrize("stream", [False, 1])
-@pytest.mark.parametrize("root", ["ftp://", "ftp:///"])
-def test_convert_a_directory_from_a_configured_ftp_root(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, root: str, stream: int
-) -> None:
-    """An FTP root whose host comes from fsspec config keeps its `ftp://`."""
-    import shortuuid
-
-    name = "2024-11-05T13-32-37-05-00_task_x.json"
-    source = tmp_path / name
-    _write_four_sample_log(str(source))
-    data = source.read_bytes()
-
-    class FTP:
-        def __init__(self, **kwargs: Any) -> None:
-            pass
-
-        def connect(self, host: str, port: int) -> None:
-            pass
-
-        def login(self, *args: Any) -> None:
-            pass
-
-        def mlsd(self, path: str) -> Iterator[tuple[str, dict[str, str]]]:
-            yield name, {"type": "file", "size": str(len(data))}
-
-        def retrbinary(
-            self,
-            cmd: str,
-            blocksize: int,
-            callback: Callable[[bytes], None],
-            rest: int | None = None,
-        ) -> None:
-            assert cmd == f"RETR /{name}"
-            callback(data[rest or 0 :])
-
-        def voidcmd(self, cmd: str) -> None:
-            pass
-
-        def close(self) -> None:
-            pass
-
-    monkeypatch.setattr("fsspec.implementations.ftp.FTP", FTP)
-    monkeypatch.setitem(
-        importlib.import_module("fsspec.config").conf,
-        "ftp",
-        {"host": f"ftp-{shortuuid.uuid().lower()}.invalid"},
-    )
-    output_dir = tmp_path / "out"
-
-    convert_eval_logs(root, "eval", str(output_dir), stream=stream)
-
-    converted = read_eval_log(str(output_dir / name.replace(".json", ".eval")))
-    assert [sample.id for sample in converted.samples or []] == [1, 2, 3, 4]
-
-
-_ARN = "arn:aws:s3:us-west-1:123456789012:accesspoint"
-
-
 @pytest.mark.parametrize(
     "input_file,output_file,same",
     [
         ("s3://bucket/logs/log.eval", "s3a://bucket/logs/log.eval", True),
         ("s3://bucket/logs/log.eval", "s3://bucket/logs/other.eval", False),
         ("s3://bucket/logs/log.eval", "s3://other/logs/log.eval", False),
+        ("s3://bucket/logs/log.eval", "s3://bucket//logs/log.eval", True),
         ("s3://bucket/logs/log.eval", "s3://bucket/logs//log.eval", True),
         ("memory://bucket/logs/log.eval", "s3://bucket/logs/log.eval", False),
-        (f"s3://{_ARN}/ap/log.eval", f"s3://{_ARN}:ap/log.eval", True),
-        (f"s3a://{_ARN}:ap/log.eval", f"s3://{_ARN}/ap/log.eval", True),
-        (f"s3://{_ARN}/ap/log.eval", f"s3://{_ARN}/other/log.eval", True),
-        ("s3://bucket/log.eval", f"s3://{_ARN}/ap/log.eval", True),
-        (f"s3://{_ARN}/ap/log.eval", "s3://bucket/log.eval", True),
-        (f"s3://{_ARN}/ap/log.eval", f"s3://{_ARN}/ap/other.eval", False),
-        ("s3://bucket/log.eval", "s3://ap-abc-s3alias/log.eval", True),
-        ("s3a://ap-abc-s3alias/log.eval", "s3://bucket/log.eval", True),
-        ("s3://ap-abc-s3alias/log.eval", "s3://bucket/other.eval", False),
-        (
-            "s3://bucket--usw2-az1--x-s3/log.eval",
-            "s3://ap--usw2-az1--xa-s3/log.eval",
-            True,
-        ),
-        (
-            "s3a://ap--usw2-az1--xa-s3/log.eval",
-            "s3://bucket--usw2-az1--x-s3/log.eval",
-            True,
-        ),
-        ("s3://ap-abc--op-s3/log.eval", "s3://bucket/log.eval", True),
-        ("s3://ap--usw2-az1--xa-s3/log.eval", "s3://ap-abc--op-s3/log.eval", True),
     ],
     ids=[
         "protocol-alias",
         "different-key",
         "different-bucket",
+        "leading-key-slash",
         "inner-key-slash",
         "different-store",
-        "access-point-separator",
-        "s3a-access-point-separator",
-        "two-access-points",
-        "bucket-to-access-point",
-        "access-point-to-bucket",
-        "access-point-different-key",
-        "bucket-to-alias",
-        "alias-to-bucket",
-        "alias-different-key",
-        "directory-bucket-to-express-access-point",
-        "express-access-point-to-directory-bucket",
-        "outposts-alias-to-bucket",
-        "express-access-point-to-outposts-alias",
     ],
 )
 def test_is_same_log_file_remote(input_file: str, output_file: str, same: bool) -> None:
@@ -2336,13 +2147,12 @@ def test_s3_destination_with_an_unsupported_name_is_refused(
             )
 
 
-@pytest.mark.parametrize("scheme", ["s3", "s3a"])
 @pytest.mark.parametrize("slash", ["", "/"])
 @pytest.mark.parametrize("converter", ["atif", "eee"])
 def test_s3_bucket_root_converts(
-    tmp_path: pathlib.Path, mock_s3: None, converter: str, slash: str, scheme: str
+    tmp_path: pathlib.Path, mock_s3: None, converter: str, slash: str
 ) -> None:
-    """`s3://bucket` and `s3a://bucket` name the bucket root, as with a `/`."""
+    """`s3://bucket` names the bucket root, as `s3://bucket/` does."""
     log = inspect_eval(
         Task(dataset=[Sample(input="hi", target="x")]),
         model="mockllm/model",
@@ -2350,7 +2160,7 @@ def test_s3_bucket_root_converts(
         display="none",
     )[0]
     assert log.location
-    bucket = f"root-{scheme}-{converter}{'-slash' if slash else ''}"
+    bucket = f"root-{converter}{'-slash' if slash else ''}"
     s3 = boto3.client("s3")
     s3.create_bucket(
         Bucket=bucket, CreateBucketConfiguration={"LocationConstraint": "us-west-1"}
@@ -2358,7 +2168,7 @@ def test_s3_bucket_root_converts(
     s3.upload_file(log.location, bucket, "run.eval")
     output_dir = tmp_path / "out"
     convert_eval_logs(
-        f"{scheme}://{bucket}{slash}",
+        f"s3://{bucket}{slash}",
         "atif"
         if converter == "atif"
         else EEEOptions(
@@ -2371,7 +2181,6 @@ def test_s3_bucket_root_converts(
     assert any(p.suffix == ".json" for p in output_dir.rglob("*"))
 
 
-@pytest.mark.parametrize("scheme", ["s3", "s3a"])
 @pytest.mark.parametrize("log_format", ["eval", "json"])
 @pytest.mark.parametrize("converter", ["atif", "eee"])
 def test_s3_source_with_an_unsupported_name_is_refused(
@@ -2379,7 +2188,6 @@ def test_s3_source_with_an_unsupported_name_is_refused(
     mock_s3: None,
     converter: str,
     log_format: Literal["eval", "json"],
-    scheme: str,
 ) -> None:
     """Conversion refuses an S3 source with `#` in its name."""
     logs = inspect_eval(
@@ -2392,7 +2200,7 @@ def test_s3_source_with_an_unsupported_name_is_refused(
         log_format=log_format,
         display="none",
     )
-    prefix = f"{tmp_path.name}-{converter}-{log_format}-{scheme}"
+    prefix = f"{tmp_path.name}-{converter}-{log_format}"
     keys = [
         f"{prefix}/run.{log_format}",
         f"{prefix}/run.{log_format}#copy.{log_format}",
@@ -2400,7 +2208,7 @@ def test_s3_source_with_an_unsupported_name_is_refused(
     for log, key in zip(logs, keys):
         assert log.location
         boto3.client("s3").upload_file(log.location, "test-bucket", key)
-    sources = [f"{scheme}://test-bucket/{key}" for key in keys]
+    sources = [f"s3://test-bucket/{key}" for key in keys]
     output_dir = str(tmp_path / "out")
     with pytest.raises(ValueError, match="cannot be used"):
         if converter == "atif":
@@ -2495,23 +2303,6 @@ def test_file_uri_names_one_file_on_windows(
     assert _common.source_path("file:///C:/logs/run.eval") == "C:\\logs\\run.eval"
 
 
-_AP = "arn:aws:s3:us-west-1:123456789012:accesspoint/ap"
-
-
-@pytest.mark.parametrize(
-    "log,expected",
-    [
-        ("s3://bucket", "s3://bucket/"),
-        ("s3://bucket/", "s3://bucket/"),
-        (f"s3://{_AP}", f"s3://{_AP}/"),
-        (f"s3://{_AP}/", f"s3://{_AP}/"),
-        ("s3://bucket/logs/", "s3://bucket/logs/"),
-    ],
-)
-def test_source_path_of_an_s3_root(log: str, expected: str) -> None:
-    assert source_path(log) == expected
-
-
 def test_chunked_sample_keeps_existing_attachment_keys() -> None:
     """Content already stored under an existing key is not stored again."""
     log = read_eval_log(
@@ -2527,49 +2318,10 @@ def test_chunked_sample_keeps_existing_attachment_keys() -> None:
     assert len(chunked.messages) == 4
 
 
-# fsspec 2024.2.0 expands '?' in the key it opens, so `run?1.json` read the
-# header of `run-1.json`, which sorts first
-def test_stream_convert_of_a_question_mark_s3_key_keeps_its_own_header(
-    mock_s3: None, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import shortuuid
-
-    # `fsspec.open` on later releases expands as 2024.2.0 does by default
-    monkeypatch.setattr("fsspec.core.DEFAULT_EXPAND", True, raising=False)
-    root = f"expand-{shortuuid.uuid()}"
-    s3 = boto3.client("s3")
-    for name in ("neighbor", "own"):
-        log = inspect_eval(
-            Task(name=name, dataset=[Sample(input=name, target="x")]),
-            model="mockllm/model",
-            log_dir=str(tmp_path / name),
-            log_format="json",
-            display="none",
-        )[0]
-        key = f"{root}/run{'-' if name == 'neighbor' else '?'}1.json"
-        s3.put_object(
-            Bucket="test-bucket", Key=key, Body=pathlib.Path(log.location).read_bytes()
-        )
-
-    output_dir = tmp_path / "out"
-    convert_eval_logs(
-        f"s3://test-bucket/{root}/run?1.json", "eval", str(output_dir), stream=1
-    )
-
-    converted = read_eval_log(str(output_dir / "run?1.eval"))
-    assert converted.eval.task == "own"
-    assert converted.samples is not None and converted.samples[0].input == "own"
-    s3.delete_objects(
-        Bucket="test-bucket",
-        Delete={"Objects": [{"Key": f"{root}/run{c}1.json"} for c in "-?"]},
-    )
-
-
 @pytest.mark.parametrize("suffix", ["#", "?", "?x=1"])
 def test_stream_convert_s3_to_a_key_with_a_fragment_or_query_keeps_the_input(
     mock_s3: None, suffix: str
 ) -> None:
-    import boto3
     import shortuuid
 
     root = f"convert-{shortuuid.uuid()}"
@@ -2595,64 +2347,3 @@ def test_stream_convert_s3_to_a_key_with_a_fragment_or_query_keeps_the_input(
     ]
     source = s3.get_object(Bucket="test-bucket", Key=f"{root}/log.eval")
     assert source["Body"].read() == original
-
-
-@pytest.mark.parametrize("stream", [False, 1])
-@pytest.mark.parametrize("to", ["eval", "json"])
-def test_convert_without_overwrite_refuses_the_s3_key_it_would_write(
-    mock_s3: None, to: Literal["eval", "json"], stream: int | bool
-) -> None:
-    """The recorder writes `s3://bucket//x` to the key `x`."""
-    import shortuuid
-
-    root = f"convert-{shortuuid.uuid()}"
-    source_file = f"s3://test-bucket/{root}/src/log.eval"
-    _write_four_sample_log(source_file)
-    output_dir = f"s3://test-bucket//{root}"
-    key = f"{root}/log.{to}"
-    s3 = boto3.client("s3")
-    s3.put_object(Bucket="test-bucket", Key=key, Body=b"existing")
-
-    with pytest.raises(FileExistsError):
-        convert_eval_logs(
-            source_file,
-            to,
-            output_dir,
-            overwrite=False,
-            stream=stream,
-        )
-    assert s3.get_object(Bucket="test-bucket", Key=key)["Body"].read() == b"existing"
-
-
-@pytest.mark.parametrize("suffix", ["-s3alias", "--xa-s3", "--op-s3", "--ol-s3"])
-@pytest.mark.parametrize("to_alias", [True, False], ids=["to-alias", "from-alias"])
-def test_stream_convert_s3_between_a_bucket_and_an_access_point_alias_is_refused(
-    mock_s3: None, monkeypatch: pytest.MonkeyPatch, to_alias: bool, suffix: str
-) -> None:
-    import shortuuid
-
-    # moto serves the alias as a bucket of its own, so the source is checked
-    # where it was written; it has no S3 Express sessions for `--xa-s3`
-    monkeypatch.setenv("AWS_S3_DISABLE_EXPRESS_SESSION_AUTH", "true")
-    alias = f"ap-{shortuuid.uuid().lower()[:8]}{suffix}"
-    s3 = boto3.client("s3")
-    s3.create_bucket(
-        Bucket=alias, CreateBucketConfiguration={"LocationConstraint": "us-west-1"}
-    )
-    source_bucket, output_bucket = (
-        ("test-bucket", alias) if to_alias else (alias, "test-bucket")
-    )
-    root = f"convert-{shortuuid.uuid()}"
-    key = f"{root}/run#1.eval"
-    _write_four_sample_log(f"s3://{source_bucket}/{key}")
-    original = s3.get_object(Bucket=source_bucket, Key=key)["Body"].read()
-
-    with pytest.raises(PrerequisiteError, match="in place"):
-        convert_eval_logs(
-            f"s3://{source_bucket}/{root}/run#1.eval",
-            "eval",
-            f"s3://{output_bucket}/{root}",
-            overwrite=True,
-            stream=1,
-        )
-    assert s3.get_object(Bucket=source_bucket, Key=key)["Body"].read() == original

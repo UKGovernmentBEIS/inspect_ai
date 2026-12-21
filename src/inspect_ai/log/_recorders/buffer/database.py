@@ -329,7 +329,7 @@ class SampleBufferDatabase(SampleBuffer):
         # if we are not creating then find a log in an existing directory
         # which matches the base filename (it will also have a pid)
         else:
-            logs = list(log_subdir.glob(f"{glob.escape(file)}.*.db"))
+            logs = list(log_subdir.glob(f"{file}.*.db"))
             if len(logs) > 0:
                 self.db_path = logs[0]
             else:

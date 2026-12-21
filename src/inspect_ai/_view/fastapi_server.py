@@ -279,10 +279,7 @@ def view_server_app(
         _validate_mutating_request(request)
         file = normalize_uri(log)
         await _validate_delete(request, file)
-        try:
-            await delete_log(await _map_file(request, file))
-        except ValueError as ex:
-            raise HTTPException(status_code=400, detail=str(ex))
+        await delete_log(await _map_file(request, file))
         return True
 
     @app.post("/log-edit/{log:path}", response_model=EvalLog)

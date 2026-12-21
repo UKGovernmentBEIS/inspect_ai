@@ -6,10 +6,12 @@ from pathlib import Path
 
 import psutil
 
+from inspect_ai._util.file import filesystem
 from inspect_ai.log._log import EvalSampleSummary
 from inspect_ai.log._recorders.buffer.database import (
     SampleBufferDatabase,
-    sample_buffer_dbs,
+    location_dir_and_file,
+    resolve_db_dir,
 )
 from inspect_ai.log._recorders.buffer.filestore import SampleBufferFilestore
 from inspect_ai.log._recorders.buffer.types import SampleBuffer
@@ -156,10 +158,16 @@ def live_buffer_db_exists(location: str, db_dir: str | Path | None = None) -> bo
 
 def _buffer_dbs(location: str, db_dir: str | Path | None) -> list[tuple[Path, int]]:
     """Buffer DBs for the log, with the pid of the process that owns each."""
+    resolved_dir = resolve_db_dir(Path(db_dir) if db_dir is not None else None)
+    uri = filesystem(location).path_as_uri(location)
+    dir_hash, file = location_dir_and_file(uri)
+    log_subdir = resolved_dir / dir_hash
+
+    if not log_subdir.exists():
+        return []
+
     dbs: list[tuple[Path, int]] = []
-    for db_file in sample_buffer_dbs(
-        location, Path(db_dir) if db_dir is not None else None
-    ):
+    for db_file in log_subdir.glob(f"{file}.*.db"):
         parts = db_file.name.rsplit(".", 2)
         if len(parts) != 3:
             continue

@@ -1,5 +1,4 @@
 import datetime
-import functools
 import importlib
 import io
 import json
@@ -132,18 +131,6 @@ def open_file(
 
     # open the file and return the stream
     return fsspec.open(file, mode=mode, encoding=encoding, **options)
-
-
-@contextmanager
-def open_literal_path(file: str) -> Iterator[BinaryIO]:
-    """Open `file` for binary reading without the glob expansion of `fsspec.open`.
-
-    `fsspec.open` expands '?' and '*' in a path on some fsspec releases.
-    """
-    fs, path = fsspec.core.url_to_fs(file, **default_fs_options(file))
-    # `fs` closes an archive it opened when it is collected, so it outlives `f`
-    with fs.open(path, "rb") as f:
-        yield f
 
 
 # utility to copy a file
@@ -599,14 +586,6 @@ def local_path(filename: str) -> str:
             return url2pathname(parsed.netloc + parsed.path)
         return url2pathname(parsed.path)
     return filename
-
-
-@functools.cache
-def s3_path_parser() -> Any:
-    """An s3fs filesystem used only for ``split_path``; it opens no session."""
-    return fsspec.get_filesystem_class("s3")(
-        asynchronous=True, skip_instance_cache=True
-    )
 
 
 def default_fs_options(file: str) -> dict[str, Any]:

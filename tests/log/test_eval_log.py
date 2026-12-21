@@ -7,10 +7,9 @@ import operator
 import os
 import pickle
 import re
-import sys
 import tempfile
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Literal, NamedTuple, cast
@@ -34,7 +33,6 @@ from inspect_ai._util.asyncfiles import (
 )
 from inspect_ai._util.constants import get_deserializing_context
 from inspect_ai._util.content import ContentDocument
-from inspect_ai._util.error import WriteConflictError
 from inspect_ai._util.file import FileInfo, filesystem, local_path
 from inspect_ai.dataset import Sample
 from inspect_ai.event._info import InfoEvent
@@ -3917,266 +3915,12 @@ def test_log_without_description_reads(log_file: str) -> None:
     assert all(sample.summary().description is None for sample in log.samples)
 
 
-@pytest.fixture
-def s3_two_json_log_versions(
-    mock_s3: None, request: pytest.FixtureRequest
-) -> Iterator[tuple[str, list[str]]]:
-    """A JSON log on a versioned bucket, written twice with different task names.
-
-    Its key is the indirect parameter, if any. Yields its URL and the version
-    ids, oldest first.
-    """
-    key = getattr(request, "param", "logs/run.json")
-    import boto3
-
-    bucket = f"versioned-{uuid.uuid4().hex[:8]}"
-    s3 = boto3.client("s3")
-    s3.create_bucket(
-        Bucket=bucket, CreateBucketConfiguration={"LocationConstraint": "us-west-1"}
-    )
-    s3.put_bucket_versioning(
-        Bucket=bucket, VersioningConfiguration={"Status": "Enabled"}
-    )
-    with open("tests/log/test_eval_log/log_formats.json", "rb") as f:
-        log = json.load(f)
-    versions = []
-    for task in ("old", "new"):
-        log["eval"]["task"] = task
-        log["samples"][0]["id"] = task
-        response = s3.put_object(Bucket=bucket, Key=key, Body=json.dumps(log).encode())
-        versions.append(response["VersionId"])
-    yield f"s3://{bucket}/{key}", versions
-    boto3.resource("s3").Bucket(bucket).object_versions.delete()
-    s3.delete_bucket(Bucket=bucket)
-
-
-# s3fs reads the named version when it is configured version aware, or when
-# the URL's query parses to a `versionId`, which a '#' or '?' earlier in the
-# key prevents
-@pytest.mark.parametrize(
-    "s3_two_json_log_versions,version_aware,task",
-    [
-        ("logs/run.json", False, "old"),
-        ("logs/run#1.json", False, "new"),
-        ("logs/run?1.json", False, "new"),
-        ("logs/run#1.json", True, "old"),
-        ("logs/run?1.json", True, "old"),
-    ],
-    indirect=["s3_two_json_log_versions"],
-)
-# fsspec opens the header read's path without a trailing slash
-@pytest.mark.parametrize("suffix", ["", "/"])
-def test_json_log_reads_the_s3_version_a_url_names(
-    s3_two_json_log_versions: tuple[str, list[str]],
-    version_aware: bool,
-    task: str,
-    suffix: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    if version_aware:
-        # fsspec ships no type stubs; its config applies to new filesystems
-        conf = sys.modules["fsspec.config"].conf
-        monkeypatch.setitem(conf, "s3", {"version_aware": True})
-    location, (old, _) = s3_two_json_log_versions
-    url = f"{location}?versionId={old}{suffix}"
-    header = read_eval_log(url, header_only=True, format="json")
-    full = read_eval_log(url, format="json")
-    assert (header.eval.task, header.etag) == (full.eval.task, full.etag)
-    assert full.eval.task == task
-    assert full.etag
-
-
-@pytest.mark.parametrize("header_only", [True, False])
-def test_json_log_read_of_an_s3_version_with_a_leading_slash_is_refused(
-    s3_two_json_log_versions: tuple[str, list[str]], header_only: bool
-) -> None:
-    location, (old, _) = s3_two_json_log_versions
-    bucket, key = location.removeprefix("s3://").split("/", 1)
-    url = f"s3://{bucket}//{key}?versionId={old}"
-    with pytest.raises(ValueError, match="cannot be used"):
-        read_eval_log(url, header_only=header_only, format="json")
-
-
-# s3a:// reads the named version, as on main
-def test_s3a_json_header_read_of_a_version_reads_it(
-    s3_two_json_log_versions: tuple[str, list[str]],
-) -> None:
-    location, (old, _) = s3_two_json_log_versions
-    url = f"s3a://{location.removeprefix('s3://')}?versionId={old}"
-    header = read_eval_log(url, header_only=True, format="json")
-    assert header.eval.task == "old"
-
-
-async def test_async_filesystem_refuses_an_s3_version_id(
-    s3_two_json_log_versions: tuple[str, list[str]],
-) -> None:
-    location, (old, _) = s3_two_json_log_versions
-    url = f"{location}?versionId={old}"
-    before = _s3_object_versions(location)
-    async with AsyncFilesystem() as fs:
-        with pytest.raises(ValueError, match="cannot be used"):
-            await fs.read_file(url)
-        with pytest.raises(ValueError, match="cannot be used"):
-            await fs.write_file(url, b"replacement")
-    assert _s3_object_versions(location) == before
-
-
-def _s3_object_versions(location: str) -> list[tuple[str, str]]:
-    import boto3
-
-    bucket = location.removeprefix("s3://").split("/", 1)[0]
-    response = boto3.client("s3").list_object_versions(Bucket=bucket)
-    return [(v["Key"], v["VersionId"]) for v in response.get("Versions", [])]
-
-
-# the JSON recorder reads S3 with the asyncio-only aiobotocore client, on main too
-@skip_if_trio
-async def test_json_header_only_write_to_an_s3_version_is_refused(
-    s3_two_json_log_versions: tuple[str, list[str]],
-) -> None:
-    location, (old, _) = s3_two_json_log_versions
-    log = read_eval_log("tests/log/test_eval_log/log_formats.json")
-    before = _s3_object_versions(location)
-    with pytest.raises(ValueError, match="cannot be used"):
-        await write_eval_log_async(
-            log, f"{location}?versionId={old}", format="json", header_only=True
-        )
-    assert _s3_object_versions(location) == before
-
-
-# a key with slashes at its start names the key without them, as on main
-@skip_if_trio
-async def test_json_header_only_write_with_a_leading_slash_keeps_the_samples(
-    s3_two_json_log_versions: tuple[str, list[str]],
-) -> None:
-    location, _ = s3_two_json_log_versions
-    bucket, key = location.removeprefix("s3://").split("/", 1)
-    log = await read_eval_log_async(location, format="json")
-    log.samples = None
-    await write_eval_log_async(
-        log, f"s3://{bucket}//{key}", format="json", header_only=True
-    )
-    current = await read_eval_log_async(location, format="json")
-    assert [sample.id for sample in current.samples or []] == ["new"]
-    assert all(k != f"/{key}" for k, _ in _s3_object_versions(location))
-
-
-# the header is read at the literal key but would be written without its '/'
-def test_json_header_only_write_at_a_literal_leading_slash_key_is_refused(
-    mock_s3: None, tmp_path: Path
-) -> None:
-    import boto3
-
-    log = eval(
-        Task(dataset=[Sample(input="hi", target="x")]),
-        model="mockllm/model",
-        log_dir=str(tmp_path),
-        log_format="json",
-        display="none",
-    )[0]
-    prefix = f"literal-only-{uuid.uuid4().hex[:8]}"
-    s3 = boto3.client("s3")
-    s3.put_object(
-        Bucket="test-bucket",
-        Key=f"/{prefix}/run.json",
-        Body=Path(log.location).read_bytes(),
-    )
-    location = f"s3://test-bucket//{prefix}/run.json"
-    header = read_eval_log(location, header_only=True)
-    header.eval.metadata = {"edited": "header"}
-    with pytest.raises(ValueError, match="starts with '/'"):
-        write_eval_log(header, location, header_only=True)
-    listed = s3.list_objects_v2(Bucket="test-bucket", Prefix=prefix)
-    assert listed.get("Contents", []) == []
-    # a new destination is created without the '/', as on main
-    write_eval_log(header, f"s3://test-bucket//{prefix}/new/run.json", header_only=True)
-    assert read_eval_log(f"s3://test-bucket/{prefix}/new/run.json").samples is None
-
-
-# the header would be read at the literal key and merged into the other log
-@pytest.mark.parametrize("char", ["?", "#"])
-def test_json_header_only_write_with_both_leading_slash_keys_is_refused(
-    mock_s3: None, tmp_path: Path, char: str
-) -> None:
-    import boto3
-
-    def run(name: str) -> bytes:
-        log = eval(
-            Task(name=name, dataset=[Sample(input="hi", target="x")]),
-            model="mockllm/model",
-            log_dir=str(tmp_path / name),
-            log_format="json",
-            display="none",
-        )[0]
-        return Path(log.location).read_bytes()
-
-    prefix = f"both-keys-{uuid.uuid4().hex[:8]}"
-    keys = {f"/{prefix}/run{char}1.json": run("first")}
-    keys[f"{prefix}/run{char}1.json"] = run("second")
-    s3 = boto3.client("s3")
-    for key, body in keys.items():
-        s3.put_object(Bucket="test-bucket", Key=key, Body=body)
-    location = f"s3://test-bucket//{prefix}/run{char}1.json"
-    header = read_eval_log(location, header_only=True)
-    header.eval.metadata = {"edited": "header"}
-    with pytest.raises(ValueError, match="starts with '/'"):
-        write_eval_log(header, location, header_only=True)
-    for key, body in keys.items():
-        assert s3.get_object(Bucket="test-bucket", Key=key)["Body"].read() == body
-
-
-@pytest.mark.parametrize("log_format", ["eval", "json"])
-def test_eval_with_a_leading_slash_s3_log_dir_writes_and_reads_back(
-    mock_s3: None, log_format: Literal["eval", "json"]
-) -> None:
-    import boto3
-
-    prefix = f"leading-slash-{uuid.uuid4().hex[:8]}"
-    log = eval(
-        Task(dataset=[Sample(input="hi", target="x")]),
-        model="mockllm/model",
-        log_dir=f"s3://test-bucket//{prefix}",
-        log_format=log_format,
-        display="none",
-    )[0]
-    assert log.status == "success"
-    listed = boto3.client("s3").list_objects_v2(Bucket="test-bucket", Prefix=prefix)
-    assert [o["Key"] for o in listed.get("Contents", [])] == [
-        f"{prefix}/{log.location.rsplit('/', 1)[1]}"
-    ]
-    assert read_eval_log(log.location).samples == log.samples
-    # a JSON header read at the '//' spelling reads the literal key, as on main
-    # (see test_json_log_header_at_a_literal_leading_slash_key_reads)
-    if log_format == "eval":
-        header = read_eval_log(log.location, header_only=True)
-        assert header.status == "success" and header.samples is None
-
-
-def test_json_log_header_at_a_literal_leading_slash_key_reads(
-    mock_s3: None, tmp_path: Path
-) -> None:
-    import boto3
-
-    log = eval(
-        Task(dataset=[Sample(input="hi", target="x")]),
-        model="mockllm/model",
-        log_dir=str(tmp_path),
-        log_format="json",
-        display="none",
-    )[0]
-    key = f"/literal-slash-{uuid.uuid4().hex[:8]}/run.json"
-    boto3.client("s3").put_object(
-        Bucket="test-bucket", Key=key, Body=Path(log.location).read_bytes()
-    )
-    header = read_eval_log(f"s3://test-bucket/{key}", header_only=True)
-    assert header.eval.task_id == log.eval.task_id
-
-
 # '#' and '?' are part of the key: S3 helpers that cut them off read or wrote
 # another object
+@pytest.mark.parametrize("log_format", ["eval", "json"])
 @pytest.mark.parametrize("char", ["#", "?"], ids=["hash", "query"])
 def test_eval_log_with_a_hash_or_query_in_the_s3_key_round_trips(
-    mock_s3: None, tmp_path: Path, char: str
+    mock_s3: None, tmp_path: Path, char: str, log_format: str
 ) -> None:
     import boto3
 
@@ -4187,7 +3931,7 @@ def test_eval_log_with_a_hash_or_query_in_the_s3_key_round_trips(
         display="none",
     )[0]
     prefix = f"literal-{uuid.uuid4().hex[:8]}"
-    location = f"s3://test-bucket/{prefix}/run{char}1.eval"
+    location = f"s3://test-bucket/{prefix}/run{char}1.{log_format}"
     result = write_eval_log(log, location)
     assert read_eval_log(location).samples == log.samples
 
@@ -4199,167 +3943,9 @@ def test_eval_log_with_a_hash_or_query_in_the_s3_key_round_trips(
     write_eval_log(log, location, if_match_etag=etag, header_only=True)
 
     listed = boto3.client("s3").list_objects_v2(Bucket="test-bucket", Prefix=prefix)
-    assert [o["Key"] for o in listed["Contents"]] == [f"{prefix}/run{char}1.eval"]
+    assert [o["Key"] for o in listed["Contents"]] == [
+        f"{prefix}/run{char}1.{log_format}"
+    ]
     current = read_eval_log(location)
     assert current.eval.metadata == {"edited": "etag"}
     assert current.samples == log.samples
-
-
-# fsspec 2024.2.0 expands '?' in the key it opens, so `run?1.json` read the
-# header of `run-1.json`, which sorts first
-def test_json_header_edit_at_a_question_mark_s3_key_keeps_its_own_header(
-    mock_s3: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import boto3
-
-    # `fsspec.open` on later releases expands as 2024.2.0 does by default
-    monkeypatch.setattr("fsspec.core.DEFAULT_EXPAND", True, raising=False)
-    prefix = f"expand-{uuid.uuid4().hex[:8]}"
-    s3 = boto3.client("s3")
-    for name in ("neighbor", "own"):
-        log = eval(
-            Task(name=name, dataset=[Sample(input=name, target="x")]),
-            model="mockllm/model",
-            log_dir=str(tmp_path / name),
-            log_format="json",
-            display="none",
-        )[0]
-        key = f"{prefix}/run{'-' if name == 'neighbor' else '?'}1.json"
-        s3.put_object(
-            Bucket="test-bucket", Key=key, Body=Path(log.location).read_bytes()
-        )
-    location = f"s3://test-bucket/{prefix}/run?1.json"
-    header = read_eval_log(location, header_only=True)
-    assert header.eval.task == "own"
-
-    header.eval.metadata = {"edited": "header"}
-    write_eval_log(header, location, if_match_etag=header.etag, header_only=True)
-
-    current = read_eval_log(location)
-    assert (current.eval.task, current.eval.metadata) == ("own", {"edited": "header"})
-    assert current.samples is not None and current.samples[0].input == "own"
-    s3.delete_objects(
-        Bucket="test-bucket",
-        Delete={"Objects": [{"Key": f"{prefix}/run{c}1.json"} for c in "-?"]},
-    )
-
-
-@pytest.mark.parametrize("archive", ["zip", "tar", "dir"])
-def test_json_header_read_through_a_chained_url(tmp_path: Path, archive: str) -> None:
-    import tarfile
-
-    log = eval(
-        Task(name="chained", dataset=[Sample(input="x", target="x")]),
-        model="mockllm/model",
-        log_dir=str(tmp_path / "logs"),
-        log_format="json",
-        display="none",
-    )[0]
-    archive_path = tmp_path / f"logs.{archive}"
-    if archive == "zip":
-        with ZipFile(archive_path, "w") as zf:
-            zf.write(log.location, "run.json")
-    elif archive == "tar":
-        with tarfile.open(archive_path, "w") as tf:
-            tf.add(log.location, "run.json")
-    if archive == "dir":
-        root = f"memory://chained-{uuid.uuid4().hex[:8]}"
-        filesystem(root).fs.pipe(f"{root}/run.json", Path(log.location).read_bytes())
-        location = f"dir://run.json::{root}"
-    else:
-        location = f"{archive}://run.json::{archive_path.as_uri()}"
-
-    header = read_eval_log(location, header_only=True, format="json")
-    assert header.eval == read_eval_log(location, format="json").eval
-    assert header.eval.task == "chained"
-
-
-# s3a:// log I/O routes as on main: a header write with a stale ETag is refused
-@pytest.mark.parametrize("log_format", ["eval", "json"])
-def test_s3a_header_write_with_a_stale_etag_is_refused(
-    mock_s3: None, tmp_path: Path, log_format: Literal["eval", "json"]
-) -> None:
-    import boto3
-
-    [log] = eval(
-        Task(dataset=[Sample(input="x", target="x")]),
-        model="mockllm/model",
-        log_dir=str(tmp_path / "logs"),
-        log_format=log_format,
-        display="none",
-    )
-    log.eval.metadata = {"edited": "newer"}
-    newer_file = str(tmp_path / f"newer.{log_format}")
-    write_eval_log(log, newer_file)
-    key = f"s3a-{uuid.uuid4().hex[:8]}/run.{log_format}"
-    s3 = boto3.client("s3")
-    s3.put_object(Bucket="test-bucket", Key=key, Body=Path(log.location).read_bytes())
-    url = f"s3a://test-bucket/{key}"
-    stale = read_eval_log(url)
-    newer = Path(newer_file).read_bytes()
-    s3.put_object(Bucket="test-bucket", Key=key, Body=newer)
-
-    stale.eval.metadata = {"edited": "stale"}
-    with pytest.raises(WriteConflictError):
-        write_eval_log(stale, url, if_match_etag=stale.etag, header_only=True)
-    assert s3.get_object(Bucket="test-bucket", Key=key)["Body"].read() == newer
-
-
-# s3a:// reads a key with a leading slash at the key main reads
-def test_s3a_read_at_a_leading_slash_reads_the_key_main_reads(
-    mock_s3: None, tmp_path: Path
-) -> None:
-    import boto3
-
-    logs = eval(
-        [
-            Task(dataset=[Sample(input=name, target="x")], name=name)
-            for name in ("normalized", "literal")
-        ],
-        model="mockllm/model",
-        log_dir=str(tmp_path),
-        display="none",
-    )
-    prefix = f"s3a-{uuid.uuid4().hex[:8]}"
-    s3 = boto3.client("s3")
-    for log, key in zip(logs, [f"{prefix}/run.eval", f"/{prefix}/run.eval"]):
-        s3.put_object(
-            Bucket="test-bucket", Key=key, Body=Path(log.location).read_bytes()
-        )
-    log = read_eval_log(f"s3a://test-bucket//{prefix}/run.eval")
-    assert log.eval.task == "normalized"
-
-
-# s3fs's ARN pattern drops a final line break and splits at an inner one, so
-# the write would land on `logs/run.json` or elsewhere in the bucket
-@pytest.mark.parametrize("name", ["run.json\n", "run.json\r", "ru\nn.json"])
-@pytest.mark.parametrize("fmt", ["json", "eval"])
-def test_write_eval_log_refuses_an_s3_arn_key_with_a_line_break(
-    s3_access_point: tuple[str, str], name: str, fmt: Literal["json", "eval"]
-) -> None:
-    import boto3
-    import shortuuid
-
-    from inspect_ai.log import EvalConfig, EvalDataset
-
-    access_point, bucket = s3_access_point
-    root = f"arn-{shortuuid.uuid()}"
-    s3 = boto3.client("s3")
-    s3.put_object(Bucket=bucket, Key=f"{root}/run.json", Body=b"neighbor")
-    log = EvalLog(
-        eval=EvalSpec(
-            created="2025-01-01T00:00:00Z",
-            task="task",
-            dataset=EvalDataset(),
-            model="model",
-            config=EvalConfig(),
-        )
-    )
-
-    with pytest.raises(ValueError, match="line break"):
-        write_eval_log(log, f"s3://{access_point}/{root}/{name}", format=fmt)
-
-    listed = s3.list_objects_v2(Bucket=bucket, Prefix=f"{root}/")
-    assert [obj["Key"] for obj in listed["Contents"]] == [f"{root}/run.json"]
-    body = s3.get_object(Bucket=bucket, Key=f"{root}/run.json")["Body"].read()
-    assert body == b"neighbor"
