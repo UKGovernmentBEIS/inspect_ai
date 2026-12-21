@@ -2297,7 +2297,7 @@ requires-dist = [
     { name = "huggingface-hub", marker = "extra == 'dev'", specifier = ">=1.6.0" },
     { name = "ijson", specifier = ">=3.2.0" },
     { name = "inspect-scout", marker = "extra == 'dev'", specifier = ">=0.5.5" },
-    { name = "inspect-sentinel", marker = "extra == 'dev'", specifier = ">=0.5.0" },
+    { name = "inspect-sentinel", marker = "extra == 'dev'", specifier = ">=0.5.1" },
     { name = "ipython", marker = "extra == 'dev'" },
     { name = "jsonlines", specifier = ">=3.0.0" },
     { name = "jsonpatch", specifier = ">=1.32" },
@@ -2433,7 +2433,7 @@ wheels = [
 
 [[package]]
 name = "inspect-sentinel"
-version = "0.5.0"
+version = "0.5.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -2445,9 +2445,9 @@ dependencies = [
     { name = "pydantic" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/8c/d9/4a517547b8f7c41bdd284faf4f4358ce114bb44b46d8c4b62f1b38139196/inspect_sentinel-0.5.0.tar.gz", hash = "sha256:fc276ba72aaf427cdf0166e94b1369838423cc8f52d54cf6a04a07341764e1c9", size = 556686, upload-time = "2026-12-15T22:48:15.164Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/aa/9f/2702d4bd101144b719a9c5d95016bffe8696b030c5d48f6a5d690b661cdd/inspect_sentinel-0.5.1.tar.gz", hash = "sha256:e92117ecbff6d26550785a1f8abb5c1f4bf705ec9ab8e7951f5097cd9fb2e56d", size = 572491, upload-time = "2026-12-20T17:39:20.993Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4c/84/47af218f206dacc1f7dbafcbdfb93e7575622153e2b00a874547f2b04ea5/inspect_sentinel-0.5.0-py3-none-any.whl", hash = "sha256:fae9abb9dfe278b054d2291eab50688e8aaca838501cc2cb0f40ddfa02f39d0f", size = 562484, upload-time = "2026-12-15T22:48:13.587Z" },
+    { url = "https://files.pythonhosted.org/packages/9f/bc/19d9d7330c5986ca67267cb7b645e71b8e1d45826464a3e19736d5ffb0d5/inspect_sentinel-0.5.1-py3-none-any.whl", hash = "sha256:3669a6ea9d0e353351703449e2bbfc327b7d3994f1030666daa166e5de39f57b", size = 571731, upload-time = "2026-12-20T17:39:19.238Z" },
 ]
 
 [[package]]
