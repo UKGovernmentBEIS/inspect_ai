@@ -58,6 +58,7 @@ from pathlib import Path
 from typing import BinaryIO, Iterator, cast
 
 from inspect_ai._util.file import filesystem
+from inspect_ai._util.nofollow import UnsafePathError
 
 _TEMP_PREFIX = ".inspect_tmp_"
 _TEMP_SUFFIX = ".writing"
@@ -100,11 +101,18 @@ def _create_local_tempfile(target_dir: str, mode: int = 0o666) -> tuple[int, str
     raise OSError(f"Could not create unique temp file in {target_dir!r}")
 
 
-def link_refused(path: str) -> OSError:
+class LinkRefusedError(UnsafePathError):
+    """A write was refused because a symbolic link is at its path.
+
+    The message states only that. What a user should do instead depends on
+    the operation, so a command that reports the refusal adds its own advice.
+    """
+
+
+def link_refused(path: str) -> LinkRefusedError:
     """The error for a symbolic link at a path Inspect writes."""
-    return OSError(
-        f"{path} is a symbolic link, which Inspect does not write "
-        "through. Write to the path it points to, or remove the link."
+    return LinkRefusedError(
+        f"{path} is a symbolic link, which Inspect does not write through."
     )
 
 
@@ -126,7 +134,7 @@ def write_in_place(path: str, *, make_parents: bool = True) -> Iterator[BinaryIO
         make_parents: Create missing parent directories.
 
     Raises:
-        OSError: ``path`` is a symbolic link (not on Windows).
+        LinkRefusedError: ``path`` is a symbolic link (not on Windows).
     """
     if make_parents:
         os.makedirs(Path(path).parent, exist_ok=True)
@@ -182,8 +190,8 @@ def atomic_write(
     Raises:
         ValueError: If ``target_path`` does not resolve to a local
             filesystem.
-        OSError: If the temp write or the atomic rename fails, or
-            ``target_path`` is a symbolic link.
+        LinkRefusedError: If ``target_path`` is a symbolic link.
+        OSError: If the temp write or the atomic rename fails.
 
     Example:
         ```python

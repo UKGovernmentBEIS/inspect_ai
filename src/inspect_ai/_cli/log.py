@@ -705,6 +705,7 @@ def _run_disposition(
 ) -> None:
     """Apply a disposition to LOG_FILE, write it back and print the result."""
     from inspect_ai._cli.util import default_provenance_author
+    from inspect_ai._util.atomic_write import LinkRefusedError
     from inspect_ai._util.error import WriteConflictError
     from inspect_ai.log import write_eval_log
     from inspect_ai.log._disposition import _select_samples
@@ -724,6 +725,10 @@ def _run_disposition(
         write_eval_log(log, log_file, if_match_etag=log.etag)
     except (ValueError, LookupError, WriteConflictError) as ex:
         raise click.ClickException(str(ex)) from ex
+    except LinkRefusedError as ex:
+        raise click.ClickException(
+            f"{ex} Run the command on the log file the link resolves to."
+        ) from ex
 
     print(f"{verb} {count} sample{'s' if count != 1 else ''}")
     headline = headline_metric(log)

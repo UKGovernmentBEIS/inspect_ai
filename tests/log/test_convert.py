@@ -14,11 +14,13 @@ from urllib.parse import urlsplit
 import boto3
 import pytest
 from pydantic import JsonValue
+from rich.text import Text
 from test_helpers.chunked_corpus import CORPUS_SMALL_CHUNK_SIZE, ChunkedCorpus
 from test_helpers.utils import skip_if_link_followed, symlink_or_skip
 
 from inspect_ai import Task
 from inspect_ai import eval as inspect_eval
+from inspect_ai._util.atomic_write import LinkRefusedError
 from inspect_ai._util.constants import get_deserializing_context
 from inspect_ai._util.content import ContentImage, ContentText
 from inspect_ai._util.error import PrerequisiteError
@@ -34,7 +36,14 @@ from inspect_ai.event import (
     SubtaskEvent,
     ToolEvent,
 )
-from inspect_ai.log import EEEOptions, EvalError, EvalRetryError, write_atif, write_eee
+from inspect_ai.log import (
+    EEEOptions,
+    EvalError,
+    EvalRetryError,
+    read_eval_log_sample_summaries,
+    write_atif,
+    write_eee,
+)
 from inspect_ai.log._condense import MAX_JSON_VALUE_DEPTH, resolve_sample_attachments
 from inspect_ai.log._convert import (
     _is_same_log_file,
@@ -188,12 +197,61 @@ def test_convert_file_refuses_a_link_at_the_output(
     link = output_dir / f"{input_file.stem}.{extension}"
     symlink_or_skip(link, outside / "referent")
 
-    with pytest.raises(OSError, match="symbolic link"):
+    # `inspect log convert` reports the link before it converts
+    refusal = PrerequisiteError if converter == "convert" else LinkRefusedError
+    with pytest.raises(refusal, match="symbolic link"):
         _CONVERTERS[converter](str(input_file), str(output_dir))
 
     assert link.is_symlink()
     assert list(outside.iterdir()) == []
     assert not list(output_dir.glob(".inspect_tmp_*"))
+
+
+@pytest.mark.parametrize("overwrite", [True, False], ids=["overwrite", "no-overwrite"])
+@pytest.mark.parametrize("stream", [False, 1], ids=["no-stream", "stream"])
+@pytest.mark.parametrize("to", ["eval", "json"])
+def test_convert_refuses_a_linked_output_with_advice_that_works(
+    tmp_path: pathlib.Path,
+    to: Literal["eval", "json"],
+    stream: int | bool,
+    overwrite: bool,
+) -> None:
+    source_file = tmp_path / "source" / "log.json"
+    _write_sample_log(str(source_file), [1])
+    # the output name is a link to a log of another sample
+    linked_log = tmp_path / "other" / f"log.{to}"
+    _write_sample_log(str(linked_log), [2])
+    original = linked_log.read_bytes()
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    link = output_dir / f"log.{to}"
+    symlink_or_skip(link, linked_log)
+
+    # reported as a link even without overwrite, which would not get past it
+    with pytest.raises(PrerequisiteError) as refused:
+        convert_eval_logs(
+            str(source_file), to, str(output_dir), overwrite=overwrite, stream=stream
+        )
+
+    advice = (
+        " is a symbolic link. Keep the same input and choose an --output-dir "
+        "where the output filename does not exist."
+    )
+    shown = Text.from_markup(str(refused.value.message)).plain
+    assert shown.startswith("The output path ") and shown.endswith(advice)
+    assert pathlib.Path(shown.removeprefix("The output path ")[: -len(advice)]) == link
+    assert link.is_symlink() and linked_log.read_bytes() == original
+    assert [path.name for path in output_dir.iterdir()] == [link.name]
+
+    # following the advice gives a log of the input's sample only
+    fresh_dir = tmp_path / "fresh"
+    convert_eval_logs(
+        str(source_file), to, str(fresh_dir), overwrite=overwrite, stream=stream
+    )
+
+    converted = str(fresh_dir / f"log.{to}")
+    assert [sample.id for sample in read_eval_log(converted).samples or []] == [1]
+    assert [summary.id for summary in read_eval_log_sample_summaries(converted)] == [1]
 
 
 def test_chunked_convert_in_place_keeps_the_file(tmp_path: pathlib.Path) -> None:
@@ -537,15 +595,36 @@ def test_convert_in_place_preserves_reductions(
     assert converted.reductions == log.reductions
 
 
-def _write_four_sample_log(location: str) -> None:
+def test_convert_in_place_through_a_link_unstreamed_is_refused(
+    tmp_path: pathlib.Path,
+) -> None:
+    real_file = tmp_path / "real" / "log.eval"
+    _write_sample_log(str(real_file), [1])
+    original = real_file.read_bytes()
+    link_file = tmp_path / "log.eval"
+    symlink_or_skip(link_file, real_file)
+
+    # the streamed form replaces the file the link points to
+    with pytest.raises(PrerequisiteError, match="choose an --output-dir"):
+        convert_eval_logs(str(link_file), "eval", str(tmp_path), overwrite=True)
+
+    assert link_file.is_symlink() and real_file.read_bytes() == original
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["log.eval", "real"]
+
+
+def _write_sample_log(location: str, ids: list[int]) -> None:
     input_file = (
         _TESTS_DIR
         / "test_list_logs/2024-11-05T13-32-37-05-00_input-task_hxs4q9azL3ySGkjJirypKZ.eval"
     )
     log = read_eval_log(str(input_file))
     assert log.samples
-    log.samples = [log.samples[0].model_copy(update={"id": id}) for id in range(1, 5)]
+    log.samples = [log.samples[0].model_copy(update={"id": id}) for id in ids]
     write_eval_log(log, location)
+
+
+def _write_four_sample_log(location: str) -> None:
+    _write_sample_log(location, [1, 2, 3, 4])
 
 
 @pytest.mark.parametrize("stream", [1, 2])

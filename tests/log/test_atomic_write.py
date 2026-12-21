@@ -11,7 +11,11 @@ import pytest
 from test_helpers.utils import symlink_or_skip
 
 from inspect_ai._util import atomic_write as atomic_write_module
-from inspect_ai._util.atomic_write import atomic_write, atomic_write_bytes
+from inspect_ai._util.atomic_write import (
+    LinkRefusedError,
+    atomic_write,
+    atomic_write_bytes,
+)
 from inspect_ai.log import EvalLog, EvalSample, read_eval_log, write_eval_log
 from inspect_ai.log._recorders.recorder import SampleRecordKey
 
@@ -469,9 +473,13 @@ class TestAtomicWriteSymlinks:
     ) -> None:
         link, referent = _link_outside(tmp_path, "link.log", referent_exists)
 
-        with pytest.raises(OSError, match="symbolic link"):
+        with pytest.raises(LinkRefusedError) as refused:
             atomic_write_bytes(str(link), b"new")
 
+        # no advice: what to do next depends on the caller
+        assert str(refused.value) == (
+            f"{link} is a symbolic link, which Inspect does not write through."
+        )
         _assert_refused_not_followed(link, referent, referent_exists)
 
     @pytest.mark.parametrize("referent_exists", [True, False])

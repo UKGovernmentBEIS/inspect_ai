@@ -75,6 +75,7 @@ from inspect_ai._eval.task.enqueue import get_run_queue
 from inspect_ai._eval.task.resolved import ResolvedTask
 from inspect_ai._eval.task.task import task_with
 from inspect_ai._util.asyncfiles import AsyncFilesystem
+from inspect_ai._util.atomic_write import LinkRefusedError
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import basename, file, filesystem, local_path, size_in_mb
 from inspect_ai._util.json import to_json_str_safe
@@ -1072,8 +1073,12 @@ def test_log_dir_file_write_is_refused_by_the_open(
         return real_open(path, flags, mode)
 
     monkeypatch.setattr(os, "open", link_then_open)
-    with pytest.raises(OSError, match="symbolic link"):
+    with pytest.raises(LinkRefusedError) as refused:
         write_log_dir_file(str(target), b"{}")
+
+    assert str(refused.value) == (
+        f"{target} is a symbolic link, which Inspect does not write through."
+    )
 
     _assert_link_not_followed(tmp_path / "outside" / "referent", referent_exists)
     assert target.is_symlink()
