@@ -278,6 +278,13 @@ async def recover_eval_log_async(
             "error_message requires status='error': a cancelled log has no error."
         )
 
+    for url in (log, output):
+        # s3fs `rm`, `mv` and `find` read a '?' as a wildcard
+        if url is not None and "?" in url and filesystem(url).is_s3():
+            raise RecoveryNotAvailable(
+                f"{url} cannot be recovered: an S3 path with '?' is not supported."
+            )
+
     # Step 1: Read the crashed .eval file metadata
     try:
         crashed = await read_crashed_eval_log(log)

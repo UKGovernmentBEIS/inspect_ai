@@ -2441,6 +2441,10 @@ def latest_completed_task_eval_logs(
             for id_log in id_logs[1:]:
                 if id_log.header.eval.eval_id in keep_eval_ids:
                     continue
+                if fs.is_s3() and "?" in id_log.info.name:
+                    # s3fs `rm` reads a '?' as a wildcard
+                    logger.info(f"Not removing '{id_log.info.name}': it has a '?'")
+                    continue
                 try:
                     if id_log.header.status == "started":
                         if id_log.header.eval.run_id not in owned_run_ids:
