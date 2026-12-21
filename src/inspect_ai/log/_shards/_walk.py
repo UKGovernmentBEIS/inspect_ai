@@ -17,7 +17,6 @@ from inspect_ai._util._async import tg_collect
 from inspect_ai._util.asyncfiles import (
     AsyncFilesystem,
     DirListing,
-    is_s3_filename,
     s3_bucket_and_key,
 )
 from inspect_ai._util.constants import EVAL_LOG_FORMAT
@@ -50,7 +49,7 @@ def check_s3_location(location: str, error: type[Exception] = ValueError) -> Non
     Raises:
         Exception: `error`, when `location` is such an S3 URL.
     """
-    if not is_s3_filename(location):
+    if not location.startswith(("s3://", "s3a://")):
         return
     try:
         bucket_and_key = "{}/{}".format(*s3_bucket_and_key(location))

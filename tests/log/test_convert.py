@@ -726,8 +726,13 @@ def test_convert_a_directory_from_an_s3_root_with_a_trailing_slash(
     ],
 )
 @pytest.mark.parametrize("root", ["bucket", "access-point"])
+@pytest.mark.parametrize("scheme", ["s3", "s3a"])
 def test_stream_convert_a_json_log_from_an_s3_root(
-    s3_access_point: tuple[str, str], tmp_path: pathlib.Path, root: str, name: str
+    s3_access_point: tuple[str, str],
+    tmp_path: pathlib.Path,
+    root: str,
+    name: str,
+    scheme: str,
 ) -> None:
     """The header and the samples come from the listed key, not from `/<key>`."""
     access_point, bucket = s3_access_point
@@ -741,7 +746,7 @@ def test_stream_convert_a_json_log_from_an_s3_root(
     log.eval.task = "other"
     write_eval_log(log, str(other))
     s3.upload_file(str(other), bucket, f"/{name}")
-    source = f"s3://{bucket if root == 'bucket' else access_point}/"
+    source = f"{scheme}://{bucket if root == 'bucket' else access_point}/"
     output_dir = tmp_path / "out"
 
     convert_eval_logs(source, "eval", str(output_dir), stream=1)
@@ -2365,6 +2370,7 @@ def test_s3_bucket_root_converts(
     assert any(p.suffix == ".json" for p in output_dir.rglob("*"))
 
 
+@pytest.mark.parametrize("scheme", ["s3", "s3a"])
 @pytest.mark.parametrize("log_format", ["eval", "json"])
 @pytest.mark.parametrize("converter", ["atif", "eee"])
 def test_s3_source_with_an_unsupported_name_is_refused(
@@ -2372,6 +2378,7 @@ def test_s3_source_with_an_unsupported_name_is_refused(
     mock_s3: None,
     converter: str,
     log_format: Literal["eval", "json"],
+    scheme: str,
 ) -> None:
     """Conversion refuses an S3 source with `#` in its name."""
     logs = inspect_eval(
@@ -2384,7 +2391,7 @@ def test_s3_source_with_an_unsupported_name_is_refused(
         log_format=log_format,
         display="none",
     )
-    prefix = f"{tmp_path.name}-{converter}-{log_format}"
+    prefix = f"{tmp_path.name}-{converter}-{log_format}-{scheme}"
     keys = [
         f"{prefix}/run.{log_format}",
         f"{prefix}/run.{log_format}#copy.{log_format}",
@@ -2392,7 +2399,7 @@ def test_s3_source_with_an_unsupported_name_is_refused(
     for log, key in zip(logs, keys):
         assert log.location
         boto3.client("s3").upload_file(log.location, "test-bucket", key)
-    sources = [f"s3://test-bucket/{key}" for key in keys]
+    sources = [f"{scheme}://test-bucket/{key}" for key in keys]
     output_dir = str(tmp_path / "out")
     with pytest.raises(ValueError, match="cannot be used"):
         if converter == "atif":

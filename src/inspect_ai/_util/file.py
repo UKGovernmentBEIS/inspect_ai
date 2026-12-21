@@ -134,6 +134,18 @@ def open_file(
     return fsspec.open(file, mode=mode, encoding=encoding, **options)
 
 
+@contextmanager
+def open_literal_path(file: str) -> Iterator[BinaryIO]:
+    """Open `file` for binary reading without the glob expansion of `fsspec.open`.
+
+    `fsspec.open` expands '?' and '*' in a path on some fsspec releases.
+    """
+    fs, path = fsspec.core.url_to_fs(file, **default_fs_options(file))
+    # `fs` closes an archive it opened when it is collected, so it outlives `f`
+    with fs.open(path, "rb") as f:
+        yield cast(BinaryIO, f)
+
+
 # utility to copy a file
 def copy_file(
     input_file: str,

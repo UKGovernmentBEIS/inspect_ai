@@ -21,7 +21,13 @@ from inspect_ai._util.constants import (
     get_deserializing_context,
 )
 from inspect_ai._util.error import EvalError
-from inspect_ai._util.file import absolute_file_path, file, filesystem, local_path
+from inspect_ai._util.file import (
+    absolute_file_path,
+    file,
+    filesystem,
+    local_path,
+    open_literal_path,
+)
 from inspect_ai._util.json import (
     is_ijson_float_overflow_error,
     is_ijson_int_overflow_error,
@@ -596,8 +602,7 @@ def _decimals_to_float(value: Any) -> Any:
 
 
 def _read_header_streaming(log_file: str) -> EvalLog:
-    # `file` expands '?' and '*' in a key on some fsspec releases
-    with filesystem(log_file).fs.open(log_file, "rb") as f:
+    with open_literal_path(log_file) as f:
         # Do low-level parsing to get the version number and also
         # detect the presence of results or error sections
         version, last_header_field = _scan_header_keys(f)

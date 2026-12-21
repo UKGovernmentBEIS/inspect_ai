@@ -109,7 +109,7 @@ def convert_eval_logs(
         path_is_dir = fs.info(path).type == "directory"
         if path_is_dir:
             target_dir = f"{output_dir}{output_fs.sep}{input_dir}"
-            root = path.rstrip(fs.sep) if is_s3_filename(path) else path
+            root = path.rstrip(fs.sep) if fs.is_s3() else path
             input_file = f"{root}{fs.sep}{input_file}"
             output_file_basename = input_name
         else:

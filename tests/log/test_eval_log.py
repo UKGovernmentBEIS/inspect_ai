@@ -4244,6 +4244,36 @@ def test_json_header_edit_at_a_question_mark_s3_key_keeps_its_own_header(
     )
 
 
+@pytest.mark.parametrize("archive", ["zip", "tar", "dir"])
+def test_json_header_read_through_a_chained_url(tmp_path: Path, archive: str) -> None:
+    import tarfile
+
+    log = eval(
+        Task(name="chained", dataset=[Sample(input="x", target="x")]),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        log_format="json",
+        display="none",
+    )[0]
+    archive_path = tmp_path / f"logs.{archive}"
+    if archive == "zip":
+        with ZipFile(archive_path, "w") as zf:
+            zf.write(log.location, "run.json")
+    elif archive == "tar":
+        with tarfile.open(archive_path, "w") as tf:
+            tf.add(log.location, "run.json")
+    if archive == "dir":
+        root = f"memory://chained-{uuid.uuid4().hex[:8]}"
+        filesystem(root).fs.pipe(f"{root}/run.json", Path(log.location).read_bytes())
+        location = f"dir://run.json::{root}"
+    else:
+        location = f"{archive}://run.json::{archive_path.as_uri()}"
+
+    header = read_eval_log(location, header_only=True, format="json")
+    assert header.eval == read_eval_log(location, format="json").eval
+    assert header.eval.task == "chained"
+
+
 # s3a:// log I/O routes as on main: a header write with a stale ETag is refused
 @pytest.mark.parametrize("log_format", ["eval", "json"])
 def test_s3a_header_write_with_a_stale_etag_is_refused(
