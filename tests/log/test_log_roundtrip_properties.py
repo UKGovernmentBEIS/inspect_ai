@@ -71,6 +71,7 @@ from inspect_ai.model import (
     ChatMessageUser,
     Content,
     ContentData,
+    ContentDocument,
     ContentText,
     GenerateConfig,
     ModelCall,
@@ -408,6 +409,21 @@ def test_assistant_empty_tool_calls_read_back_as_written() -> None:
     message = ChatMessageAssistant(content=[ContentText(text="text")], tool_calls=[])
     sample = _sample(messages=[message])
     _assert_same(resolve_sample_attachments(condense_sample(sample), "full"), sample)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="a document in a model event's input with an empty filename reads "
+    "back from a .eval log with a filename derived from its attachment key",
+)
+def test_document_with_empty_filename_reads_back_as_written(tmp_path: Path) -> None:
+    # a path with no name leaves the filename empty, and the text is long
+    # enough to be pooled as an attachment
+    document = ContentDocument(document="/" * 101, mime_type="application/octet-stream")
+    assert document.filename == ""
+    sample = _sample(events=[_model_event(input=[ChatMessageUser(content=[document])])])
+    _write_then_read(sample, os.fspath(tmp_path / "log.eval"))
 
 
 @pytest.mark.xfail(
