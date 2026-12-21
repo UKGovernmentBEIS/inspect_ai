@@ -19,7 +19,7 @@ FIRST_PARTY_PROVIDERS = frozenset(
 )
 
 FRONTIER_MODELS = {
-    "anthropic": "anthropic/claude-opus-5-5",
+    "anthropic": "anthropic/claude-opus-5-6",
     "openai": "openai/gpt-6-astra",
     "google": "google/gemini-4-carbon",
     "grok": "grok/grok-4.7",

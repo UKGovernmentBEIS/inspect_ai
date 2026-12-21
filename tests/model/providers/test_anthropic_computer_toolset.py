@@ -111,6 +111,16 @@ def first_block(param: MessageParam) -> dict[str, Any]:
         ("vertex/claude-fable-5-2", TOOLSET),
         ("azure/claude-fable-5-2", TOOLSET),
         ("bedrock/anthropic.claude-fable-5-2", LEGACY),
+        # Opus 5.6 and Sonnet 5.6 reject the legacy tool on every platform,
+        # and Bedrock and Foundry offer them the toolset
+        ("claude-opus-5-6", TOOLSET),
+        ("vertex/claude-opus-5-6", TOOLSET),
+        ("azure/claude-opus-5-6", TOOLSET),
+        ("bedrock/global.anthropic.claude-opus-5-6", TOOLSET),
+        ("claude-sonnet-5-6", TOOLSET),
+        ("vertex/claude-sonnet-5-6", TOOLSET),
+        ("azure/claude-sonnet-5-6", TOOLSET),
+        ("bedrock/global.anthropic.claude-sonnet-5-6", TOOLSET),
         # forward-compat: an unknown Claude 5 codename gets the toolset
         ("claude-saga-5", TOOLSET),
         # everything else keeps the legacy tool (prior behavior)
@@ -240,6 +250,10 @@ def test_computer_toolset_false_keeps_legacy_where_supported(
         "claude-fable-5-2",
         "vertex/claude-fable-5-2",
         "azure/claude-fable-5-2",
+        # Opus 5.6 and Sonnet 5.6 reject it everywhere
+        "azure/claude-opus-5-6",
+        "bedrock/global.anthropic.claude-opus-5-6",
+        "bedrock/global.anthropic.claude-sonnet-5-6",
     ],
 )
 def test_computer_toolset_false_rejected_where_legacy_unsupported(
