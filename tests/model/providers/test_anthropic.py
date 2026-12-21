@@ -6093,9 +6093,10 @@ def _sdk_assistant_block_types() -> list[str]:
     return sorted(types)
 
 
-# Block types the conversion skips with a warning: Inspect never sends the
-# request that produces them (a tool search tool, a container upload, or the MCP
-# connector beta that lists tools).
+# Block types the conversion skips with a warning. Inspect's own requests don't
+# produce them (it declares no tool search tool and uploads no container
+# files, and its MCP beta doesn't list tools); the public converters can meet
+# them in replies to requests Inspect didn't build.
 _UNSUPPORTED_ASSISTANT_BLOCK_TYPES = {
     "container_upload",
     "mcp_tool_listing",
@@ -6117,8 +6118,9 @@ def test_anthropic_assistant_block_types_are_read_or_warned(
 
     The block is built as the non-beta client builds a response, which parses a
     type it doesn't know as a loose `TextBlock`. A new SDK block type fails here
-    until it is handled or listed in `_UNSUPPORTED_ASSISTANT_BLOCK_TYPES`. This
-    checks dispatch only; each handler's conversion has its own tests.
+    until it is handled or listed in `_UNSUPPORTED_ASSISTANT_BLOCK_TYPES`. A
+    skipped block leaves the rest of the reply. This checks dispatch only; each
+    handler's conversion has its own tests.
     """
     from anthropic._models import construct_type
     from anthropic.types import Message
@@ -6139,19 +6141,25 @@ def test_anthropic_assistant_block_types_are_read_or_warned(
                 "type": "message",
                 "role": "assistant",
                 "model": "claude",
-                "content": [{"type": block_type}],
+                "content": [{"type": "text", "text": "kept"}, {"type": block_type}],
                 "stop_reason": "end_turn",
                 "usage": {"input_tokens": 1, "output_tokens": 1},
             },
         ),
     )
     init_sample_anthropic_assistant_internal()
-    try:
-        content_and_tool_calls_from_assistant_content_blocks(message.content, [])
-    except Exception:
-        # a handler may fail on the empty block; only the fallback matters
-        pass
+    skipped = f"'{block_type}' is not supported and was skipped"
 
-    warned = f"'{block_type}' is not supported and was skipped" in caplog.text
-    expected = block_type in {*_UNSUPPORTED_ASSISTANT_BLOCK_TYPES, _UNKNOWN_BLOCK_TYPE}
-    assert warned == expected, block_type
+    if block_type in {*_UNSUPPORTED_ASSISTANT_BLOCK_TYPES, _UNKNOWN_BLOCK_TYPE}:
+        content, _ = content_and_tool_calls_from_assistant_content_blocks(
+            message.content, []
+        )
+        assert content == [ContentText(text="kept")]
+        assert skipped in caplog.text
+    else:
+        try:
+            content_and_tool_calls_from_assistant_content_blocks(message.content, [])
+        except Exception:
+            # a handler may fail on the empty block; only the fallback matters
+            pass
+        assert skipped not in caplog.text

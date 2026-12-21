@@ -5260,8 +5260,8 @@ def content_and_tool_calls_from_assistant_content_blocks(
                     )
                 )
             case _:
-                # the block stays in the ModelCall log; a refusal here would
-                # break the public converters on replies Inspect didn't request
+                # skip rather than raise: the public converters read replies to
+                # requests Inspect didn't build, and the rest of the reply stands
                 warn_once(
                     logger,
                     "Anthropic assistant content block type "

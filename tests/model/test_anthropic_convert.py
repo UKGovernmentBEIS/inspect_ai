@@ -1,5 +1,7 @@
 """Tests for Anthropic model API conversion functions."""
 
+from typing import cast
+
 from anthropic.types import (
     AssistantMessageParam,
     CitationsConfigParam,
@@ -390,3 +392,65 @@ async def test_model_output_from_anthropic_mixed_content() -> None:
     assert message_obj.tool_calls is not None
     assert len(message_obj.tool_calls) == 1
     assert message_obj.tool_calls[0].function == "search"
+
+
+async def test_messages_from_anthropic_reads_beta_client_history() -> None:
+    """History holding a beta client's reply blocks converts like the non-beta ones.
+
+    Appending `response.content` to the history is how the SDK continues a
+    conversation, so a beta client puts its own block classes there.
+    """
+    from anthropic.types import MessageParam
+    from anthropic.types.beta import BetaMessage
+
+    from inspect_ai.model import messages_from_anthropic
+
+    reply = BetaMessage.model_validate(
+        {
+            "id": "msg_beta",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-4-8",
+            "content": [
+                {"type": "thinking", "thinking": "Look it up.", "signature": "sig"},
+                {
+                    "type": "text",
+                    "text": "Reykjavik is the capital.",
+                    "citations": [
+                        {
+                            "type": "web_search_result_location",
+                            "cited_text": "Reykjavik is the capital of Iceland.",
+                            "encrypted_index": "idx",
+                            "title": "Iceland",
+                            "url": "https://example.com/iceland",
+                        }
+                    ],
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "lookup",
+                    "input": {"q": "population"},
+                },
+            ],
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+    )
+    history = cast(
+        list[MessageParam], [{"role": "assistant", "content": reply.content}]
+    )
+
+    [message] = await messages_from_anthropic(history)
+
+    assert isinstance(message, ChatMessageAssistant)
+    assert isinstance(message.content, list)
+    reasoning, text = message.content
+    assert isinstance(reasoning, ContentReasoning)
+    assert reasoning.summary == "Look it up."
+    assert isinstance(text, ContentText)
+    assert text.citations is not None
+    assert text.citations[0].cited_text == "Reykjavik is the capital of Iceland."
+    assert message.tool_calls is not None
+    assert message.tool_calls[0].function == "lookup"

@@ -1,3 +1,5 @@
+from typing import cast
+
 from anthropic.types import (
     CitationCharLocation,
     CitationCharLocationParam,
@@ -11,6 +13,7 @@ from anthropic.types import (
     TextCitation,
     TextCitationParam,
 )
+from anthropic.types.beta import BetaTextCitation
 
 from inspect_ai._util.citation import (
     Citation,
@@ -19,8 +22,21 @@ from inspect_ai._util.citation import (
     UrlCitation,
 )
 
+_NON_BETA_CITATIONS = (
+    CitationCharLocation,
+    CitationContentBlockLocation,
+    CitationPageLocation,
+    CitationsSearchResultLocation,
+    CitationsWebSearchResultLocation,
+)
 
-def to_inspect_citation(input: TextCitation | TextCitationParam) -> Citation:
+
+def to_inspect_citation(
+    input: TextCitation | BetaTextCitation | TextCitationParam,
+) -> Citation:
+    # a beta citation has the same fields under the same `type`: read it as one
+    if not isinstance(input, dict) and not isinstance(input, _NON_BETA_CITATIONS):
+        input = cast(TextCitationParam, input.model_dump())
     if isinstance(input, dict):
         if input["type"] == "char_location":
             input = CitationCharLocation.model_validate(input)
