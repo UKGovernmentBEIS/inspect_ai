@@ -773,6 +773,43 @@ class TestGetModelInputTokens:
         assert bedrock_info is not None
         assert bedrock_info.snapshot == "20260928"
 
+    def test_claude_opus_5_6(self):
+        """Test that Claude Opus 5.6 reports 1MM input tokens."""
+        model = get_model("anthropic/claude-opus-5-6")
+        tokens = get_model_input_tokens(model)
+        assert tokens == 1_000_000
+        # distinguishes the explicit entry from a fuzzy match of opus-5-5
+        info = get_model_info("anthropic/claude-opus-5-6")
+        assert info is not None
+        assert info.snapshot == "20261221"
+        assert str(info.release_date) == "2026-12-21"
+        assert str(info.knowledge_cutoff_date) == "2026-10-01"
+        assert info.output_tokens == 128_000
+        assert info.reasoning_effort_default == "medium"
+        # the Bedrock id resolves to the same entry via its alias
+        bedrock_info = get_model_info("bedrock/anthropic.claude-opus-5-6")
+        assert bedrock_info is not None
+        assert bedrock_info.snapshot == "20261221"
+
+    def test_claude_sonnet_5_6(self):
+        """Test that Claude Sonnet 5.6 reports 1MM input tokens."""
+        model = get_model("anthropic/claude-sonnet-5-6")
+        tokens = get_model_input_tokens(model)
+        assert tokens == 1_000_000
+        # distinguishes the explicit entry from a fuzzy match of sonnet-5-5
+        info = get_model_info("anthropic/claude-sonnet-5-6")
+        assert info is not None
+        assert info.snapshot == "20261221"
+        assert str(info.release_date) == "2026-12-21"
+        assert str(info.knowledge_cutoff_date) == "2026-10-01"
+        assert info.output_tokens == 128_000
+        # unlike Sonnet 5.5, whose default is `high`
+        assert info.reasoning_effort_default == "medium"
+        # the Bedrock id resolves to the same entry via its alias
+        bedrock_info = get_model_info("bedrock/anthropic.claude-sonnet-5-6")
+        assert bedrock_info is not None
+        assert bedrock_info.snapshot == "20261221"
+
     def test_claude_haiku_5_5(self):
         """Test that Claude Haiku 5.5 reports 1MM input tokens."""
         model = get_model("anthropic/claude-haiku-5-5")

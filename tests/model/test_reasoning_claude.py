@@ -123,6 +123,37 @@ async def test_reasoning_claude_haiku_5_5():
 
 @pytest.mark.anyio
 @skip_if_no_anthropic
+@pytest.mark.parametrize("model_name", ["claude-opus-5-6", "claude-sonnet-5-6"])
+async def test_reasoning_claude_5_6(model_name: str):
+    # same shape as the Opus 5.5 test above
+    model = get_model(f"anthropic/{model_name}")
+    output = await model.generate(
+        "Solve 3*x^3-5*x=1",
+        config=GenerateConfig(reasoning_effort="high", max_tokens=8192),
+    )
+    assert "<think>" not in output.completion
+    content = output.choices[0].message.content
+    assert isinstance(content, list)
+    assert isinstance(content[0], ContentReasoning)
+    assert content[0].reasoning.strip()
+
+
+@pytest.mark.anyio
+@skip_if_no_anthropic
+@pytest.mark.parametrize("model_name", ["claude-opus-5-6", "claude-sonnet-5-6"])
+async def test_reasoning_claude_5_6_none_keeps_thinking_on(model_name: str):
+    # both reject every setting that turns thinking off, so `none` must not
+    # send one (Sonnet 5.5's `between_tools` returns a 400 on Sonnet 5.6)
+    model = get_model(f"anthropic/{model_name}")
+    output = await model.generate(
+        "Reply with the word ok.",
+        config=GenerateConfig(reasoning_effort="none", max_tokens=4096),
+    )
+    assert output.completion
+
+
+@pytest.mark.anyio
+@skip_if_no_anthropic
 async def test_reasoning_claude_fable_5_1():
     # Fable 5.1 (like Fable 5) always thinks and rejects an explicit
     # reasoning_tokens budget, so drive thinking via reasoning_effort only. It

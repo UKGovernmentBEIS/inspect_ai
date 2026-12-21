@@ -12,9 +12,11 @@
 | anthropic/claude-opus-4-8 | high |
 | anthropic/claude-opus-5 | high |
 | anthropic/claude-opus-5-5 | medium |
+| anthropic/claude-opus-5-6 | medium |
 | anthropic/claude-sonnet-4-6 | adaptive |
 | anthropic/claude-sonnet-5 | high |
 | anthropic/claude-sonnet-5-5 | high |
+| anthropic/claude-sonnet-5-6 | medium |
 | deepseek/deepseek-flash | high |
 | deepseek/deepseek-reasoner | no effort scale |
 | deepseek/deepseek-v4-flash | high |

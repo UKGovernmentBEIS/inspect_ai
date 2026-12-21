@@ -169,6 +169,8 @@ _ALWAYS = AdaptiveOnly(off=None)
             "xhigh+max",
             128_000,
         ),
+        # Sonnet 5.6 rejects `between_tools` as well as `disabled`
+        ("claude-sonnet-5-6", _ALWAYS, "xhigh+max", 128_000),
         ("claude-opus-5", _OFF_TO_HIGH, "xhigh+max", 128_000),
         ("claude-opus-5-5", _ALWAYS, "xhigh+max", 128_000),
         ("claude-opus-5-6", _ALWAYS, "xhigh+max", 128_000),
@@ -204,8 +206,10 @@ def test_claude_capabilities(
         ("claude-sonnet-4-9", False),
         ("claude-sonnet-5", False),
         ("claude-sonnet-5-5", True),
+        ("claude-sonnet-5-6", True),
         ("claude-opus-5", True),
         ("claude-opus-5-5", True),
+        ("claude-opus-5-6", True),
         ("claude-haiku-5", True),
         ("claude-haiku-5-5", False),
         ("claude-haiku-5-6", False),
@@ -278,6 +282,7 @@ def test_memory_on_bedrock(name: str, expected: bool) -> None:
         # Haiku 5.5 takes one, unlike the other 5.5 releases
         ("claude-haiku-5-5", True),
         ("claude-sonnet-5-5", False),
+        ("claude-sonnet-5-6", False),
         ("claude-opus-5-5", False),
         ("claude-opus-5-6", False),
         ("claude-fable-5-1", False),
@@ -455,6 +460,11 @@ def test_a_release_name_gets_its_row(name: str, same_as: str) -> None:
             Off("between_tools", "high"),
         ),
         ("claude-opus-5-5", Config(reasoning_effort="none"), Unset()),
+        # Opus 5.6 and Sonnet 5.6 always think, so `none` leaves thinking on
+        ("claude-opus-5-6", Config(reasoning_effort="none"), Unset()),
+        ("claude-sonnet-5-6", Config(reasoning_effort="none"), Unset()),
+        ("claude-sonnet-5-6", Config(reasoning_effort="low"), Adaptive("low")),
+        ("claude-sonnet-5-6", Config(reasoning_effort="max"), Adaptive("max")),
         ("claude-fable-5-2", Config(reasoning_effort="none"), Unset()),
         # a budget the model rejects still resolves: providers decide what to do
         ("claude-opus-4-8", Config(reasoning_tokens=4096), Budget(4096)),
