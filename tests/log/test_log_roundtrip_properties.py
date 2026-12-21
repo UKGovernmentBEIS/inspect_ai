@@ -152,11 +152,15 @@ def _sample(**fields: Any) -> EvalSample:
 
 
 def _condense(sample: EvalSample) -> EvalSample | None:
-    """Condense the sample, or None when it is too deep for the log writer."""
+    """Condense the sample, or None when it is too deep for the log writer.
+
+    Writability is checked before condensing, which may change the sample.
+    """
+    writable = is_log_serializable(sample)
     try:
         return condense_sample(sample, log_images=True)
     except SampleSerializationError:
-        assert not is_log_serializable(sample), "refused a sample the writer can write"
+        assert not writable, "refused a sample the writer can write"
         return None
 
 
@@ -333,7 +337,15 @@ def test_comparable_tells_apart_what_the_log_keeps() -> None:
     assert _comparable(0.0) != _comparable(-0.0)
 
 
-# Bugs the properties found, each as a minimal reproduction.
+# Bugs the properties found, each as a minimal reproduction. Each `xfail`
+# matches only the error its bug raises, so a fix gives a strict XPASS and
+# any other failure fails the test.
+
+
+def _known_bug(reason: str, error: type[Exception], match: str) -> pytest.MarkDecorator:
+    return pytest.mark.xfail(
+        strict=True, raises=pytest.RaisesExc(error, match=match), reason=reason
+    )
 
 
 def _nested(depth: int) -> Any:
@@ -343,11 +355,11 @@ def _nested(depth: int) -> Any:
     return value
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="condensing replaces JSON nested past MAX_JSON_VALUE_DEPTH even "
-    "when the log writer could write it",
+@_known_bug(
+    "condensing replaces JSON nested past MAX_JSON_VALUE_DEPTH even when the "
+    "log writer could write it",
+    AssertionError,
+    r"^\.events\[0\]\.data[.k\[0\]]*: read back '<max nesting depth exceeded>'",
 )
 def test_writable_deep_content_survives_condensing() -> None:
     sample = _sample(events=[InfoEvent(data=_nested(MAX_JSON_VALUE_DEPTH + 1))])
@@ -356,10 +368,10 @@ def test_writable_deep_content_survives_condensing() -> None:
     _assert_same(resolve_sample_attachments(condense_sample(sample), "full"), expected)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=ValidationError,
-    reason="an InfoEvent with data=None is written without its data",
+@_known_bug(
+    "an InfoEvent with data=None is written without its data",
+    ValidationError,
+    r"\bevents\.0\.info\.data\n\s*Field required",
 )
 @pytest.mark.parametrize("log_format", ["eval", "json"])
 def test_info_event_with_none_data_reads_back(tmp_path: Path, log_format: str) -> None:
@@ -369,10 +381,10 @@ def test_info_event_with_none_data_reads_back(tmp_path: Path, log_format: str) -
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=ValueError,
-    reason="the .json reader's nesting limit is below the writer's",
+@_known_bug(
+    "the .json reader's nesting limit is below the writer's",
+    ValueError,
+    "^recursion limit exceeded",
 )
 def test_json_log_with_deep_content_reads(tmp_path: Path) -> None:
     sample = _sample(metadata={"k": _nested(200)})
@@ -380,11 +392,10 @@ def test_json_log_with_deep_content_reads(tmp_path: Path) -> None:
     _write_then_read(sample, _snapshot(sample), os.fspath(tmp_path / "log.json"))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=ValueError,
-    reason="to_json_safe escapes lone surrogates in values but not in keys "
-    "(issue #5229)",
+@_known_bug(
+    "to_json_safe escapes lone surrogates in values but not in keys (issue #5229)",
+    ValueError,
+    r"'\\ud800' in position 0: surrogates not allowed",
 )
 @pytest.mark.parametrize("log_format", ["eval", "json"])
 def test_surrogate_in_nested_key_writes(tmp_path: Path, log_format: str) -> None:
@@ -394,10 +405,10 @@ def test_surrogate_in_nested_key_writes(tmp_path: Path, log_format: str) -> None
     assert read_eval_log(log_file).samples
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="condensing drops an empty ModelCall.response to None",
+@_known_bug(
+    "condensing drops an empty ModelCall.response to None",
+    AssertionError,
+    r"^\.events\[0\]\.call\.response: read back None, written \{\}\n",
 )
 def test_model_call_empty_response_reads_back_as_written() -> None:
     event = ModelEvent(
@@ -414,10 +425,10 @@ def test_model_call_empty_response_reads_back_as_written() -> None:
     _assert_same(resolve_sample_attachments(condense_sample(sample), "full"), expected)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="condensing turns tool_calls=[] into None when the content is a list",
+@_known_bug(
+    "condensing turns tool_calls=[] into None when the content is a list",
+    AssertionError,
+    r"^\.messages\[0\]\.tool_calls: read back None, written \[\]\n",
 )
 def test_assistant_empty_tool_calls_read_back_as_written() -> None:
     message = ChatMessageAssistant(content=[ContentText(text="text")], tool_calls=[])
@@ -426,27 +437,27 @@ def test_assistant_empty_tool_calls_read_back_as_written() -> None:
     _assert_same(resolve_sample_attachments(condense_sample(sample), "full"), expected)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="a document in a model event's input with an empty filename reads "
-    "back from a .eval log with a filename derived from its attachment key",
+@_known_bug(
+    "a document in a model event's input with an empty filename reads back "
+    "from a .eval log with a filename derived from its attachment key",
+    AssertionError,
+    r"^\.events\[0\]\.input\[0\]\.content\[0\]\.filename: "
+    r"read back '[0-9a-f]{32}', written ''\n",
 )
 def test_document_with_empty_filename_reads_back_as_written(tmp_path: Path) -> None:
     # a path with no name leaves the filename empty, and the text is long
     # enough to be pooled as an attachment
     document = ContentDocument(document="/" * 101, mime_type="application/octet-stream")
-    assert document.filename == ""
     sample = _sample(events=[_model_event(input=[ChatMessageUser(content=[document])])])
     _write_then_read(sample, _snapshot(sample), os.fspath(tmp_path / "log.eval"))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="the sample buffer writes each event as the JSON root, and event "
-    "models do not set ser_json_inf_nan, so NaN in a field typed Any (subtask "
-    "input and result, tool call arguments) becomes null",
+@_known_bug(
+    "the sample buffer writes each event as the JSON root, and event models do "
+    "not set ser_json_inf_nan, so NaN in a field typed Any (subtask input and "
+    "result, tool call arguments) becomes null",
+    AssertionError,
+    r"^result read back as None\n",
 )
 def test_sample_buffer_keeps_non_finite_floats(tmp_path: Path) -> None:
     event = SubtaskEvent(name="subtask", input={}, result=math.nan)
@@ -458,7 +469,9 @@ def test_sample_buffer_keeps_non_finite_floats(tmp_path: Path) -> None:
     assert data is not None
     [read_back] = reconstruct_events(data)
     assert isinstance(read_back, SubtaskEvent)
-    assert isinstance(read_back.result, float) and math.isnan(read_back.result)
+    assert isinstance(read_back.result, float) and math.isnan(read_back.result), (
+        f"result read back as {read_back.result!r}"
+    )
 
 
 def _model_event(
@@ -478,11 +491,12 @@ _LONG_TEXT = "x" * 150
 _POOLED_BLOCK = "x" * 110
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="resolving takes a stored completion equal to the condensed text of "
-    "the first choice for one derived from it (logs before 0.3.123)",
+@_known_bug(
+    "resolving takes a stored completion equal to the condensed text of the "
+    "first choice for one derived from it (logs before 0.3.123)",
+    AssertionError,
+    r"^\.events\[0\]\.output\.completion: read back 'x+(\\n)?', "
+    r"written 'attachment://[0-9a-f]{32}(\\n)?'\n",
 )
 @pytest.mark.parametrize(
     "content, completion",
@@ -508,11 +522,12 @@ def test_completion_equal_to_a_reference_reads_back_as_written(
     _assert_same(resolve_sample_attachments(condense_sample(sample), "full"), expected)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="the message pool key encodes NaN and None alike, so a version of a "
-    "message that changes one to the other reads back as the earlier version",
+@_known_bug(
+    "the message pool key encodes NaN and None alike, so a version of a message "
+    "that changes one to the other reads back as the earlier version",
+    AssertionError,
+    r"^\.events\[1\]\.input\[0\]\.content\[0\]\.data\.k: "
+    r"read back None, written \('float', 'nan'\)\n",
 )
 def test_message_versions_with_one_pool_key_read_back() -> None:
     message = ChatMessageUser(content=[ContentData(data={"k": None})])
