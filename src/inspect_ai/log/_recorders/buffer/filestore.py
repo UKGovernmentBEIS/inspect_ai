@@ -399,7 +399,7 @@ class SampleBufferFilestore(SampleBuffer):
             return self._local.read_manifest()
         # `open_file` expands '?' and '*' in a key on some fsspec releases
         try:
-            with self._fs.fs.open(self._manifest_file(), "r") as f:
+            with self._fs.fs.open(self._manifest_file(), "rb") as f:
                 contents = f.read()
                 return Manifest.model_validate_json(contents)
         except FileNotFoundError:
