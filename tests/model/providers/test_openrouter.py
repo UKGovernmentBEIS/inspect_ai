@@ -5,6 +5,7 @@ errors returned in a 200 response.
 """
 
 import json
+from pathlib import Path
 from typing import Any, Callable, Coroutine
 
 import httpx2
@@ -15,7 +16,7 @@ from inspect_ai.model import Model, get_model
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model import RetryDecision
 from inspect_ai.model._model_call import ModelCall
-from inspect_ai.model._model_output import ModelOutput, ModelUsage
+from inspect_ai.model._model_output import ModelOutput, ModelUsage, StopDetails
 from inspect_ai.model._openai import OpenAIResponseError
 from inspect_ai.model._providers.openrouter import (
     OpenRouterAPI,
@@ -1331,3 +1332,106 @@ async def test_generate_streamed_top_level_error_chunk_retries() -> None:
 
     assert len(requests) == 2
     assert output.completion == "ok"
+
+
+_GEMINI_BLOCK = "Gemini blocked the request: PROHIBITED_CONTENT"
+
+
+def _gemini_model(
+    handler: Callable[[httpx2.Request], Coroutine[None, None, httpx2.Response]],
+) -> Model:
+    return get_model(
+        "openrouter/google/gemini-3.1-flash-lite",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
+        memoize=False,
+    )
+
+
+async def test_generate_gemini_content_block_scorable_in_eval(tmp_path: Path) -> None:
+    """HTTP 200 code-400 Gemini block becomes a scorable content_filter output."""
+    from inspect_ai import Task, eval_async
+    from inspect_ai.dataset import Sample
+    from inspect_ai.event._model import ModelEvent
+    from inspect_ai.scorer import includes
+
+    requests: list[httpx2.Request] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(
+            200, json={"error": {"code": 400, "message": _GEMINI_BLOCK}}
+        )
+
+    async with _gemini_model(handler) as model:
+        logs = await eval_async(
+            Task(
+                dataset=[Sample(input="hello", target="PROHIBITED_CONTENT")],
+                scorer=includes(),
+            ),
+            model=model,
+            max_retries=1,
+            log_dir=str(tmp_path),
+        )
+
+    assert len(requests) == 1
+    assert logs[0].status == "success"
+    assert logs[0].samples is not None
+    sample = logs[0].samples[0]
+    assert sample.error is None
+    assert sample.output.stop_reason == "content_filter"
+    assert sample.output.completion == _GEMINI_BLOCK
+    assert sample.output.choices[0].stop_details == StopDetails(
+        type="refusal", explanation=_GEMINI_BLOCK
+    )
+    assert sample.output.model == "google/gemini-3.1-flash-lite"
+    assert sample.scores is not None and sample.scores["includes"].value == "C"
+    event = next(e for e in sample.events if isinstance(e, ModelEvent))
+    assert event.error is None
+    assert event.call is not None and event.call.error is True
+    assert event.call.response is not None
+    assert event.call.response["error"] == {"code": 400, "message": _GEMINI_BLOCK}
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"error": {"code": 400, "message": "Invalid request"}},
+        {"error": {"code": 403, "message": _GEMINI_BLOCK}},
+        {"error": {"code": 400, "message": "Gemini blocked the request: OTHER"}},
+        _completion(
+            "partial",
+            finish_reason="error",
+            error={"code": 400, "message": _GEMINI_BLOCK},
+        ),
+    ],
+)
+async def test_generate_other_openrouter_errors_still_raise(
+    response: dict[str, Any],
+) -> None:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json=response)
+
+    async with _gemini_model(handler) as model:
+        with pytest.raises(OpenRouterError):
+            await model.generate("hello", config=GenerateConfig(max_retries=1))
+
+
+@pytest.mark.parametrize("tokens", [None, 12])
+async def test_gemini_block_usage(tokens: int | None) -> None:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        body: dict[str, Any] = {"error": {"code": 400, "message": _GEMINI_BLOCK}}
+        if tokens is not None:
+            body["usage"] = {
+                "prompt_tokens": tokens,
+                "completion_tokens": 0,
+                "total_tokens": tokens,
+            }
+        return httpx2.Response(200, json=body)
+
+    async with _gemini_model(handler) as model:
+        output = await model.generate("hello", config=GenerateConfig(max_retries=1))
+    assert output._rejection is (tokens is None)
+    if tokens is not None:
+        assert output.usage is not None and output.usage.input_tokens == tokens
