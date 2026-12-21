@@ -1076,9 +1076,7 @@ def test_log_dir_file_write_is_refused_by_the_open(
     with pytest.raises(LinkRefusedError) as refused:
         write_log_dir_file(str(target), b"{}")
 
-    assert str(refused.value) == (
-        f"{target} is a symbolic link, which Inspect does not write through."
-    )
+    assert str(refused.value) == f"{target} is a symbolic link."
 
     _assert_link_not_followed(tmp_path / "outside" / "referent", referent_exists)
     assert target.is_symlink()

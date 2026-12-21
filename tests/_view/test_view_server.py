@@ -630,14 +630,11 @@ def test_api_log_edit_of_a_linked_json_log_returns_400(
     )
 
     assert resp.status_code == 400
-    assert resp.json() == {
-        "detail": "This log is a symbolic link, which Inspect does not write "
-        "through. To edit it, open the log file the link resolves to."
-    }
+    assert resp.json() == {"detail": "This log is a symbolic link."}
     assert (view_client.log_dir / json_name).is_symlink()
     assert real_json.read_bytes() == original
 
-    # following the advice: the same edit of the log the link resolves to
+    # the same edit of the regular file is saved
     resp = view_client.frontend_request(
         "POST", view_client.log_url("log-edit", f"real/{json_name}"), json=edit
     )

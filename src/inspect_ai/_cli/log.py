@@ -723,12 +723,8 @@ def _run_disposition(
         apply(log, selectors, provenance)
         count = len(_select_samples(log, selectors))
         write_eval_log(log, log_file, if_match_etag=log.etag)
-    except (ValueError, LookupError, WriteConflictError) as ex:
+    except (ValueError, LookupError, WriteConflictError, LinkRefusedError) as ex:
         raise click.ClickException(str(ex)) from ex
-    except LinkRefusedError as ex:
-        raise click.ClickException(
-            f"{ex} Run the command on the log file the link resolves to."
-        ) from ex
 
     print(f"{verb} {count} sample{'s' if count != 1 else ''}")
     headline = headline_metric(log)

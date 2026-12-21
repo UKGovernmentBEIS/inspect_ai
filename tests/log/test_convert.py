@@ -40,7 +40,6 @@ from inspect_ai.log import (
     EEEOptions,
     EvalError,
     EvalRetryError,
-    read_eval_log_sample_summaries,
     write_atif,
     write_eee,
 )
@@ -210,7 +209,7 @@ def test_convert_file_refuses_a_link_at_the_output(
 @pytest.mark.parametrize("overwrite", [True, False], ids=["overwrite", "no-overwrite"])
 @pytest.mark.parametrize("stream", [False, 1], ids=["no-stream", "stream"])
 @pytest.mark.parametrize("to", ["eval", "json"])
-def test_convert_refuses_a_linked_output_with_advice_that_works(
+def test_convert_reports_a_linked_output_file(
     tmp_path: pathlib.Path,
     to: Literal["eval", "json"],
     stream: int | bool,
@@ -233,25 +232,12 @@ def test_convert_refuses_a_linked_output_with_advice_that_works(
             str(source_file), to, str(output_dir), overwrite=overwrite, stream=stream
         )
 
-    advice = (
-        " is a symbolic link. Keep the same input and choose an --output-dir "
-        "where the output filename does not exist."
-    )
+    stated = " is a symbolic link."
     shown = Text.from_markup(str(refused.value.message)).plain
-    assert shown.startswith("The output path ") and shown.endswith(advice)
-    assert pathlib.Path(shown.removeprefix("The output path ")[: -len(advice)]) == link
+    assert shown.startswith("The output path ") and shown.endswith(stated)
+    assert pathlib.Path(shown.removeprefix("The output path ")[: -len(stated)]) == link
     assert link.is_symlink() and linked_log.read_bytes() == original
     assert [path.name for path in output_dir.iterdir()] == [link.name]
-
-    # following the advice gives a log of the input's sample only
-    fresh_dir = tmp_path / "fresh"
-    convert_eval_logs(
-        str(source_file), to, str(fresh_dir), overwrite=overwrite, stream=stream
-    )
-
-    converted = str(fresh_dir / f"log.{to}")
-    assert [sample.id for sample in read_eval_log(converted).samples or []] == [1]
-    assert [summary.id for summary in read_eval_log_sample_summaries(converted)] == [1]
 
 
 def test_chunked_convert_in_place_keeps_the_file(tmp_path: pathlib.Path) -> None:
@@ -605,7 +591,7 @@ def test_convert_in_place_through_a_link_unstreamed_is_refused(
     symlink_or_skip(link_file, real_file)
 
     # the streamed form replaces the file the link points to
-    with pytest.raises(PrerequisiteError, match="choose an --output-dir"):
+    with pytest.raises(PrerequisiteError, match="is a symbolic link"):
         convert_eval_logs(str(link_file), "eval", str(tmp_path), overwrite=True)
 
     assert link_file.is_symlink() and real_file.read_bytes() == original

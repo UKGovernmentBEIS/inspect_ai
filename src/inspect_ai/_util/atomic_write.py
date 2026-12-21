@@ -102,18 +102,12 @@ def _create_local_tempfile(target_dir: str, mode: int = 0o666) -> tuple[int, str
 
 
 class LinkRefusedError(UnsafePathError):
-    """A write was refused because a symbolic link is at its path.
-
-    The message states only that. What a user should do instead depends on
-    the operation, so a command that reports the refusal adds its own advice.
-    """
+    """A write was refused because a symbolic link is at its path."""
 
 
 def link_refused(path: str) -> LinkRefusedError:
     """The error for a symbolic link at a path Inspect writes."""
-    return LinkRefusedError(
-        f"{path} is a symbolic link, which Inspect does not write through."
-    )
+    return LinkRefusedError(f"{path} is a symbolic link.")
 
 
 @contextmanager

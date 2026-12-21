@@ -143,20 +143,8 @@ def test_log_exclude_command_reports_a_linked_log(tmp_path: Path) -> None:
     )
 
     assert result.exit_code == 1
-    assert result.output.splitlines() == [
-        f"Error: {link} is a symbolic link, which Inspect does not write through. "
-        "Run the command on the log file the link resolves to."
-    ]
+    assert result.output.splitlines() == [f"Error: {link} is a symbolic link."]
     assert link.is_symlink() and log_file.read_bytes() == original
-
-    # following the advice
-    result = runner.invoke(
-        log_command, ["exclude", str(log_file), "--sample", "a", "--reason", "r"]
-    )
-
-    assert result.exit_code == 0, result.output
-    assert result.output.splitlines()[0] == "excluded 2 samples"
-    assert link.is_symlink()
 
 
 def test_log_zero_command(tmp_path: Path) -> None:

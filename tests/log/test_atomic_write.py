@@ -476,10 +476,7 @@ class TestAtomicWriteSymlinks:
         with pytest.raises(LinkRefusedError) as refused:
             atomic_write_bytes(str(link), b"new")
 
-        # no advice: what to do next depends on the caller
-        assert str(refused.value) == (
-            f"{link} is a symbolic link, which Inspect does not write through."
-        )
+        assert str(refused.value) == f"{link} is a symbolic link."
         _assert_refused_not_followed(link, referent, referent_exists)
 
     @pytest.mark.parametrize("referent_exists", [True, False])

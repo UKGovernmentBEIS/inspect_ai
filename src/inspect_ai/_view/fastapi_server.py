@@ -303,13 +303,7 @@ def view_server_app(
             raise HTTPException(status_code=412, detail=str(ex))
         except LinkRefusedError:
             # the error names the server's path for the log; the detail does not
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "This log is a symbolic link, which Inspect does not write "
-                    "through. To edit it, open the log file the link resolves to."
-                ),
-            )
+            raise HTTPException(status_code=400, detail="This log is a symbolic link.")
         headers = {"ETag": new_etag} if new_etag is not None else {}
         return Response(
             content=contents, media_type="application/json", headers=headers

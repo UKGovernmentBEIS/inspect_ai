@@ -229,12 +229,8 @@ def _refuse_linked_output(
 
     The write does not go through a link: it refuses one made before it
     starts and replaces one made later. So this check only saves converting
-    the log first and adds advice for this command. It runs before the check
-    for an existing output, since `--overwrite` does not get past a link.
-
-    The advice is a new output file, not the file the link points to: a
-    streamed conversion written to an existing `.eval` log keeps that log's
-    sample summaries.
+    the log first. It runs before the check for an existing output, since
+    `--overwrite` does not get past a link.
 
     Not checked, and unchanged: a streamed conversion that is treated as
     writing a log onto its own location (see `_is_same_log_file()`), which
@@ -248,9 +244,7 @@ def _refuse_linked_output(
     if stream and _is_same_log_file(input_file, output_file):
         return
     raise PrerequisiteError(
-        f"The output path {escape(output_file)} is a symbolic link. Keep the "
-        "same input and choose an --output-dir where the output filename does "
-        "not exist."
+        f"The output path {escape(output_file)} is a symbolic link."
     )
 
 
