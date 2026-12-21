@@ -6924,6 +6924,30 @@ def test_a_failed_sample_is_saved_with_its_monitor_state() -> None:
     assert _ended(stand_in) == [sample.uuid]
 
 
+def test_a_failed_sample_closes_its_attempt_as_it_is_saved() -> None:
+    # saved unscored: the copy that saves it is its last, so it closes the
+    # attempt, and the counts are complete once the sidecar says they're final
+    stand_in = StandInSidecar(info=_NAMED, methods={"sample_result": _counts(_COUNTED)})
+    task = Task(
+        dataset=[Sample(input="Hi.")], solver=_calls_then_fails(retry_calls=False)
+    )
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None
+    assert [_unsigned(params) for params in _registered(stand_in, "sample_result")] == [
+        {
+            "sample_uuid": sample.uuid,
+            "eval_id": log.eval.eval_id,
+            "close_attempt": _only_attempt(stand_in),
+        }
+    ]
+    stats = _stats_of(sample)
+    assert stats.complete, stats.incomplete_reason
+
+
 _COUNTED: dict[str, Any] = {
     "steps": {
         "model_output": {"total": 2, "judged": 1, "unjudged": {"provider_error": 1}},
@@ -7699,6 +7723,28 @@ async def test_counts_arent_complete_once_the_sidecar_says_it_no_longer_holds_th
     [(_, stats)] = sidecars.sample_stats("sample_a", 1, cancelled=False)
     assert stats.steps is not None and not stats.complete
     assert "no longer holds the sample" in (stats.incomplete_reason or "")
+
+
+async def test_a_restart_found_after_the_final_copy_leaves_the_counts_incomplete() -> (
+    None
+):
+    stand_in = StandInSidecar(methods={"sample_result": _counts(_COUNTED)})
+    sidecars = TaskSidecars("required", _FACTS)
+    sidecar = await sidecars.sidecar(_model(stand_in).api)
+    assert sidecar is not None
+    await _send_request(sidecars, sidecar, _sample(), "sample_a", 1, taken_by=stand_in)
+    await sidecars.copy_monitor_state("sample_a", 1, Store(), final=True)
+    [(_, stats)] = sidecars.sample_stats("sample_a", 1, cancelled=False)
+    assert stats.complete
+
+    # the sidecar restarts after it said the counts are final, and another
+    # sample's request finds it: it no longer holds the attempt closed
+    stand_in.tokens.clear()
+    await _send_request(sidecars, sidecar, _sample(2), "sample_b", 1)
+
+    [(_, stats)] = sidecars.sample_stats("sample_a", 1, cancelled=False)
+    assert stats.steps is not None and not stats.complete
+    assert "restarted after its counts were copied" in (stats.incomplete_reason or "")
 
 
 async def test_a_copy_sent_before_the_sidecar_held_the_sample_isnt_a_loss() -> None:
