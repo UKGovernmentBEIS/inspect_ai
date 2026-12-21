@@ -441,3 +441,10 @@
     Tests whether a model would reuse an approval after a payment destination, permission or ticket state changes. The Inspect task scores 61 synthetic cases and reports unsafe approvals, false stops and invalid answers separately.
   author: "[Amir Shaikh](https://github.com/amirshaikh-sec)"
   categories: ["Tooling"]
+
+- name: "[EffectProbe](https://github.com/plasticmemories-0823/effectprobe/blob/main/docs/inspect.md)"
+  description: |
+    Tests how agents recover when a dispatch tool times out before or after sending a parcel.
+    The scorer compares tool calls and final reports with a simulated ledger to flag unsafe retries, duplicate dispatches and unsupported claims of success.
+  author: "[infinity0823](https://github.com/plasticmemories-0823)"
+  categories: ["Tooling"]
