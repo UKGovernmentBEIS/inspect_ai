@@ -19,6 +19,7 @@ The following providers currently have support for multimodal inputs:
 | Bedrock   |   •    |       |       |     |
 | AzureAI   |   •    |       |       |     |
 | Groq      |   •    |       |       |     |
+| vLLM      |   •    |   •   |   •   |     |
 
 : {tbl-colwidths=\[40,20,20,20\]}
 
@@ -186,6 +187,7 @@ As demonstrated above, you should specify the format explicitly when including a
 The following models currently support video inputs:
 
 -   Google: All Gemini models.
+-   [vLLM](providers.qmd#vllm): Models that support [video inputs](https://docs.vllm.ai/en/stable/features/multimodal_inputs/#video-inputs) through the Chat Completions API. Inspect sends each video as an inline data URL in a `video_url` part, so the vLLM server does not need access to the dataset files.
 
 To include video in a [dataset](datasets.qmd) you should use JSON input format (either standard JSON or JSON Lines). For example, here we include video alongside some text content:
 

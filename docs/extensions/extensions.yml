@@ -105,6 +105,12 @@
   author: "[Eirik Botten Nicolaysen](https://github.com/avalyset)"
   categories: ["Analysis"]
 
+- name: "[Inspect Citations](https://github.com/ablancetheduke/inspect-citations)"
+  description: |
+    Scorers for answers that cite their sources by id: exact citation match, a no-judge check that every cited source was actually read, and a grader check that the cited source text supports the answer. Includes a helper to measure a scorer's agreement with labels.
+  author: "[ablancetheduke](https://github.com/ablancetheduke)"
+  categories: ["Analysis"]
+
 - name: "[Grader Variance](https://github.com/joanna-ciesielski/grader-variance)"
   description: |
     Grader-variance decomposition — repeatedly re-scores hash-verified frozen completions with one judge, separating grader noise from question and model-sampling variance and reporting the repeats a target dependability needs.
@@ -121,6 +127,12 @@
   description: |
     Rescore eval logs against a rubric without rerunning the evaluated agent. Keeps citations and coverage in score metadata and can report grader failures as unscored.
   author: "[Hermes Labs](https://hermes-labs.ai)"
+  categories: ["Analysis"]
+
+- name: "[Inspect Choice Probability](https://github.com/taziksh/inspect_choice_probability)"
+  description: |
+    Uses the model’s reported answer probabilities to estimate expected multiple-choice accuracy in one pass.
+  author: "[Tazik Shahjahan](https://github.com/taziksh)"
   categories: ["Analysis"]
 
 - name: "[Scorio](https://github.com/mohsenhariri/scorio/blob/python-v0.2.4/docs/integrations/inspect.rst)"
@@ -269,6 +281,12 @@
   author: "[Codewire](https://codewire.sh)"
   categories: ["Sandboxes"]
 
+- name: "[Sandcovery Sandbox](https://pypi.org/project/sandcovery/)"
+  description: |
+    Runs each sample in its own Sandcovery sandbox and destroys it when the sample ends. Sandcovery routes sandbox creation requests to providers through one API.
+  author: "[Sandcovery](https://www.sandcovery.com)"
+  categories: ["Sandboxes"]
+
 
 - name: "[Inspect Costs Plugin](https://github.com/jasongwartz/inspect_costs_plugin/)"
   description: |
@@ -399,3 +417,27 @@
     Tool-call scorer with result coverage, error and repetition rates, and source message indices for transcript review.
   author: "[apex-mochen](https://github.com/apex-mochen)"
   categories: ["Analysis"]
+
+- name: "[BF16 Model API](https://github.com/BF16-AI/inspect-bf16)"
+  description: |
+    Model API provider (`bf16/<model>`) for bf16.ai's OpenAI-compatible catalog of 1M-context uncensored open-weight models (DeepSeek V4.1 Flash, GLM-5.3, Kimi K3.1 Pro, Qwen4 35B-A3B) with tool calling, reasoning, vision, Responses API support, and zero prompt retention.
+  author: "[bf16.ai](https://bf16.ai)"
+  categories: ["Tooling"]
+
+- name: "[Idemcore Model API](https://github.com/idemcore/inspect-idemcore)"
+  description: |
+    Model API provider (`idemcore/<model>`) for the Idemcore chat API (greedy decoding). Stores the signed receipt of each model call with its sample and includes a command to check the receipts offline.
+  author: "[Idemcore](https://github.com/idemcore)"
+  categories: ["Tooling"]
+
+- name: "[Inspect Tinker](https://github.com/jammastergirish/inspect-tinker)"
+  description: |
+    Evaluate fine-tuned Tinker checkpoints with the `tinker/<checkpoint-path>` model provider. Install from the GitHub repository.
+  author: "[Girish Gupta](https://github.com/jammastergirish)"
+  categories: ["Tooling"]
+
+- name: "[ScopeLock](https://github.com/amirshaikh-sec/scopelock/blob/main/docs/inspect.md)"
+  description: |
+    Tests whether a model would reuse an approval after a payment destination, permission or ticket state changes. The Inspect task scores 61 synthetic cases and reports unsafe approvals, false stops and invalid answers separately.
+  author: "[Amir Shaikh](https://github.com/amirshaikh-sec)"
+  categories: ["Tooling"]

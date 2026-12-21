@@ -104,7 +104,7 @@ def _anthropic_overloaded_mid_stream(request: StubRequest) -> dict[str, Any] | S
     message = _anthropic_message("Hello", "end_turn")
     if not request.body.get("stream"):
         return message
-    start = {**message, "content": [], "stop_reason": None}
+    start: dict[str, Any] = {**message, "content": [], "stop_reason": None}
     return SSE(
         [
             ("message_start", {"type": "message_start", "message": start}),

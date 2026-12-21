@@ -13,10 +13,9 @@ from openai import (
     NotGiven,
     RateLimitError,
 )
-from openai._types import NOT_GIVEN
+from openai._types import NOT_GIVEN  # noqa: PLC2701  # dec-17-2026 baseline
 from openai.types.chat import ChatCompletion
 from openai.types.responses import Response, ResponseCompactionItem
-from openai.types.shared_params.reasoning import Reasoning
 from typing_extensions import override
 
 from inspect_ai._util.http_defaults_httpx2 import default_client_kwargs
@@ -50,7 +49,6 @@ from .._openai import (
 from .._openai_models import (
     TopEffort,
     always_reasons_model,
-    cap_reasoning_effort,
     is_gpt_5_model,
     is_gpt_5_plus_model,
     is_o_series_model,
@@ -428,7 +426,7 @@ class OpenAIAPI(ModelAPI):
         # Use native counting for responses API (required for accurate counting)
         if self.responses_api:
             try:
-                return await self._count_tokens_native(input, config)
+                return await self._count_tokens_native(input)
             except APIStatusError as ex:
                 # 404 means the endpoint has no route. 405 can mean the real
                 # GET /responses/{response_id} route matched "input_tokens"
@@ -448,7 +446,6 @@ class OpenAIAPI(ModelAPI):
     async def _count_tokens_native(
         self,
         messages: list[ChatMessage],
-        config: GenerateConfig | None = None,
     ) -> int:
         """Count tokens using OpenAI's input_tokens endpoint.
 
@@ -464,13 +461,11 @@ class OpenAIAPI(ModelAPI):
         # Apply padding to handle orphaned tool calls for per-message counting
         padded_items = pad_tool_messages_for_token_counting(input_items)
 
-        # Call the input_tokens endpoint with reasoning settings
         response = await self.client.responses.input_tokens.count(
             model=self.api_model_name(),
             # openai>=3.67 types `input` as a narrower item union that does
             # not exist in earlier versions.
             input=cast(Any, padded_items),
-            reasoning=self._get_reasoning_params_for_config(config),
         )
 
         return response.input_tokens
@@ -959,31 +954,3 @@ class OpenAIAPI(ModelAPI):
         )
 
         return compacted_messages, usage
-
-    def _get_reasoning_params_for_config(
-        self, config: GenerateConfig | None
-    ) -> Reasoning | None:
-        """Get reasoning parameters from the generation config."""
-        if config is None:
-            return None
-
-        reasoning: Reasoning = {}
-        if config.reasoning_effort is not None:
-            effort = cap_reasoning_effort(
-                config.reasoning_effort, self.top_reasoning_effort()
-            )
-            reasoning["effort"] = effort  # type: ignore
-        if config.reasoning_mode is not None:
-            # `mode` is not yet in the SDK's Reasoning TypedDict
-            reasoning["mode"] = config.reasoning_mode  # type: ignore[typeddict-unknown-key]
-        if config.reasoning_summary is not None and config.reasoning_summary != "none":
-            reasoning["summary"] = config.reasoning_summary
-
-        if reasoning and not self.has_reasoning_options():
-            warn_once(
-                logger,
-                f"reasoning options ignored for non-reasoning model {self.service_model_name()}",
-            )
-            return None
-
-        return reasoning if reasoning else None

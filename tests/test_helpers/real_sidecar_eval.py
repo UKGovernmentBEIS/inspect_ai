@@ -88,7 +88,7 @@ def _anthropic_reply(asked: dict[str, Any]) -> tuple[bytes, str]:
     def event(data: dict[str, Any]) -> str:
         return f"event: {data['type']}\ndata: {json.dumps(data)}\n\n"
 
-    start = {**message, "content": [], "stop_reason": None}
+    start: dict[str, Any] = {**message, "content": [], "stop_reason": None}
     stop = {"stop_reason": "end_turn", "stop_sequence": None}
     events: list[dict[str, Any]] = [
         {"type": "message_start", "message": start},

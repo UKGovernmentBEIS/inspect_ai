@@ -12,18 +12,11 @@ import re
 import ssl
 import time
 from functools import cached_property
-from http import HTTPStatus
 from typing import Any, NamedTuple
 from urllib.parse import SplitResult, urlsplit
 
 import httpx
-from pydantic import (
-    AwareDatetime,
-    BaseModel,
-    TypeAdapter,
-    ValidationError,
-    field_validator,
-)
+from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter, ValidationError
 
 from ._store import RecordVersion, TamperEvidentStore, TamperEvidentStoreError
 
@@ -47,25 +40,16 @@ HTTP_DEADLINE = 600.0
 """Seconds from the first attempt after which no attempt or wait starts.
 
 Not a hard bound: an attempt that starts before it can end after it, by up
-to its network operations' timeouts, each cut to the time left when the
-attempt starts.
+to its timeouts.
 """
 
 _BACKOFF_BASE = 0.5
 _BACKOFF_MAX = 20.0
 
-_RETRIED = (
-    httpx.TimeoutException,
-    httpx.NetworkError,
-    httpx.RemoteProtocolError,
-    httpx.ProxyError,
-)
+_RETRIED = httpx.TransportError
 
 _JITTER = random.Random()
 """Backoff jitter, apart from the module RNG that evals may seed and use."""
-
-_NUMERIC_HOST = re.compile(r"(0x[0-9a-f]*|[0-9]+)(\.(0x[0-9a-f]*|[0-9]+))*\.?")
-"""A host the resolver may read as an IPv4 address in a non-canonical form (``127.1``, ``0x7f.1``)."""
 
 
 def http_client(url: str, token: str) -> httpx.Client:
@@ -80,43 +64,20 @@ def http_client(url: str, token: str) -> httpx.Client:
         timeout=httpx.Timeout(60.0, connect=10.0),
         follow_redirects=False,
         verify=httpx.create_ssl_context(),
-        trust_env=not _is_loopback(urlsplit(url).hostname or ""),
+        trust_env=not _is_loopback(httpx.URL(url).host),
     )
 
 
 def _is_loopback(host: str) -> bool:
-    """Whether ``host`` (as ``urlsplit`` gives it: lowercase, no brackets) is loopback.
-
-    Raises:
-       ValueError: An IP address in a form other than its canonical one, which
-          the platform's resolver may read differently.
-    """
+    """Whether ``host`` (as httpx parsed it: lowercase, no brackets) is loopback."""
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        if _NUMERIC_HOST.fullmatch(host):
-            raise ValueError("the host is not a canonical IP address") from None
         name = host.removesuffix(".")
         return name == "localhost" or name.endswith(".localhost")
+    # an IPv4-mapped address: ``is_loopback`` differs across Python versions
     mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
-    if host not in _canonical(ip, mapped):
-        raise ValueError("the host is not a canonical IP address")
     return (mapped or ip).is_loopback
-
-
-def _canonical(
-    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
-    mapped: ipaddress.IPv4Address | None,
-) -> set[str]:
-    """The accepted spellings of ``ip``: an IPv4-mapped address in both forms, since ``str()`` differs across Python versions."""
-    if mapped is None:
-        return {ip.compressed}
-    high, low = divmod(int(mapped), 0x10000)
-    return {f"::ffff:{mapped}", f"::ffff:{high:x}:{low:x}"}
-
-
-_AUTHORITY = re.compile(r"([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:.*)?")
-"""The raw host, before ``urlsplit`` lowercases it (``\u212a``, the Kelvin sign, becomes ``k``), then any port."""
 
 
 def _wait_to_retry(attempt: int, deadline: float) -> bool:
@@ -152,24 +113,21 @@ def _url_problem(url: str, parts: SplitResult) -> str | None:
         return "it must not have a query or fragment"
     if not parts.hostname:
         return "it has no host"
-    if not _AUTHORITY.fullmatch(parts.netloc):
+    if not parts.netloc.isascii() or any(
+        c.isspace() or c in "\\%" for c in parts.netloc
+    ):
+        # each can send a request to a proxy despite NO_PROXY or loopback
         return (
-            "the host may have only ASCII letters, digits, '-' and '.', or be an "
-            "IPv6 address in brackets (use the punycode form of a name)"
+            "the host must be ASCII with no whitespace, '\\' or '%' "
+            "(use the punycode xn-- form of an international name)"
         )
     try:
-        port = parts.port  # raises for a port that is not a number from 0 to 65535
+        port = parts.port
     except ValueError:
-        return "the port is not valid"
-    if port is None and parts.netloc.endswith(":"):
-        return "the port is empty"
-    if port == 0:
-        # a server may take 0 as "any free port"; the client would send to the scheme's default
-        return "the port must be from 1 to 65535"
-    try:
-        _is_loopback(parts.hostname)
-    except ValueError as ex:
-        return str(ex)
+        port = 0
+    if port == 0 or parts.netloc.endswith(":"):
+        # an empty or zero port would go to the scheme's default port
+        return "the port must be a number from 1 to 65535"
     if not STORE_NAME.fullmatch(parts.path.removeprefix("/")):
         return (
             "the store name must be one path segment of lowercase letters, "
@@ -190,16 +148,16 @@ class HttpStore(TamperEvidentStore):
         url_format = "Tamper-evident store URL must be http(s)://host[:port]/<store>"
         try:
             parts = urlsplit(url)
+            base = f"{parts.scheme}://{parts.netloc}/v1/stores/{parts.path.removeprefix('/')}"
             httpx.URL(url)
+            _ = httpx.URL(base).host  # an xn-- host is decoded only on this read
         except (ValueError, httpx.InvalidURL):
             # never the parser's message: it may quote the URL's credentials
             raise ValueError(f"{url_format}: it cannot be parsed.") from None
         problem = _url_problem(url, parts)
         if problem is not None:
             raise ValueError(f"{url_format}: {problem}.")
-        self._base = (
-            f"{parts.scheme}://{parts.netloc}/v1/stores/{parts.path.removeprefix('/')}"
-        )
+        self._base = base
         self._token = token
 
     @cached_property
@@ -216,7 +174,7 @@ class HttpStore(TamperEvidentStore):
                 f"cannot have (allowed: letters, digits and ._~+/=-). Check "
                 f"{TOKEN_ENV} for a trailing newline or space."
             )
-        return http_client(self.url, token)
+        return http_client(self._base, token)
 
     def _request(
         self, method: str, path: str, read_body: bool = False, **kwargs: Any
@@ -224,11 +182,9 @@ class HttpStore(TamperEvidentStore):
         """``method`` with retries on a network error, a timeout or a 5xx.
 
         At most ``HTTP_MAX_ATTEMPTS`` attempts, with exponential backoff and
-        jitter. No attempt or wait starts after ``HTTP_DEADLINE`` seconds, and
-        each attempt's timeouts (connect, and each read or write) are cut to
-        the time left when it starts. So a slow attempt can end after the
-        deadline, by up to those per-operation timeouts. A ``4xx`` is not
-        retried.
+        jitter. No attempt or wait starts after ``HTTP_DEADLINE`` seconds, but
+        an attempt that starts before it can end after it, by up to its
+        timeouts. A ``4xx`` is not retried.
 
         The status decides once the headers arrive. The body is read only for
         a ``200`` when ``read_body``; any other response is closed unread, so
@@ -243,12 +199,10 @@ class HttpStore(TamperEvidentStore):
         attempt = 0
         while True:
             attempt += 1
-            remaining = max(deadline - time.monotonic(), 0.001)
-            timeout = httpx.Timeout(min(60.0, remaining), connect=min(10.0, remaining))
             try:
                 response = self._client.send(
                     self._client.build_request(
-                        method, f"{self._base}/{path}", timeout=timeout, **kwargs
+                        method, f"{self._base}/{path}", **kwargs
                     ),
                     stream=True,
                 )
@@ -359,28 +313,18 @@ class _Response(NamedTuple):
         A record's body holds the nonce, and a server's or gateway's error
         body or reason phrase can echo the request, token included.
         """
-        try:
-            return f"HTTP {self.status} ({HTTPStatus(self.status).phrase})"
-        except ValueError:
-            return f"HTTP {self.status}"
+        phrase = httpx.codes.get_reason_phrase(self.status)
+        return f"HTTP {self.status}" + (f" ({phrase})" if phrase else "")
 
 
-_RFC3339 = re.compile(
-    r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})"
-)
+class ListedKey(BaseModel):
+    """One record in a store's listing, as the server sends it and the client reads it."""
+
+    key: str = Field(description="The record's key.")
+    arrival: AwareDatetime = Field(
+        description="When the server stored the record: an RFC 3339 time with "
+        "an offset, for example `2026-01-31T12:00:00Z`."
+    )
 
 
-class _ListedKey(BaseModel):
-    key: str
-    arrival: AwareDatetime
-
-    @field_validator("arrival", mode="before")
-    @classmethod
-    def _rfc3339(cls, value: object) -> object:
-        """An RFC 3339 string with an offset: pydantic would also take a number or a naive time."""
-        if not (isinstance(value, str) and _RFC3339.fullmatch(value)):
-            raise ValueError("arrival must be an RFC 3339 time with an offset")
-        return value
-
-
-_LISTING = TypeAdapter(list[_ListedKey])
+_LISTING = TypeAdapter(list[ListedKey])

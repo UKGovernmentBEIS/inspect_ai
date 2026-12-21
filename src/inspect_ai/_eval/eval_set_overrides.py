@@ -76,7 +76,10 @@ ignoring it — which is the whole of what a version gate would buy for a
 container whose fields are all optional. The selection document *does* carry a
 version, and `overrides` is gated within it as a container
 (`EVAL_SET_SELECTION_VERSION`); adding a field here bumps that version so a
-selection carrying it is refused wholesale by an older reader.
+selection carrying it is refused wholesale by an older reader. A new
+`GenerateConfig` field inside `generate_config` doesn't bump it: an older
+reader refuses that key by name when a document sets it, so a document that
+sets `max_transient_retries` needs a reader that knows it.
 
 This module is deliberately not part of the public API: the models here are a
 wire format written by external runners (currently inspect_steward, which
@@ -255,7 +258,7 @@ class EvalSetOverrides(BaseModel):
     generate_config: GenerateConfig | None = None
     """Model transport settings, overriding the definition's.
 
-    Restricted to the fields `task_identifier()` excludes from the generate config — `max_retries`, `timeout`, `attempt_timeout`, `max_connections`, `adaptive_connections`, `batch`, `cache`, and `cache_prompt`. Every other generate-config field is part of what the model is asked to do, so setting one here is refused by name rather than silently changing task identity.
+    Restricted to the fields `task_identifier()` excludes from the generate config — `max_retries`, `max_transient_retries`, `timeout`, `attempt_timeout`, `stream_idle_timeout`, `max_connections`, `adaptive_connections`, `batch`, `cache`, and `cache_prompt`. Every other generate-config field is part of what the model is asked to do, so setting one here is refused by name rather than silently changing task identity.
     """
 
     @field_validator("generate_config", mode="before")
@@ -465,6 +468,8 @@ NOT_OVERRIDABLE: dict[str, str] = {
     "sentinel_proxy": "experimental, and not yet part of the runner protocol",
     "sentinel_endpoints": "experimental, and not yet part of the runner protocol",
     "tamper_evident_store": "experimental, and not yet part of the runner protocol",
+    "log_convert": "log conversion output, not yet part of the runner protocol",
+    "log_convert_dir": "log conversion output, not yet part of the runner protocol",
 }
 """Every `eval_set()` parameter that is deliberately not overridable, and why.
 

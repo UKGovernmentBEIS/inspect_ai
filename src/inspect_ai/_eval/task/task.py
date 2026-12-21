@@ -17,7 +17,7 @@ from typing import (
 from inspect_ai.util._early_stopping import EarlyStopping
 
 if TYPE_CHECKING:
-    from inspect_ai.scorer._scorers import Scorers
+    from inspect_ai.scorer._scorers import NamedScorers, Scorers
     from inspect_ai.util._checkpoint.config import (
         OnCheckpointCallback,
         OnResumeCallback,
@@ -97,7 +97,7 @@ class Task:
         setup: Solver | Sequence[Solver] | None = None,
         solver: Solver | Agent | Sequence[Solver] = generate(),
         cleanup: Callable[[TaskState], Awaitable[None]] | None = None,
-        scorer: "Scorers" | None = None,
+        scorer: "NamedScorers" | None = None,
         metrics: list[Metric | dict[str, list[Metric]]]
         | dict[str, list[Metric]]
         | None = None,
@@ -146,7 +146,10 @@ class Task:
                 all solvers and scorers have run for each sample (including if an
                 exception occurs during the run). Not called for an attempt that
                 fails during setup (see https://inspect.aisi.org.uk/handling-errors.html).
-            scorer: Scorer used to evaluate model output.
+            scorer: Scorer used to evaluate model output: a scorer, a list of
+                scorers, or a dict of scorers keyed by score name. Scores are
+                named for their dict key, or for their scorer when no dict is
+                passed.
             metrics: Alternative metrics (overrides the metrics provided by the specified scorer).
             model: Default model for task (Optional, defaults to eval model).
             config: Model generation config for default model (does not apply to model roles)
@@ -266,7 +269,12 @@ class Task:
         self.cleanup = cleanup
         self.on_checkpoint = on_checkpoint
         self.on_resume = on_resume
-        self.scorer = resolve_scorer_metrics(resolve_scorer(scorer), metrics)
+        named_scorers = resolve_named_scorers(scorer)
+        self._scorer: list[Scorer] | None = resolve_scorer_metrics(
+            named_scorers.scorers, metrics
+        )
+        self._score_names: list[str] | None = named_scorers.score_names
+        self._score_names_scorers = _named_scorers(self._scorer, self._score_names)
         self.metrics = metrics
         self.model = resolve_model(model)
         self.config = config
@@ -305,6 +313,24 @@ class Task:
         self.tags = tags
         self.viewer = viewer
         self.headline_metric = resolve_headline_metric_spec(headline_metric)
+
+    @property
+    def scorer(self) -> list[Scorer] | None:
+        """Scorers for the task, as a list whether passed as a list or a dict.
+
+        The list doesn't carry score names. Assign a dict of scorers to name the
+        scores; assigning a scorer or a list of scorers names them for their scorers.
+        """
+        return self._scorer
+
+    @scorer.setter
+    def scorer(self, scorer: "NamedScorers" | None) -> None:
+        # A dict names the scores, as in the constructor. Anything else clears
+        # the names: they are positional, so they can't describe another list.
+        named_scorers = resolve_named_scorers(scorer)
+        self._scorer = named_scorers.scorers
+        self._score_names = named_scorers.score_names
+        self._score_names_scorers = _named_scorers(self._scorer, self._score_names)
 
     @property
     def name(self) -> str:
@@ -348,7 +374,7 @@ def task_with(
     setup: Solver | Sequence[Solver] | None | NotGiven = NOT_GIVEN,
     solver: Solver | Agent | Sequence[Solver] | NotGiven = NOT_GIVEN,
     cleanup: Callable[[TaskState], Awaitable[None]] | None | NotGiven = NOT_GIVEN,
-    scorer: "Scorers" | None | NotGiven = NOT_GIVEN,
+    scorer: "NamedScorers" | None | NotGiven = NOT_GIVEN,
     metrics: list[Metric | dict[str, list[Metric]]]
     | dict[str, list[Metric]]
     | None
@@ -404,7 +430,10 @@ def task_with(
             all solvers and scorers have run for each sample (including if an
             exception occurs during the run). Not called for an attempt that
             fails during setup (see https://inspect.aisi.org.uk/handling-errors.html).
-        scorer: Scorer used to evaluate model output.
+        scorer: Scorer used to evaluate model output: a scorer, a list of
+            scorers, or a dict of scorers keyed by score name. Scores are
+            named for their dict key, or for their scorer when no dict is
+            passed.
         metrics: Alternative metrics (overrides the metrics provided by the specified scorer).
         model: Default model for task (Optional, defaults to eval model).
         config: Model generation config for default model (does not apply to model roles)
@@ -506,7 +535,7 @@ def task_with(
     if not isinstance(on_resume, NotGiven):
         task.on_resume = on_resume
     if not isinstance(scorer, NotGiven):
-        task.scorer = resolve_scorer(scorer)
+        task.scorer = scorer
     if not isinstance(metrics, NotGiven):
         task.metrics = metrics
     if not isinstance(model, NotGiven):
@@ -751,14 +780,69 @@ def resolve_scorer(
 ) -> list[Scorer] | None:
     if scorer is None:
         return scorer
-    if isinstance(scorer, Mapping):
-        raise TypeError(
-            "A dict of scorers is only supported by score() and score_async(); "
-            "pass a scorer or a list of scorers."
-        )
-
     scorers = list(scorer) if isinstance(scorer, Sequence) else [scorer]
     return [to_scorer(s) for s in scorers]
+
+
+class NamedScorerList(NamedTuple):
+    """Scorers resolved from a `NamedScorers` value."""
+
+    scorers: list[Scorer] | None
+    score_names: list[str] | None
+    """Score name of each scorer when passed as a dict, otherwise `None`."""
+
+
+def resolve_named_scorers(scorer: "NamedScorers" | None) -> NamedScorerList:
+    """Resolve the scorers for a task, splitting a dict into scorers and score names.
+
+    Raises `ValueError` for a dict key that isn't a non-empty string.
+    """
+    if not isinstance(scorer, Mapping):
+        return NamedScorerList(scorers=resolve_scorer(scorer), score_names=None)
+
+    # score.py imports this module, so the shared name check is imported here
+    from inspect_ai._eval.score import _validate_score_names
+
+    score_names = list(scorer.keys())
+    _validate_score_names(score_names, existing=set())
+    return NamedScorerList(
+        scorers=resolve_scorer(list(scorer.values())), score_names=score_names
+    )
+
+
+def _named_scorers(
+    scorers: list[Scorer] | None, score_names: list[str] | None
+) -> list[Scorer] | None:
+    """The scorers that `score_names` were given to, in order (`None` without names)."""
+    return list(scorers or []) if score_names is not None else None
+
+
+def task_score_names(task: Task) -> list[str] | None:
+    """Score name of each of the task's scorers, if they were passed as a dict.
+
+    Names are in `task.scorer` order. `None` means the scorers were passed as a
+    scorer or list (or there are none), so their score names are generated.
+
+    Raises `ValueError` if `task.scorer` was changed in place and no longer has
+    each named scorer in its position, rather than pairing the names with the
+    wrong scorers.
+    """
+    score_names = task._score_names
+    if score_names is None:
+        return None
+    scorers = task.scorer or []
+    named = task._score_names_scorers or []
+    if len(scorers) != len(named):
+        problem = f"has {len(scorers)} scorers but {len(score_names)} score names"
+    elif any(a is not b for a, b in zip(scorers, named, strict=True)):
+        problem = "no longer has each named scorer in its position for its score names"
+    else:
+        return score_names
+    raise ValueError(
+        f"Task '{task.name}' {problem} ({', '.join(score_names)}): task.scorer "
+        "was changed in place after a dict of scorers was passed. Assign the "
+        "new scorers to task.scorer instead."
+    )
 
 
 def to_scorer(s: Any) -> Scorer:

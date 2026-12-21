@@ -92,6 +92,7 @@ async def sidecar_call(model: "Model") -> SidecarCall | None:
         ),
         active.sample_uuid,
         attempt_number(active),
+        attempt_id=active.id,
     )
     # signed as each try is sent, so the eval log records it unsigned
     header = json.dumps(

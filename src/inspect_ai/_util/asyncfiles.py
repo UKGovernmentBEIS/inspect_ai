@@ -1030,7 +1030,9 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
             fsw = filesystem(filename)
             if _is_async_remote(fsw):
                 path = fsw.fs._strip_protocol(filename)
-                return await _run_on_fsspec_loop(fsw.fs, fsw.fs._cat_file(path))
+                return cast(
+                    bytes, await _run_on_fsspec_loop(fsw.fs, fsw.fs._cat_file(path))
+                )
             with file(filename, "rb") as f:
                 return f.read()
 
@@ -1178,8 +1180,11 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
             # a negative or empty range keeps `read_file_bytes`'s checks
             if _is_async_remote(fsw) and start >= 0 and (end is None or end > start):
                 path = fsw.fs._strip_protocol(filename)
-                return await _run_on_fsspec_loop(
-                    fsw.fs, fsw.fs._cat_file(path, start=start, end=end)
+                return cast(
+                    bytes,
+                    await _run_on_fsspec_loop(
+                        fsw.fs, fsw.fs._cat_file(path, start=start, end=end)
+                    ),
                 )
         stream = await self.read_file_bytes(filename, start, end, if_match=if_match)
         chunks: list[bytes] = []

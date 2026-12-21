@@ -46424,18 +46424,26 @@ var normalizeTimelines = (raw) => raw.map(normalizeTimeline);
 	const invalidation = sample["invalidation"];
 	if (isRecord(invalidation)) sample["invalidation"] = normalizeProvenance(invalidation);
 	else if (invalidation !== void 0) sample["invalidation"] = null;
-	if (Array.isArray(sample["error_retries"])) sample["error_retries"] = sample["error_retries"].map((retry) => {
-		if (!isRecord(retry)) return retry;
-		const fixed = { ...retry };
-		for (const field of [
-			"message",
-			"traceback",
-			"traceback_ansi"
-		]) if (typeof fixed[field] !== "string") fixed[field] = "";
-		if (fixed["events"] !== void 0) fixed["events"] = normalizeEvents(fixed["events"]);
-		return fixed;
-	});
+	if ("error_retries" in sample) sample["error_retries"] = normalizeEvalRetryErrors(sample["error_retries"]);
 	return sample;
+};
+var stringOrEmpty = (raw) => typeof raw === "string" ? raw : "";
+var normalizeEvalRetryErrors = (raw) => {
+	if (raw === void 0 || raw === null) return raw;
+	if (!Array.isArray(raw)) return null;
+	const retries = [];
+	for (const retry of raw) {
+		if (!isRecord(retry)) continue;
+		const filled = {
+			...retry,
+			message: stringOrEmpty(retry["message"]),
+			traceback: stringOrEmpty(retry["traceback"]),
+			traceback_ansi: stringOrEmpty(retry["traceback_ansi"])
+		};
+		if (retry["events"] !== void 0) filled.events = normalizeEvents(retry["events"]);
+		retries.push(filled);
+	}
+	return retries;
 };
 // ../../packages/inspect-common/src/normalize/stats.ts
 var normalizeConnectionHistory = (raw) => {
@@ -46743,6 +46751,7 @@ var GENERATE_CONFIG_KEYS = {
 	max_retries: true,
 	max_tokens: true,
 	max_tool_output: true,
+	max_transient_retries: true,
 	modalities: true,
 	num_choices: true,
 	parallel_tool_calls: true,
@@ -51204,9 +51213,7 @@ var FetchEngine = class {
 			if (waiter) {
 				this._pendingFetches.delete(name);
 				if (deps) {
-					this.ensureListed(name);
 					deps.sink.writeDetails({ [name]: detail }).then((failures) => this.recordIngestFailures(deps, failures, claims)).catch(() => {});
-					deps.sink.mergePreviews({ [name]: preview });
 					this._activeSettles.delete(name);
 				}
 				waiter.resolve();
@@ -51218,8 +51225,8 @@ var FetchEngine = class {
 		});
 	}
 	/**
-	* Inject dependencies and hydrate the cache from the database (a cache-only
-	* seed of already-persisted rows — the read side of the read-through cache).
+	* Inject dependencies and take the stored rows as the listing, so the first
+	* sync diffs against what an earlier visit left.
 	* Restartable: a prior session's state is discarded first.
 	*/ async start(deps) {
 		this.stop();
@@ -51229,7 +51236,6 @@ var FetchEngine = class {
 		const rows = await deps.database.readLogs({ prefix: deps.logDir });
 		if (this._epoch !== epoch) return;
 		if (!rows) return;
-		deps.sink.replaceRows(rows);
 		this._handles = rows;
 		await this.updateDbStats();
 	}
@@ -51266,7 +51272,7 @@ var FetchEngine = class {
 	*  (a listing hydrated from the database doesn't count). */ synced() {
 		return this._status.lastSyncedAt !== void 0;
 	}
-	/** The current listing (what the sink last activated). */ listing() {
+	/** The current listing (what start() read, then what each sync returned). */ listing() {
 		return this._handles;
 	}
 	/**
@@ -51275,11 +51281,11 @@ var FetchEngine = class {
 	* and priority; consumers never name payloads.
 	*
 	* `previewed`: an enqueue-or-bump of the cheap projection, fire-and-forget
-	* (the promise resolves at enqueue; hooks read the result off the cache).
+	* (the promise resolves at enqueue; hooks read the result off the database).
 	* `listed` resolves immediately — listing discovery owns that tier.
 	*
 	* `detailed`: read-through — a cached row for a completed log resolves
-	* immediately (seeding the cache) and a fresh read is scheduled in the
+	* immediately and a fresh read is scheduled in the
 	* background; a cached *running* log is only provisional, so the promise
 	* waits for the fresh read. `opts.fresh` skips the immediate cache
 	* resolution outright (the caller knows the cached row is stale, e.g.
@@ -51289,9 +51295,8 @@ var FetchEngine = class {
 	* `opts.demand` (default `"active"`) marks WHO is asking: `"passive"` is
 	* ensure-presence — on a cache hit it never re-enqueues a background
 	* refresh. An active call sharing an in-flight passive fetch upgrades it.
-	*/ ensure(logFile, opts) {
+	*/ ensure(key, opts) {
 		this.requireDeps();
-		const key = this.resolveKey(logFile);
 		if (opts.depth === "listed") return Promise.resolve();
 		if (opts.depth === "previewed") {
 			this._queue.enqueue([previewWork({ name: key })], toWorkPriority(opts.priority));
@@ -51321,8 +51326,6 @@ var FetchEngine = class {
 		const cached = !fresh && deps.database ? await deps.database.readLogRow(key) : null;
 		if (this._pendingFetches.get(key) !== waiter) return;
 		if (cached?.header !== void 0 && cached.status !== "started") {
-			this.ensureListed(key);
-			deps.sink.mergeRows({ [cached.name]: cached });
 			this._pendingFetches.delete(key);
 			const active = this._activeSettles.delete(key);
 			waiter.resolve();
@@ -51330,17 +51333,6 @@ var FetchEngine = class {
 		}
 		this._freshDetails.add(key);
 		this._queue.enqueue([detailsWork({ name: key })], toWorkPriority(priority));
-	}
-	/**
-	* A successfully fetched log must appear in the listing even when no
-	* discovery produced it (single-file mode; a deep link ahead of the first
-	* sync) — seed a bare cache-only handle for it. Discovery later replaces
-	* the listing wholesale, so the seed never leaks into the database.
-	*/ ensureListed(key) {
-		if (!this._handles.some((handle) => handle.name === key)) {
-			this._handles = [...this._handles, { name: key }];
-			this._deps?.sink.setListing(this._handles);
-		}
 	}
 	/**
 	* Apply a replication discovery result: clear deleted/invalidated files
@@ -51390,10 +51382,7 @@ var FetchEngine = class {
 			}
 			if (epoch !== this._epoch) return this._handles;
 			full = rows;
-		} else {
-			deps.sink.setListing(update.listing);
-			full = update.listing;
-		}
+		} else full = update.listing;
 		this._handles = full;
 		this.setStatus({ lastSyncedAt: Date.now() });
 		const invalidatedSet = new Set(update.invalidated);
@@ -51439,13 +51428,6 @@ var FetchEngine = class {
 		if (!this._deps) throw new Error("Fetch engine used before start()");
 		return this._deps;
 	}
-	/**
-	* Resolve a log file (which may be a suffix of a listed name) to the key
-	* the listing uses, falling back to the file itself when it isn't listed
-	* (e.g. single-file mode).
-	*/ resolveKey(logFile) {
-		return this._handles.find((handle) => handle.name.endsWith(logFile))?.name ?? logFile;
-	}
 	processingChanged = (processing) => {
 		this._processingCount += processing ? 1 : -1;
 		const syncing = this._processingCount > 0;
@@ -51478,9 +51460,8 @@ var FetchEngine = class {
 	/**
 	* Which listed files still need their content backfilled at each tier —
 	* depth is read straight off the rows (no per-store probes). `rows` is
-	* the just-activated row list when the listing was persisted; a
-	* cache-only activation has no store to read depth from, so everything
-	* counts as missing.
+	* what the sync's commit read back; a listing taken as given has none, so
+	* everything counts as missing.
 	*/ missingAtDepth(full, rows, kind) {
 		if (rows === void 0) return full;
 		const byName = new Map(rows.map((row) => [row.name, row]));
@@ -57513,8 +57494,7 @@ var compareText = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 		return Promise.resolve({
 			logFiles: depths.length,
 			logSummaries: detailed + depths.filter((depth) => depth === "previewed").length,
-			logHeaders: detailed,
-			sampleSummaries: this.pathsUnder(this.summaries, scope.prefix).reduce((count, path) => count + (this.summaries.get(path)?.length ?? 0), 0)
+			logHeaders: detailed
 		});
 	}
 };
@@ -57726,7 +57706,7 @@ var byPath = (records) => new Map(records.map((record) => [record.file_path, rec
 	/**
 	* Wipe every table — the "Clear Local Database" escape hatch. Unlike
 	* `clearScope`, this reaches rows persisted under names outside any synced
-	* scope's namespace (see `serveFromRowList` in logsContent).
+	* scope's namespace (see `unstoredListings` in logsContent).
 	*/ async clearAllData() {
 		const db = this.db;
 		log$6.debug("Clearing all cached data");
@@ -57792,17 +57772,15 @@ var byPath = (records) => new Map(records.map((record) => [record.file_path, rec
 		const db = this.db;
 		const prefix = scopePrefix(scope.prefix);
 		const depthCount = (depth) => db.logs.where("[depth+file_path]").between([depth, prefix], [depth, prefix + "￿"]).count();
-		const [logFiles, previewed, detailed, sampleSummaries] = await Promise.all([
+		const [logFiles, previewed, detailed] = await Promise.all([
 			db.logs.where("file_path").startsWith(prefix).count(),
 			depthCount("previewed"),
-			depthCount("detailed"),
-			db.sample_summaries.where("file_path").startsWith(prefix).count()
+			depthCount("detailed")
 		]);
 		return {
 			logFiles,
 			logSummaries: previewed + detailed,
-			logHeaders: detailed,
-			sampleSummaries
+			logHeaders: detailed
 		};
 	}
 };
@@ -58082,173 +58060,97 @@ var useSamplesListing = (params) => {
 };
 // src/log_data/logsContent.ts
 /**
-* The Log entity content backed by IndexedDB — one ordered row collection per
-* directory — mirrored into the react-query cache so React consumers can
-* subscribe. Depth is a column on the row; the acquisition tiers exist only
-* in how the write verbs below are named after the payloads the engine
+* The writes of Log entity content: the only callers of the `OpenDatabase`
+* mutators. Lists and open logs read the database and are told of each
+* commit by its change signals (`databaseListings.ts`); nothing here keeps a
+* copy of the rows. Depth is a column on the row; the acquisition tiers
+* exist only in how the write verbs are named after the payloads the engine
 * fetches.
-*
-* The invariant for this module: IndexedDB is never written without the same
-* write landing in the cache. The `write*` / `apply*` / `clear*` seam below
-* are the only callers of the `OpenDatabase` mutators anywhere — each
-* pairs the persistence with its cache update. Cache-only writes (the
-* `set*`/`merge*`/`replace*` primitives) are allowed; the invariant is
-* one-directional (db ⟹ cache).
 */ var log$4 = createLogger("logsContent");
-var EMPTY_LOGS = [];
-var logsKey = (logDir) => [
-	"log_data",
-	"logs",
-	logDir
-];
 var logKey = (logDir, name) => [
 	...logEntryKeyRoot,
 	logDir,
 	name
 ];
-var currentLogs = (logDir) => queryClient.getQueryData(logsKey(logDir)) ?? EMPTY_LOGS;
-/**
-* Replace the collection with `rows` (already-complete Log rows, e.g. read
-* back from the store). Every write of the row list goes through here. Where
-* the log list is served from it, this is the list's change signal; where
-* the list reads the database, the commit is.
-*/ var setRows = (logDir, rows) => {
-	const current = currentLogs(logDir);
-	if (rows.length === current.length && rows.every((row, i) => row === current[i])) return;
-	queryClient.setQueryData(logsKey(logDir), rows);
-	if (isCacheOnlyListingScope(logDir)) logRowsChanged();
-};
 var newRow = (handle) => ({
 	...handle,
 	depth: "listed"
 });
-/**
-* Activate a listing (cache-only): known files keep their depth/content and
-* take the listing's identity (see `withListingIdentity`); unknown files
-* start at listed depth. Row order follows `handles`.
-*/ var setListing = (logDir, handles) => {
-	const byName = new Map(currentLogs(logDir).map((row) => [row.name, row]));
-	setRows(logDir, handles.map((handle) => {
-		const existing = byName.get(handle.name);
-		return existing ? withListingIdentity(existing, handle) : newRow(handle);
-	}));
-};
 var patched = (row, patch) => ({
 	...row,
 	...patch,
 	depth: maxDepth(row.depth, patch.depth ?? row.depth)
 });
-/** Merge per-file row patches into the collection (appending rows for
-*  unknown files). Depth ratchets. */ var mergePatches = (logDir, patches) => {
-	const rows = currentLogs(logDir);
-	const seen = /* @__PURE__ */ new Set();
-	const next = rows.map((row) => {
-		const patch = patches[row.name];
-		if (patch === void 0) return row;
-		seen.add(row.name);
-		return patched(row, patch);
-	});
-	for (const [name, patch] of Object.entries(patches)) if (!seen.has(name)) next.push({
-		...newRow({ name }),
-		...patch
-	});
-	setRows(logDir, next);
-};
-/** Upsert `patches` into the collection by name (new names are appended) —
-*  the single-row-safe counterpart to `setRows`' full replace. */ var mergeRows = (logDir, patches) => mergePatches(logDir, patches);
-var mergePreviews = (logDir, previews) => {
-	mergePatches(logDir, Object.fromEntries(Object.entries(previews).map(([name, preview]) => [name, previewTier(preview)])));
-};
-var clearCache = (logDir) => {
-	setRows(logDir, EMPTY_LOGS);
-	queryClient.removeQueries({ queryKey: [...logEntryKeyRoot, logDir] });
-	removeSamplesListings(logDir);
-};
 /**
 * The store scopes every read by `file_path.startsWith(scopePrefix(logDir))`,
-* so persistence requires the listing's names to live in `logDir`'s
+* so it can hold a listing only if the listing's names live in `logDir`'s
 * namespace. A server can violate that (e.g. an older view server hands out
-* an aliased local path as log_dir while names are `file://` URIs) —
-* persisting under such a scope would strand the rows where no scoped read,
-* clear, or seed can reach them, and the empty read-back would blank the
-* just-synced listing. Degrade to cache-only instead.
+* an aliased local path as log_dir while names are `file://` URIs):
+* persisting such a listing would strand its rows where no scoped read,
+* clear, or seed can reach them. The session holds that listing here
+* instead, by scope prefix, and it stays here for the session.
 *
-* Only listing persistence is gated: the keyed writes below (previews,
-* details) still persist out-of-namespace rows, which serve
-* exact-path reads but which no listing sync governs and no scoped clear can
-* remove. "Clear Local Database" (`clearAll`) wipes them along with
-* everything else.
-*/ var cacheOnlyScopes = /* @__PURE__ */ new Set();
+* Only the listing is held back: the keyed writes below (previews, details)
+* still persist out-of-namespace rows, which serve exact-path reads but
+* which no listing sync governs and no scoped clear can remove. "Clear Local
+* Database" (`clearAll`) wipes them along with everything else.
+*/ var unstoredListings = /* @__PURE__ */ new Map();
+var rowsOfListing = async (db, listing) => {
+	const stored = await db.readLogRows(listing.map((handle) => handle.name));
+	return listing.map((handle) => {
+		const row = stored[handle.name];
+		return row ? withListingIdentity(row, handle) : newRow(handle);
+	});
+};
 /**
-* Whether `logDir`'s listing degraded to cache-only persistence
-* (out-of-namespace names — see `serveFromRowList`). Session-sticky: once a
-* listing sync detects the degrade, listing reads for the dir serve from
-* the react-query cache instead of the database.
-*/ var isCacheOnlyListingScope = (logDir) => cacheOnlyScopes.has(scopePrefix(logDir));
-var misnamedHandle = (logDir, handles) => {
-	const prefix = scopePrefix(logDir);
-	return handles.find((handle) => !handle.name.startsWith(prefix));
+* The rows of a listing the database does not hold (see `unstoredListings`),
+* in the listing's order, with what the database stores under each name.
+* Undefined for a dir whose listing is stored.
+*/ var readUnstoredListing = async (db, logDir) => {
+	const listing = unstoredListings.get(scopePrefix(logDir));
+	return listing && rowsOfListing(db, listing);
 };
-var serveFromRowList = (logDir, misnamed) => {
+var applyUnstoredListing = async (db, logDir, { deleted, invalidated, listing, complete }, misnamed) => {
 	const prefix = scopePrefix(logDir);
-	if (!cacheOnlyScopes.has(prefix)) {
-		cacheOnlyScopes.add(prefix);
-		logRowsChanged();
-		log$4.warn(`Listing names (e.g. ${misnamed.name}) are outside the log dir's namespace (${prefix}); skipping persistence for this scope.`);
-	}
-};
-var resetRow = (row) => newRow({
-	name: row.name,
-	task: row.task,
-	task_id: row.task_id,
-	mtime: row.mtime
-});
-var commitListing = async (db, logDir, { deleted, invalidated, listing }, misnamed) => {
-	const scope = { prefix: logDir };
-	const fromRowList = misnamed !== void 0 || isCacheOnlyListingScope(logDir);
-	const commit = db.applyListing(scope, {
+	const held = unstoredListings.get(prefix);
+	if (held === void 0 && misnamed !== void 0) log$4.warn(`Listing names (e.g. ${misnamed.name}) are outside the log dir's namespace (${prefix}); skipping persistence for this scope.`);
+	await db.applyListing({ prefix: logDir }, {
 		deleted,
 		invalidated,
 		listing: misnamed ? void 0 : listing
+	}).catch((error) => log$4.warn(`Could not apply the listing change under ${logDir}`, error));
+	const gone = new Set(deleted);
+	const named = new Set(listing.map((handle) => handle.name));
+	const next = [...listing, ...complete ? [] : (held ?? []).filter((handle) => !gone.has(handle.name) && !named.has(handle.name))];
+	unstoredListings.set(prefix, next);
+	if (!sameListing(held, next)) logRowsChanged();
+	return rowsOfListing(db, next);
+};
+var sameListing = (held, next) => held?.length === next.length && held.every((handle, i) => handle.name === next[i]?.name && handle.mtime === next[i].mtime);
+var applyStoredListing = async (db, logDir, { deleted, invalidated, listing }) => {
+	const scope = { prefix: logDir };
+	await db.applyListing(scope, {
+		deleted,
+		invalidated,
+		listing
 	});
-	await (fromRowList ? commit.catch((error) => log$4.warn(`Could not apply the listing change under ${logDir}`, error)) : commit);
-	return fromRowList ? null : db.readLogs(scope);
+	const rows = await db.readLogs(scope);
+	if (rows === null) throw new Error(`Could not read the logs in ${logDir}`);
+	logRowsReadable();
+	return rows;
 };
 /**
 * Apply a listing sync. Deleted files lose their row and sample summaries;
 * invalidated ones keep their identity but drop back to listed depth, their
 * summaries with them; the listing's identity tier is upserted (rows keep
-* depth and content). The database takes all of it in one commit. The full
-* row list is then read back, cached and returned.
-*
-* A row the cache already holds keeps its cached content and only takes the
-* listing's identity: keyed writes land in the cache before their
-* transaction commits, so the read-back can predate a details or preview
-* write the cache already has.
+* depth and content). The database takes all of it in one commit. The dir's
+* rows are then read back and returned.
 */ var applyListing = async (db, logDir, change) => {
-	const { deleted, invalidated, listing } = change;
-	const misnamed = misnamedHandle(logDir, listing);
-	const stale = new Set(invalidated);
-	if (stale.size > 0) setRows(logDir, currentLogs(logDir).map((row) => stale.has(row.name) ? resetRow(row) : row));
-	const stored = await commitListing(db, logDir, change, misnamed);
-	const gone = new Set(deleted);
-	const held = currentLogs(logDir).filter((row) => !gone.has(row.name));
-	const heldByName = new Map(held.map((row) => [row.name, row]));
-	const listed = new Map(listing.map((handle) => [handle.name, handle]));
-	const identified = (row) => {
-		const handle = listed.get(row.name);
-		return handle ? withListingIdentity(row, handle) : row;
-	};
-	const rows = stored ? stored.map((row) => identified(heldByName.get(row.name) ?? row)) : [...listing.map((handle) => identified(heldByName.get(handle.name) ?? newRow(handle))), ...change.complete ? [] : held.filter((row) => !listed.has(row.name))];
-	if (misnamed) serveFromRowList(logDir, misnamed);
-	setRows(logDir, rows);
-	deleted.forEach((name) => queryClient.removeQueries({ queryKey: logKey(logDir, name) }));
-	if (stored) logRowsReadable();
+	const prefix = scopePrefix(logDir);
+	const misnamed = change.listing.find((handle) => !handle.name.startsWith(prefix));
+	const rows = misnamed !== void 0 || unstoredListings.has(prefix) ? await applyUnstoredListing(db, logDir, change, misnamed) : await applyStoredListing(db, logDir, change);
+	change.deleted.forEach((name) => queryClient.removeQueries({ queryKey: logKey(logDir, name) }));
 	return rows;
-};
-var writePreviews = async (db, logDir, previews) => {
-	mergePreviews(logDir, previews);
-	await db.writeLogPreviews(previews);
 };
 /**
 * Prepare each payload of a flush batch on its own, so a payload the
@@ -58289,7 +58191,6 @@ var showFetched = async (logDir, name, { patch, summaries }) => {
 */ var writeDetails = async (db, logDir, details) => {
 	const { prepared, failures } = prepareBatch(details);
 	await Promise.all(prepared.map(([name, file]) => showFetched(logDir, name, file)));
-	mergePatches(logDir, Object.fromEntries(prepared.map(([name, file]) => [name, file.patch])));
 	try {
 		await db.writeLogDetails(Object.fromEntries(prepared));
 	} catch (error) {
@@ -58300,7 +58201,10 @@ var showFetched = async (logDir, name, { patch, summaries }) => {
 	return failures;
 };
 var clearAll = async (db, logDir) => {
-	clearCache(logDir);
+	const prefix = scopePrefix(logDir);
+	if (unstoredListings.has(prefix)) unstoredListings.set(prefix, []);
+	queryClient.removeQueries({ queryKey: [...logEntryKeyRoot, logDir] });
+	removeSamplesListings(logDir);
 	await db.clearAllData();
 };
 /**
@@ -58308,57 +58212,11 @@ var clearAll = async (db, logDir) => {
 * its database. Built at the composition root so the engine stays
 * framework-free (it sees callbacks, not this react-query-backed module).
 */ var createLogsContentSink = (db, logDir) => ({
-	replaceRows: (rows) => setRows(logDir, rows),
-	mergeRows: (patches) => mergeRows(logDir, patches),
-	setListing: (handles) => setListing(logDir, handles),
-	mergePreviews: (previews) => mergePreviews(logDir, previews),
 	applyListing: (change) => applyListing(db, logDir, change),
-	writePreviews: (previews) => writePreviews(db, logDir, previews),
+	writePreviews: (previews) => db.writeLogPreviews(previews),
 	writeDetails: (details) => writeDetails(db, logDir, details),
 	clearAll: () => clearAll(db, logDir)
 });
-/**
-* Non-React snapshot of the rows (for slice / routing call sites). Tolerates
-* an unresolved dir (returns empty) — non-React code can run before a scope
-* is settled; React readers below the loader gate always have one.
-*/ var getLogRows = (logDir) => logDir === void 0 ? EMPTY_LOGS : currentLogs(logDir);
-var useLogs = (logDir) => {
-	const $ = (0, import_compiler_runtime.c)(7);
-	let t0;
-	if ($[0] !== logDir) {
-		t0 = logsKey(logDir);
-		$[0] = logDir;
-		$[1] = t0;
-	} else t0 = $[1];
-	let t1;
-	if ($[2] !== logDir) {
-		t1 = () => currentLogs(logDir);
-		$[2] = logDir;
-		$[3] = t1;
-	} else t1 = $[3];
-	let t2;
-	if ($[4] !== t0 || $[5] !== t1) {
-		t2 = {
-			queryKey: t0,
-			queryFn: t1,
-			staleTime: 1e400
-		};
-		$[4] = t0;
-		$[5] = t1;
-		$[6] = t2;
-	} else t2 = $[6];
-	return useAsyncDataFromQuery(t2);
-};
-/**
-* Resolve a log file (which may be a relative name or an absolute path) to the
-* key it is stored under in the per-directory collections — the matching
-* row name, falling back to the file itself when no row is present yet
-* (e.g. single-file mode before the listing is seeded). Both readers and the
-* opened-log writers route through this so the opened log lands on the same key
-* the listing uses.
-*/ var resolveLogKey = (logDir, logFile) => {
-	return getLogRows(logDir).find((row) => row.name.endsWith(logFile))?.name ?? logFile;
-};
 // src/log_data/replicationControl.ts
 var openLogDirDatabase = async (logDir, inMemory) => {
 	try {
@@ -58556,8 +58414,8 @@ var clientEventsKey = (logDir) => [
 };
 /**
 * Sync the log listing for a mounted panel and report its status (nothing
-* sets a busy flag imperatively). The listing data itself flows through the
-* logsContent collections via the engine's sink — subscribing triggers
+* sets a busy flag imperatively). The listing data itself flows into the
+* database through the engine's sink — subscribing triggers
 * discovery; the returned status is the one loading/busy/error signal for
 * listing surfaces. Keyed by the panel's path scope so navigating between
 * folders re-syncs. No-ops in single-file mode.
@@ -58685,17 +58543,8 @@ var imperativeLogData = {
 	};
 };
 // src/log_data/logListing.ts
+var isActiveStatus = (status) => status === "started" || status === "success";
 /**
-* The listing read: one row per log file in the directory — the Log entity
-* row with retried runs marked. Content fills in as depth increases; that
-* the tiers are fetched separately is not observable here beyond attribute
-* columns being briefly undefined. Lives here (not in state/) so the
-* paged-listing migration can swap its internals (whole-dir read → paged
-* Dexie query) without touching consumers.
-*/ var isActiveStatus = (status) => status === "started" || status === "success";
-/**
-* Pure dedup logic for {@link useLogListing}.
-*
 * Groups logs by (parent directory, task_id) so that logs sharing a task_id
 * across different folders (e.g. copied log directories under a shared parent)
 * are not treated as retries of each other. Within each group, logs whose
@@ -58729,14 +58578,48 @@ var imperativeLogData = {
 		retried: log.task_id ? true : void 0
 	});
 };
-var useLogListing = (logDir) => {
-	const logs = useLogs(logDir);
-	return useMapAsyncData((0, import_react.useDeferredValue)(logs), computeLogsWithRetried);
-};
+// src/log_data/scoreSchema.ts
+/**
+* Build a stable, unique column key for a (scorer, metric) pair. The reducer
+* is intentionally omitted so the same logical metric is one column regardless
+* of whether the log recorded `reducer=null` (default, silently mean) or
+* `reducer="mean"` (explicit). "/" is used as separator ("." meant
+* nested-object access to the original AG grid; the format persists in
+* stored views, so it stays).
+*/ var scorerMetricKey = (scorerName, metricName) => `${scorerName}/${metricName}`;
+/**
+* Detect all unique (scorer, reducer, metric) combinations across all logs
+* from their results. Collapsing on metric name alone would merge distinct
+* scorers emitting the same metric (e.g. two "accuracy"s) into one column.
+*/ function computeScorerMap(logs) {
+	const info = {};
+	for (const log of logs) if (log.header?.results?.scores) for (const evalScore of log.header.results.scores) for (const [metricName, metric] of Object.entries(evalScore.metrics)) {
+		const key = scorerMetricKey(evalScore.name, metricName);
+		info[key] = {
+			scorerName: evalScore.name,
+			metricName,
+			valueType: typeof metric.value
+		};
+	}
+	return info;
+}
+/** Content equality for two scorer maps, independent of key order. */ function scorerMapsEqual(a, b) {
+	if (a === b) return true;
+	const aKeys = Object.keys(a);
+	if (aKeys.length !== Object.keys(b).length) return false;
+	for (const key of aKeys) {
+		const av = a[key];
+		const bv = b[key];
+		if (!av || !bv || av.scorerName !== bv.scorerName || av.metricName !== bv.metricName || av.valueType !== bv.valueType) return false;
+	}
+	return true;
+}
 // src/log_data/logsListingRead.ts
 var scanRows = async (logDir, prefix) => {
-	if (isCacheOnlyListingScope(logDir)) return getLogRows(logDir);
-	const logs = await (await sessionDatabase()).readLogs({ prefix });
+	const db = await sessionDatabase();
+	const unstored = await readUnstoredListing(db, logDir);
+	if (unstored) return unstored;
+	const logs = await db.readLogs({ prefix });
 	if (logs === null) throw new Error(`Could not read the logs in ${prefix}`);
 	return logs;
 };
@@ -58787,13 +58670,15 @@ var deriveFolders = (rows, currentDir) => {
 /**
 * One scan of `logDir`'s rows producing the page-level aggregates: pending
 * anti-join input, progress/footer counts, retried presence, the sole-file
-* redirect target, and subfolder names. These are the derivations that
+* redirect target, subfolder names, and the columns that depend on what the
+* logs hold. These are the derivations that
 * would otherwise force the full row list into memory beside the row query;
 * keeping them behind one read means pagination only changes this module.
 * Like `readLogsListing`, deliberately not gated on sync state.
 */ var readLogsOverview = async (logDir, view) => {
 	const synced = fetchEngine.synced();
-	const rows = computeLogsWithRetried(await scanRows(logDir, logDir));
+	const scanned = await scanRows(logDir, logDir);
+	const rows = computeLogsWithRetried(scanned);
 	const taskIds = /* @__PURE__ */ new Set();
 	let fileCount = 0;
 	let startedCount = 0;
@@ -58810,6 +58695,8 @@ var deriveFolders = (rows, currentDir) => {
 		soleFileName = fileCount === 1 ? log.name : void 0;
 		if (log.status === "started") startedCount += 1;
 	}
+	const folderPrefix = view.folderDir === void 0 ? void 0 : scopePrefix(view.folderDir);
+	const columnLogs = folderPrefix === void 0 ? scanned : scanned.filter((log) => log.name.startsWith(folderPrefix));
 	return {
 		taskIds: [...taskIds],
 		fileCount,
@@ -58817,9 +58704,20 @@ var deriveFolders = (rows, currentDir) => {
 		retriedCount,
 		soleFileName,
 		folders: view.folderDir === void 0 ? [] : deriveFolders(rows, view.folderDir),
-		synced
+		synced,
+		scorers: computeScorerMap(columnLogs),
+		hasSampleLimits: columnLogs.some((log) => (log.header?.sampleLimits.length ?? 0) > 0)
 	};
 };
+/**
+* Every log in `logDir`, cut down to what the samples page reads, so the
+* page holds no headers. Like `readLogsListing`, not gated on sync state.
+*/ var readLogsProgress = async (logDir) => computeLogsWithRetried(await scanRows(logDir, logDir)).map(({ name, task_id, status, retried }) => ({
+	name,
+	task_id,
+	status,
+	retried
+}));
 /**
 * Ids of the rows whose searchable text contains `term`
 * (case-insensitive), in listing order under the same universe + plan as
@@ -58838,7 +58736,7 @@ var deriveFolders = (rows, currentDir) => {
 * What the database holds for one log: its row and its sample summaries,
 * read together, and read again after each commit that wrote a log row
 * (`storedLogsChanged`). The details sink shows a fetch here ahead of its
-* commit. `key` must be the listed name; idles (`skipToken`, reads as
+* commit. `key` is the log's full name; idles (`skipToken`, reads as
 * loading) without one.
 */ var useStoredLog = (logDir, key) => {
 	const $ = (0, import_compiler_runtime.c)(8);
@@ -58885,101 +58783,79 @@ var deriveFolders = (rows, currentDir) => {
 * needs the data to exist, so it is passive — ensure-presence only, never
 * forcing a server-cache-bypassing refresh of a cached log.
 */ var useLogHeader = (logDir, logFile, opts) => {
-	const $ = (0, import_compiler_runtime.c)(18);
+	const $ = (0, import_compiler_runtime.c)(13);
 	const demand = opts.demand;
-	const logs = useLogs(logDir);
+	const stored = useStoredLog(logDir, logFile);
+	const fetchError = useDetailsFetchError(logFile);
 	let t0;
-	if ($[0] !== logFile || $[1] !== logs.data) {
-		t0 = logFile === void 0 ? void 0 : logs.data?.find((row) => row.name.endsWith(logFile));
-		$[0] = logFile;
-		$[1] = logs.data;
-		$[2] = t0;
-	} else t0 = $[2];
-	const key = logFile === void 0 ? void 0 : t0?.name ?? logFile;
-	const stored = useStoredLog(logDir, key);
-	const fetchError = useDetailsFetchError(key);
 	let t1;
-	let t2;
-	if ($[3] !== demand || $[4] !== logDir || $[5] !== logFile) {
-		t1 = () => {
+	if ($[0] !== demand || $[1] !== logDir || $[2] !== logFile) {
+		t0 = () => {
 			if (logFile !== void 0) fetchLog(logDir, logFile, { passive: demand !== "active" }).catch(_temp$112);
 		};
-		t2 = [
+		t1 = [
 			logDir,
 			logFile,
 			demand
 		];
-		$[3] = demand;
-		$[4] = logDir;
-		$[5] = logFile;
-		$[6] = t1;
-		$[7] = t2;
+		$[0] = demand;
+		$[1] = logDir;
+		$[2] = logFile;
+		$[3] = t0;
+		$[4] = t1;
 	} else {
-		t1 = $[6];
-		t2 = $[7];
+		t0 = $[3];
+		t1 = $[4];
 	}
-	(0, import_react.useEffect)(t1, t2);
-	let t3;
+	(0, import_react.useEffect)(t0, t1);
+	let t2;
 	bb0: {
 		if (logFile === void 0) {
-			let t4;
-			if ($[8] === Symbol.for("react.memo_cache_sentinel")) {
-				t4 = data(void 0);
-				$[8] = t4;
-			} else t4 = $[8];
-			t3 = t4;
-			break bb0;
-		}
-		if (logs.error) {
-			let t4;
-			if ($[9] !== logs.error) {
-				t4 = {
-					loading: false,
-					error: logs.error
-				};
-				$[9] = logs.error;
-				$[10] = t4;
-			} else t4 = $[10];
-			t3 = t4;
+			let t3;
+			if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
+				t3 = data(void 0);
+				$[5] = t3;
+			} else t3 = $[5];
+			t2 = t3;
 			break bb0;
 		}
 		if (stored.error) {
-			let t4;
-			if ($[11] !== stored.error) {
-				t4 = {
+			let t3;
+			if ($[6] !== stored.error) {
+				t3 = {
 					loading: false,
 					error: stored.error
 				};
-				$[11] = stored.error;
-				$[12] = t4;
-			} else t4 = $[12];
-			t3 = t4;
+				$[6] = stored.error;
+				$[7] = t3;
+			} else t3 = $[7];
+			t2 = t3;
 			break bb0;
 		}
 		const header = stored.data?.row?.header;
 		if (header !== void 0) {
-			let t4;
-			if ($[13] !== header) {
-				t4 = data(header);
-				$[13] = header;
-				$[14] = t4;
-			} else t4 = $[14];
-			t3 = t4;
+			let t3;
+			if ($[8] !== header) {
+				t3 = data(header);
+				$[8] = header;
+				$[9] = t3;
+			} else t3 = $[9];
+			t2 = t3;
 			break bb0;
 		}
-		let t4;
-		if ($[15] !== fetchError || $[16] !== stored.loading) {
-			t4 = fetchError !== void 0 && !stored.loading ? {
+		let t3;
+		if ($[10] !== fetchError || $[11] !== stored.loading) {
+			t3 = fetchError !== void 0 && !stored.loading ? {
 				loading: false,
 				error: new Error(fetchError)
 			} : loading$2;
-			$[15] = fetchError;
-			$[16] = stored.loading;
-			$[17] = t4;
-		} else t4 = $[17];
-		t3 = t4;
+			$[10] = fetchError;
+			$[11] = stored.loading;
+			$[12] = t3;
+		} else t3 = $[12];
+		t2 = t3;
 	}
-	return t3;
+	return t2;
 };
 function _temp$112() {}
 // src/log_data/pendingSamples.ts
@@ -60837,33 +60713,26 @@ var mergeSampleSummaries = (logSamples, pendingSamples) => {
 * streaming-path normalization) is subsystem-private — consumers just get
 * all of a log's samples, kept current. Empty until a log is given.
 */ var useSampleSummaries = (logDir, logFile) => {
-	const $ = (0, import_compiler_runtime.c)(7);
-	let t0;
-	if ($[0] !== logDir || $[1] !== logFile) {
-		t0 = logFile === void 0 ? void 0 : resolveLogKey(logDir, logFile);
-		$[0] = logDir;
-		$[1] = logFile;
-		$[2] = t0;
-	} else t0 = $[2];
-	const stored = useStoredLog(logDir, t0);
+	const $ = (0, import_compiler_runtime.c)(4);
+	const stored = useStoredLog(logDir, logFile);
 	const pending = usePendingSamples(logDir, logFile);
-	let t1;
-	if ($[3] !== logFile || $[4] !== pending || $[5] !== stored) {
-		t1 = logFile === void 0 ? NO_LOG : map(compose({
+	let t0;
+	if ($[0] !== logFile || $[1] !== pending || $[2] !== stored) {
+		t0 = logFile === void 0 ? NO_LOG : map(compose({
 			stored,
 			pending
 		}), _temp$110);
-		$[3] = logFile;
-		$[4] = pending;
-		$[5] = stored;
-		$[6] = t1;
-	} else t1 = $[6];
-	return t1;
+		$[0] = logFile;
+		$[1] = pending;
+		$[2] = stored;
+		$[3] = t0;
+	} else t0 = $[3];
+	return t0;
 };
 /**
 * Non-React snapshot of {@link useSampleSummaries} (for the running-sample
 * query's tick decisions). Empty when there's no resolved dir.
-*/ var getSampleSummaries = async (logDir, logFile) => logDir === void 0 ? [] : mergeSampleSummaries(await readSettledSummaries(resolveLogKey(logDir, logFile)), getPendingSamples(logDir, logFile)?.samples ?? []);
+*/ var getSampleSummaries = async (logDir, logFile) => logDir === void 0 ? [] : mergeSampleSummaries(await readSettledSummaries(logFile), getPendingSamples(logDir, logFile)?.samples ?? []);
 function _temp$110(settled) {
 	return mergeSampleSummaries(settled.stored.summaries, settled.pending?.samples ?? []);
 }
@@ -60904,8 +60773,6 @@ var slotFor = (api, logDir, handle) => {
 	};
 	return slot;
 };
-/** The opened log's settled summaries report the sample completed (finalize
-*  input) — no pending merge, mirroring what the log file itself records. */ var hasCompletedLogSummary = (logDir, handle) => hasCompletedSettledSummary(resolveLogKey(logDir, handle.logFile), handle.id, handle.epoch);
 var findLiveSummary = async (logDir, handle) => (await getSampleSummaries(logDir, handle.logFile)).find((summary) => sampleIdsEqual(summary.id, handle.id) && summary.epoch === handle.epoch);
 /**
 * Fetch the completed EvalSample for a stream that reported done and prime it
@@ -60933,7 +60800,7 @@ var findLiveSummary = async (logDir, handle) => (await getSampleSummaries(logDir
 };
 /** One poll tick over the streaming session (the queryFn; exported for tests). */ var streamRunningSampleTick = async (api, logDir, handle) => {
 	const streamSlot = slotFor(api, logDir, handle);
-	const tick = await streamSlot.session.tick(await hasCompletedLogSummary(logDir, handle));
+	const tick = await streamSlot.session.tick(await hasCompletedSettledSummary(handle.logFile, handle.id, handle.epoch));
 	const finalized = tick.done ? await finalizeRunningSample(api, logDir, handle, tick.bufferComplete) : false;
 	const backfill = tick.done ? {
 		backfilling: false,
@@ -70930,68 +70797,6 @@ var kNoRows$1 = [];
 		t1 = t2;
 	}
 	return t1;
-};
-// src/log_data/scoreSchema.ts
-/**
-* Build a stable, unique column key for a (scorer, metric) pair. The reducer
-* is intentionally omitted so the same logical metric is one column regardless
-* of whether the log recorded `reducer=null` (default, silently mean) or
-* `reducer="mean"` (explicit). "/" is used as separator ("." meant
-* nested-object access to the original AG grid; the format persists in
-* stored views, so it stays).
-*/ var scorerMetricKey = (scorerName, metricName) => `${scorerName}/${metricName}`;
-/**
-* Detect all unique (scorer, reducer, metric) combinations across all logs
-* from their results. Collapsing on metric name alone would merge distinct
-* scorers emitting the same metric (e.g. two "accuracy"s) into one column.
-*
-* @param logs - The directory's Log rows
-* @param scopeDir - When set, only logs under this directory contribute
-*   (folder view scoping)
-*/ function computeScorerMap(logs, scopeDir) {
-	const info = {};
-	const prefix = scopeDir ? scopePrefix(scopeDir) : void 0;
-	for (const log of logs) {
-		if (prefix && !log.name.startsWith(prefix)) continue;
-		if (log.header?.results?.scores) for (const evalScore of log.header.results.scores) for (const [metricName, metric] of Object.entries(evalScore.metrics)) {
-			const key = scorerMetricKey(evalScore.name, metricName);
-			info[key] = {
-				scorerName: evalScore.name,
-				metricName,
-				valueType: typeof metric.value
-			};
-		}
-	}
-	return info;
-}
-/** Content equality for two scorer maps, independent of key order. */ function scorerMapsEqual(a, b) {
-	if (a === b) return true;
-	const aKeys = Object.keys(a);
-	if (aKeys.length !== Object.keys(b).length) return false;
-	for (const key of aKeys) {
-		const av = a[key];
-		const bv = b[key];
-		if (!av || !bv || av.scorerName !== bv.scorerName || av.metricName !== bv.metricName || av.valueType !== bv.valueType) return false;
-	}
-	return true;
-}
-/**
-* The score columns available in a scope. Row content gets a new identity
-* on every detail flush while a directory loads, but the scorer
-* columns it implies almost never change — the result is content-stabilized
-* so consumers (and the column defs keyed on it) keep a stable reference
-* across flushes.
-*/ var asyncScorerMapsEqual = (a, b) => a.loading === b.loading && a.error === b.error && (a.data !== void 0 && b.data !== void 0 ? scorerMapsEqual(a.data, b.data) : a.data === b.data);
-var useScoreSchema = (logDir, scopeDir) => {
-	const $ = (0, import_compiler_runtime.c)(2);
-	const logs = useLogs(logDir);
-	let t0;
-	if ($[0] !== scopeDir) {
-		t0 = (rows) => computeScorerMap(rows, scopeDir);
-		$[0] = scopeDir;
-		$[1] = t0;
-	} else t0 = $[1];
-	return useStableValue(useMapAsyncData(logs, t0), asyncScorerMapsEqual);
 };
 // src/log_data/FetchEngineController.tsx
 /**
@@ -112485,7 +112290,6 @@ var EmptyCell$1 = () => {
 	return t0;
 };
 var kNoScorerMap = {};
-var kNoListingRows = [];
 var displayModelRoles = (row) => {
 	if (!row) return [];
 	if (row.model && row.model !== "none/none") return [];
@@ -112507,14 +112311,13 @@ var matchesViewMode = (field, viewMode) => {
 	if (field.startsWith("metric_")) return viewMode === "by-metric";
 	return true;
 };
-var useLogListColumns = (t0, scopeDir, t1) => {
-	const $ = (0, import_compiler_runtime.c)(37);
+var useLogListColumns = (t0, dataColumns, t1) => {
+	const $ = (0, import_compiler_runtime.c)(34);
 	const mode = t0 === void 0 ? "logs" : t0;
 	const viewMode = t1 === void 0 ? "by-metric" : t1;
 	const columnVisibility = useStore(_temp$48);
 	const setColumnVisibility = useStore(_temp2$36);
-	const logDir = useLogDir();
-	const scorerMap = useScoreSchema(logDir, scopeDir).data ?? kNoScorerMap;
+	const scorerMap = useStableValue(dataColumns?.scorers ?? kNoScorerMap, scorerMapsEqual);
 	let allCols;
 	if ($[0] !== mode || $[1] !== scorerMap) {
 		const baseColumns = [
@@ -112795,18 +112598,9 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 		$[2] = allCols;
 	} else allCols = $[2];
 	const allColumns = allCols;
-	const listingRows = useLogListing(logDir).data ?? kNoListingRows;
-	let t2;
-	if ($[5] !== listingRows || $[6] !== scopeDir) {
-		const prefix = scopeDir ? scopePrefix(scopeDir) : void 0;
-		t2 = listingRows.some((row_46) => (!prefix || row_46.name.startsWith(prefix)) && (row_46.header?.sampleLimits.length ?? 0) > 0);
-		$[5] = listingRows;
-		$[6] = scopeDir;
-		$[7] = t2;
-	} else t2 = $[7];
-	const hasSampleLimits = t2;
+	const hasSampleLimits = dataColumns?.hasSampleLimits ?? false;
 	let hidden;
-	if ($[8] !== hasSampleLimits || $[9] !== mode) {
+	if ($[5] !== hasSampleLimits || $[6] !== mode) {
 		hidden = /* @__PURE__ */ new Set();
 		if (mode === "tasks") {
 			hidden.add("sandbox");
@@ -112824,13 +112618,13 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 		hidden.add("sampleErrors");
 		if (!hasSampleLimits) hidden.add("sampleLimits");
 		hidden.add("errorMessage");
-		$[8] = hasSampleLimits;
-		$[9] = mode;
-		$[10] = hidden;
-	} else hidden = $[10];
+		$[5] = hasSampleLimits;
+		$[6] = mode;
+		$[7] = hidden;
+	} else hidden = $[7];
 	const defaultHiddenFields = hidden;
 	let v_1;
-	if ($[11] !== allColumns || $[12] !== columnVisibility || $[13] !== defaultHiddenFields) {
+	if ($[8] !== allColumns || $[9] !== columnVisibility || $[10] !== defaultHiddenFields) {
 		v_1 = {};
 		for (const col_3 of allColumns) {
 			const field = col_3.id;
@@ -112838,63 +112632,63 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 			const defaultVisible = field.startsWith("score_") || field.startsWith("metric_") ? false : !defaultHiddenFields.has(field);
 			v_1[field] = columnVisibility[field] ?? defaultVisible;
 		}
-		$[11] = allColumns;
-		$[12] = columnVisibility;
-		$[13] = defaultHiddenFields;
-		$[14] = v_1;
-	} else v_1 = $[14];
+		$[8] = allColumns;
+		$[9] = columnVisibility;
+		$[10] = defaultHiddenFields;
+		$[11] = v_1;
+	} else v_1 = $[11];
 	const visibility = v_1;
-	let t3;
-	if ($[15] !== allColumns || $[16] !== viewMode) {
-		t3 = toPickerColumns(allColumns.filter((col_4) => col_4.id !== void 0 && matchesViewMode(col_4.id, viewMode)));
-		$[15] = allColumns;
-		$[16] = viewMode;
-		$[17] = t3;
-	} else t3 = $[17];
-	const pickerColumns = t3;
+	let t2;
+	if ($[12] !== allColumns || $[13] !== viewMode) {
+		t2 = toPickerColumns(allColumns.filter((col_4) => col_4.id !== void 0 && matchesViewMode(col_4.id, viewMode)));
+		$[12] = allColumns;
+		$[13] = viewMode;
+		$[14] = t2;
+	} else t2 = $[14];
+	const pickerColumns = t2;
 	let byId;
-	if ($[18] !== allColumns) {
+	if ($[15] !== allColumns) {
 		byId = /* @__PURE__ */ new Map();
 		for (const col_5 of allColumns) if (col_5.id) byId.set(col_5.id, col_5);
-		$[18] = allColumns;
-		$[19] = byId;
-	} else byId = $[19];
+		$[15] = allColumns;
+		$[16] = byId;
+	} else byId = $[16];
 	const columnsById = byId;
-	let t4;
-	if ($[20] !== columnsById) {
-		t4 = (row_47, columnId) => {
+	let t3;
+	if ($[17] !== columnsById) {
+		t3 = (row_46, columnId) => {
 			const col_6 = columnsById.get(columnId);
-			if (col_6 && "accessorFn" in col_6 && typeof col_6.accessorFn === "function") return col_6.accessorFn(row_47, 0);
-			return row_47[columnId];
+			if (col_6 && "accessorFn" in col_6 && typeof col_6.accessorFn === "function") return col_6.accessorFn(row_46, 0);
+			return row_46[columnId];
 		};
-		$[20] = columnsById;
-		$[21] = t4;
-	} else t4 = $[21];
-	const getValue_12 = t4;
+		$[17] = columnsById;
+		$[18] = t3;
+	} else t3 = $[18];
+	const getValue_12 = t3;
+	let t4;
+	if ($[19] !== columnsById) {
+		t4 = (columnId_0) => columnsById.get(columnId_0)?.meta?.sortComparator;
+		$[19] = columnsById;
+		$[20] = t4;
+	} else t4 = $[20];
+	const getComparator = t4;
 	let t5;
-	if ($[22] !== columnsById) {
-		t5 = (columnId_0) => columnsById.get(columnId_0)?.meta?.sortComparator;
-		$[22] = columnsById;
-		$[23] = t5;
-	} else t5 = $[23];
-	const getComparator = t5;
+	if ($[21] !== columnsById) {
+		t5 = (columnId_1) => columnsById.get(columnId_1)?.meta?.filterType;
+		$[21] = columnsById;
+		$[22] = t5;
+	} else t5 = $[22];
+	const getFilterType = t5;
 	let t6;
-	if ($[24] !== columnsById) {
-		t6 = (columnId_1) => columnsById.get(columnId_1)?.meta?.filterType;
-		$[24] = columnsById;
-		$[25] = t6;
-	} else t6 = $[25];
-	const getFilterType = t6;
+	if ($[23] !== scorerMap) {
+		t6 = Object.entries(scorerMap).map(_temp69).sort().join(",");
+		$[23] = scorerMap;
+		$[24] = t6;
+	} else t6 = $[24];
+	const accessorsKey = t6;
 	let t7;
-	if ($[26] !== scorerMap) {
-		t7 = Object.entries(scorerMap).map(_temp69).sort().join(",");
-		$[26] = scorerMap;
-		$[27] = t7;
-	} else t7 = $[27];
-	const accessorsKey = t7;
-	let t8;
-	if ($[28] !== accessorsKey || $[29] !== allColumns || $[30] !== getComparator || $[31] !== getFilterType || $[32] !== getValue_12 || $[33] !== pickerColumns || $[34] !== setColumnVisibility || $[35] !== visibility) {
-		t8 = {
+	if ($[25] !== accessorsKey || $[26] !== allColumns || $[27] !== getComparator || $[28] !== getFilterType || $[29] !== getValue_12 || $[30] !== pickerColumns || $[31] !== setColumnVisibility || $[32] !== visibility) {
+		t7 = {
 			columns: allColumns,
 			visibility,
 			pickerColumns,
@@ -112904,17 +112698,17 @@ var useLogListColumns = (t0, scopeDir, t1) => {
 			accessorsKey,
 			setColumnVisibility
 		};
-		$[28] = accessorsKey;
-		$[29] = allColumns;
-		$[30] = getComparator;
-		$[31] = getFilterType;
-		$[32] = getValue_12;
-		$[33] = pickerColumns;
-		$[34] = setColumnVisibility;
-		$[35] = visibility;
-		$[36] = t8;
-	} else t8 = $[36];
-	return t8;
+		$[25] = accessorsKey;
+		$[26] = allColumns;
+		$[27] = getComparator;
+		$[28] = getFilterType;
+		$[29] = getValue_12;
+		$[30] = pickerColumns;
+		$[31] = setColumnVisibility;
+		$[32] = visibility;
+		$[33] = t7;
+	} else t7 = $[33];
+	return t7;
 };
 function _temp$48(state) {
 	return state.logs.listing.columnVisibility;
@@ -113749,18 +113543,17 @@ var defaultCompare = (a, b) => {
 // src/app/log-list/grid/LogListGrid.tsx
 var LogListGrid = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(109);
-	const { rows, totalRowCount, sorting, columnFilters, filter, orderBy, currentPath, scopeKey, mode: t1, busy, listing } = t0;
+	const { rows, totalRowCount, sorting, columnFilters, filter, orderBy, scopeKey, mode: t1, busy, listing, dataColumns } = t0;
 	const mode = t1 === void 0 ? "logs" : t1;
 	const { gridStateByScope, patchGridState } = useLogsListing();
 	const navigate = useNavigate();
-	const scopeDir = mode === "logs" ? currentPath : void 0;
 	let t2;
 	if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
 		t2 = { defaultValue: "by-metric" };
 		$[0] = t2;
 	} else t2 = $[0];
 	const [scoresViewMode] = useProperty("log-list-scores-view", "mode", t2);
-	const { columns, visibility, getValue, getComparator, getFilterType, accessorsKey } = useLogListColumns(mode, scopeDir, scoresViewMode);
+	const { columns, visibility, getValue, getComparator, getFilterType, accessorsKey } = useLogListColumns(mode, dataColumns, scoresViewMode);
 	let t3;
 	if ($[1] !== navigate) {
 		t3 = (row) => {
@@ -114536,49 +114329,61 @@ var LogsPanel_module_default = {
 	list: "_list_16dj8_8"
 };
 // src/app/log-list/useLogsOverview.ts
+var overviewQuery = ({ logDir, universe, view }) => ({
+	queryKey: [
+		...databaseLogsListingKeyRoot,
+		"overview",
+		logDir,
+		universe
+	],
+	queryFn: () => readLogsOverview(logDir, view),
+	enabled: universe !== void 0,
+	staleTime: 0,
+	refetchOnWindowFocus: false,
+	refetchOnReconnect: false
+});
 /**
 * The page-level aggregates beside the row query (see `readLogsOverview`).
 * Keyed under the listing root so the listing's change listener refreshes
 * it alongside the row queries.
-*/ var useLogsOverview = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(10);
-	const { logDir, universe, view } = t0;
+*/ var useLogsOverview = (params) => {
+	const $ = (0, import_compiler_runtime.c)(2);
+	let t0;
+	if ($[0] !== params) {
+		t0 = overviewQuery(params);
+		$[0] = params;
+		$[1] = t0;
+	} else t0 = $[1];
+	return useAsyncDataFromQuery(t0);
+};
+var columnFacts = ({ scorers, hasSampleLimits }) => ({
+	scorers,
+	hasSampleLimits
+});
+/**
+* The column facts of the same read. Unlike the overview, these stay at the
+* last scope's values while the next scope is read, so a score column, and
+* a sort on it, stays mounted for as long as the panel does. A panel mounted
+* on a scope it has not read has nothing to hold.
+*/ var useLogDataColumns = (params) => {
+	const $ = (0, import_compiler_runtime.c)(4);
+	let t0;
+	if ($[0] !== params) {
+		t0 = overviewQuery(params);
+		$[0] = params;
+		$[1] = t0;
+	} else t0 = $[1];
 	let t1;
-	if ($[0] !== logDir || $[1] !== universe) {
-		t1 = [
-			...databaseLogsListingKeyRoot,
-			"overview",
-			logDir,
-			universe
-		];
-		$[0] = logDir;
-		$[1] = universe;
-		$[2] = t1;
-	} else t1 = $[2];
-	let t2;
-	if ($[3] !== logDir || $[4] !== view) {
-		t2 = () => readLogsOverview(logDir, view);
-		$[3] = logDir;
-		$[4] = view;
-		$[5] = t2;
-	} else t2 = $[5];
-	const t3 = universe !== void 0;
-	let t4;
-	if ($[6] !== t1 || $[7] !== t2 || $[8] !== t3) {
-		t4 = {
-			queryKey: t1,
-			queryFn: t2,
-			enabled: t3,
-			staleTime: 0,
-			refetchOnWindowFocus: false,
-			refetchOnReconnect: false
+	if ($[2] !== t0) {
+		t1 = {
+			...t0,
+			select: columnFacts,
+			placeholderData: keepPreviousData
 		};
-		$[6] = t1;
-		$[7] = t2;
-		$[8] = t3;
-		$[9] = t4;
-	} else t4 = $[9];
-	return useAsyncDataFromQuery(t4);
+		$[2] = t0;
+		$[3] = t1;
+	} else t1 = $[3];
+	return useQuery(t1).data;
 };
 // src/app/log-list/LogsPanel.tsx
 var LogsPanel = (t0) => {
@@ -114660,8 +114465,10 @@ var LogsPanel = (t0) => {
 		$[18] = universe;
 		$[19] = t9;
 	} else t9 = $[19];
-	const overviewQuery = useLogsOverview(t9);
+	const overviewScope = t9;
+	const overviewQuery = useLogsOverview(overviewScope);
 	const overview = overviewQuery.data;
+	const dataColumns = useLogDataColumns(overviewScope);
 	const busy = sync.busy;
 	const navbarLoading = sync.loading;
 	let t10;
@@ -114703,14 +114510,13 @@ var LogsPanel = (t0) => {
 	} else t12 = $[30];
 	const logItems = t12;
 	const hasRetriedLogs = (overview?.retriedCount ?? 0) > 0;
-	const scopeDir = mode === "logs" ? currentDir : void 0;
 	let t13;
 	if ($[34] === Symbol.for("react.memo_cache_sentinel")) {
 		t13 = { defaultValue: "by-metric" };
 		$[34] = t13;
 	} else t13 = $[34];
 	const [scoresViewMode, setScoresViewMode] = useProperty("log-list-scores-view", "mode", t13);
-	const { pickerColumns, visibility, setColumnVisibility, getValue, getComparator, getFilterType, accessorsKey } = useLogListColumns(mode, scopeDir, scoresViewMode);
+	const { pickerColumns, visibility, setColumnVisibility, getValue, getComparator, getFilterType, accessorsKey } = useLogListColumns(mode, dataColumns, scoresViewMode);
 	let t14;
 	if ($[35] !== itemView) {
 		t14 = (log_0) => {
@@ -114984,7 +114790,7 @@ var LogsPanel = (t0) => {
 		$[109] = t36;
 	} else t36 = $[109];
 	let t37;
-	if ($[110] !== currentDir || $[111] !== error || $[112] !== listData.columnFilters || $[113] !== listData.filter || $[114] !== listData.orderBy || $[115] !== listData.sorting || $[116] !== listing || $[117] !== mode || $[118] !== progress || $[119] !== scopeKey || $[120] !== shown) {
+	if ($[110] !== dataColumns || $[111] !== error || $[112] !== listData.columnFilters || $[113] !== listData.filter || $[114] !== listData.orderBy || $[115] !== listData.sorting || $[116] !== listing || $[117] !== mode || $[118] !== progress || $[119] !== scopeKey || $[120] !== shown) {
 		t37 = error ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ErrorPanel, {
 			title: "Error",
 			error: {
@@ -115000,11 +114806,11 @@ var LogsPanel = (t0) => {
 				columnFilters: listData.columnFilters,
 				filter: listData.filter,
 				orderBy: listData.orderBy,
-				currentPath: currentDir,
 				scopeKey,
 				mode,
 				busy: shown.busy,
-				listing
+				listing,
+				dataColumns
 			}, scopeKey)
 		}), /*#__PURE__*/ (0, import_jsx_runtime.jsx)(LogListFooter, {
 			itemCount: shown.totalRowCount,
@@ -115017,7 +114823,7 @@ var LogsPanel = (t0) => {
 				width: "100px"
 			}) : void 0
 		})] });
-		$[110] = currentDir;
+		$[110] = dataColumns;
 		$[111] = error;
 		$[112] = listData.columnFilters;
 		$[113] = listData.filter;
@@ -168867,6 +168673,31 @@ var SamplesPanel_module_default = {
 	panel: "_panel_18nhs_1",
 	list: "_list_18nhs_8"
 };
+// src/app/samples-panel/useLogsProgress.ts
+/**
+* The logs of `logDir` as the samples page reads them (see
+* `readLogsProgress`). Keyed under the listing root so the listing's change
+* listener refreshes it.
+*/ var useLogsProgress = (logDir) => {
+	const $ = (0, import_compiler_runtime.c)(2);
+	let t0;
+	if ($[0] !== logDir) {
+		t0 = {
+			queryKey: [
+				...databaseLogsListingKeyRoot,
+				"progress",
+				logDir
+			],
+			queryFn: () => readLogsProgress(logDir),
+			staleTime: 0,
+			refetchOnWindowFocus: false,
+			refetchOnReconnect: false
+		};
+		$[0] = logDir;
+		$[1] = t0;
+	} else t0 = $[1];
+	return useAsyncDataFromQuery(t0);
+};
 // src/app/samples-panel/SamplesPanel.tsx
 var kSamplesPanelDefaultSorting = [{
 	id: "completed_at",
@@ -168924,11 +168755,11 @@ var SamplesPanel = () => {
 		$[7] = t3;
 	} else t3 = $[7];
 	const samplesListing = useSamplesListing(t3);
-	const scopedSamples = samplesListing.data ?? kNoSamplesRows;
 	const evalSet = useEvalSet(samplesPath || "").data;
-	const logListing = useLogListing(logDir);
-	const logFiles = logListing.data ?? kNoLogRows;
-	const error = listing.error ?? samplesListing.error ?? logListing.error;
+	const logsProgress = useLogsProgress(logDir);
+	const logFiles = logsProgress.data ?? kNoLogRows;
+	const scopedSamples = logsProgress.data === void 0 ? kNoSamplesRows : samplesListing.data ?? kNoSamplesRows;
+	const error = listing.error ?? samplesListing.error ?? logsProgress.error;
 	let files;
 	if ($[8] !== currentDir || $[9] !== logFiles || $[10] !== showRetriedLogs) {
 		files = [];
@@ -169202,7 +169033,7 @@ var SamplesPanel = () => {
 	} else t21 = $[69];
 	const selectedRowId = t21;
 	const handleRowSelect = _temp18;
-	const isEmptyAndLoading = sampleRows.length === 0 && (listing.busy || samplesListing.loading);
+	const isEmptyAndLoading = sampleRows.length === 0 && (listing.busy || samplesListing.loading || logsProgress.loading);
 	let t22;
 	if ($[70] === Symbol.for("react.memo_cache_sentinel")) {
 		t22 = clsx(SamplesPanel_module_default.panel);

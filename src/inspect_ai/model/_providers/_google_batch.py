@@ -4,7 +4,7 @@ from typing import Any, TypeAlias
 
 import pydantic
 from google.genai import Client
-from google.genai.models import _GenerateContentResponse_from_mldev
+from google.genai.models import _GenerateContentResponse_from_mldev  # noqa: PLC2701  # google-genai has no public REST to SDK converter; without it batch results fail to parse when the API adds fields
 from google.genai.types import (
     Content,
     CreateBatchJobConfig,
@@ -170,7 +170,7 @@ class GoogleBatcher(FileBatcher[GenerateContentResponse, CompletedBatchInfo]):
             # Route through the SDK's REST->SDK converter (as the live path does)
             # so unknown REST fields (e.g. usageMetadata.serviceTier) are dropped
             # instead of failing extra=forbid validation.
-            return key, GenerateContentResponse._from_response(
+            return key, GenerateContentResponse._from_response(  # noqa: SLF001  # google-genai has no public parser that drops unknown REST fields; model_validate rejects new fields, so batch results would fail to parse
                 response=_GenerateContentResponse_from_mldev(line_data["response"]),
                 kwargs={},
             )

@@ -135,7 +135,12 @@ class TaskSidecars:
         return found if isinstance(found, Sidecar) else None
 
     def attempt_registration(
-        self, sidecar: Sidecar, sample: SampleFacts, sample_uuid: str, attempt: int
+        self,
+        sidecar: Sidecar,
+        sample: SampleFacts,
+        sample_uuid: str,
+        attempt: int,
+        attempt_id: str,
     ) -> "AttemptRegistration":
         """An attempt's registration of its sample at a sidecar, which each request of the attempt makes sure of as it is sent.
 
@@ -161,6 +166,7 @@ class TaskSidecars:
                         "metadata": to_jsonable_python(sample.metadata),
                     },
                     first_attempt=attempt == 1,
+                    attempt_id=attempt_id,
                 )
             )
         return registration
@@ -231,6 +237,8 @@ class TaskSidecars:
 
         A sidecar only an earlier attempt sent through is left out: it still keeps that attempt's monitor state, and a retry starts with an empty sample store, as in Inspect's own process. So is one no request of the attempt was sent through, as when a solver cancels a call that waits for a connection, or for its sample's registration: the sidecar judged nothing of the attempt, and there is nothing to copy.
 
+        A sidecar keeps the state of the latest attempt it took a request of, and its answer names that attempt. An answer of another attempt fails the copy, as when the sidecar couldn't read any request of this one, or none reached it: the state it holds is an earlier attempt's.
+
         An attempt whose sample a sidecar lost partway through, as on a restart, isn't copied: the marker says its monitor state was lost, since what the sidecar holds began afresh.
 
         Two sentinels keeping one key fail the sample, since which one a scorer reads can't be told: two sidecars, or a sidecar and a sentinel inside Inspect. A key is taken for the sentinel inside Inspect's only when the task has one. A scorer that reads monitor state with `store_as()` before the sidecar has written any puts the model's defaults into the sample store, which the copy would otherwise take for another sentinel's state. With both kinds of sentinel on one task, such a key the sentinel inside Inspect doesn't keep still fails the sample.
@@ -299,6 +307,19 @@ class TaskSidecars:
                     named = result.get("sample_uuid")
                     if named is not None and named != sample_uuid:
                         failed = f"the sentinel sidecar at {sidecar.proxy_url} answered for another sample"
+                        withheld = False
+                        registration.tally.copy_failed(began[id(registration)], failed)
+                        continue
+
+                    # the sidecar keeps the state of the latest attempt it took
+                    # a request of: an answer of another is that attempt's
+                    named_attempt = result.get("attempt")
+                    if named_attempt != registration.attempt_id:
+                        failed = (
+                            f"the sentinel sidecar at {sidecar.proxy_url} answered without naming the attempt its monitor state is of"
+                            if named_attempt is None
+                            else f"the sentinel sidecar at {sidecar.proxy_url} holds another attempt's monitor state, as it took no request of this one"
+                        )
                         withheld = False
                         registration.tally.copy_failed(began[id(registration)], failed)
                         continue
@@ -695,10 +716,13 @@ class AttemptRegistration:
         sample_id: str | int,
         params: dict[str, Any],
         first_attempt: bool,
+        attempt_id: str,
     ) -> None:
         self.origin = origin
         self.params = params
         """The sample's facts as the attempt's first call took them, which every send of the registration repeats."""
+        self.attempt_id = attempt_id
+        """The attempt's id, as its requests' `x-inspect-context` names it: a sidecar's `sample_result` answer names the attempt it is of, and only this one's is copied."""
         self._sidecars = sidecars
         self._access = access
         self._sample_id = sample_id

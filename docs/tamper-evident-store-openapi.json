@@ -1,0 +1,234 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Inspect tamper-evident HTTP store",
+    "description": "Eval hosts create records with an `append` token; the checker lists and\nreads them with a `read` token. See\nhttps://inspect.aisi.org.uk/tamper-evident-logs.html.\n\nThere is no overwrite or delete: a server refuses any other request on these\npaths, such as `DELETE`, with `403` or `405`, and never changes or removes a\nrecord.\n\nError responses may have any body. The client shows only the status code,\nnever the body. It retries a `5xx`, a timeout and a network error, and fails\nat once on any other status, a redirect included.\n",
+    "version": "1"
+  },
+  "paths": {
+    "/v1/stores/{store}/records": {
+      "put": {
+        "summary": "Create the record at the key.",
+        "description": "The record is never replaced, and the server keeps it unchanged.",
+        "operationId": "createRecord",
+        "security": [
+          {
+            "bearerAuth": [
+              "append"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "store",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9_-]+$",
+              "description": "The store name. Lowercase, so two names never share a folder on a case-insensitive filesystem.",
+              "title": "Store"
+            },
+            "description": "The store name. Lowercase, so two names never share a folder on a case-insensitive filesystem."
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "The record's key, URL-encoded once: one to four segments joined by `/`, each 1 to 255 characters from `A-Za-z0-9_.~%-` and not `.` or `..`. Accept every key that matches the pattern. Inspect writes keys such as `<eval-id>/start` and `<eval-id>/<sample-id>.<epoch>/<attempt>/1`, with the sample id percent-encoded.",
+              "pattern": "^(?!\\.\\.?(/|$))[A-Za-z0-9_.~%-]{1,255}(/(?!\\.\\.?(/|$))[A-Za-z0-9_.~%-]{1,255}){0,3}$",
+              "title": "Key"
+            },
+            "description": "The record's key, URL-encoded once: one to four segments joined by `/`, each 1 to 255 characters from `A-Za-z0-9_.~%-` and not `.` or `..`. Accept every key that matches the pattern. Inspect writes keys such as `<eval-id>/start` and `<eval-id>/<sample-id>.<epoch>/<attempt>/1`, with the sample id percent-encoded."
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Created, and durable: answer only once the record survives a crash or power loss. The Windows folder server cannot sync directory entries, so a confirmed record can disappear after a power loss."
+          },
+          "400": {
+            "description": "The key is missing or does not match its pattern."
+          },
+          "409": {
+            "description": "A record exists at the key. The server keeps it and never replaces it, even with the same bytes. The folder server (`inspect log tamper-store serve`) also answers `409` for a key that another record's key uses as a folder, or that passes through another record's key."
+          },
+          "413": {
+            "description": "The record is over the server's size limit."
+          },
+          "401": {
+            "description": "No token, or a token the server does not know."
+          },
+          "403": {
+            "description": "The token does not have the operation's role on this store."
+          },
+          "4XX": {
+            "description": "Any other client error, such as `405` for a method that these paths do not have. The client fails at once."
+          },
+          "5XX": {
+            "description": "A server error. The client retries it."
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "description": "The record: raw bytes, stored and returned exactly. The client sends no `Content-Type`.",
+          "content": {
+            "*/*": {}
+          }
+        }
+      },
+      "get": {
+        "summary": "Read the record at the key.",
+        "operationId": "readRecord",
+        "security": [
+          {
+            "bearerAuth": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "store",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9_-]+$",
+              "description": "The store name. Lowercase, so two names never share a folder on a case-insensitive filesystem.",
+              "title": "Store"
+            },
+            "description": "The store name. Lowercase, so two names never share a folder on a case-insensitive filesystem."
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "description": "The record's key, URL-encoded once: one to four segments joined by `/`, each 1 to 255 characters from `A-Za-z0-9_.~%-` and not `.` or `..`. Accept every key that matches the pattern. Inspect writes keys such as `<eval-id>/start` and `<eval-id>/<sample-id>.<epoch>/<attempt>/1`, with the sample id percent-encoded.",
+              "pattern": "^(?!\\.\\.?(/|$))[A-Za-z0-9_.~%-]{1,255}(/(?!\\.\\.?(/|$))[A-Za-z0-9_.~%-]{1,255}){0,3}$",
+              "title": "Key"
+            },
+            "description": "The record's key, URL-encoded once: one to four segments joined by `/`, each 1 to 255 characters from `A-Za-z0-9_.~%-` and not `.` or `..`. Accept every key that matches the pattern. Inspect writes keys such as `<eval-id>/start` and `<eval-id>/<sample-id>.<epoch>/<attempt>/1`, with the sample id percent-encoded."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The exact bytes written.",
+            "content": {
+              "application/octet-stream": {}
+            }
+          },
+          "400": {
+            "description": "The key is missing or does not match its pattern."
+          },
+          "404": {
+            "description": "No record at the key."
+          },
+          "401": {
+            "description": "No token, or a token the server does not know."
+          },
+          "403": {
+            "description": "The token does not have the operation's role on this store."
+          },
+          "4XX": {
+            "description": "Any other client error, such as `405` for a method that these paths do not have. The client fails at once."
+          },
+          "5XX": {
+            "description": "A server error. The client retries it."
+          }
+        }
+      }
+    },
+    "/v1/stores/{store}/keys": {
+      "get": {
+        "summary": "List every record in the store.",
+        "operationId": "listKeys",
+        "security": [
+          {
+            "bearerAuth": [
+              "read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "store",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9_-]+$",
+              "description": "The store name. Lowercase, so two names never share a folder on a case-insensitive filesystem.",
+              "title": "Store"
+            },
+            "description": "The store name. Lowercase, so two names never share a folder on a case-insensitive filesystem."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Every record in the store, in any order. Never a partial list: answer `5xx` if any part of the store cannot be listed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ListedKey"
+                  },
+                  "title": "Response Listkeys"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No token, or a token the server does not know."
+          },
+          "403": {
+            "description": "The token does not have the operation's role on this store."
+          },
+          "4XX": {
+            "description": "Any other client error, such as `405` for a method that these paths do not have. The client fails at once."
+          },
+          "5XX": {
+            "description": "A server error. The client retries it."
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ListedKey": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "title": "Key",
+            "description": "The record's key."
+          },
+          "arrival": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Arrival",
+            "description": "When the server stored the record: an RFC 3339 time with an offset, for example `2026-01-31T12:00:00Z`."
+          }
+        },
+        "type": "object",
+        "required": [
+          "key",
+          "arrival"
+        ],
+        "title": "ListedKey",
+        "description": "One record in a store's listing, as the server sends it and the client reads it."
+      }
+    },
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "description": "`Authorization: Bearer <token>`. A token is letters, digits and `._~+/=-`. Each token grants one role, or both, on one store: `append` creates records (the eval host), `read` lists and reads them (the checker). Each operation's security requirement names its role.",
+        "scheme": "bearer"
+      }
+    }
+  }
+}
