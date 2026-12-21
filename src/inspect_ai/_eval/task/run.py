@@ -1968,7 +1968,6 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                                         eval_checkpoints_dir,
                                         sample_id,
                                         epoch,
-                                        log_location=location,
                                     )
                         if resume_checkpoint is None and isinstance(
                             previous_sample, PreviousError
@@ -3374,13 +3373,24 @@ async def _task_run_sample_attempt(
                 # Probe inside the attempt's error boundary so storage failures
                 # follow the same retry policy as other initialization errors.
                 if not attempt.is_first and resolved_checkpoint is not None:
+                    checkpoints_dir = eval_checkpoints_dir_from_config(
+                        log_location, checkpoint, eval_checkpoint
+                    )
                     resume_checkpoint = await resolve_resume_checkpoint(
-                        eval_checkpoints_dir_from_config(
-                            log_location, checkpoint, eval_checkpoint
-                        ),
+                        checkpoints_dir,
                         sample_id,
                         state.epoch,
                     )
+                    if resume_checkpoint is None and checkpoints_dir is not None:
+                        # No committed checkpoint: packs a prior attempt
+                        # uploaded without its record landing must not
+                        # mix with the fresh repository provisioned in
+                        # the same prefix.
+                        await delete_sample_checkpoints_dir(
+                            checkpoints_dir,
+                            sample_id,
+                            state.epoch,
+                        )
                     active.checkpointer = create_checkpointer(
                         config=resolved_checkpoint,
                         log_location=log_location,
