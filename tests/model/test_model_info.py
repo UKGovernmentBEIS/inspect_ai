@@ -935,6 +935,19 @@ class TestGetModelInputTokens:
         assert info.reasoning is True
         assert info.reasoning_effort_default == "high"
 
+    def test_gemini_helium(self) -> None:
+        """Gemini Helium resolves to its own entry (1M context, 64K output)."""
+        model = get_model("google/gemini-helium", api_key="test-key")
+        assert get_model_input_tokens(model) == 1_048_576
+        info = get_model_info("google/gemini-helium")
+        assert info is not None
+        assert info.model == "Gemini Helium"
+        assert str(info.release_date) == "2026-12-18"
+        assert str(info.knowledge_cutoff_date) == "2026-03-01"
+        assert info.output_tokens == 65_536
+        assert info.reasoning is True
+        assert info.reasoning_effort_default == "high"
+
     def test_claude_latest_defaults_to_1m(self):
         """An unknown/future Claude model assumes the 1M frontier."""
         # A hypothetical future model name, which the capability table doesn't list

@@ -197,7 +197,7 @@ from inspect_ai.tool._tool_params import ToolParam as InspectToolParam
 from inspect_ai.tool._tool_params import ToolParams
 from inspect_ai.util._json import json_schema_dump
 
-from ._openai import _cache_breakpoint
+from ._openai import _cache_breakpoint, count_cache_breakpoints
 from ._providers._openai_computer_use import (
     computer_call_output,
     maybe_computer_use_tool,
@@ -385,6 +385,35 @@ def message_bypasses_content_conversion(message: ChatMessage) -> bool:
     )
 
 
+def has_bypassed_cache_breakpoint(messages: Sequence[ChatMessage]) -> bool:
+    """Whether any cache breakpoint sits on a message that bypasses content conversion.
+
+    Covers natively replayed user messages (compaction markers, stashed Codex
+    `agent_message`) and tool results whose call replays as `computer_call` or
+    `tool_search_call` (which emit screenshot/tool-list payloads instead of
+    converting `message.content` text parts).
+    """
+    from_call: set[str] = set()
+    for message in messages:
+        if isinstance(message, ChatMessageAssistant):
+            for call in message.tool_calls or []:
+                _cached_call_replay(call, from_call)
+        elif isinstance(message, ChatMessageTool):
+            cached = _cached_call_for_result(message, from_call)
+            if (
+                cached is not None
+                and cached["type"] in ("tool_search_call", "computer_call")
+                and count_cache_breakpoints([message]) > 0
+            ):
+                return True
+        elif (
+            message_bypasses_content_conversion(message)
+            and count_cache_breakpoints([message]) > 0
+        ):
+            return True
+    return False
+
+
 async def openai_responses_inputs(
     messages: list[ChatMessage],
     model_info: ResponsesModelInfo | None = None,
@@ -487,7 +516,9 @@ async def _openai_input_item_from_chat_message(
                     call_id=message.tool_call_id or str(message.function),
                     output=message.error.message
                     if message.error is not None
-                    else await _openai_responses_custom_tool_call_output(message),
+                    else await _openai_responses_custom_tool_call_output(
+                        message, cache_breakpoints
+                    ),
                 )
             ]
         else:
@@ -497,7 +528,9 @@ async def _openai_input_item_from_chat_message(
                     call_id=message.tool_call_id or str(message.function),
                     output=message.error.message
                     if message.error is not None
-                    else await _openai_responses_function_call_output(message),
+                    else await _openai_responses_function_call_output(
+                        message, cache_breakpoints
+                    ),
                 )
             ]
 
@@ -559,8 +592,18 @@ def _tool_search_output_param_from_tool_message(
     )
 
 
+def _apply_cache_breakpoint(
+    part: ResponseInputTextParam | ResponseInputTextContentParam,
+    content: ContentText,
+    cache_breakpoints: bool,
+) -> None:
+    if cache_breakpoints and _cache_breakpoint(content):
+        part["prompt_cache_breakpoint"] = {"mode": "explicit"}
+
+
 async def _openai_responses_function_call_output(
     message: ChatMessageTool,
+    cache_breakpoints: bool = False,
 ) -> str | ResponseFunctionCallOutputItemListParam:
     if isinstance(message.content, str):
         return message.content
@@ -568,9 +611,9 @@ async def _openai_responses_function_call_output(
         outputs: ResponseFunctionCallOutputItemListParam = []
         for c in message.content:
             if isinstance(c, ContentText):
-                outputs.append(
-                    ResponseInputTextContentParam(type="input_text", text=c.text)
-                )
+                part = ResponseInputTextContentParam(type="input_text", text=c.text)
+                _apply_cache_breakpoint(part, c, cache_breakpoints)
+                outputs.append(part)
             elif isinstance(c, ContentImage):
                 outputs.append(
                     ResponseInputImageContentParam(
@@ -584,6 +627,7 @@ async def _openai_responses_function_call_output(
 
 async def _openai_responses_custom_tool_call_output(
     message: ChatMessageTool,
+    cache_breakpoints: bool = False,
 ) -> str | Iterable[OutputOutputContentList]:
     if isinstance(message.content, str):
         return message.content
@@ -591,7 +635,9 @@ async def _openai_responses_custom_tool_call_output(
         outputs: list[OutputOutputContentList] = []
         for c in message.content:
             if isinstance(c, ContentText):
-                outputs.append(ResponseInputTextParam(type="input_text", text=c.text))
+                part = ResponseInputTextParam(type="input_text", text=c.text)
+                _apply_cache_breakpoint(part, c, cache_breakpoints)
+                outputs.append(part)
             elif isinstance(c, ContentImage):
                 outputs.append(
                     ResponseInputImageParam(
@@ -619,8 +665,7 @@ async def _openai_responses_content_param(
 ) -> ResponseInputContentParam:  # type: ignore[return]
     if isinstance(content, ContentText):
         part = ResponseInputTextParam(type="input_text", text=content.text)
-        if cache_breakpoints and _cache_breakpoint(content):
-            part["prompt_cache_breakpoint"] = {"mode": "explicit"}
+        _apply_cache_breakpoint(part, content, cache_breakpoints)
         return part
     elif isinstance(content, ContentImage):
         return ResponseInputImageParam(

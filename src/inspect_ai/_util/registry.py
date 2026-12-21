@@ -761,6 +761,10 @@ def registry_value(o: object) -> Any:
         generate_config_for_log,
     )
     from inspect_ai.model._model import Model
+    from inspect_ai.tool._mcp._config import (
+        MCPServerConfigHTTP,
+        mcp_server_config_for_log,
+    )
 
     # treat tuple as list
     if isinstance(o, tuple):
@@ -788,6 +792,8 @@ def registry_value(o: object) -> Any:
         )
     elif isinstance(o, GenerateConfig):
         return generate_config_for_log(o)
+    elif isinstance(o, MCPServerConfigHTTP):
+        return mcp_server_config_for_log(o)
     else:
         return o
 
@@ -880,13 +886,15 @@ def _param_as_plain(value: Any) -> Any:
 
 
 def redact_model_dicts(value: Any) -> Any:
-    """Copy of `value` with its model dicts and generate configs as logs record them.
+    """Copy of `value` with its model dicts, generate configs and HTTP MCP server configs as logs record them.
 
     A model dict is recorded with its credentials dropped or redacted (see
     `model_args_for_log()`, `generate_config_for_log()` and
     `base_url_for_log()`). Redacting twice gives the same result, so this also
     brings a model dict from a log written before credentials were redacted to
-    the form recorded now.
+    the form recorded now. An `MCPServerConfigHTTP` is recorded as
+    `mcp_server_config_for_log()` gives it; one saved in a log as a dict is
+    left as it is.
     """
     from inspect_ai._util.redact import redact_credentials
     from inspect_ai.model._generate_config import (
@@ -894,6 +902,10 @@ def redact_model_dicts(value: Any) -> Any:
         generate_config_for_log,
     )
     from inspect_ai.model._model_config import base_url_for_log, model_args_for_log
+    from inspect_ai.tool._mcp._config import (
+        MCPServerConfigHTTP,
+        mcp_server_config_for_log,
+    )
 
     if is_model_dict(value):
         # a dict with a model dict's keys can hold anything, so check each value
@@ -916,6 +928,8 @@ def redact_model_dicts(value: Any) -> Any:
         return [redact_model_dicts(v) for v in value]
     elif isinstance(value, GenerateConfig):
         return generate_config_for_log(value)
+    elif isinstance(value, MCPServerConfigHTTP):
+        return mcp_server_config_for_log(value)
     else:
         return value
 

@@ -298,8 +298,10 @@ async def hydrate(
     # and resume detection read the same committed checkpoint.
     if is_remote_destination(new_sample_checkpoints_dir):
         if resume_checkpoint:
-            await clear_sample_staging_dir(log_location, sample_id, epoch)
-        sample_staging = await ensure_sample_staging_dir(log_location, sample_id, epoch)
+            await clear_sample_staging_dir(new_eval_checkpoints_dir, sample_id, epoch)
+        sample_staging = await ensure_sample_staging_dir(
+            new_eval_checkpoints_dir, sample_id, epoch
+        )
         sample_root = sample_staging
     else:
         sample_staging = None

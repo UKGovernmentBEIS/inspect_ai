@@ -51,10 +51,13 @@ GEMINI_4_MODELS = [
     "google/gemini-4-carbon",
     *GEMINI_4_HYDROGEN_NEON,
 ]
+GEMINI_HELIUM = "google/gemini-helium"
+GEMINI_XHIGH_MODELS = [*GEMINI_4_HYDROGEN_NEON, GEMINI_HELIUM]
+"""Models that accept XHIGH and keep thinking at thinking_budget=0."""
 
 
 @skip_if_no_google
-@pytest.mark.parametrize("model", GEMINI_4_MODELS)
+@pytest.mark.parametrize("model", [*GEMINI_4_MODELS, GEMINI_HELIUM])
 def test_google_gemini_4_default(model: str) -> None:
     task = Task(dataset=[Sample(input="Solve 3*x^3-5*x=1")])
     log = eval(task, model=model)[0]
@@ -63,7 +66,7 @@ def test_google_gemini_4_default(model: str) -> None:
 
 
 @skip_if_no_google
-@pytest.mark.parametrize("model", GEMINI_4_MODELS)
+@pytest.mark.parametrize("model", [*GEMINI_4_MODELS, GEMINI_HELIUM])
 def test_google_gemini_4_reasoning_effort_low(model: str) -> None:
     task = Task(dataset=[Sample(input="Solve 3*x^3-5*x=1")])
     log = eval(task, model=model, reasoning_effort="low")[0]
@@ -82,6 +85,14 @@ def test_google_gemini_4_reasoning_effort_minimal(model: str) -> None:
 
 
 @skip_if_no_google
+def test_google_gemini_helium_reasoning_effort_minimal() -> None:
+    task = Task(dataset=[Sample(input="Solve 3*x^3-5*x=1")])
+    log = eval(task, model=GEMINI_HELIUM, reasoning_effort="minimal")[0]
+    assert log.status == "success"
+    assert '"thinkingLevel": "MINIMAL"' in log.model_dump_json(indent=2)
+
+
+@skip_if_no_google
 @pytest.mark.parametrize("model", ["google/gemini-4-argon", "google/gemini-4-carbon"])
 def test_google_gemini_4_reasoning_effort_none(model: str) -> None:
     # these models are not thinking-only, so none disables thinking
@@ -92,7 +103,7 @@ def test_google_gemini_4_reasoning_effort_none(model: str) -> None:
 
 
 @skip_if_no_google
-@pytest.mark.parametrize("model", GEMINI_4_HYDROGEN_NEON)
+@pytest.mark.parametrize("model", GEMINI_XHIGH_MODELS)
 def test_google_gemini_4_reasoning_effort_xhigh(model: str) -> None:
     task = Task(dataset=[Sample(input="Solve 3*x^3-5*x=1")])
     log = eval(task, model=model, reasoning_effort="xhigh")[0]
@@ -101,7 +112,7 @@ def test_google_gemini_4_reasoning_effort_xhigh(model: str) -> None:
 
 
 @skip_if_no_google
-@pytest.mark.parametrize("model", GEMINI_4_HYDROGEN_NEON)
+@pytest.mark.parametrize("model", GEMINI_XHIGH_MODELS)
 def test_google_gemini_4_thinking_only_reasoning_effort_none(model: str) -> None:
     # these models ignore thinking_budget=0, so none leaves thinking on
     task = Task(dataset=[Sample(input="Solve 3*x^3-5*x=1")])
@@ -129,7 +140,7 @@ def add() -> Tool:
 
 
 @skip_if_no_google
-@pytest.mark.parametrize("model", GEMINI_4_MODELS)
+@pytest.mark.parametrize("model", [*GEMINI_4_MODELS, GEMINI_HELIUM])
 async def test_google_gemini_4_tool_call(model: str) -> None:
     output = await get_model(model).generate(
         "Use the add tool to add 2 and 3.",
