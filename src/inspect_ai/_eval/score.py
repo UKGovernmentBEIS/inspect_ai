@@ -1152,9 +1152,8 @@ def resolve_scorers(
         names = ", ".join(dict.fromkeys(redacted_servers))
         raise PrerequisiteError(
             f"The scorers of '{log.eval.task}' can't be rebuilt from its log: the "
-            f"credentials of their MCP servers are redacted ({names}). Eval logs "
-            "don't record credentials. Pass the scorer to score with its arguments "
-            "instead."
+            f"credentials of their MCP servers are redacted ({names}). Pass the "
+            "scorer to score with its arguments instead."
         )
 
     if log.eval.scorers is not None:

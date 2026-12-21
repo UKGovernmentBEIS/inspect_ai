@@ -886,13 +886,15 @@ def _param_as_plain(value: Any) -> Any:
 
 
 def redact_model_dicts(value: Any) -> Any:
-    """Copy of `value` with its model dicts and generate configs as logs record them.
+    """Copy of `value` with its model dicts, generate configs and HTTP MCP server configs as logs record them.
 
     A model dict is recorded with its credentials dropped or redacted (see
     `model_args_for_log()`, `generate_config_for_log()` and
     `base_url_for_log()`). Redacting twice gives the same result, so this also
     brings a model dict from a log written before credentials were redacted to
-    the form recorded now.
+    the form recorded now. An `MCPServerConfigHTTP` is recorded as
+    `mcp_server_config_for_log()` gives it; one saved in a log as a dict is
+    left as it is.
     """
     from inspect_ai._util.redact import redact_credentials
     from inspect_ai.model._generate_config import (

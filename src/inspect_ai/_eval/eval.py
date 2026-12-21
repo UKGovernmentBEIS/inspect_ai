@@ -1942,6 +1942,8 @@ async def eval_retry_async(
     ]
     for eval_log in retry_eval_logs:
         _check_merged_log_retry(eval_log)
+        # everything the retry rebuilds from arguments saved in the log: when
+        # it rebuilds something else from them, add it here
         redacted_servers = redacted_mcp_server_names(
             [
                 eval_log.eval.task_args_passed,
@@ -1951,6 +1953,9 @@ async def eval_retry_async(
                 else None,
                 eval_log.eval.config.review.model_dump()
                 if eval_log.eval.config.review
+                else None,
+                eval_log.eval.config.sentinel.model_dump()
+                if eval_log.eval.config.sentinel
                 else None,
             ]
         )
