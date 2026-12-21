@@ -366,9 +366,10 @@ class EvalSampleSource(NamedTuple):
     reads each prior record from its own log and resolves it with
     `seed.classify` instead. Limited dynamic feeds copy selected prior records
     during admission, before that local lookup.
-    `prior_checkpoints_dir` is the prior attempt's eval checkpoints dir
-    (None when checkpointing was off or vetoed) — the source the startup
-    copy replicates into this attempt's dir.
+    `prior_log_location` is where the prior log was read from (None or
+    empty when it has no location): at task start its eval checkpoints dir
+    is resolved, the source the startup copy replicates into this
+    attempt's dir.
     `prior_created` is the prior log's `eval.created` (None with no prior
     log): the attempt's own `created` is made later than it, which keeps
     generated sample ids from repeating (see `dynamic_id_token`).
@@ -381,7 +382,7 @@ class EvalSampleSource(NamedTuple):
 
     lookup: SampleLookup
     seed: SeedSource | None = None
-    prior_checkpoints_dir: str | None = None
+    prior_log_location: str | None = None
     prior_created: str | None = None
     prior_eval_id: str | None = None
     prior_score_scorers: dict[str, str] = {}
@@ -1214,9 +1215,10 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
 
     # this attempt's own eval checkpoints dir (None when checkpointing is
     # off or vetoed): the startup copy's destination, and where a retried
-    # or requeued sample's checkpoint (if any) is later looked for
+    # or requeued sample's checkpoint (if any) is later looked for. Resolved
+    # once, against the eval's working directory, for the whole attempt.
     eval_checkpoints_dir = eval_checkpoints_dir_from_config(
-        location, checkpoint, eval_checkpoint
+        location, checkpoint, eval_checkpoint, eval_wd
     )
 
     async def finish_task_log(
@@ -1368,20 +1370,25 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
 
     # before `log_start` (see `_resume_copy`), and before the dataset is
     # paged to disk so a failed copy has no temp file to leak
+    # (a log read from a byte stream has no location, so no prior dir)
     if (
         sample_source is not None
-        and sample_source.prior_checkpoints_dir
+        and sample_source.prior_log_location
         and eval_checkpoints_dir is not None
     ):
         try:
-            await copy_resume_payloads(
-                source_eval_dir=sample_source.prior_checkpoints_dir,
-                destination_eval_dir=eval_checkpoints_dir,
+            prior_checkpoints_dir = eval_checkpoints_dir_from_config(
+                sample_source.prior_log_location, checkpoint, eval_checkpoint, eval_wd
             )
+            if prior_checkpoints_dir is not None:
+                await copy_resume_payloads(
+                    source_eval_dir=prior_checkpoints_dir,
+                    destination_eval_dir=eval_checkpoints_dir,
+                )
         except Exception as ex:
             raise RuntimeError(
                 "checkpoint startup copy failed (from "
-                f"{sample_source.prior_checkpoints_dir}): {ex}"
+                f"{sample_source.prior_log_location}): {ex}"
             ) from ex
 
     # bounds run_sample's per-sample checkpoint probes and deletes: every
@@ -2007,6 +2014,8 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                         task=task,
                         task_name=task.name,
                         log_location=profile.log_location,
+                        checkpoint_log_location=location,
+                        eval_checkpoints_dir=eval_checkpoints_dir,
                         create_sample_state=create_sample_state,
                         # the plan authorizes seed input only: an added
                         # sample can reuse a seed id as a further epoch
@@ -2877,6 +2886,8 @@ async def task_run_sample(
     task: Task,
     task_name: str,
     log_location: str,
+    checkpoint_log_location: str,
+    eval_checkpoints_dir: str | None,
     create_sample_state: Callable[[str | None], Awaitable[tuple[Sample, TaskState]]],
     input_media_plan: TaskInputMediaPlan,
     sandbox: SandboxEnvironmentSpec | None,
@@ -2928,6 +2939,14 @@ async def task_run_sample(
     outcome is the run's result (terminal exceptions — cancellation,
     fail-on-error — propagate as exceptions).
     See design/sample-lifecycle.md for the run's full state diagram.
+
+    ``log_location`` is the log path shown to users (relative to the eval's
+    working directory when it can be). Checkpointing uses
+    ``checkpoint_log_location``, the recorder's location, and
+    ``eval_checkpoints_dir``, the task's eval checkpoints dir resolved once
+    at task start (``None`` when checkpointing is off), as the startup copy,
+    deletion and retention do, so a solver changing the working directory
+    does not move a relative checkpoints location.
     """
     attempt = SampleAttempt(retry_limit=retry_on_error)
     while True:
@@ -2935,6 +2954,8 @@ async def task_run_sample(
             task=task,
             task_name=task_name,
             log_location=log_location,
+            checkpoint_log_location=checkpoint_log_location,
+            eval_checkpoints_dir=eval_checkpoints_dir,
             create_sample_state=create_sample_state,
             input_media_plan=input_media_plan,
             sandbox=sandbox,
@@ -2989,6 +3010,8 @@ async def _task_run_sample_attempt(
     task: Task,
     task_name: str,
     log_location: str,
+    checkpoint_log_location: str,
+    eval_checkpoints_dir: str | None,
     create_sample_state: Callable[[str | None], Awaitable[tuple[Sample, TaskState]]],
     input_media_plan: TaskInputMediaPlan,
     sandbox: SandboxEnvironmentSpec | None,
@@ -3239,6 +3262,8 @@ async def _task_run_sample_attempt(
             active_sample(
                 task=task_name,
                 log_location=log_location,
+                checkpoint_log_location=checkpoint_log_location,
+                eval_checkpoints_dir=eval_checkpoints_dir,
                 model=str(state.model),
                 sample=sample,
                 epoch=state.epoch,
@@ -3375,15 +3400,12 @@ async def _task_run_sample_attempt(
                 # follow the same retry policy as other initialization errors.
                 if not attempt.is_first and resolved_checkpoint is not None:
                     resume_checkpoint = await resolve_resume_checkpoint(
-                        eval_checkpoints_dir_from_config(
-                            log_location, checkpoint, eval_checkpoint
-                        ),
-                        sample_id,
-                        state.epoch,
+                        eval_checkpoints_dir, sample_id, state.epoch
                     )
                     active.checkpointer = create_checkpointer(
                         config=resolved_checkpoint,
-                        log_location=log_location,
+                        log_location=checkpoint_log_location,
+                        eval_checkpoints_dir=eval_checkpoints_dir,
                         sample_id=sample_id,
                         epoch=state.epoch,
                         resume_checkpoint=resume_checkpoint,
@@ -4482,7 +4504,7 @@ def eval_log_sample_source(
     eval_log: EvalLog | None,
     eval_log_info: EvalLogInfo | None,
     dataset: Dataset,
-    eval_checkpoints_dir: str | None = None,
+    prior_log_location: str | None = None,
 ) -> EvalSampleSource:
     # return dummy function for no sample source
     async def no_sample_source(id: int | str, epoch: int) -> None:
@@ -4547,7 +4569,7 @@ def eval_log_sample_source(
         and samples_have_ids
     )
 
-    # the stability guards below deliberately withhold `prior_checkpoints_dir`
+    # the stability guards below deliberately withhold `prior_log_location`
     # too: checkpoint resume keys purely on (id, epoch), so unstable ids or a
     # changed dataset could restore a prior sample's state onto a different
     # sample
@@ -4607,7 +4629,7 @@ def eval_log_sample_source(
                 classify=classify,
                 epochs=eval_log.eval.config.epochs or 1,
             ),
-            prior_checkpoints_dir=eval_checkpoints_dir,
+            prior_log_location=prior_log_location,
             prior_created=eval_log.eval.created,
             prior_eval_id=eval_log.eval.eval_id,
             prior_score_scorers=prior_score_scorers,
@@ -4632,7 +4654,7 @@ def eval_log_sample_source(
                 classify=classify,
                 epochs=eval_log.eval.config.epochs or 1,
             ),
-            prior_checkpoints_dir=eval_checkpoints_dir,
+            prior_log_location=prior_log_location,
             prior_created=eval_log.eval.created,
             prior_eval_id=eval_log.eval.eval_id,
             prior_score_scorers=prior_score_scorers,

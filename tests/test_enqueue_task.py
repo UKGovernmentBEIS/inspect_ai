@@ -1390,7 +1390,6 @@ def test_resolve_enqueued_tasks_outside_attempt_resolves_per_run_model() -> None
             config=GenerateConfig(),
             sandbox=None,
             sample_shuffle=None,
-            checkpoint=None,
             cost_limit=None,
         )
         return [str(r.model) for r in resolved]
@@ -1415,7 +1414,6 @@ def test_resolve_enqueued_tasks_requires_a_price_for_the_task_model_only() -> No
             config=GenerateConfig(),
             sandbox=None,
             sample_shuffle=None,
-            checkpoint=None,
             cost_limit=1.0,
         )
 

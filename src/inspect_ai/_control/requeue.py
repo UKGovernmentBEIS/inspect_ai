@@ -23,6 +23,8 @@ from typing import TYPE_CHECKING, Literal
 
 from typing_extensions import TypedDict
 
+from inspect_ai._util.nofollow import UnsafePathError
+
 if TYPE_CHECKING:
     from inspect_ai._control.eval_state import EvalState
     from inspect_ai._eval.task.scheduler import SampleQueueView, SampleRequeue
@@ -234,6 +236,10 @@ async def requeue_sample(
     prior_status: Literal["error", "cancelled"] = (
         "cancelled" if is_cancellation_message(prior.error.message) else "error"
     )
+    try:
+        resume = await handle.checkpoint_available(prior.id, epoch)
+    except UnsafePathError as ex:
+        return _reject(f"sample {prior.id} (epoch {epoch}) cannot be requeued: {ex}")
     retries = len(prior.error_retries or [])
     detail: RequeueAccepted = {
         "ok": True,
@@ -248,7 +254,7 @@ async def requeue_sample(
         # terminal error when it was genuine (a cancellation is skipped by
         # the seeding, per _seed_error_retries), plus the re-run itself
         "attempt": retries + (1 if prior_status == "error" else 0) + 1,
-        "resume_from_checkpoint": await handle.checkpoint_available(prior.id, epoch),
+        "resume_from_checkpoint": resume,
     }
     if dry_run:
         return detail

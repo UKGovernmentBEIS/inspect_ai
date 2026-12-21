@@ -95,10 +95,11 @@ def sample_dir_segment(sample_id: int | str) -> str:
     """Return the single directory-name segment for a sample id.
 
     An id whose ``str()`` is a single path component (per
-    :func:`contained_component`), does not contain the reserved ``~``,
-    and is at most 200 UTF-8 bytes passes through unchanged, so such an
-    id keeps its name and its existing checkpoint dirs stay resumable.
-    Anything else (an id with a slash, a backslash, NUL or ``~``, an
+    :func:`contained_component`), does not contain the reserved ``~`` or
+    ``::`` (a chained URL to fsspec), and is at most 200 UTF-8 bytes passes
+    through unchanged, so such an id keeps its name and its existing
+    checkpoint dirs stay resumable.
+    Anything else (an id with a slash, a backslash, NUL, ``::`` or ``~``, an
     empty id, ``.``/``..``, or an id over 200 bytes, even one that
     previously fit under NAME_MAX) becomes
     ``safe_filename(id)[:64] + "~" + sha256(id)[:12]``:
@@ -128,7 +129,7 @@ def sample_dir_segment(sample_id: int | str) -> str:
 
 
 def _is_passthrough_segment(text: str) -> bool:
-    if _HASH_JOINER in text:
+    if _HASH_JOINER in text or "::" in text:
         return False
     try:
         encoded = text.encode("utf-8")
