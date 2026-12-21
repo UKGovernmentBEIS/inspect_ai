@@ -789,41 +789,53 @@ def test_inbound_member_name_wins_over_an_action_key_in_input() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _message(*blocks: Any) -> Any:
-    from anthropic.types import Message, Usage
+def _message(*blocks: Any, beta: bool = False) -> Any:
+    from anthropic.types import Message
+    from anthropic.types.beta import BetaMessage
 
-    return Message(
-        id="msg_1",
-        type="message",
-        role="assistant",
-        model="claude-opus-5-5",
-        content=list(blocks),
-        stop_reason="tool_use",
-        stop_sequence=None,
-        usage=Usage(input_tokens=1, output_tokens=1),
+    return (BetaMessage if beta else Message).model_validate(
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-5-5",
+            "content": list(blocks),
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
     )
 
 
-async def test_toolset_batch_marks_assistant_message_fail_fast() -> None:
+@pytest.mark.parametrize("beta", [False, True])
+async def test_toolset_batch_marks_assistant_message_fail_fast(beta: bool) -> None:
+    from anthropic.types.beta import BetaToolUseBlock
+
     from inspect_ai.model._call_tools import TOOL_CALLS_FAIL_FAST
     from inspect_ai.model._providers.anthropic import model_output_from_message
 
+    block_cls = BetaToolUseBlock if beta else ToolUseBlock
     init_sample_anthropic_assistant_internal()
     message = _message(
-        ToolUseBlock(
-            type="tool_use",
-            id="toolu_1",
-            name="left_click",
-            input={"coordinate": [1, 2]},
-            toolset_name="computer",
+        block_cls.model_validate(
+            {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "left_click",
+                "input": {"coordinate": [1, 2]},
+                "toolset_name": "computer",
+            }
         ),
-        ToolUseBlock(
-            type="tool_use",
-            id="toolu_2",
-            name="screenshot",
-            input={},
-            toolset_name="computer",
+        block_cls.model_validate(
+            {
+                "type": "tool_use",
+                "id": "toolu_2",
+                "name": "screenshot",
+                "input": {},
+                "toolset_name": "computer",
+            }
         ),
+        beta=beta,
     )
     output, _ = await model_output_from_message(
         None, "claude-opus-5-5", message, [computer_tool_info()]

@@ -5921,7 +5921,7 @@ def _computer_toolset_fail_fast_tools(
     member_ids = {
         block.id
         for block in message.content
-        if isinstance(block, ToolUseBlock)
+        if block.type == "tool_use"
         and getattr(block, "toolset_name", None) == COMPUTER_TOOLSET_NAME
     }
     if not member_ids:
