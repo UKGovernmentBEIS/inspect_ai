@@ -771,8 +771,8 @@
   },
   "src/inspect_ai/model/_providers/anthropic.py": {
     "type: ignore[comparison-overlap]": {
-      "count": 3,
-      "undescribed": 3
+      "count": 1,
+      "undescribed": 1
     },
     "type: ignore[misc]": {
       "count": 1,
