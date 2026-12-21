@@ -34,6 +34,7 @@
 | google/gemini-4-carbon | medium |
 | google/gemini-4-hydrogen | high |
 | google/gemini-4-neon | high |
+| google/gemini-helium | high |
 | grok/grok-3-mini | low |
 | grok/grok-4 | no effort scale |
 | grok/grok-4.3 | low |
