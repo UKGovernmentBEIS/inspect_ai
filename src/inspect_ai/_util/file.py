@@ -143,7 +143,7 @@ def open_literal_path(file: str) -> Iterator[BinaryIO]:
     fs, path = fsspec.core.url_to_fs(file, **default_fs_options(file))
     # `fs` closes an archive it opened when it is collected, so it outlives `f`
     with fs.open(path, "rb") as f:
-        yield cast(BinaryIO, f)
+        yield f
 
 
 # utility to copy a file

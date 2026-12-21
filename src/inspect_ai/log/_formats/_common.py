@@ -9,7 +9,6 @@ from typing import Any
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import (
     AsyncFilesystem,
-    is_s3_filename,
     s3_bucket_and_key,
 )
 from inspect_ai._util.file import local_path, url_protocol
@@ -55,7 +54,7 @@ def source_path(log: str) -> str:
                 "pass the native path of the one to convert."
             )
     if (
-        is_s3_filename(path)
+        path.startswith(("s3://", "s3a://"))
         and not path.endswith("/")
         and not s3_bucket_and_key(path)[1]
     ):

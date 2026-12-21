@@ -2336,12 +2336,13 @@ def test_s3_destination_with_an_unsupported_name_is_refused(
             )
 
 
+@pytest.mark.parametrize("scheme", ["s3", "s3a"])
 @pytest.mark.parametrize("slash", ["", "/"])
 @pytest.mark.parametrize("converter", ["atif", "eee"])
 def test_s3_bucket_root_converts(
-    tmp_path: pathlib.Path, mock_s3: None, converter: str, slash: str
+    tmp_path: pathlib.Path, mock_s3: None, converter: str, slash: str, scheme: str
 ) -> None:
-    """`s3://bucket` names the bucket root, as `s3://bucket/` does."""
+    """`s3://bucket` and `s3a://bucket` name the bucket root, as with a `/`."""
     log = inspect_eval(
         Task(dataset=[Sample(input="hi", target="x")]),
         model="mockllm/model",
@@ -2349,7 +2350,7 @@ def test_s3_bucket_root_converts(
         display="none",
     )[0]
     assert log.location
-    bucket = f"root-{converter}{'-slash' if slash else ''}"
+    bucket = f"root-{scheme}-{converter}{'-slash' if slash else ''}"
     s3 = boto3.client("s3")
     s3.create_bucket(
         Bucket=bucket, CreateBucketConfiguration={"LocationConstraint": "us-west-1"}
@@ -2357,7 +2358,7 @@ def test_s3_bucket_root_converts(
     s3.upload_file(log.location, bucket, "run.eval")
     output_dir = tmp_path / "out"
     convert_eval_logs(
-        f"s3://{bucket}{slash}",
+        f"{scheme}://{bucket}{slash}",
         "atif"
         if converter == "atif"
         else EEEOptions(
