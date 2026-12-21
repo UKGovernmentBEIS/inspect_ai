@@ -6629,6 +6629,94 @@ def test_a_scorers_call_with_an_agent_calls_config_isnt_taken_for_the_agents() -
     assert stand_in.refused == []
 
 
+def _agents_config() -> GenerateConfig:
+    [event] = [e for e in transcript().events if isinstance(e, ModelEvent)]
+    return event.config
+
+
+@scorer(metrics=[mean()])
+def _counts_with_the_agents_config() -> Scorer:
+    # Anthropic's `count_tokens` sends a config's headers without an `x-irid`,
+    # which the request's signing needs
+    async def score(state: TaskState, target: Target) -> Score:
+        await get_model().count_tokens("Grade it.", config=_agents_config())
+        return Score(value=1)
+
+    return score
+
+
+def test_a_scorers_token_count_with_an_agent_calls_config_is_sent_without_its_header() -> (
+    None
+):
+    stand_in = StandInSidecar(info=_NAMED)
+    task = Task(
+        dataset=[Sample(input="Hi.")],
+        solver=generate(),
+        scorer=_counts_with_the_agents_config(),
+    )
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    assert log.status == "success", log.error
+    [agents] = stand_in.model_calls
+    [counted] = [
+        r for r in stand_in.requests if r.url.path == "/v1/messages/count_tokens"
+    ]
+    assert "x-inspect-context" in agents.headers
+    assert "x-inspect-context" not in counted.headers
+
+
+@scorer(metrics=[mean()])
+def _grades_with_the_agents_config(
+    configured: Literal["call", "model"], sent: list[GenerateConfig]
+) -> Scorer:
+    # a grader whose provider sends without Inspect's HTTP hooks, as Google's
+    # under asyncio does; it would send the header as the config gives it
+    def record(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        sent.append(config)
+        return ModelOutput.from_content("mockllm/grader", "Graded.")
+
+    async def score(state: TaskState, target: Target) -> Score:
+        config = _agents_config()
+        if configured == "call":
+            grader = get_model("mockllm/grader", custom_outputs=record, memoize=False)
+            await grader.generate("Grade it.", config=config)
+        else:
+            grader = get_model(
+                "mockllm/grader", config=config, custom_outputs=record, memoize=False
+            )
+            await grader.generate("Grade it.")
+        return Score(value=1)
+
+    return score
+
+
+@pytest.mark.parametrize("configured", ["call", "model"])
+def test_a_grader_given_an_agent_calls_config_gets_it_without_its_header(
+    configured: Literal["call", "model"],
+) -> None:
+    stand_in = StandInSidecar(info=_NAMED)
+    sent: list[GenerateConfig] = []
+    task = Task(
+        dataset=[Sample(input="Hi.")],
+        solver=generate(),
+        scorer=_grades_with_the_agents_config(configured, sent),
+    )
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    assert log.status == "success", log.error
+    [agents] = stand_in.model_calls
+    [graded] = sent
+    assert "x-inspect-context" in agents.headers
+    assert "x-inspect-context" not in (graded.extra_headers or {})
+
+
 @solver
 def _calls_under_its_own_request_id() -> Solver:
     async def solve(state: TaskState, generate: Generate) -> TaskState:

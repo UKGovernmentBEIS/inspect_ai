@@ -231,6 +231,9 @@ class StandInSidecar:
             else:
                 body["result"] = answer
             return httpx2.Response(200, json=body)
+        if path == "/v1/messages/count_tokens":
+            # counted as Anthropic counts a message's tokens; not a model call
+            return httpx2.Response(200, json={"input_tokens": 1})
         if path in _MODEL_ROUTES:
             asked = json.loads(request.content)
             context = request.headers.get("x-inspect-context")

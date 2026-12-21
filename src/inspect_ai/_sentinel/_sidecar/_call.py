@@ -68,6 +68,34 @@ class SidecarCall(NamedTuple):
         )
 
 
+def without_reused_context(config: GenerateConfig) -> GenerateConfig:
+    """A model's resolved config, without an `x-inspect-context` that names an eval whose task found a sidecar.
+
+    Such a header came with a config taken from an agent call's `ModelEvent`, as a scorer may reuse. It is removed before any provider is called, for `generate`, `count_tokens` and `compact` alike, whatever transport the provider sends by: one that sends without Inspect's HTTP hooks, or without an `x-irid`, would otherwise send it unsigned to an endpoint that may have a sidecar. An agent call through a sidecar gets its own header afterwards (`SidecarCall.config`). A header that names an eval whose task found no sidecar is the caller's own, and is kept.
+    """
+    headers = config.extra_headers
+    if not headers:
+        return config
+    kept = {
+        name: value
+        for name, value in headers.items()
+        if not (name.lower() == INSPECT_CONTEXT and _names_a_sidecar_eval(value))
+    }
+    if len(kept) == len(headers):
+        return config
+    return config.model_copy(update={"extra_headers": kept})
+
+
+def _names_a_sidecar_eval(header: str) -> bool:
+    try:
+        context = json.loads(header)
+    except ValueError:
+        return False
+    eval_id = context.get("eval_id") if isinstance(context, dict) else None
+    sidecars = task_sidecars(eval_id) if isinstance(eval_id, str) else None
+    return sidecars is not None and sidecars.found_any
+
+
 async def sidecar_call(model: "Model") -> SidecarCall | None:
     """The sidecar an agent call goes through, with the sample's facts taken for its registration there, or None for a call no sidecar judges.
 
@@ -179,7 +207,7 @@ def sign_context(headers: MutableMapping[str, str], url: str) -> None:
 
     It runs on every try of the request, the SDK's retries and Inspect's alike, so a retry after a long backoff is signed afresh. The signature covers the request's `x-irid`. A header that names no eval with a sidecar at the request's origin, or is sent without an `x-irid`, is left as it is, and the sidecar refuses it as unreadable. So is any header that names an eval whose task found no sidecar: it is the caller's own.
 
-    Only a request of the current agent call through the sidecar is signed. Any other request that names an eval with a sidecar got the header with a config taken from an agent call's `ModelEvent`, as a scorer may reuse, by whatever route it sends it. Signed, the sidecar would take it for the agent's: judge and count it, or refuse it once the attempt is closed. So the header is removed.
+    Only a request of the current agent call through the sidecar is signed. Any other request that names an eval with a sidecar got the header with a config taken from an agent call's `ModelEvent`, as a scorer may reuse. Signed, the sidecar would take it for the agent's: judge and count it, or refuse it once the attempt is closed. So the header is removed. `Model` removes it from such a config before any provider is called (`without_reused_context`), so this removes it only from a request that gets the header some other way.
     """
     from inspect_ai.model._providers.util.hooks import HttpHooks
 
