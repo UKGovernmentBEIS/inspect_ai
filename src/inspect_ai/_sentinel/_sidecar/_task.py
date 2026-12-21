@@ -238,7 +238,7 @@ class TaskSidecars:
 
         A sidecar keeps the state of the latest attempt it took a request of, and its answer names that attempt. An answer of another attempt fails the copy, as when the sidecar couldn't read any request of this one, or none reached it: the state it holds is an earlier attempt's.
 
-        With `final`, the attempt sends no more requests, and each sidecar is asked to close it: a request of the attempt that reaches the sidecar later, as one a proxy held or a client's retry does, is refused and not counted. So the state that is scored, and the counts that are logged as complete, are the sidecar's last for the attempt.
+        With `final`, the attempt sends no more requests, and each sidecar is asked to close it: a request of the attempt that reaches the sidecar later, as one a proxy held or a client's retry does, is refused and not counted. The state copied is the sidecar's at the moment of the copy: what a judgment still under way then writes afterwards isn't in it, so it isn't in the state that is scored. The sidecar says whether anything of the attempt was still in progress, and the counts are logged as complete only where nothing was.
 
         An attempt whose sample a sidecar lost partway through, as on a restart, isn't copied: the marker says its monitor state was lost, since what the sidecar holds began afresh.
 

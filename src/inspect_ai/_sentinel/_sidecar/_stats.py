@@ -230,7 +230,7 @@ class AttemptTally:
     ) -> SentinelStats:
         """The attempt's stats for the sidecar, once the sample won't be retried.
 
-        Only the sidecar knows whether a request of the attempt is still on its way to it, or still being judged. So the counts are complete only where the sidecar answered a copy that the counts are the attempt's last, which it says only of an attempt it closed, and it hasn't restarted or lost the sample since, and the attempt didn't resume from a checkpoint. A later copy that fails for another reason leaves them complete. Where they aren't complete, they are the final answer's where there is one, or else the latest answer's where there is one, and `incomplete_reason` says why they fall short.
+        Inspect can't see a request of the attempt that is still on its way to the sidecar, such as one a proxy holds, so it can't tell by itself whether the counts will still change. So the counts are complete only where the sidecar answered a copy that they are the attempt's last, and it hasn't restarted or lost the sample since, and the attempt didn't resume from a checkpoint. The sidecar says that only of an attempt it closed, once nothing of the attempt is still being judged, and it refuses and doesn't count a request of the attempt that reaches it after the close. A later copy that fails for another reason leaves them complete. Where they aren't complete, they are the final answer's where there is one, or else the latest answer's where there is one, and `incomplete_reason` says why they fall short.
 
         Args:
             sidecar: The sidecar, as the attempt's latest request reached it.
