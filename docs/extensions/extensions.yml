@@ -435,3 +435,9 @@
     Evaluate fine-tuned Tinker checkpoints with the `tinker/<checkpoint-path>` model provider. Install from the GitHub repository.
   author: "[Girish Gupta](https://github.com/jammastergirish)"
   categories: ["Tooling"]
+
+- name: "[ScopeLock](https://github.com/amirshaikh-sec/scopelock/blob/main/docs/inspect.md)"
+  description: |
+    Tests whether a model would reuse an approval after a payment destination, permission or ticket state changes. The Inspect task scores 61 synthetic cases and reports unsafe approvals, false stops and invalid answers separately.
+  author: "[Amir Shaikh](https://github.com/amirshaikh-sec)"
+  categories: ["Tooling"]
