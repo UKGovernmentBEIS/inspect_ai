@@ -4,9 +4,9 @@ For any sample holding raw values (see `test_helpers.log_strategies`):
 
 - condensing and then resolving its attachments gives back the same sample,
   resolving with "full" at once or with "core" and then "full";
-- writing it to a `.eval` or `.json` log and reading it back resolved gives
-  back the same sample, from `read_eval_log`, `read_eval_log_sample` and
-  `read_eval_log_samples`;
+- writing it to a `.eval` log, or raw or condensed to a `.json` log, and
+  reading it back resolved gives back the same sample, from `read_eval_log`,
+  `read_eval_log_sample` and `read_eval_log_samples`;
 - a log read at any resolve level and written again reads back the same;
 - the live sample buffer gives back the events it was given;
 - with lone surrogates in its text, which a log stores as escaped text,
@@ -241,10 +241,13 @@ def test_eval_log_write_then_read_returns_the_sample(
 def test_json_log_write_then_read_returns_the_sample(
     tmp_path_factory: pytest.TempPathFactory, sample: EvalSample
 ) -> None:
+    """Evals write condensed samples, so the `.json` log also gets the pools."""
     expected = _snapshot(sample)
-    if _condense(sample) is None:
+    condensed = _condense(sample)
+    if condensed is None:
         return
     _write_then_read(sample, expected, _log_file(tmp_path_factory, "json"))
+    _write_then_read(condensed, expected, _log_file(tmp_path_factory, "json"))
 
 
 @pytest.mark.parametrize("resolve", [False, "core", "full"])
@@ -439,17 +442,27 @@ def test_assistant_empty_tool_calls_read_back_as_written() -> None:
 
 @_known_bug(
     "a document in a model event's input with an empty filename reads back "
-    "from a .eval log with a filename derived from its attachment key",
+    "from a .eval log, or a .json log written condensed, with a filename "
+    "derived from its attachment key",
     AssertionError,
     r"^\.events\[0\]\.input\[0\]\.content\[0\]\.filename: "
     r"read back '[0-9a-f]{32}', written ''\n",
 )
-def test_document_with_empty_filename_reads_back_as_written(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "log_format, condensed",
+    [("eval", False), ("json", True)],
+    ids=["eval", "json-condensed"],
+)
+def test_document_with_empty_filename_reads_back_as_written(
+    tmp_path: Path, log_format: str, condensed: bool
+) -> None:
     # a path with no name leaves the filename empty, and the text is long
     # enough to be pooled as an attachment
     document = ContentDocument(document="/" * 101, mime_type="application/octet-stream")
     sample = _sample(events=[_model_event(input=[ChatMessageUser(content=[document])])])
-    _write_then_read(sample, _snapshot(sample), os.fspath(tmp_path / "log.eval"))
+    expected = _snapshot(sample)
+    written = condense_sample(sample, log_images=True) if condensed else sample
+    _write_then_read(written, expected, os.fspath(tmp_path / f"log.{log_format}"))
 
 
 @_known_bug(
