@@ -32,9 +32,12 @@ def cascade(threshold: float = 1.0, **scorers: Scorer) -> Scorer:
     is returned; if no stage produced a real score (every stage declined or was
     unscored), the cascade returns `Score.unscored(reason="scoring_failed")`.
     The returned score is a copy of the settling stage's score with `decided_by`
-    added to its metadata, naming the stage whose verdict is returned (the
-    settling stage, or the last scored stage on fall-through); the sub-scorer's
-    own `Score` object is not mutated.
+    and `cascade_values` added to its metadata: `decided_by` names the stage
+    whose verdict is returned (the settling stage, or the last scored stage on
+    fall-through), and `cascade_values` maps each stage that ran and produced a
+    non-`None`, non-`nan` score to its `value_to_float` verdict in run order
+    (declined and unscored stages are omitted, and neither key is set when no
+    stage scored). The sub-scorer's own `Score` object is not mutated.
 
     The cascade assumes earlier (cheaper) scorers do not produce false
     positives, so a `CORRECT` from exact match or symbolic equivalence can be
@@ -58,6 +61,7 @@ def cascade(threshold: float = 1.0, **scorers: Scorer) -> Scorer:
 
     async def score(state: TaskState, target: Target) -> Score:
         last_scored: tuple[str, Score] | None = None
+        cascade_values: dict[str, float] = {}
         for name, sub_scorer in scorers.items():
             result = await sub_scorer(state, target)
             if result is None:
@@ -65,6 +69,7 @@ def cascade(threshold: float = 1.0, **scorers: Scorer) -> Scorer:
             value = to_float(result.value)
             if isnan(value):
                 continue
+            cascade_values[name] = value
             last_scored = (name, result)
             if value >= threshold:
                 break
@@ -74,7 +79,10 @@ def cascade(threshold: float = 1.0, **scorers: Scorer) -> Scorer:
 
         decided_by, result = last_scored
         return result.model_copy(
-            update={"metadata": (result.metadata or {}) | {"decided_by": decided_by}}
+            update={
+                "metadata": (result.metadata or {})
+                | {"decided_by": decided_by, "cascade_values": cascade_values}
+            }
         )
 
     return score
