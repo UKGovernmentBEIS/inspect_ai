@@ -77,7 +77,8 @@ class CloudFlareAPI(OpenAICompatibleAPI):
     def handle_bad_request(self, ex: APIStatusError) -> ModelOutput | Exception:
         # cloudflare signals context window overflow via 403 or 413
         if ex.status_code in (403, 413):
-            content = str(ex)
+            # openai >= 3.38.0 leaves cloudflare's "errors" list out of str(ex)
+            content = str(ex.body)
             if "context window limit" in content:
                 return ModelOutput.from_content(
                     self.model_name, content=content, stop_reason="model_length"

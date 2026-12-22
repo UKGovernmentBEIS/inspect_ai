@@ -81,6 +81,62 @@ def test_cloudflare_retries_503_as_rate_limit(monkeypatch: pytest.MonkeyPatch) -
 
 
 @skip_if_no_openai_package
+@pytest.mark.parametrize("status", [403, 413])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_cloudflare_context_overflow_becomes_model_length(
+    monkeypatch: pytest.MonkeyPatch, stream: bool, status: int
+) -> None:
+    import httpx2
+    from openai import DefaultAsyncHttpxClient
+
+    # recorded from api.cloudflare.com on 2026-12-22, as a 413 (request id removed)
+    message = (
+        "AiError: Ai: The estimated number of input and maximum output tokens "
+        "(101276) exceeded this model context window limit (24000)."
+    )
+    body = {
+        "errors": [{"message": message, "code": 5021}],
+        "success": False,
+        "result": {},
+        "messages": [],
+    }
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(status, json=body)
+
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "test-account")
+    async with get_model(
+        "cloudflare/@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        api_key="test-key",
+        base_url="http://test/v1",
+        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
+        memoize=False,
+        stream=stream,
+    ) as model:
+        output = await model.generate("hello")
+
+    assert output.stop_reason == "model_length"
+    assert message in output.completion
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize("status", [403, 413])
+def test_cloudflare_other_403_and_413_errors_stay_errors(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    import httpx2
+    from openai import APIStatusError
+
+    error = APIStatusError(
+        f"Error code: {status}",
+        response=httpx2.Response(status, request=httpx2.Request("POST", "http://test")),
+        body={"errors": [{"message": "Something else went wrong", "code": 1}]},
+    )
+
+    assert _cloudflare_api(monkeypatch, None).handle_bad_request(error) is error
+
+
+@skip_if_no_openai_package
 async def test_cloudflare_fills_empty_assistant_content(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
