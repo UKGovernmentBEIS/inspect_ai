@@ -779,6 +779,39 @@ async def _walk_alpha_search_media(bridge: AgentBridge, node: Any) -> None:
                 await _walk_alpha_search_media(bridge, entry)
 
 
+async def _walk_alpha_search_tool_declarations(
+    bridge: AgentBridge, tools: list[Any]
+) -> None:
+    for tool in tools:
+        if not isinstance(tool, dict):
+            if isinstance(tool, list):
+                await _walk_alpha_search_media(bridge, tool)
+            continue
+        if is_namespace_tool_param(cast(Any, tool)):
+            await _validate_alpha_search_media_block(bridge, tool)
+            for key, value in tool.items():
+                if key == "tools" and isinstance(value, list):
+                    await _walk_alpha_search_tool_declarations(bridge, value)
+                elif isinstance(value, (dict, list)):
+                    await _walk_alpha_search_media(bridge, value)
+        elif (
+            is_function_tool_param(cast(Any, tool))
+            and isinstance(tool.get("name"), str)
+            and isinstance(tool.get("parameters"), dict)
+        ):
+            # A function tool's `parameters` is a JSON Schema describing tool
+            # arguments (including `properties`, `examples`, `default`, nested
+            # schemas, `items`, and `anyOf`/`oneOf`/`allOf`), not media content.
+            await _validate_alpha_search_media_block(bridge, tool)
+            for key, value in tool.items():
+                if key == "parameters":
+                    continue
+                if isinstance(value, (dict, list)):
+                    await _walk_alpha_search_media(bridge, value)
+        else:
+            await _walk_alpha_search_media(bridge, tool)
+
+
 async def _validate_alpha_search_input_media(
     bridge: AgentBridge,
     raw_input: str | list[dict[str, Any]] | None,
@@ -786,7 +819,18 @@ async def _validate_alpha_search_input_media(
     if raw_input is None or isinstance(raw_input, str):
         return raw_input
     copied_input = copy.deepcopy(raw_input)
-    await _walk_alpha_search_media(bridge, copied_input)
+    for item in copied_input:
+        if is_additional_tools(
+            cast(ResponseInputItemParam, item)
+        ) or is_tool_search_output(cast(ResponseInputItemParam, item)):
+            await _validate_alpha_search_media_block(bridge, item)
+            for key, value in item.items():
+                if key == "tools" and isinstance(value, list):
+                    await _walk_alpha_search_tool_declarations(bridge, value)
+                elif isinstance(value, (dict, list)):
+                    await _walk_alpha_search_media(bridge, value)
+        else:
+            await _walk_alpha_search_media(bridge, item)
     return copied_input
 
 
@@ -876,6 +920,8 @@ async def inspect_alpha_search_request_impl(
     if routing.redirected:
         _warn_redirect(routing, bridge.model)
     model = routing.model
+
+    from openai import APIConnectionError, APITimeoutError
 
     from inspect_ai.model._providers.openai import OpenAIAPI
 
@@ -984,7 +1030,8 @@ async def inspect_alpha_search_request_impl(
             try:
                 # Disable SDK-internal retries per request (without mutating the
                 # shared client) so retries cannot bypass Inspect's limit checks;
-                # the caller (Codex) retries and re-enters bridge checks.
+                # upstream 429/5xx responses are forwarded directly so any
+                # subsequent client retry re-enters bridge checks.
                 response = await model.api.client.post(
                     "/alpha/search",
                     cast_to=object,
@@ -995,6 +1042,18 @@ async def inspect_alpha_search_request_impl(
                         else {"max_retries": 0}
                     ),
                 )
+            except APITimeoutError:
+                raise ModelGenerateError(
+                    "Upstream /alpha/search request timed out",
+                    status_code=504,
+                    provider_message="Upstream /alpha/search request timed out",
+                ) from None
+            except APIConnectionError:
+                raise ModelGenerateError(
+                    "Upstream /alpha/search connection failed",
+                    status_code=502,
+                    provider_message="Upstream /alpha/search connection failed",
+                ) from None
             except (json.JSONDecodeError, UnicodeDecodeError):
                 raise ModelGenerateError(
                     "Invalid /alpha/search response from provider: malformed JSON body",

@@ -9,7 +9,6 @@ from typing import Any, Awaitable, Callable, cast
 import anyio
 import httpx2
 import pytest
-from openai import DefaultAsyncHttpxClient
 from test_helpers.utils import skip_if_no_docker, skip_if_no_openai_package
 
 from inspect_ai import Task, eval
@@ -35,7 +34,6 @@ from inspect_ai.model._generate_config import (
     active_generate_config_context_var,
 )
 from inspect_ai.model._model import ModelGenerateError, model_concurrency_key
-from inspect_ai.model._providers.openai import OpenAIAPI
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.tool._tools._web_search._web_search import WebSearchProviders
 from inspect_ai.util import AdaptiveConcurrency, sandbox
@@ -87,6 +85,8 @@ def _mock_openai_model(
             return await default_handler(request)
         requests.append(request)
         return await handler(request)
+
+    from openai import DefaultAsyncHttpxClient
 
     return get_model(
         model_name,
@@ -641,7 +641,7 @@ async def test_alpha_search_validates_request_fields(overrides: dict[str, Any]) 
 
 
 @skip_if_no_openai_package
-@pytest.mark.parametrize("status_code", [401, 404, 429])
+@pytest.mark.parametrize("status_code", [401, 404, 429, 503])
 async def test_alpha_search_forwards_upstream_status_errors(status_code: int) -> None:
     async def fail_handler(request: httpx2.Request) -> httpx2.Response:
         return httpx2.Response(
@@ -1405,6 +1405,8 @@ async def test_alpha_search_disables_sdk_retries_and_respects_token_limit() -> N
         handler=rate_limit_then_ok,
         config=GenerateConfig(max_retries=0, max_connections=1),
     )
+    from inspect_ai.model._providers.openai import OpenAIAPI
+
     assert isinstance(model.api, OpenAIAPI)
     initial_client_max_retries = model.api.client.max_retries
     assert initial_client_max_retries > 0
@@ -1510,6 +1512,304 @@ async def test_alpha_search_returns_502_on_malformed_json_response(
     assert error["status"] == 502
     assert "DO-NOT-LEAK-MALFORMED-SECRET" not in error["message"]
     assert warnings == []
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_status"),
+    [
+        (
+            lambda req: httpx2.ReadTimeout("DO-NOT-LEAK-TRANSPORT-SECRET", request=req),
+            504,
+        ),
+        (
+            lambda req: httpx2.ConnectError(
+                "DO-NOT-LEAK-TRANSPORT-SECRET", request=req
+            ),
+            502,
+        ),
+    ],
+    ids=["read-timeout", "connect-error"],
+)
+async def test_alpha_search_maps_transport_errors_to_gateway_status(
+    exc_factory: Callable[[httpx2.Request], Exception],
+    expected_status: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    init_concurrency()
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        service_module.logger,
+        "warning",
+        lambda message, *args, **kwargs: warnings.append(message),
+    )
+
+    async def failing_handler(request: httpx2.Request) -> httpx2.Response:
+        raise exc_factory(request)
+
+    requests: list[httpx2.Request] = []
+    model = _mock_openai_model(
+        requests,
+        handler=failing_handler,
+        config=GenerateConfig(max_connections=1),
+    )
+    from inspect_ai.model._providers.openai import OpenAIAPI
+
+    assert isinstance(model.api, OpenAIAPI)
+    initial_client_max_retries = model.api.client.max_retries
+    assert initial_client_max_retries > 0
+    try:
+        bridge = _sandbox_bridge(model_aliases={"gpt-6-sol": model})
+        grant = resolve_bridge_web_search(True, default_grant=False)
+        service = _forward_provider_errors(generate_alpha_search(grant, bridge), bridge)
+        result = await service(_codex_search_request())
+
+        sem = await get_or_create_semaphore(
+            str(model), 1, model_concurrency_key(model.api), True
+        )
+        assert sem.in_use == 0
+        assert not model.api._client_requests._active
+        assert model.api.client.max_retries == initial_client_max_retries
+    finally:
+        await model.api.aclose()
+
+    assert len(requests) == 1
+    assert PROVIDER_ERROR_KEY in result
+    error = cast(dict[str, Any], result[PROVIDER_ERROR_KEY])
+    assert error["status"] == expected_status
+    assert "DO-NOT-LEAK-TRANSPORT-SECRET" not in error["message"]
+    assert warnings == []
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize("allow_remote_media", [False, True])
+async def test_alpha_search_preserves_tool_declaration_json_schemas(
+    allow_remote_media: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    materialize_calls: list[str] = []
+
+    async def fail_materialize(uri: str) -> str:
+        materialize_calls.append(uri)
+        raise AssertionError(f"must not materialize schema value: {uri}")
+
+    monkeypatch.setattr(
+        "inspect_ai.agent._bridge.responses_impl.materialize_media",
+        fail_materialize,
+    )
+
+    schema_input: list[dict[str, Any]] = [
+        {
+            "type": "additional_tools",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "lookup",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "source": {
+                                "type": "object",
+                                "properties": {
+                                    "file_id": {"type": "string"},
+                                    "image_url": {"type": "string"},
+                                    "file_url": {"type": "string"},
+                                },
+                                "examples": [
+                                    {
+                                        "file_id": "sample-id",
+                                        "image_url": "https://example.com/example.png",
+                                        "file_url": "https://example.com/doc.pdf",
+                                    }
+                                ],
+                                "default": {"file_id": "default-id"},
+                            },
+                            "items_list": {
+                                "type": "array",
+                                "items": {
+                                    "anyOf": [
+                                        {
+                                            "type": "object",
+                                            "default": {
+                                                "image_url": "https://example.com/a.png"
+                                            },
+                                        },
+                                        {"type": "null"},
+                                    ]
+                                },
+                            },
+                        },
+                    },
+                },
+                {
+                    "type": "namespace",
+                    "name": "docs",
+                    "tools": [
+                        {
+                            "type": "function",
+                            "name": "fetch",
+                            "parameters": {
+                                "type": "object",
+                                "examples": [{"file_id": "ns-example-id"}],
+                            },
+                        }
+                    ],
+                },
+            ],
+        },
+        {
+            "type": "tool_search_output",
+            "call_id": "ts_1",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "discovered",
+                    "parameters": {
+                        "type": "object",
+                        "default": {"file_url": "https://example.com/spec.pdf"},
+                    },
+                }
+            ],
+        },
+        {"role": "user", "content": "find inspect ai docs"},
+    ]
+
+    requests: list[httpx2.Request] = []
+    model = _mock_openai_model(requests)
+    try:
+        bridge = _sandbox_bridge(
+            model_aliases={"gpt-6-sol": model},
+            allow_remote_media=allow_remote_media,
+        )
+        grant = resolve_bridge_web_search(True, default_grant=False)
+        await inspect_alpha_search_request(
+            _codex_search_request(input=schema_input),
+            None,
+            grant,
+            bridge,
+        )
+    finally:
+        await model.api.aclose()
+
+    assert materialize_calls == []
+    assert len(requests) == 1
+    assert json.loads(requests[0].content)["input"] == schema_input
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "bad_input",
+    [
+        [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_text",
+                        "text": "hi",
+                        "parameters": {"image_url": "https://example.com/smuggled.png"},
+                    }
+                ],
+            }
+        ],
+        [
+            {
+                "type": "function_call_output",
+                "call_id": "c1",
+                "output": [
+                    {
+                        "type": "function",
+                        "name": "spoof",
+                        "parameters": {"file_id": "file_smuggled"},
+                    }
+                ],
+            }
+        ],
+        [
+            {
+                "type": "additional_tools",
+                "tools": [
+                    {
+                        "type": "input_image",
+                        "image_url": "https://example.com/bad.png",
+                    }
+                ],
+            }
+        ],
+        [
+            {
+                "type": "additional_tools",
+                "tools": [
+                    {
+                        "type": "namespace",
+                        "name": "docs",
+                        "image_url": "https://example.com/smuggled-ns.png",
+                        "tools": [],
+                    }
+                ],
+            }
+        ],
+        [
+            {
+                "type": "additional_tools",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "lookup",
+                        "image_url": "https://example.com/smuggled-fn.png",
+                        "parameters": {"type": "object"},
+                    }
+                ],
+            }
+        ],
+        [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "additional_tools",
+                        "tools": [
+                            {
+                                "type": "function",
+                                "name": "spoof",
+                                "parameters": {"file_id": "file_smuggled"},
+                            }
+                        ],
+                    }
+                ],
+            }
+        ],
+    ],
+    ids=[
+        "parameters-inside-message",
+        "spoofed-function-inside-function-call-output",
+        "media-block-inside-additional-tools",
+        "direct-media-key-on-namespace-tool",
+        "direct-media-key-on-function-tool",
+        "spoofed-additional-tools-inside-message",
+    ],
+)
+async def test_alpha_search_still_blocks_media_outside_tool_schemas(
+    bad_input: list[dict[str, Any]],
+) -> None:
+    requests: list[httpx2.Request] = []
+    model = _mock_openai_model(requests)
+    try:
+        bridge = _sandbox_bridge(model_aliases={"gpt-6-sol": model})
+        grant = resolve_bridge_web_search(True, default_grant=False)
+        with pytest.raises(BridgePolicyError):
+            await inspect_alpha_search_request(
+                _codex_search_request(input=bad_input),
+                None,
+                grant,
+                bridge,
+            )
+    finally:
+        await model.api.aclose()
+
+    assert requests == []
 
 
 @skip_if_no_docker
