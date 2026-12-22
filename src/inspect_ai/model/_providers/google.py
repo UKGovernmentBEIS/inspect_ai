@@ -689,10 +689,9 @@ class GoogleGenAIAPI(ModelAPI):
         # the endpoint a client of this model resolves (`_client_endpoint`)
         self._resolved_endpoint: str | None = None
 
-        # header sets for which the countTokens endpoint returned 404 (no
-        # route for that configuration); later counts with the same headers
-        # use the local estimate
-        self._count_tokens_unavailable: set[frozenset[tuple[str, str]]] = set()
+        # set when the countTokens endpoint returns 404 (no route for this
+        # configuration); later counts use the local estimate
+        self._count_tokens_unavailable = False
 
         # record streaming preference (unset/"auto" streams when the caller
         # passes on_stream to generate; an explicit True/False overrides)
@@ -1273,15 +1272,14 @@ class GoogleGenAIAPI(ModelAPI):
 
         Falls back to the local tiktoken-based estimate when the endpoint
         fails with a non-retryable API error (e.g. 400). A 404 means the
-        endpoint isn't available for that request's headers, so it is not
-        called again for this model with the same headers. Retryable and auth
-        errors propagate so that `Model.count_tokens` can retry them.
+        endpoint isn't available for this configuration, so it is not called
+        again for this model. Retryable and auth errors propagate so that
+        `Model.count_tokens` can retry them.
         """
-        extra_headers = config.extra_headers if config is not None else None
-        headers_key = frozenset((extra_headers or {}).items())
-        if headers_key in self._count_tokens_unavailable:
+        if self._count_tokens_unavailable:
             return await super().count_tokens(input, config)
 
+        extra_headers = config.extra_headers if config is not None else None
         await self._ensure_oauth_token()
         client = self.model_client(self._http_options(config))
         async with client.aio:
@@ -1325,7 +1323,7 @@ class GoogleGenAIAPI(ModelAPI):
                 if retryable or self.is_auth_failure(ex):
                     raise
                 if ex.code == 404:
-                    self._count_tokens_unavailable.add(headers_key)
+                    self._count_tokens_unavailable = True
                     warn_once(
                         logger,
                         "Gemini countTokens endpoint not available for "
