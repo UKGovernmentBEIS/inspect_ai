@@ -14,7 +14,8 @@ from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
-from itertools import islice
+from heapq import heappop, heappush
+from itertools import accumulate, islice
 from logging import getLogger
 from math import isfinite
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias, TypeVar
@@ -342,6 +343,11 @@ def parts_to_inspect_content(
     tool_calls: list[ToolCall] = []
     results = _server_tool_results(parts)
     answers = set(results.values())
+    tools_before = _tool_parts_before(parts, results)
+
+    def result_after(call: int) -> int:
+        return tools_before[results.get(call, call + 1)] - tools_before[call + 1]
+
     # the last thought, while a signature that arrives next is its own
     thought: ContentReasoning | None = None
 
@@ -403,13 +409,13 @@ def parts_to_inspect_content(
             case ExecutableCodePart():
                 result = parts[results[i]] if i in results else None
                 assert result is None or isinstance(result, CodeExecutionResultPart)
-                content.append(_code_execution(part, result))
+                content.append(_code_execution(part, result, result_after(i)))
                 thought = None
 
             case ServerToolCallPart():
                 response = parts[results[i]] if i in results else None
                 assert response is None or isinstance(response, ServerToolResponsePart)
-                tool_use = _server_tool_use(part, response)
+                tool_use = _server_tool_use(part, response, result_after(i))
                 if tool_use is not None:
                     content.append(tool_use)
                     thought = None
@@ -466,8 +472,8 @@ def _server_tool_results(parts: Sequence[GooglePart]) -> dict[int, int]:
     # the other calls waiting for a result, with no id and with one
     unnamed: dict[_CallKind, list[int]] = {}
     named: dict[_CallKind, list[int]] = {}
-    # whether a result answered code with other code waiting before it
-    skipped_code = False
+    # code before this was passed over by a result that it could have had
+    passed_over = -1
     previous = -1
     for i, part in enumerate(parts):
         if i in matched:
@@ -482,18 +488,17 @@ def _server_tool_results(parts: Sequence[GooglePart]) -> dict[int, int]:
             # two are enough to say that there is more than one
             fits = list(islice(_waiting_calls(fitting, part), 2))
             is_code = isinstance(part, CodeExecutionResultPart)
-            if is_code and any(
-                previous in calls.get(_CODE, ())[-1:] for calls in fitting
-            ):
+            adjacent = [c for c in fitting if previous in c.get(_CODE, ())[-1:]]
+            if is_code and adjacent:
                 results[previous] = i
-                skipped_code = skipped_code or len(fits) > 1
-                for calls in fitting:
-                    calls.pop(_CODE, None)
-            elif len(fits) == 1:
+                adjacent[0][_CODE].pop()
+                if len(fits) > 1:
+                    passed_over = previous
+            elif len(fits) == 1 and not (is_code and fits[0][2] < passed_over):
                 [(calls, kind, call)] = fits
                 results[call] = i
                 del calls[kind]
-            elif fits or (is_code and skipped_code):
+            elif fits:
                 name = "codeExecutionResult" if is_code else "toolResponse"
                 raise ValueError(f"{name}: can answer more than one call")
         previous = i
@@ -522,6 +527,26 @@ def _waiting_calls(
         for kind in kinds:
             for call in calls.get(kind, ()):
                 yield calls, kind, call
+
+
+def _tool_parts_before(
+    parts: Sequence[GooglePart], results: Mapping[int, int]
+) -> list[int]:
+    """How many calls and results that Inspect keeps come before each part."""
+    kept: set[int] = set()
+    for i, part in enumerate(parts):
+        if (
+            isinstance(part, ExecutableCodePart)
+            or (isinstance(part, FunctionCallPart) and part.name is not None)
+            or (
+                isinstance(part, ServerToolCallPart)
+                and part.tool_type in _WEB_SEARCH_TOOL_TYPES
+            )
+        ):
+            kept.add(i)
+            if i in results:
+                kept.add(results[i])
+    return list(accumulate((i in kept for i in range(len(parts))), initial=0))
 
 
 _SERVER_TOOL_FIELDS = (
@@ -587,36 +612,69 @@ def join_split_server_tools(
     return joined
 
 
-def server_tool_responses_after_unsigned_calls(parts: list[PartT]) -> list[PartT]:
-    """Move each server tool response after the unsigned function calls that follow it.
+def server_tool_results_as_sent(
+    parts: list[PartT], tool_uses: Sequence[tuple[ContentToolUse, list[PartT]]]
+) -> list[PartT]:
+    """Put each server tool result where it was among the turn's calls and results.
 
-    Gemini sends a step that runs a server tool (such as search) and calls
-    functions in parallel as `[tool_call (signed), function_call (unsigned),
-    ..., tool_response (signed)]`. Inspect stores the server tool's call and
-    response together in one `ContentToolUse`, so they are rebuilt next to each
-    other. Gemini rejects an unsigned function_call placed after the response
-    ("Function call is missing a thought_signature") and one given the server
-    tool's signature ("Tool type of function_call part does not match with tool
-    call context"). This restores the order Gemini sent. The same goes for code
-    execution and its result, which has an id when a call can come before it.
+    Gemini can send other calls between a server tool call and its result, as in
+    `[tool_call (signed), function_call (unsigned), tool_response (signed)]`.
+    Inspect stores the call and result together in one `ContentToolUse`, so they
+    are rebuilt next to each other. Gemini rejects the unsigned function_call
+    after the response ("Function call is missing a thought_signature") and one
+    given the server tool's signature ("Tool type of function_call part does not
+    match with tool call context").
 
-    A run ends at any part other than an unsigned function_call: a signed
-    function_call starts a new step, and text, thoughts and other tool parts
-    came after the response.
+    A tool use from a log older than `_RESULT_AFTER_KEY` doesn't say where its
+    result was. A search's goes after the unsigned function calls that follow it.
+
+    Args:
+        parts: The turn's parts, each result directly after its call.
+        tool_uses: Each server tool use and its own items of `parts`.
     """
+    result_after = {
+        id(own[-1]): after
+        for tool_use, own in tool_uses
+        if own
+        and isinstance(tool_use.internal, dict)
+        and isinstance(after := tool_use.internal.get(_RESULT_AFTER_KEY), int)
+    }
+    read = [google_part(part) for part in parts]
+    # the number of unsigned function calls from each part on
+    unsigned = [0] * (len(parts) + 1)
+    for i in range(len(parts) - 1, -1, -1):
+        part = read[i]
+        if isinstance(part, FunctionCallPart) and part.thought_signature is None:
+            unsigned[i] = unsigned[i + 1] + 1
+
+    calls = (FunctionCallPart, ExecutableCodePart, ServerToolCallPart)
+    results = (CodeExecutionResultPart, ServerToolResponsePart)
+    unread = sum(isinstance(part, calls + results) for part in read)
+
     ordered: list[PartT] = []
-    held_responses: list[PartT] = []
-    for part in parts:
-        match google_part(part):
-            case FunctionCallPart(thought_signature=None):
-                ordered.append(part)
-            case ServerToolResponsePart() | CodeExecutionResultPart(id=str()):
-                held_responses.append(part)
-            case _:
-                ordered.extend(held_responses)
-                held_responses.clear()
-                ordered.append(part)
-    ordered.extend(held_responses)
+    # the number of calls and results in `ordered`, and that at the last call
+    tools = 0
+    tools_at_call = 0
+    # results by the number of calls and results to go before them
+    held: list[tuple[int, int]] = []
+    for i, part in enumerate(read):
+        if isinstance(part, results):
+            unread -= 1
+            after = result_after.get(id(parts[i]))
+            if after is None:
+                is_search = isinstance(part, ServerToolResponsePart)
+                after = unsigned[i + 1] if is_search else 0
+            heappush(held, (tools_at_call + after, i))
+        else:
+            ordered.append(parts[i])
+            if isinstance(part, calls):
+                unread -= 1
+                tools += 1
+                tools_at_call = tools
+        # a filter may have removed calls that a result was after
+        while held and (held[0][0] <= tools or not unread):
+            ordered.append(parts[heappop(held)[1]])
+            tools += 1
     return ordered
 
 
@@ -729,7 +787,7 @@ _WEB_SEARCH_TOOL_TYPES = frozenset({"GOOGLE_SEARCH_WEB", "GOOGLE_SEARCH_IMAGE"})
 
 
 def _code_execution(
-    code: ExecutableCodePart, result: CodeExecutionResultPart | None
+    code: ExecutableCodePart, result: CodeExecutionResultPart | None, result_after: int
 ) -> ContentToolUse:
     failed = (
         result is not None
@@ -743,12 +801,12 @@ def _code_execution(
         arguments=code.code,
         result=result.output if result is not None else "",
         error=result.outcome if result is not None and failed else None,
-        internal=_replayed_parts(code, result),
+        internal=_replayed_parts(code, result, result_after),
     )
 
 
 def _server_tool_use(
-    call: ServerToolCallPart, response: ServerToolResponsePart | None
+    call: ServerToolCallPart, response: ServerToolResponsePart | None, result_after: int
 ) -> ContentToolUse | None:
     if call.tool_type not in _WEB_SEARCH_TOOL_TYPES:
         logger.warning(
@@ -761,19 +819,23 @@ def _server_tool_use(
         name=call.tool_type or "",
         arguments=json.dumps(call.args),
         result=json.dumps(response.response if response is not None else {}),
-        internal=_replayed_parts(call, response),
+        internal=_replayed_parts(call, response, result_after),
     )
+
+
+_RESULT_AFTER_KEY = "gemini_result_after"
+"""How many of the turn's other calls and results are between a call and its result."""
 
 
 def _replayed_parts(
     call: ExecutableCodePart | ServerToolCallPart,
     result: CodeExecutionResultPart | ServerToolResponsePart | None,
+    result_after: int,
 ) -> dict[str, JsonValue]:
     """The parts as sent: Gemini 3 needs the signatures they carry on replay."""
-    wire: list[JsonValue] = [call.wire]
-    if result is not None:
-        wire.append(result.wire)
-    return {"gemini_parts": wire}
+    if result is None:
+        return {"gemini_parts": [call.wire]}
+    return {"gemini_parts": [call.wire, result.wire], _RESULT_AFTER_KEY: result_after}
 
 
 # called for every field of every part of a history

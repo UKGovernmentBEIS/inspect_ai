@@ -160,33 +160,25 @@ async def chat_message_from_google_content(
         # Official SDK pattern: separate Content with role='tool' for function responses
         return [await tool_message_from_parts(content.parts or [])]
     elif content.role == "user":
-        # Handle mixed content: can have both text parts and function responses
-        parts = content.parts or []
-        messages: list[ChatMessage] = []
-        pending_content: list[InspectContent] = []
+        # models need a call's result right after it, so results come first
+        tool_messages: list[ChatMessage] = []
+        user_content: list[InspectContent] = []
 
-        for part in parts:
+        for part in content.parts or []:
             read = _read_part(part)
             if isinstance(read, FunctionResponsePart):
-                # Flush pending content as user message first
-                if pending_content:
-                    messages.append(ChatMessageUser(content=pending_content))
-                    pending_content = []
-                # Add tool message
-                messages.append(await tool_message_from_parts([part]))
+                tool_messages.append(await tool_message_from_parts([part]))
             elif isinstance(read, TextPart | InlineMediaPart | FileMediaPart):
-                pending_content.extend(
+                user_content.extend(
                     parts_to_inspect_content([read], allow_file_data=True).content
                 )
             else:
                 # the provider can't send any of these in a user message
                 logger.warning(f"Skipping a {type(read).__name__} in a user turn.")
 
-        # Flush remaining content as user message
-        if pending_content:
-            messages.append(ChatMessageUser(content=pending_content))
-
-        return messages if messages else [ChatMessageUser(content="")]
+        if user_content or not tool_messages:
+            return [*tool_messages, ChatMessageUser(content=user_content or "")]
+        return tool_messages
     else:
         raise ValueError(f"Unknown role in Google Content: {content.role}")
 

@@ -50,7 +50,7 @@ from inspect_ai.model import ChatMessageAssistant, ChatMessageTool, ModelOutput
 from inspect_ai.model._chat_message import ChatMessageUser
 from inspect_ai.model._compaction.edit import _clear_reasoning
 from inspect_ai.model._generate_config import GenerateConfig
-from inspect_ai.model._google_parts import server_tool_responses_after_unsigned_calls
+from inspect_ai.model._google_parts import server_tool_results_as_sent
 from inspect_ai.model._providers.google import (
     GoogleGenAIAPI,
     completion_choice_from_candidate,
@@ -634,6 +634,11 @@ def _function_call(n: int, signature: bytes | None = None) -> Part:
     )
 
 
+_CODE_AND_RESULT = [
+    Part.from_executable_code(code="1", language=Language.PYTHON),
+    Part.from_code_execution_result(outcome=Outcome.OUTCOME_OK, output="1"),
+]
+
 # (parts as rebuilt from stored content, parts in the order Gemini sent them)
 _SERVER_TOOL_RESPONSE_ORDER: dict[str, tuple[list[Part], list[Part]]] = {
     "unsigned-calls": (
@@ -690,6 +695,10 @@ _SERVER_TOOL_RESPONSE_ORDER: dict[str, tuple[list[Part], list[Part]]] = {
             _search_response(2),
         ],
     ),
+    "code": (
+        [*_CODE_AND_RESULT, _function_call(1)],
+        [*_CODE_AND_RESULT, _function_call(1)],
+    ),
     "no-calls": (
         [Part(text="Plan", thought=True), _search_call(1), _search_response(1)],
         [Part(text="Plan", thought=True), _search_call(1), _search_response(1)],
@@ -698,9 +707,9 @@ _SERVER_TOOL_RESPONSE_ORDER: dict[str, tuple[list[Part], list[Part]]] = {
 
 
 @pytest.mark.parametrize("case", list(_SERVER_TOOL_RESPONSE_ORDER))
-def test_gemini_server_tool_response_replays_after_unsigned_calls(case: str) -> None:
+def test_gemini_old_log_search_response_replays_after_unsigned_calls(case: str) -> None:
     rebuilt, sent = _SERVER_TOOL_RESPONSE_ORDER[case]
-    assert server_tool_responses_after_unsigned_calls(rebuilt) == sent
+    assert server_tool_results_as_sent(rebuilt, []) == sent
 
 
 def test_gemini_unsupported_server_tool_call_is_omitted() -> None:

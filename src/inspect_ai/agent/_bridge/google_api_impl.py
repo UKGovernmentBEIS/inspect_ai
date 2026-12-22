@@ -48,7 +48,7 @@ from inspect_ai.model._google_parts import (
     join_split_server_tools,
     media_content,
     parts_to_inspect_content,
-    server_tool_responses_after_unsigned_calls,
+    server_tool_results_as_sent,
     signature_text,
     unsupported_media_selection,
 )
@@ -1295,6 +1295,7 @@ def gemini_response_from_output(
     reasoning_pos = 0
     shared_ids = gemini_shared_call_ids(message)
     computer_calls = gemini_computer_calls(message)
+    tool_uses: list[tuple[ContentToolUse, list[dict[str, Any]]]] = []
     # the signature of each call, in the order sent: a call goes at its anchor,
     # so the first sent isn't always the message's first (a filter reordered them)
     call_signatures: list[ContentReasoning | None] = []
@@ -1382,7 +1383,8 @@ def gemini_response_from_output(
                     media_part["thought"] = True
                 parts.append({**media_part, **signed})
             case ContentToolUse():
-                parts.extend(_server_tool_parts(c))
+                tool_uses.append((c, _server_tool_parts(c)))
+                parts.extend(tool_uses[-1][1])
             case ContentData():
                 _warn_not_sent(c)
             case _:
@@ -1409,7 +1411,7 @@ def gemini_response_from_output(
             (i for i, p in enumerate(parts) if "functionCall" in p), reasoning_pos
         )
         parts[insert_pos:insert_pos] = embedded_parts
-    parts = server_tool_responses_after_unsigned_calls(parts)
+    parts = server_tool_results_as_sent(parts, tool_uses)
 
     if not parts:
         parts.append({"text": ""})

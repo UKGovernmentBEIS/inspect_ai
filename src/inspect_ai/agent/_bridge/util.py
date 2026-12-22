@@ -78,6 +78,7 @@ from inspect_ai.model._generate_config import (
     ResponseSchema,
     active_generate_config,
 )
+from inspect_ai.model._google_parts import is_gemini_thought
 from inspect_ai.model._message_ids import (
     canonical_tool_arguments,
     content_hash,
@@ -676,7 +677,8 @@ def gemini_first_call_signature(
     unsigned: a signature that came with
     another part (a signed text part) is never a call's. A message without
     anchors (logged before them, or rebuilt from a scaffold's history) gives
-    its last signature to its first call. None for no call or no signature.
+    its last signature to its first call, unless a thought has it
+    (`is_gemini_thought`). None for no call or no signature.
     """
     calls = message.tool_calls or []
     if not calls:
@@ -694,6 +696,7 @@ def gemini_first_call_signature(
                 if isinstance(part, ContentReasoning)
                 and part.redacted
                 and part.reasoning
+                and not is_gemini_thought(part)
             ),
             None,
         )

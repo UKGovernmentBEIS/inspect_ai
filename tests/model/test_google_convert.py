@@ -3,7 +3,7 @@
 import base64
 import logging
 import time
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from google.genai.types import (
@@ -14,6 +14,7 @@ from google.genai.types import (
     ContentDict,
     DocumentMetadata,
     ExecutableCode,
+    File,
     FileData,
     FinishReason,
     FunctionCall,
@@ -41,7 +42,10 @@ from inspect_ai._util.content import (
     ContentToolUse,
 )
 from inspect_ai.agent._bridge._errors import BridgePolicyError
-from inspect_ai.agent._bridge.google_api_impl import messages_from_google_contents
+from inspect_ai.agent._bridge.google_api_impl import (
+    gemini_response_from_output,
+    messages_from_google_contents,
+)
 from inspect_ai.model import (
     messages_from_google,
     model_output_from_google,
@@ -690,27 +694,16 @@ async def test_messages_from_google_mixed_user_content() -> None:
 
     result = await messages_from_google(contents)
 
-    # Should produce 3 messages: user text, tool response, user text
-    assert len(result) == 3
-
-    # First message: user text before tool response
-    assert isinstance(result[0], ChatMessageUser)
-    assert isinstance(result[0].content, list)
-    assert len(result[0].content) == 1
-    assert isinstance(result[0].content[0], ContentText)
-    assert "before calling" in result[0].content[0].text
-
-    # Second message: tool response
-    assert isinstance(result[1], ChatMessageTool)
-    assert result[1].function == "search"
-    assert "results" in result[1].content
-
-    # Third message: user text after tool response
-    assert isinstance(result[2], ChatMessageUser)
-    assert isinstance(result[2].content, list)
-    assert len(result[2].content) == 1
-    assert isinstance(result[2].content[0], ContentText)
-    assert "follow-up" in result[2].content[0].text
+    # the response comes first, as models need it right after its call
+    tool, user = result
+    assert isinstance(tool, ChatMessageTool)
+    assert tool.function == "search"
+    assert "results" in tool.content
+    assert isinstance(user, ChatMessageUser)
+    assert user.content == [
+        ContentText(text="Here's the context before calling the tool."),
+        ContentText(text="And here's my follow-up question."),
+    ]
 
 
 async def test_messages_from_google_multiple_tool_responses_in_user() -> None:
@@ -739,14 +732,17 @@ async def test_messages_from_google_multiple_tool_responses_in_user() -> None:
 
     result = await messages_from_google(contents)
 
-    # Should produce 4 messages: user, tool, user, tool
-    assert len(result) == 4
-    assert isinstance(result[0], ChatMessageUser)
-    assert isinstance(result[1], ChatMessageTool)
-    assert result[1].function == "tool1"
-    assert isinstance(result[2], ChatMessageUser)
-    assert isinstance(result[3], ChatMessageTool)
-    assert result[3].function == "tool2"
+    assert [
+        m.function if isinstance(m, ChatMessageTool) else m.role for m in result
+    ] == [
+        "tool1",
+        "tool2",
+        "user",
+    ]
+    assert result[-1].content == [
+        ContentText(text="First query"),
+        ContentText(text="Second query"),
+    ]
 
 
 async def test_messages_from_google_inline_image_binary_bytes() -> None:
@@ -1400,10 +1396,8 @@ def _found(result: str, tool_type: ToolType | None, id: str | None = None) -> Pa
 _WEB, _IMAGE = ToolType.GOOGLE_SEARCH_WEB, ToolType.GOOGLE_SEARCH_IMAGE
 
 
-async def _read_history(
-    reader: str, parts: list[Part], split: bool
-) -> list[ContentToolUse]:
-    """The server tool uses a reader makes of a turn, whole or a part to a chunk."""
+async def _read_turn(reader: str, parts: list[Part], split: bool) -> list[ChatMessage]:
+    """The messages a reader makes of a turn, whole or a part to a chunk."""
     history = [
         Content(role="model", parts=chunk)
         for chunk in ([[p] for p in parts] if split else [parts])
@@ -1412,13 +1406,18 @@ async def _read_history(
         choice = completion_choice_from_candidate(
             "gemini-3-pro-preview", Candidate(content=history[0])
         )
-        messages: list[ChatMessage] = [choice.message]
-    elif reader == "messages_from_google":
-        messages = await messages_from_google(history)
-    else:
-        messages = messages_from_google_contents(
-            [c.model_dump(mode="json", exclude_none=True) for c in history], None
-        )
+        return [choice.message]
+    if reader == "messages_from_google":
+        return await messages_from_google(history)
+    return messages_from_google_contents(
+        [c.model_dump(mode="json", exclude_none=True) for c in history], None
+    )
+
+
+async def _read_history(
+    reader: str, parts: list[Part], split: bool
+) -> list[ContentToolUse]:
+    messages = await _read_turn(reader, parts, split)
     return [c for m in messages for c in m.content if isinstance(c, ContentToolUse)]
 
 
@@ -1511,6 +1510,16 @@ _READERS = [
             ],
             ["0", "1"],
         ),
+        (
+            [
+                _code("print(0)", "A"),
+                _code("print(1)"),
+                _code_output("1", "Z"),
+                Part(text="Hm."),
+                _code_output("0"),
+            ],
+            ["0", "1"],
+        ),
     ],
     ids=[
         "searches of two types",
@@ -1525,6 +1534,7 @@ _READERS = [
         "a tool type named code",
         "code beside a response without a type",
         "a repeated id",
+        "code that an earlier result can't answer",
     ],
 )
 async def test_each_server_tool_result_answers_one_call(
@@ -1548,8 +1558,23 @@ async def test_each_server_tool_result_answers_one_call(
             _code_output("2", "B"),
             _code_output("1"),
         ],
+        [
+            _code("print(0)"),
+            _code("print(1)"),
+            _code_output("1"),
+            _code("print(2)"),
+            Part(text="Hm."),
+            _code_output("0"),
+        ],
     ],
-    ids=["same type", "no type", "code", "code beside a function", "code after a pair"],
+    ids=[
+        "same type",
+        "no type",
+        "code",
+        "code beside a function",
+        "code after a pair",
+        "code passed over",
+    ],
 )
 async def test_a_server_tool_result_for_either_of_two_calls_is_rejected(
     reader: str, split: bool, parts: list[Part]
@@ -1557,6 +1582,156 @@ async def test_a_server_tool_result_for_either_of_two_calls_is_rejected(
     error = BridgePolicyError if reader == "bridge" else ValueError
     with pytest.raises(error, match="more than one call"):
         await _read_history(reader, parts, split)
+
+
+_URL_CONTEXT = ToolType.URL_CONTEXT
+
+
+@pytest.mark.parametrize(("reader", "split"), _READERS)
+@pytest.mark.parametrize(
+    "parts",
+    [
+        [_code("0"), Part(function_call=_CALL), _code_output("0")],
+        [_code("0", "A"), _code_output("0", "A"), Part(function_call=_CALL)],
+        [
+            _search(_WEB, "s1"),
+            _found("web", _WEB, "s1"),
+            Part(function_call=_CALL),
+        ],
+        [
+            _code("0"),
+            Part(function_call=_CALL),
+            _code_output("0"),
+            Part(function_call=_CALL.model_copy(update={"id": "c2"})),
+        ],
+        [
+            _code("0", "A"),
+            _code("1", "B"),
+            _search(_WEB, "s1"),
+            _code_output("0", "A"),
+            _code_output("1", "B"),
+            _found("web", _WEB, "s1"),
+            Part(function_call=_CALL),
+        ],
+        [
+            _code("0", "A"),
+            _code("1", "B"),
+            _code_output("1", "B"),
+            _code_output("0", "A"),
+        ],
+        [
+            _code("0", "A"),
+            _search(_URL_CONTEXT, "u1"),
+            Part(function_call=_CALL),
+            _found("page", _URL_CONTEXT, "u1"),
+            _code_output("0", "A"),
+            _code("1"),
+        ],
+    ],
+    ids=[
+        "function before a result without an id",
+        "function after code",
+        "function after a search",
+        "result between functions",
+        "parallel tools",
+        "results in reverse",
+        "beside a tool Inspect leaves out",
+    ],
+)
+async def test_server_tool_results_replay_where_they_were(
+    reader: str, split: bool, parts: list[Part]
+) -> None:
+    # Gemini signs these calls, and one without a signature isn't replayed
+    parts = [
+        part.model_copy(update={"thought_signature": b"s"}) if part.tool_call else part
+        for part in parts
+    ]
+    message = collapse_consecutive_assistant_messages(
+        [m for m in await _read_turn(reader, parts, split) if m.role == "assistant"]
+    )[0]
+    assert isinstance(message, ChatMessageAssistant)
+    message = ChatMessageAssistant.model_validate_json(message.model_dump_json())
+    response = gemini_response_from_output(
+        ModelOutput.from_message(message), "model", from_gemini=True
+    )
+    [*_, echoed] = messages_from_google_contents(
+        [response["candidates"][0]["content"]], None
+    )
+
+    def order(parts: list[Part]) -> list[tuple[str, object]]:
+        return [
+            (field, getattr(value, "code", None) or getattr(value, "output", None))
+            for part in parts
+            for field in (
+                "function_call",
+                "tool_call",
+                "tool_response",
+                "executable_code",
+                "code_execution_result",
+            )
+            if (value := getattr(part, field))
+            and getattr(value, "tool_type", None) != _URL_CONTEXT
+        ]
+
+    bridged = Content.model_validate(response["candidates"][0]["content"])
+    assert order(bridged.parts or []) == order(parts)
+    assert isinstance(echoed, ChatMessageAssistant)
+    for replay in (message, echoed):
+        sent = await google_content(MagicMock(), replay)
+        assert order(sent.parts or []) == order(parts)
+
+
+async def test_a_result_after_a_removed_call_replays_before_later_text() -> None:
+    parts = [
+        _code("0", "A"),
+        Part(function_call=_CALL),
+        _code_output("0", "A"),
+        Part(text="Done."),
+    ]
+    [message] = await _read_turn("provider", parts, False)
+    assert isinstance(message, ChatMessageAssistant)
+    message.tool_calls = None
+    sent = (await google_content(MagicMock(), message)).parts or []
+    assert [bool(p.executable_code) for p in sent] == [True, False, False]
+    assert [p.text for p in sent] == [None, None, "Done."]
+
+
+@pytest.mark.parametrize("media", ["application/pdf", "video/mp4"])
+async def test_media_between_results_does_not_split_them(
+    media: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inspect_ai.model._providers import google as provider
+
+    monkeypatch.setattr(
+        provider,
+        "file_for_content",
+        AsyncMock(return_value=File(uri="files/v", mime_type=media)),
+    )
+
+    def result(path: str) -> Part:
+        return Part(
+            function_response=FunctionResponse(
+                id=path, name="read_file", response={"content": path}
+            )
+        )
+
+    calls = [
+        Part(function_call=FunctionCall(id=path, name="read_file", args={}))
+        for path in ("a", "b")
+    ]
+    file = Part(inline_data=Blob(mime_type=media, data=b"file"))
+    messages = await messages_from_google(
+        [
+            Content(role="model", parts=calls),
+            Content(role="user", parts=[result("a"), file, result("b")]),
+        ]
+    )
+    [_, results, user] = await provider.as_chat_messages(MagicMock(), messages)
+    assert [
+        part.function_response and part.function_response.id
+        for part in results.parts or []
+    ] == ["a", "b"]
+    assert [bool(p.inline_data or p.file_data) for p in user.parts or []] == [True]
 
 
 def test_reasoning_in_text_does_not_split_a_server_tool_turn() -> None:

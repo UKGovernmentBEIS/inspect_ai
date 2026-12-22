@@ -113,7 +113,7 @@ from inspect_ai.model._google_parts import (
     google_part,
     is_gemini_thought,
     parts_to_inspect_content,
-    server_tool_responses_after_unsigned_calls,
+    server_tool_results_as_sent,
 )
 from inspect_ai.model._model import RetryDecision
 from inspect_ai.model._model_call import ModelCall
@@ -2039,6 +2039,7 @@ async def content(
                 and _GEMINI_FUNCTION_CALL_ID_KEY in c.internal
                 for c in message.content
             )
+            tool_uses: list[tuple[ContentToolUse, list[Part]]] = []
             for i, content in enumerate(message.content):
                 if isinstance(content, ContentReasoning):
                     if emulate_reasoning:
@@ -2110,6 +2111,7 @@ async def content(
                     # server side tool use
                     if isinstance(content, ContentToolUse):
                         parts_to_append = parts_from_server_tool_use(content)
+                        tool_uses.append((content, parts_to_append))
 
                     # an empty text that carries a signature (as Gemini sends
                     # one) is replayed as it came, not as placeholder text
@@ -2153,7 +2155,7 @@ async def content(
                         # Now, reset the previous reasoning block.
                         working_reasoning_block = None
                     content_parts.extend(parts_to_append)
-            content_parts = server_tool_responses_after_unsigned_calls(content_parts)
+            content_parts = server_tool_results_as_sent(content_parts, tool_uses)
 
         # Now handle tool calls
         if message.tool_calls is not None:

@@ -1662,9 +1662,12 @@ class Model:
             _validate_model_input_media(input)
             if _ignores_video_metadata(input, self):
                 # `generate()` refuses these, but a bridge counts them before a
-                # filter can choose another model, so don't send them to count
+                # filter can choose another model. Estimate here, as a provider
+                # can send even the text to count it.
                 return await count_tokens(
-                    input, self.api.count_text_tokens, self.api.count_media_tokens
+                    input,
+                    functools.partial(ModelAPI.count_text_tokens, self.api),
+                    functools.partial(ModelAPI.count_media_tokens, self.api),
                 )
 
         config = self._resolve_config(config)

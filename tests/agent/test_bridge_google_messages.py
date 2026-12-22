@@ -2211,6 +2211,35 @@ async def test_a_clip_a_hook_adds_is_not_sent_to_another_model(
         await get_model("mockllm/model").generate("Hi.")
 
 
+async def test_a_thoughts_own_signature_is_not_put_on_a_call_a_filter_adds() -> None:
+    google = _google_bridge(
+        _gemini_output(
+            [
+                types.Part(text="Hm.", thought=True, thought_signature=b"thought"),
+                types.Part(text="Done."),
+            ]
+        ),
+        _DONE,
+    )
+
+    async def add_call(model: object, output: ModelOutput, *_: object) -> ModelOutput:
+        if len(google.inputs) == 1:
+            output.message.tool_calls = [
+                ToolCall(id="c1", function="read_file", arguments={"path": "a"})
+            ]
+        return output
+
+    google.bridge.response_filter = add_call
+    response, replayed = await _bridge_and_echo(google, include_thoughts=True)
+    assert response.candidates and response.candidates[0].content
+    for parts in (response.candidates[0].content.parts or [], replayed):
+        assert [
+            (bool(p.function_call), p.thought_signature)
+            for p in parts
+            if p.function_call or p.thought_signature
+        ] == [(False, b"thought"), (True, None)]
+
+
 def test_a_call_signature_from_an_old_log_does_not_sign_an_image() -> None:
     """Without anchors, the provider replays a turn's signature on its first call."""
     output = ModelOutput.from_content("gemini-3-pro-image", "")
@@ -2234,9 +2263,12 @@ async def test_a_clip_is_not_sent_to_another_model_to_count(
     from inspect_ai.model import get_model
 
     model = get_model("mockllm/model", memoize=False)
+    # a provider can count any of these with a request
     sent = AsyncMock(return_value=0)
-    monkeypatch.setattr(model.api, "count_tokens", sent)
-    messages = messages_from_google_contents([_CLIPPED], None)
+    for method in ("count_tokens", "count_text_tokens", "count_media_tokens"):
+        monkeypatch.setattr(model.api, method, sent)
+    clip_and_text = {**_CLIPPED, "parts": [*_CLIPPED["parts"], {"text": "Hi."}]}
+    messages = messages_from_google_contents([clip_and_text], None)
     assert await model.count_tokens(messages) > 0
     sent.assert_not_called()
 
