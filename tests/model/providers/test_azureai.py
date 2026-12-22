@@ -734,7 +734,8 @@ def azureai_server(
     """A local endpoint that answers from a script of (status, served_by, body).
 
     `body` is "whole", "cut" (the connection closes part-way through it) or
-    "stalled" (the rest never arrives), "filtered" or "invalid" (complete errors).
+    "stalled" (the rest never arrives), or a complete error ("filtered",
+    "no_message" or "invalid").
     """
     script: list[tuple[int, str, str]] = []
     release = threading.Event()
@@ -749,12 +750,13 @@ def azureai_server(
             if status != 200:
                 content_type = "application/json"
                 error: dict[str, Any] = {"code": "no", "message": "no"}
-                if body_kind == "filtered":
+                if body_kind in ("filtered", "no_message"):
                     error = {
                         "code": "content_filter",
-                        "message": "Prompt blocked",
                         "innererror": {"detail": "diagnostic-only"},
                     }
+                    if body_kind == "filtered":
+                        error["message"] = "Prompt blocked"
                 elif body_kind == "invalid":
                     error = {
                         "code": "invalid_request",
@@ -818,7 +820,7 @@ async def _generate(api: AzureAIAPI) -> Any:
 
 @skip_if_trio
 @pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("kind", ["filtered", "invalid"])
+@pytest.mark.parametrize("kind", ["filtered", "no_message", "invalid"])
 async def test_azureai_prompt_filter(
     azureai_server: tuple[str, list[tuple[int, str, str]]],
     streaming: bool,
@@ -829,11 +831,20 @@ async def test_azureai_prompt_filter(
     base_url, script = azureai_server
     script.append((400, "gateway", kind))
     output, call = await _generate(_real_api(base_url, streaming))
-    if kind == "filtered":
+    if kind != "invalid":
         assert isinstance(output, ModelOutput)
         assert output.stop_reason == "content_filter"
         assert output._rejection is True
-        assert "diagnostic-only" not in output.completion
+        expected = (
+            "Prompt blocked"
+            if kind == "filtered"
+            else "Blocked by the Azure AI content filter."
+        )
+        assert output.completion == expected
+        details = output.choices[0].stop_details
+        assert details is not None
+        assert details.type == "refusal"
+        assert details.explanation == expected
         assert "diagnostic-only" in str(call.response)
     else:
         assert isinstance(output, HttpResponseError)
