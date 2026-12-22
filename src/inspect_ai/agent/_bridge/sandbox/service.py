@@ -27,7 +27,10 @@ from ..anthropic_api import inspect_anthropic_api_request
 from ..bridge import filter_sandbox_client_headers
 from ..completions import inspect_completions_api_request
 from ..google_api import inspect_google_api_request
-from ..responses import inspect_responses_api_request
+from ..responses import (
+    inspect_alpha_search_request,
+    inspect_responses_api_request,
+)
 from .host_tool import execute_host_tool
 from .types import SandboxAgentBridge
 
@@ -242,6 +245,9 @@ async def run_model_service(
             "generate_responses": _forward_provider_errors(
                 generate_responses(web_search, code_execution, bridge), bridge
             ),
+            "generate_alpha_search": _forward_provider_errors(
+                generate_alpha_search(web_search, bridge), bridge
+            ),
             "generate_anthropic": _forward_provider_errors(
                 generate_anthropic(web_search, code_execution, bridge), bridge
             ),
@@ -295,6 +301,24 @@ def generate_responses(
             bridge,
         )
         return completion.model_dump(mode="json", warnings=False)
+
+    return generate
+
+
+def generate_alpha_search(
+    web_search: WebSearchProviders | None,
+    bridge: SandboxAgentBridge,
+) -> GenerateMethod:
+    async def generate(
+        json_data: dict[str, JsonValue],
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, JsonValue]:
+        return await inspect_alpha_search_request(
+            json_data,
+            filter_sandbox_client_headers(headers, bridge.forward_client_headers),
+            web_search,
+            bridge,
+        )
 
     return generate
 
