@@ -284,8 +284,11 @@ def reasoning_effort_to_send(
 ) -> ReasoningEffort | None:
     """The effort the model takes for `effort`, or None to send none.
 
-    Warns when `none` is left out because the model always reasons.
+    Warns when `none` is left out because the model always reasons. A model
+    with no reasoning options gets `effort` unchanged.
     """
+    if not model_info.has_reasoning_options():
+        return effort
     accepted = model_info.accepted_reasoning_effort(effort)
     if accepted is None:
         warn_once(

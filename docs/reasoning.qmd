@@ -30,13 +30,13 @@ eval("math.py", model="openai/gpt-6-luna", reasoning_effort="high")
 | Inspect input     | API value                                                                        |
 |-------------------|----------------------------------------------------------------------------------|
 | `none`            | `none`; left out, with a warning, for models that always reason                  |
-| `minimal`         | `low` on GPT-5.1+ (`medium` on `-pro` models); `minimal` on GPT-5                 |
+| `minimal`         | `low` on GPT-5.1+ (`medium` on `-pro` models); unchanged on earlier models       |
 | `low`             | `low`; `medium` on `-pro` models (GPT-5.2 Pro and later)                         |
 | `medium` / `high` | identical                                                                        |
 | `xhigh`           | `xhigh` on GPT-5.2+; `high` on GPT-5, GPT-5.1 and the o-series                   |
 | `max`             | `max` on GPT-5.6+; otherwise as `xhigh`                                          |
 
-An effort above the highest a model accepts is sent as that highest effort, and `minimal` or `low` below the lowest it accepts is sent as that lowest effort. A model that always reasons rejects `none`, so Inspect sends no effort and logs a warning, and the model reasons at its default effort. On Azure (`openai/azure`), where a deployment name need not name the model, nothing is lowered below `xhigh` and `none`, `minimal` and `low` are sent unchanged.
+An effort above the highest a model accepts is sent as that highest effort. From GPT-5.1, `minimal` or `low` below the lowest a model accepts is sent as that lowest effort. A model that always reasons rejects `none`, so Inspect sends no effort and logs a warning, and the model reasons at its default effort. On Azure (`openai/azure`), where a deployment name need not name the model, nothing is lowered below `xhigh` and `none`, `minimal` and `low` are sent unchanged.
 
 The Chat Completions API, which the `openai` provider uses when `responses_api=False` or `num_choices` is set, does not accept `max` for any model. The most Inspect sends there is `xhigh`, with a warning for GPT-5.6 and later. That API accepts `xhigh` for the o-series, so `xhigh` is sent unchanged to those models. Bedrock's Chat Completions endpoint (`openai/bedrock`) accepts `max` from GPT-5.6, so it is sent unchanged.
 

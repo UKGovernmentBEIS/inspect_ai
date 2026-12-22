@@ -798,6 +798,20 @@ def test_openai_responses_effort_the_model_does_not_take(
     assert len(ignored) == (1 if expected is None else 0)
 
 
+def test_openai_responses_none_effort_for_a_model_with_no_reasoning_options() -> None:
+    # gpt-5.0 `-chat` names are read as always reasoning but take no reasoning
+    # options, so the only warning is that the options are ignored
+    from unittest.mock import patch
+
+    with patch("inspect_ai.model._openai_responses.warn_once") as mock_warn:
+        params = _responses_params_for(
+            "gpt-5-chat-latest", GenerateConfig(reasoning_effort="none")
+        )
+
+    assert "reasoning" not in params
+    assert not mock_warn.called
+
+
 # -- OpenAI Responses reasoning.mode (pro mode) --
 
 
