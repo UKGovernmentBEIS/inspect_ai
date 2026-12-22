@@ -42,6 +42,15 @@ def is_gpt_6_model(model_name: str) -> bool:
     return version is not None and version >= (6, 0)
 
 
+# `-pro` as a whole part of the name, so a `-prod` deployment label is not one
+_PRO_RE = re.compile(r"-pro(?![a-z])")
+
+
+def is_gpt_pro_model(model_name: str) -> bool:
+    """A `-pro` model from gpt-5 (gpt-5.4-pro, for example)."""
+    return is_gpt_5_model(model_name) and bool(_PRO_RE.search(model_name.lower()))
+
+
 def always_reasons_model(model_name: str) -> bool:
     """Models whose reasoning can't be turned off with `none` effort.
 
@@ -59,7 +68,7 @@ def always_reasons_model(model_name: str) -> bool:
     return (
         is_o_series_model(model_name)
         or (is_gpt_5_model(model_name) and not is_gpt_5_plus_model(model_name))
-        or (is_gpt_5_model(model_name) and "-pro" in name)
+        or is_gpt_pro_model(model_name)
         or "gpt-6-astra" in name
         or "gpt-6.1-sol" in name
         or "gpt-6.2-astra" in name
@@ -125,7 +134,7 @@ def accepted_reasoning_effort_model(
         return None if always_reasons_model(model_name) else effort
     version = openai_gpt_version(model_name)
     if version is not None and version >= (5, 1):
-        if "-pro" in model_name.lower() and effort in ("minimal", "low"):
+        if is_gpt_pro_model(model_name) and effort in ("minimal", "low"):
             return "medium"
         if effort == "minimal":
             return "low"

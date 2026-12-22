@@ -761,6 +761,8 @@ def test_openai_responses_effort_above_model_top(
         ("gpt-5.4-pro", "minimal", "medium"),
         ("gpt-5.5-pro", "low", "medium"),
         ("gpt-5.5-pro", "high", "high"),
+        ("gpt-5.4-pro-2026-03-05", "low", "medium"),
+        ("gpt-5.4-prod", "low", "low"),
         ("gpt-5.4", "none", "none"),
         ("gpt-6.1-terra", "none", "none"),
         # a model that always reasons does not take `none`
