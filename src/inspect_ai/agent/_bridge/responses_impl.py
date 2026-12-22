@@ -803,11 +803,13 @@ async def inspect_alpha_search_request_impl(
     Codex `SearchRequest` fields; `max_output_tokens` is preserved as a
     response-size budget, while `reasoning` is forwarded only when
     `bridge.forward_generation_config` is `True`. Shares the model's connection
-    pool (`Model._connection_concurrency`) with `Model.generate()` and
-    validates responses against Codex `SearchResponse`. Because
-    `/v1/alpha/search` returns no token usage and is not an assistant turn,
-    this route emits no `ModelEvent` (Codex feeds the returned `output` text
-    into the next `/v1/responses` turn as a `function_call_output`).
+    pool (`Model._connection_concurrency`) with `Model.generate()`, disables
+    SDK-internal retries per request (`max_retries=0`) so no attempt bypasses
+    Inspect's limit checks, and validates responses against Codex
+    `SearchResponse`. Because `/v1/alpha/search` returns no token usage and is
+    not an assistant turn, this route emits no `ModelEvent` (Codex feeds the
+    returned `output` text into the next `/v1/responses` turn as a
+    `function_call_output`).
     """
     _reject_previous_response_id(json_data)
     bridge_model_name = client_request_string(json_data.get("model", None), "model")
@@ -895,15 +897,17 @@ async def inspect_alpha_search_request_impl(
 
     # Preserve equivalent `external_web_access` aliases (e.g. "live" vs True,
     # "cached" vs False) without triggering a spurious override warning, and
-    # avoid Python's 1 == True / 0 == False silently dropping non-bool ints.
+    # avoid Python's 1 == True / 0 == False silently dropping non-bool numbers.
     eval_access = eval_options.get("external_web_access", True)
     client_access = client_settings.get("external_web_access")
     equivalent_access: Any = None
     has_equivalent_access = False
-    ignored_int_access: dict[str, Any] | None = None
+    ignored_numeric_access: dict[str, Any] | None = None
     if "external_web_access" in client_settings:
-        if isinstance(client_access, int) and not isinstance(client_access, bool):
-            ignored_int_access = {
+        if isinstance(client_access, (int, float)) and not isinstance(
+            client_access, bool
+        ):
+            ignored_numeric_access = {
                 "external_web_access": client_settings.pop("external_web_access")
             }
         else:
@@ -917,11 +921,11 @@ async def inspect_alpha_search_request_impl(
                 has_equivalent_access = True
                 equivalent_access = client_settings.pop("external_web_access")
 
-    if ignored_int_access is not None:
+    if ignored_numeric_access is not None:
         warn_ignored_client_setting(
             bridge,
-            "/v1/alpha/search settings",
-            ignored_int_access,
+            "/v1/alpha/search settings.external_web_access",
+            ignored_numeric_access,
             {},
             "set them with the bridge's web_search option",
         )
@@ -977,14 +981,26 @@ async def inspect_alpha_search_request_impl(
         _check_limits_before_dispatch(model)
         model.verify_model_apis()
         with model.api._client_requests.request():
-            response = await model.api.client.post(
-                "/alpha/search",
-                cast_to=object,
-                body=payload,
-                options=(
-                    {"headers": config.extra_headers} if config.extra_headers else {}
-                ),
-            )
+            try:
+                # Disable SDK-internal retries per request (without mutating the
+                # shared client) so retries cannot bypass Inspect's limit checks;
+                # the caller (Codex) retries and re-enters bridge checks.
+                response = await model.api.client.post(
+                    "/alpha/search",
+                    cast_to=object,
+                    body=payload,
+                    options=(
+                        {"max_retries": 0, "headers": config.extra_headers}
+                        if config.extra_headers
+                        else {"max_retries": 0}
+                    ),
+                )
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                raise ModelGenerateError(
+                    "Invalid /alpha/search response from provider: malformed JSON body",
+                    status_code=502,
+                    provider_message="Upstream /alpha/search returned malformed JSON",
+                ) from None
     return _validate_alpha_search_response(response)
 
 

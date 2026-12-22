@@ -34,7 +34,8 @@ from inspect_ai.model import (
 from inspect_ai.model._generate_config import (
     active_generate_config_context_var,
 )
-from inspect_ai.model._model import model_concurrency_key
+from inspect_ai.model._model import ModelGenerateError, model_concurrency_key
+from inspect_ai.model._providers.openai import OpenAIAPI
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.tool._tools._web_search._web_search import WebSearchProviders
 from inspect_ai.util import AdaptiveConcurrency, sandbox
@@ -381,6 +382,24 @@ async def test_alpha_search_settings_governance(
                 settings={
                     "allowed_callers": ["direct"],
                     "external_web_access": 1,
+                    "filters": {"allowed_domains": ["example.com"]},
+                }
+            ),
+            None,
+            grant_default,
+            _sandbox_bridge(model_aliases={"gpt-6-sol": model}),
+        )
+        assert json.loads(requests[-1].content)["settings"] == {
+            "allowed_callers": ["direct"]
+        }
+        assert len(bridge_warnings) == 2
+
+        bridge_warnings.clear()
+        await inspect_alpha_search_request(
+            _codex_search_request(
+                settings={
+                    "allowed_callers": ["direct"],
+                    "external_web_access": 1.0,
                 }
             ),
             None,
@@ -1356,6 +1375,141 @@ async def test_alpha_search_inherits_active_max_connections_for_alias_model() ->
         await model.api.aclose()
 
     assert peak_in_flight == 1
+
+
+@skip_if_no_openai_package
+async def test_alpha_search_disables_sdk_retries_and_respects_token_limit() -> None:
+    init_concurrency()
+    calls = 0
+
+    async def rate_limit_then_ok(request: httpx2.Request) -> httpx2.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            record_model_usage(ModelUsage(total_tokens=10))
+            return httpx2.Response(
+                429,
+                headers={"retry-after-ms": "1"},
+                json={
+                    "error": {
+                        "message": "rate limited",
+                        "code": "rate_limit_exceeded",
+                    }
+                },
+            )
+        return httpx2.Response(200, json={"output": "ok", "encrypted_output": None})
+
+    requests: list[httpx2.Request] = []
+    model = _mock_openai_model(
+        requests,
+        handler=rate_limit_then_ok,
+        config=GenerateConfig(max_retries=0, max_connections=1),
+    )
+    assert isinstance(model.api, OpenAIAPI)
+    initial_client_max_retries = model.api.client.max_retries
+    assert initial_client_max_retries > 0
+    try:
+        bridge = _sandbox_bridge(model_aliases={"gpt-6-sol": model})
+        grant = resolve_bridge_web_search(True, default_grant=False)
+        service = _forward_provider_errors(generate_alpha_search(grant, bridge), bridge)
+        with token_limit(10):
+            result = await service(_codex_search_request())
+            second = await service(_codex_search_request())
+
+        assert isinstance(bridge.generation_limit, LimitExceededError)
+        assert PROVIDER_ERROR_KEY in second
+        sem = await get_or_create_semaphore(
+            str(model), 1, model_concurrency_key(model.api), True
+        )
+        assert sem.in_use == 0
+        assert not model.api._client_requests._active
+        assert model.api.client.max_retries == initial_client_max_retries
+    finally:
+        await model.api.aclose()
+
+    assert len(requests) == 1
+    assert PROVIDER_ERROR_KEY in result
+    error = cast(dict[str, Any], result[PROVIDER_ERROR_KEY])
+    assert error["status"] == 429
+    assert error["body"]["code"] == "rate_limit_exceeded"
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    ("raw_content", "content_type"),
+    [
+        (b"{", "application/json"),
+        (b"", "application/json"),
+        (b"\xff\xfe", "application/json"),
+        (b"\x80\x81", "application/json"),
+        (b'{"secret": "DO-NOT-LEAK-MALFORMED-SECRET"', "application/json"),
+        (
+            b'{"secret": "DO-NOT-LEAK-MALFORMED-SECRET", "x": "\x80"}',
+            "application/json",
+        ),
+    ],
+    ids=[
+        "broken-json",
+        "empty-json",
+        "utf16-bom-empty",
+        "invalid-utf8",
+        "broken-json-with-secret",
+        "invalid-utf8-with-secret",
+    ],
+)
+async def test_alpha_search_returns_502_on_malformed_json_response(
+    raw_content: bytes,
+    content_type: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    init_concurrency()
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        service_module.logger,
+        "warning",
+        lambda message, *args, **kwargs: warnings.append(message),
+    )
+
+    async def malformed_handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            content=raw_content,
+            headers={"content-type": content_type},
+        )
+
+    requests: list[httpx2.Request] = []
+    model = _mock_openai_model(
+        requests,
+        handler=malformed_handler,
+        config=GenerateConfig(max_connections=1),
+    )
+    try:
+        bridge = _sandbox_bridge(model_aliases={"gpt-6-sol": model})
+        grant = resolve_bridge_web_search(True, default_grant=False)
+        service = _forward_provider_errors(generate_alpha_search(grant, bridge), bridge)
+        result = await service(_codex_search_request())
+
+        with pytest.raises(ModelGenerateError) as exc_info:
+            await inspect_alpha_search_request(
+                _codex_search_request(), None, grant, bridge
+            )
+        assert exc_info.value.status_code == 502
+        assert exc_info.value.__cause__ is None
+        assert "DO-NOT-LEAK-MALFORMED-SECRET" not in str(exc_info.value)
+
+        sem = await get_or_create_semaphore(
+            str(model), 1, model_concurrency_key(model.api), True
+        )
+        assert sem.in_use == 0
+        assert not model.api._client_requests._active
+    finally:
+        await model.api.aclose()
+
+    assert PROVIDER_ERROR_KEY in result
+    error = cast(dict[str, Any], result[PROVIDER_ERROR_KEY])
+    assert error["status"] == 502
+    assert "DO-NOT-LEAK-MALFORMED-SECRET" not in error["message"]
+    assert warnings == []
 
 
 @skip_if_no_docker
