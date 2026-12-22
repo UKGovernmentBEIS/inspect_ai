@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime, timezone
+from typing import Literal
 
 import pytest
 from pydantic_core import to_jsonable_python
@@ -10,6 +11,8 @@ from inspect_ai.event._compaction import CompactionEvent
 from inspect_ai.event._event import Event
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._sample_limit import SampleLimitEvent
+from inspect_ai.event._score import ScoreEvent
+from inspect_ai.event._span import SpanBeginEvent
 from inspect_ai.event._step import StepEvent
 from inspect_ai.log._log import EvalSample, EvalSampleSummary
 from inspect_ai.log._recorders.buffer.types import (
@@ -710,6 +713,120 @@ def test_message_accumulator_ignores_failed_compaction() -> None:
 
     assert [m.text for m in messages] == ["Hello", "Hi there!", "What is 2+2?", "4"]
     assert output.completion == "4"
+
+
+def _in_span(event: ModelEvent, span_id: str, origin: str | None) -> ModelEvent:
+    return event.model_copy(update={"span_id": span_id, "origin": origin})
+
+
+def test_message_accumulator_skips_the_scorers_span() -> None:
+    """Without an origin, the `scorers` span tells a scorer's events from the solver's.
+
+    That includes the compaction of an agent the scorer runs, and a span that
+    began in an earlier segment.
+    """
+    solved = _make_model_event([ChatMessageUser(content="Hello")], "Hi there!")
+    graded = _make_model_event([ChatMessageUser(content="Grade it.")], "GRADE: C")
+
+    acc = MessageAccumulator()
+    acc.process_events(
+        [
+            _in_span(solved, "solvers", None),
+            SpanBeginEvent(id="s1", name="scorers", type="scorers"),
+            SpanBeginEvent(id="s2", name="judge", type="scorer", parent_id="s1"),
+            SpanBeginEvent(id="s3", name="agent", type="agent", parent_id="s2"),
+            _in_span(graded, "s3", None),
+        ]
+    )
+    acc.process_events([CompactionEvent(type="trim", span_id="s3")])
+    messages, output = acc.result()
+
+    assert [m.text for m in messages] == ["Hello", "Hi there!"]
+    assert output.completion == "Hi there!"
+
+
+@pytest.mark.parametrize("scorer_span", ["solver", "judge"])
+@pytest.mark.parametrize("compaction_type", ["summary", "trim"])
+def test_message_accumulator_skips_compaction_of_a_scorer_in_the_solver(
+    compaction_type: Literal["summary", "trim"], scorer_span: str
+) -> None:
+    """`score()` in a solver opens no span: its compaction follows its model calls."""
+    user1 = ChatMessageUser(content="Hello")
+    solved = _make_model_event([user1], "Hi there!")
+    graded = _make_model_event([ChatMessageUser(content="Grade it.")], "GRADE: C")
+    solved2 = _make_model_event(
+        [
+            user1,
+            ChatMessageAssistant(content="Hi there!"),
+            ChatMessageUser(content="More."),
+        ],
+        "More it is.",
+    )
+
+    acc = MessageAccumulator()
+    acc.process_events(
+        [
+            _in_span(solved, "solver", "agent"),
+            _in_span(graded, scorer_span, "scorer"),
+            CompactionEvent(type=compaction_type, span_id=scorer_span),
+        ]
+    )
+    assert [m.text for m in acc.result()[0]] == ["Hello", "Hi there!"]
+
+    acc.process_events([_in_span(solved2, "solver", "agent")])
+    messages, output = acc.result()
+    assert [m.text for m in messages] == ["Hello", "Hi there!", "More.", "More it is."]
+    assert output.completion == "More it is."
+
+
+def test_message_accumulator_keeps_a_solver_compaction_after_scoring() -> None:
+    """A compaction may be recorded before the solver's next model call."""
+    solved = _make_model_event([ChatMessageUser(content="Hello")], "Hi there!")
+    graded = _make_model_event([ChatMessageUser(content="Grade it.")], "GRADE: I")
+    solved2 = _make_model_event([ChatMessageUser(content="[Summary]")], "Done.")
+
+    acc = MessageAccumulator()
+    acc.process_events(
+        [
+            _in_span(solved, "solver", "agent"),
+            _in_span(graded, "solver", "scorer"),
+            ScoreEvent(score=Score(value="I"), intermediate=True, span_id="solver"),
+            CompactionEvent(type="summary", span_id="solver"),
+            _in_span(solved2, "solver", "agent"),
+        ]
+    )
+    messages, output = acc.result()
+
+    assert [m.text for m in messages] == ["Hello", "Hi there!", "[Summary]", "Done."]
+    assert output.completion == "Done."
+
+
+@pytest.mark.parametrize(
+    "parent_id,origin", [("solver", "agent"), (None, "agent"), ("solver", None)]
+)
+def test_message_accumulator_keeps_a_solver_span_named_scorers(
+    parent_id: str | None, origin: str | None
+) -> None:
+    """The origin decides, and without one only a top-level span is scoring."""
+    user1 = ChatMessageUser(content="Hello")
+    event1 = _make_model_event([user1], "Hi there!")
+    event2 = _make_model_event([ChatMessageUser(content="[Summary]")], "Done.")
+
+    acc = MessageAccumulator()
+    acc.process_events(
+        [
+            SpanBeginEvent(
+                id="s1", name="scorers", type="scorers", parent_id=parent_id
+            ),
+            _in_span(event1, "s1", origin),
+            CompactionEvent(type="summary", span_id="s1"),
+            _in_span(event2, "s1", origin),
+        ]
+    )
+    messages, output = acc.result()
+
+    assert [m.text for m in messages] == ["Hello", "Hi there!", "[Summary]", "Done."]
+    assert output.completion == "Done."
 
 
 def test_message_accumulator_multi_role_chunked() -> None:
