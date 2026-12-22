@@ -2319,28 +2319,50 @@ async def test_draft_image_replays_as_a_thought(streaming: bool) -> None:
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "last",
-    [
-        Part(text="king", thought=True, thought_signature=b"S"),
-        Part(text="", thought=True, thought_signature=b"S"),
-    ],
-    ids=["with-text", "signature-only"],
-)
-async def test_streamed_signed_thought_stays_a_thought(last: Part) -> None:
-    """A signature on a streamed thought is the thought's, and its text is not output."""
-    chunks = [_chunk([_thought("thin")]), _chunk([last])]
-    output, _, _ = await _generate_streamed(
-        [[*chunks, _chunk([Part(text="answer")], FinishReason.STOP)]]
-    )
+@pytest.mark.parametrize("streaming", [False, True], ids=["plain", "streamed"])
+@pytest.mark.parametrize("text", [None, "", "king"])
+async def test_signed_thought_stays_a_thought(
+    text: str | None, streaming: bool
+) -> None:
+    """A signature on a thought is the thought's, and its text is not output."""
+    signed = Part(text=text, thought=True, thought_signature=b"S")
+    parts = [_thought("thin"), signed, Part(text="answer")]
+    if streaming:
+        output, _, _ = await _generate_streamed(
+            [
+                [
+                    _chunk([parts[0]]),
+                    _chunk([signed]),
+                    _chunk([parts[2]], FinishReason.STOP),
+                ]
+            ]
+        )
+    else:
+        choice = completion_choice_from_candidate(
+            "gemini-3-pro-preview", Candidate(content=Content(parts=parts))
+        )
+        output = ModelOutput(model="gemini-3-pro-preview", choices=[choice])
 
-    assert output.message.content == [
-        ContentReasoning(
-            reasoning=base64.b64encode(b"S").decode(),
-            summary="thin" + (last.text or ""),
-            redacted=True,
-        ),
-        ContentText(text="answer"),
+    assert output.completion == "answer"
+    stored = ModelOutput.model_validate_json(output.model_dump_json())
+    replayed = (await content(MagicMock(), stored.message)).parts or []
+    assert replayed[-1] == Part(text="answer")
+    assert replayed[-2].thought and replayed[-2].thought_signature == b"S"
+    assert "".join(p.text or "" for p in replayed[:-1]) == "thin" + (text or "")
+
+
+@pytest.mark.parametrize("before", [[], [Part(text="a")]], ids=["first", "after-text"])
+async def test_streamed_signature_of_an_empty_thought_is_not_the_texts(
+    before: list[Part],
+) -> None:
+    signed = Part(thought=True, thought_signature=b"S")
+    output, _, _ = await _generate_streamed(
+        [[_chunk([*before, signed]), _chunk([Part(text="b")], FinishReason.STOP)]]
+    )
+    assert (await content(MagicMock(), output.message)).parts == [
+        *before,
+        Part(text="", thought=True, thought_signature=b"S"),
+        Part(text="b"),
     ]
 
 

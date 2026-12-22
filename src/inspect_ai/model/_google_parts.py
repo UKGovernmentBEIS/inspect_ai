@@ -13,7 +13,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from logging import getLogger
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias, TypeVar
 
 from pydantic import JsonValue
 from pydantic.alias_generators import to_camel
@@ -28,9 +28,9 @@ from inspect_ai._util.content import (
     ContentText,
     ContentToolUse,
     ContentVideo,
+    ContentVideoFormat,
 )
 from inspect_ai._util.images import as_data_uri
-from inspect_ai._util.logger import warn_once
 from inspect_ai.model._providers._google_computer_use_name import (
     GEMINI_COMPUTER_ACTIONS,
 )
@@ -46,6 +46,9 @@ if TYPE_CHECKING:
     from google.genai.types import Part
 
 logger = getLogger(__name__)
+
+# a part as `google_part` reads it
+PartT = TypeVar("PartT", "Part", dict[str, Any])
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -216,22 +219,22 @@ def google_part(part: "Part | Mapping[str, Any]") -> GooglePart:
             mime_type=_string(file, "mime_type") or "",
             uri=_string(file, "file_uri") or "",
         )
-    if (text := _string(part, "text")) is not None:
-        return TextPart(
-            thought_signature=signature,
-            text=text,
-            thought=_field(part, "thought") is True,
-        )
+    text = _string(part, "text")
+    thought = _field(part, "thought") is True
+    if text is not None or (thought and signature):
+        return TextPart(thought_signature=signature, text=text or "", thought=thought)
     return NoContentPart(thought_signature=signature)
 
 
 _THOUGHT_KEY = "gemini_thought"
 
 
-def is_gemini_thought_media(content: Content) -> bool:
-    """Whether the content is media from a thought, such as a draft image.
+def is_gemini_thought(content: Content) -> bool:
+    """Whether replay sends the content as a thought part of its own.
 
-    Gemini rejects its replay as an unsigned image unless marked as a thought.
+    True for a thought that came with a signature, which is not that of the
+    part after it, and for media in a thought, such as a draft image, which
+    Gemini rejects as an unsigned image if it isn't marked as a thought.
     """
     return isinstance(content.internal, dict) and _THOUGHT_KEY in content.internal
 
@@ -253,7 +256,8 @@ def parts_to_inspect_content(
 
     A signature is a redacted `ContentReasoning` before the content it came
     with, where replay reads it. When it follows a thought, or is on one, that
-    reasoning has the signature and keeps the thought as its `summary`.
+    reasoning has the signature and keeps the thought as its `summary`. One on
+    a thought is marked as the thought's own (`is_gemini_thought`).
 
     Every function call has such a reasoning anchor, which names the call. One
     without a signature marks only the call's position: Gemini takes an
@@ -271,16 +275,19 @@ def parts_to_inspect_content(
     # the last thought, while a signature that arrives next is its own
     thought: ContentReasoning | None = None
 
-    def sign(signature: bytes | str) -> None:
+    def sign(signature: bytes | str, on_thought: bool = False) -> None:
         nonlocal thought
-        reasoning = signature_text(signature)
         if thought is None:
-            content.append(ContentReasoning(reasoning=reasoning, redacted=True))
+            signed = ContentReasoning(reasoning="")
+            content.append(signed)
         else:
-            thought.summary = thought.reasoning
-            thought.reasoning = reasoning
-            thought.redacted = True
-            thought = None
+            signed = thought
+            signed.summary = signed.reasoning
+        signed.reasoning = signature_text(signature)
+        signed.redacted = True
+        if on_thought:
+            signed.internal = {_THOUGHT_KEY: True}
+        thought = None
 
     for i, part in enumerate(parts):
         match part:
@@ -289,7 +296,7 @@ def parts_to_inspect_content(
                     thought = ContentReasoning(reasoning=part.text)
                     content.append(thought)
                 if part.thought_signature:
-                    sign(part.thought_signature)
+                    sign(part.thought_signature, on_thought=True)
 
             case TextPart():
                 if part.thought_signature:
@@ -298,11 +305,11 @@ def parts_to_inspect_content(
                 thought = None
 
             case InlineMediaPart() | FileMediaPart():
-                if part.thought_signature:
-                    sign(part.thought_signature)
                 if isinstance(part, FileMediaPart) and not allow_file_data:
-                    _warn("Skipping file_data content in a Gemini response.")
+                    logger.warning("Skipping file_data content in a Gemini response.")
                 elif (media := media_content(part)) is not None:
+                    if part.thought_signature:
+                        sign(part.thought_signature)
                     if isinstance(part, InlineMediaPart) and part.thought:
                         media.internal = {_THOUGHT_KEY: True}
                     content.append(media)
@@ -358,12 +365,44 @@ def parts_to_inspect_content(
     return InspectParts(content, tool_calls)
 
 
+def server_tool_responses_after_unsigned_calls(parts: list[PartT]) -> list[PartT]:
+    """Move each server tool response after the unsigned function calls that follow it.
+
+    Gemini sends a step that runs a server tool (such as search) and calls
+    functions in parallel as `[tool_call (signed), function_call (unsigned),
+    ..., tool_response (signed)]`. Inspect stores the server tool's call and
+    response together in one `ContentToolUse`, so they are rebuilt next to each
+    other. Gemini rejects an unsigned function_call placed after the response
+    ("Function call is missing a thought_signature") and one given the server
+    tool's signature ("Tool type of function_call part does not match with tool
+    call context"). This restores the order Gemini sent.
+
+    A run ends at any part other than an unsigned function_call: a signed
+    function_call starts a new step, and text, thoughts and other tool parts
+    came after the response.
+    """
+    ordered: list[PartT] = []
+    held_responses: list[PartT] = []
+    for part in parts:
+        match google_part(part):
+            case FunctionCallPart(thought_signature=None):
+                ordered.append(part)
+            case ServerToolResponsePart():
+                held_responses.append(part)
+            case _:
+                ordered.extend(held_responses)
+                held_responses.clear()
+                ordered.append(part)
+    ordered.extend(held_responses)
+    return ordered
+
+
 def media_content(part: InlineMediaPart | FileMediaPart) -> Content | None:
     """The content for a part's media, or None (with a warning) if unsupported."""
     mime_type = part.mime_type.lower()
     if isinstance(part, FileMediaPart):
         if not part.uri:
-            _warn("file_data without a URI, skipping file content.")
+            logger.warning("file_data without a URI, skipping file content.")
             return None
         if "audio" in mime_type:
             return ContentAudio(
@@ -371,25 +410,20 @@ def media_content(part: InlineMediaPart | FileMediaPart) -> Content | None:
             )
         if "video" in mime_type:
             return ContentVideo(
-                video=part.uri,
-                format="mpeg"
-                if "mpeg" in mime_type
-                else "mov"
-                if "mov" in mime_type or "quicktime" in mime_type
-                else "mp4",
+                video=part.uri, format=_video_format(mime_type) or "mp4"
             )
         return ContentDocument(
             document=part.uri, mime_type=part.mime_type or "application/octet-stream"
         )
 
     if not part.data:
-        _warn(
-            f"Received inline_data part with mime_type '{part.mime_type}' but data "
-            "was None — content dropped (intermittent API issue)."
+        logger.warning(
+            f"Received inline_data part with mime_type '{part.mime_type}' but no "
+            "data — content dropped (intermittent API issue)."
         )
         return None
     if not mime_type:
-        _warn("inline_data without a MIME type, skipping inline content.")
+        logger.warning("inline_data without a MIME type, skipping inline content.")
         return None
     data_uri = as_data_uri(part.mime_type, base64.b64encode(part.data).decode())
     if mime_type.startswith("image/"):
@@ -399,22 +433,27 @@ def media_content(part: InlineMediaPart | FileMediaPart) -> Content | None:
             return ContentAudio(audio=data_uri, format="wav")
         if "mp3" in mime_type or "mpeg" in mime_type:
             return ContentAudio(audio=data_uri, format="mp3")
-        _warn(
+        logger.warning(
             f"Unsupported audio MIME type '{part.mime_type}', skipping audio content."
         )
         return None
+    if mime_type.startswith("video/") and (video_format := _video_format(mime_type)):
+        return ContentVideo(video=data_uri, format=video_format)
     if mime_type.partition(";")[0].strip() == "application/pdf":
         return ContentDocument(document=data_uri, mime_type="application/pdf")
-    _warn(
+    logger.warning(
         f"Unsupported inline_data MIME type '{part.mime_type}', "
         "skipping inline content."
     )
     return None
 
 
-def _warn(message: str) -> None:
-    # once, as a client sends its whole history with each request
-    warn_once(logger, message)
+def _video_format(mime_type: str) -> ContentVideoFormat | None:
+    if "mpeg" in mime_type:
+        return "mpeg"
+    if "mov" in mime_type or "quicktime" in mime_type:
+        return "mov"
+    return "mp4" if "mp4" in mime_type else None
 
 
 def _tool_call(part: FunctionCallPart, computer_use: bool) -> ToolCall:
@@ -478,7 +517,7 @@ def _server_tool_use(
     call: ServerToolCallPart, response: ServerToolResponsePart | None
 ) -> ContentToolUse | None:
     if call.tool_type not in _WEB_SEARCH_TOOL_TYPES:
-        _warn(
+        logger.warning(
             f"Skipping unsupported Google server-side tool call type: {call.tool_type!r}."
         )
         return None
@@ -553,15 +592,16 @@ def _wire(
         )
         return dumped
     payload = _field(part, name)
-    wire: dict[str, JsonValue] = {
-        to_camel(name): {
-            to_camel(field): value
-            for field in fields
-            if (value := _field(payload, field)) is not None
-        }
-    }
+    values: dict[str, JsonValue] = {}
+    for field in fields:
+        read = _dict if field in ("args", "response") else _string
+        if (value := read(payload, field)) is not None:
+            values[to_camel(field)] = value
+    wire: dict[str, JsonValue] = {to_camel(name): values}
     if isinstance(signature, bytes):
         wire["thoughtSignature"] = base64.b64encode(signature).decode()
+    if _field(part, "thought") is True:
+        wire["thought"] = True
     return wire
 
 

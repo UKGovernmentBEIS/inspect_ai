@@ -25,7 +25,7 @@ from inspect_ai.model._google_parts import (
     parts_to_inspect_content,
 )
 from inspect_ai.model._model_output import ModelOutput
-from inspect_ai.model._providers._google_reasoning import is_gemini_call_anchor
+from inspect_ai.model._providers._google_reasoning import gemini_anchor_call_id
 from inspect_ai.model._providers.providers import validate_google_client
 from inspect_ai.tool import ToolCallError
 
@@ -187,7 +187,7 @@ def _model_turn(parts: "list[Part]") -> InspectParts:
     ):
         return turn
     return turn._replace(
-        content=[c for c in turn.content if not is_gemini_call_anchor(c)]
+        content=[c for c in turn.content if gemini_anchor_call_id(c) is None]
     )
 
 

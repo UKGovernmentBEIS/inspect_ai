@@ -24,7 +24,6 @@ from inspect_ai._util.content import (
     ContentVideo,
 )
 from inspect_ai._util.images import inline_media_data
-from inspect_ai._util.logger import warn_once
 from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
@@ -43,9 +42,10 @@ from inspect_ai.model._google_parts import (
     TextPart,
     decode_base64,
     google_part,
-    is_gemini_thought_media,
+    is_gemini_thought,
     media_content,
     parts_to_inspect_content,
+    server_tool_responses_after_unsigned_calls,
     signature_text,
 )
 from inspect_ai.model._message_ids import canonical_tool_arguments
@@ -54,7 +54,12 @@ from inspect_ai.model._model_output import ModelOutput, ModelUsage, StopReason
 from inspect_ai.model._providers._google_computer_use import (
     gemini_action_from_tool_call,
 )
-from inspect_ai.model._providers._google_reasoning import is_gemini_call_anchor
+from inspect_ai.model._providers._google_reasoning import (
+    gemini_anchor_call_id,
+    gemini_anchor_fits,
+    gemini_anchors_with_functions,
+    gemini_shared_call_ids,
+)
 from inspect_ai.model._reasoning import (
     ReasoningCapsule,
     parse_content_with_reasoning,
@@ -212,6 +217,8 @@ async def inspect_google_api_request_impl(
     # translate response to Gemini format
     response = gemini_response_from_output(output, model.api.model_name)
     debug_log("SCAFFOLD RESPONSE", response)
+    if not _includes_thoughts(generation_config):
+        response = _without_thoughts(response)
     # re-parse the JSON the client receives (e.g. integer argument keys become
     # strings) as a later request's history is parsed, so an unchanged echo
     # matches it
@@ -235,6 +242,36 @@ async def inspect_google_api_request_impl(
     await bridge._track_state(messages, output, [transported])
 
     return response
+
+
+def _includes_thoughts(generation_config: Any) -> bool:
+    """Whether the client asked for thought parts, which Gemini leaves out by default."""
+    thinking_config = (generation_config or {}).get(
+        "thinkingConfig", (generation_config or {}).get("thinking_config")
+    )
+    return (
+        isinstance(thinking_config, dict)
+        and thinking_config.get(
+            "includeThoughts", thinking_config.get("include_thoughts")
+        )
+        is True
+    )
+
+
+def _without_thoughts(response: dict[str, Any]) -> dict[str, Any]:
+    """The Gemini response without its thought text and media.
+
+    A server tool part stays: Gemini needs it back, even one from a thought.
+    """
+    [candidate] = response["candidates"]
+    content = candidate["content"]
+    parts = [
+        part
+        for part in content["parts"]
+        if not (part.get("thought") and ("text" in part or "inlineData" in part))
+    ]
+    content = {**content, "parts": parts or [{"text": ""}]}
+    return {**response, "candidates": [{**candidate, "content": content}]}
 
 
 def _without_call_ids(content: dict[str, Any]) -> dict[str, Any]:
@@ -379,14 +416,9 @@ def generate_config_from_google(generation_config: Any) -> GenerateConfig:
         )
         if budget is not None:
             config.reasoning_tokens = budget
-        # KNOWN GAP: `includeThoughts` is not honoured. Forwarding the budget above
-        # makes the Google provider build a ThinkingConfig, and it hardcodes
-        # `include_thoughts=True` (see model/_providers/google.py), so a client
-        # sending `includeThoughts: false` alongside a budget still gets thought
-        # parts. Not a regression -- the whole `thinkingConfig` was ignored before
-        # this change -- and not closed here because `GenerateConfig` has no slot for
-        # it, so honouring it means adding a core config field rather than mapping an
-        # existing one, which is a separate change with its own justification.
+        # `includeThoughts` isn't forwarded, as `GenerateConfig` has no field for
+        # it: the Google provider always asks for thoughts, and they are logged.
+        # `_without_thoughts` keeps them from a client that didn't ask for them.
 
     # NOTE: We deliberately do NOT set config.system_message from system_instruction here.
     # The system_instruction is already converted to ChatMessageSystem messages in
@@ -659,6 +691,8 @@ def messages_from_google_contents(
             user_content, tool_messages = _extract_user_parts(
                 parts, pending_tool_calls, handed
             )
+            # models need a call's result right after it
+            messages.extend(tool_messages)
             if user_content:
                 # strip duplicate system prompt prefix
                 user_content = _strip_system_prompt_prefix(
@@ -666,7 +700,6 @@ def messages_from_google_contents(
                 )
                 if user_content:
                     messages.append(ChatMessageUser(content=user_content))
-            messages.extend(tool_messages)
 
         elif role == "model":
             # localharness (Antigravity SDK) emits tool RESULTS as functionResponse
@@ -917,7 +950,7 @@ def _encode_thought_signature(signature: str) -> str:
     unchanged. Non-base64 or non-standard signatures (such as OpenRouter's
     `<gemini_base64>.<routing_base64url>` encrypted reasoning data, or URL-safe
     tokens) are prefixed and base64-encoded so Gemini clients can parse
-    `thoughtSignature` as bytes and `_unwrap_thought_signature` can recover the
+    `thoughtSignature` as bytes and `_bridge_part` can recover the
     original string.
     """
     try:
@@ -979,7 +1012,7 @@ def _first_call_reasoning(
     if the call has the same signature, or has none because the scaffold
     dropped it. Google signatures are redacted reasoning with no provider
     signature and are standard base64. Other capsules (readable reasoning,
-    other providers' tokens) keep their own spelling.
+    other providers' tokens) and wrapped signatures keep their own spelling.
     """
     if capsule is not None:
         decoded = decode_base64(capsule.reasoning)
@@ -989,7 +1022,9 @@ def _first_call_reasoning(
                 return None
             return ContentReasoning(
                 reasoning=signature_text(embedded)
-                if capsule.redacted and capsule.signature is None
+                if capsule.redacted
+                and capsule.signature is None
+                and not isinstance(signature, str)
                 else capsule.reasoning,
                 signature=capsule.signature,
                 redacted=capsule.redacted,
@@ -1010,18 +1045,19 @@ def _extract_model_parts(
     """
     model_parts: list[GooglePart] = []
     embedded_capsule: ReasoningCapsule | None = None
+    capsule_idx = 0
     for part in map(_bridge_part, parts):
         if isinstance(part, TextPart) and not part.thought:
             text, capsule = parse_content_with_reasoning(part.text)
             if capsule is not None:
-                embedded_capsule = embedded_capsule or capsule
+                if embedded_capsule is None:
+                    embedded_capsule, capsule_idx = capsule, len(model_parts)
                 part = replace(part, text=text) if text else NoContentPart()
             elif text == "(no content)":
                 part = NoContentPart()
         model_parts.append(part)
 
-    # Only the first signed call keeps its signature: as sent by Gemini, the
-    # others have none.
+    # the embedded reasoning is the first signed call's
     call_reasoning: ContentReasoning | None = None
     for part_idx, part in enumerate(model_parts):
         if not isinstance(part, FunctionCallPart):
@@ -1030,8 +1066,6 @@ def _extract_model_parts(
         if call_reasoning is None:
             call_reasoning = _first_call_reasoning(signature, embedded_capsule)
             signature = call_reasoning.reasoning if call_reasoning else None
-        else:
-            signature = None
         name = part.name or ""
         # the id the bridge handed over, which the scaffold sends back;
         # failing that, deterministic for message ID stability, unchanged
@@ -1052,35 +1086,12 @@ def _extract_model_parts(
             part, id=call_id, name=name, thought_signature=signature
         )
 
-    converted, tool_calls = parts_to_inspect_content(model_parts)
-
-    # Replay puts the only signature of a turn on its first call, so a turn
-    # with no other needs no call anchors. With another, or with a server tool
-    # call, they say which call the signature is for and where the calls go.
-    anchored = any(
-        isinstance(c, ContentToolUse)
-        or (
-            isinstance(c, ContentReasoning)
-            and c.redacted
-            and not is_gemini_call_anchor(c)
-        )
-        for c in converted
-    )
-    content_parts: list[Content] = []
-    for c in converted:
-        if not is_gemini_call_anchor(c):
-            content_parts.append(c)
-        elif isinstance(c, ContentReasoning) and c.reasoning and call_reasoning:
-            content_parts.append(
-                call_reasoning.model_copy(
-                    update={"internal": c.internal if anchored else None}
-                )
-            )
-        elif anchored:
-            content_parts.append(c)
-    if embedded_capsule and not tool_calls:
-        content_parts.insert(
-            0,
+    if embedded_capsule and not any(
+        isinstance(part, FunctionCallPart) for part in model_parts
+    ):
+        # no call: the reasoning is for the content its text comes before
+        content_parts = [
+            *parts_to_inspect_content(model_parts[:capsule_idx]).content,
             ContentReasoning(
                 reasoning=embedded_capsule.reasoning,
                 signature=embedded_capsule.signature,
@@ -1088,30 +1099,83 @@ def _extract_model_parts(
                 summary=embedded_capsule.summary,
                 internal=embedded_capsule.internal,
             ),
-        )
+            *parts_to_inspect_content(model_parts[capsule_idx:]).content,
+        ]
+        return content_parts, []
 
+    converted, tool_calls = parts_to_inspect_content(model_parts)
+
+    # Replay puts calls after the turn's content and its only signature on the
+    # first, so a turn sent that way needs no call anchors. In any other, they
+    # say which call each signature is for and where the calls go.
+    anchors = [c for c in converted if gemini_anchor_call_id(c) is not None]
+    anchored = (
+        converted[len(converted) - len(anchors) :] != anchors
+        or any(isinstance(c, ContentReasoning) and c.reasoning for c in anchors[1:])
+    ) or any(
+        isinstance(c, ContentToolUse)
+        or (
+            isinstance(c, ContentReasoning)
+            and c.redacted
+            and gemini_anchor_call_id(c) is None
+        )
+        for c in converted
+    )
+    content_parts = []
+    for c in converted:
+        if gemini_anchor_call_id(c) is None:
+            content_parts.append(c)
+        elif isinstance(c, ContentReasoning) and c.reasoning and call_reasoning:
+            content_parts.append(
+                call_reasoning.model_copy(
+                    update={"internal": c.internal if anchored else None}
+                )
+            )
+            call_reasoning = None
+        elif anchored:
+            content_parts.append(c)
     return content_parts or None, tool_calls
 
 
-def _signs_media(content: Sequence[Content], index: int) -> bool:
-    """Whether the content at `index` is a Gemini signature for media after it."""
-    if index + 1 >= len(content):
-        return False
-    signed = content[index]
-    return (
+def _native_signature(content: Sequence[Content], index: int) -> str | None:
+    """The Gemini signature the content at `index` is sent with, as Gemini sends it.
+
+    That of media, or of text when the reasoning embedded in the turn is not
+    the text's: it is the first call's, or the last signed text's.
+    """
+    signed = content[index - 1] if index > 0 else None
+    if (
         isinstance(signed, ContentReasoning)
         and signed.redacted
-        and bool(signed.reasoning)
+        and signed.reasoning
         and signed.signature is None
-        and not is_gemini_call_anchor(signed)
-        and bridge_media_uri(content[index + 1]) is not None
-    )
+        and not is_gemini_thought(signed)
+        and gemini_anchor_call_id(signed) is None
+        and (
+            bridge_media_uri(content[index]) is not None
+            or (
+                isinstance(content[index], ContentText)
+                and (
+                    any(gemini_anchor_call_id(c) is not None for c in content)
+                    or any(
+                        isinstance(c, ContentReasoning)
+                        and c.redacted
+                        and not is_gemini_thought(c)
+                        for c in content[index:]
+                    )
+                )
+            )
+        )
+    ):
+        return _encode_thought_signature(signed.reasoning)
+    return None
 
 
 def _inline_data_part(content: Content) -> dict[str, Any] | None:
     try:
         data, mime_type = inline_media_data(
             bridge_media_uri(content) or "",
+            expected_kind="image" if isinstance(content, ContentImage) else None,
             mime_type_hint=bridge_media_mime_type(content),
         )
     except ValueError as ex:
@@ -1127,14 +1191,25 @@ def _server_tool_parts(tool_use: ContentToolUse) -> list[Any]:
     if isinstance(tool_use.internal, dict) and isinstance(
         gemini_parts := tool_use.internal.get("gemini_parts"), list
     ):
-        return gemini_parts
+        return [_standard_signature(part) for part in gemini_parts]
     _warn_not_sent(tool_use)
     return []
 
 
+def _standard_signature(part: Any) -> Any:
+    """The part with its signature as standard base64, which some clients require.
+
+    The SDK, which wrote the part, spells it as URL-safe base64.
+    """
+    signature = part.get("thoughtSignature") if isinstance(part, dict) else None
+    decoded = decode_base64(signature) if isinstance(signature, str) else None
+    if decoded is None:
+        return part
+    return {**part, "thoughtSignature": signature_text(decoded)}
+
+
 def _warn_not_sent(content: Content, reason: str | None = None) -> None:
-    warn_once(
-        logger,
+    logger.warning(
         f"The Google agent bridge can't send {content.type} content to its client"
         + (f": {reason}" if reason else "."),
     )
@@ -1143,88 +1218,110 @@ def _warn_not_sent(content: Content, reason: str | None = None) -> None:
 def gemini_response_from_output(output: ModelOutput, model_name: str) -> dict[str, Any]:
     """The Gemini response for `output`.
 
-    The first call carries the one signature the response hands over, and the
-    same reasoning is embedded as a text part (`reasoning_to_think_tag`): that
-    of the call's own anchor, or none (`gemini_first_call_signature`). A
+    Each call carries the signature of its own anchor, or none. The first
+    call's (`gemini_first_call_signature`) is also embedded as a text part
+    (`reasoning_to_think_tag`). A
     response without calls embeds its last signed reasoning. Each call
     carries its id, which a scaffold that keeps it (Gemini CLI) sends back
     with the call and its response.
 
-    Readable reasoning is a thought part, media is inline data with its own
-    signature, and a Gemini server tool call is the parts Gemini sent. Content
-    with no Gemini form is left out with a warning.
+    Readable reasoning is a thought part, media is inline data, and a Gemini
+    server tool call is the parts Gemini sent. Media has its own signature, as
+    does text whose signature isn't the embedded one. Content with no Gemini
+    form is left out with a warning.
     """
     parts: list[dict[str, Any]] = []
-    working_reasoning_block: ContentReasoning | None = None
+    message = output.message
+    calls = list(message.tool_calls or [])
+    first_call = calls[0] if calls else None
+    working_reasoning_block = gemini_first_call_signature(message)
+    # without a call, the reasoning goes before the content it came with
+    reasoning_pos = 0
+    shared_ids = gemini_shared_call_ids(message)
 
-    if output.message.content:
-        if isinstance(output.message.content, str):
-            parts.append({"text": output.message.content})
+    def append_call(tc: ToolCall, anchor: ContentReasoning | None = None) -> None:
+        if tc.function == "computer":
+            name, args = gemini_action_from_tool_call(tc)
         else:
-            contents = output.message.content
-            for i, c in enumerate(contents):
-                match c:
-                    case ContentText():
-                        if c.text:
-                            parts.append({"text": c.text})
-                    case ContentReasoning(redacted=False):
-                        if c.reasoning:
-                            parts.append({"text": c.reasoning, "thought": True})
-                    case ContentReasoning():
-                        # media has its own signature, as Gemini sends it
-                        if c.reasoning and not _signs_media(contents, i):
-                            working_reasoning_block = c
-                    case (
-                        ContentImage()
-                        | ContentAudio()
-                        | ContentVideo()
-                        | ContentDocument()
-                    ):
-                        if (media_part := _inline_data_part(c)) is None:
-                            continue
-                        if is_gemini_thought_media(c):
-                            media_part["thought"] = True
-                        if i > 0 and _signs_media(contents, i - 1):
-                            signed = contents[i - 1]
-                            assert isinstance(signed, ContentReasoning)
-                            if signed.summary:
-                                parts.append({"text": signed.summary, "thought": True})
-                            media_part["thoughtSignature"] = _encode_thought_signature(
-                                signed.reasoning
-                            )
-                        parts.append(media_part)
-                    case ContentToolUse():
-                        parts.extend(_server_tool_parts(c))
-                    case ContentData():
-                        _warn_not_sent(c)
-                    case _:
-                        assert_never(c)
+            name, args = tc.function, tc.arguments
+        function_call: dict[str, Any] = {"name": name, "args": args}
+        if tc.id:
+            function_call = {"id": tc.id, **function_call}
+        fc_part: dict[str, Any] = {"functionCall": function_call}
+        if tc is first_call:
+            signed = working_reasoning_block
+        else:
+            signed = anchor if tc.id not in shared_ids else None
+        if signed is not None and signed.reasoning:
+            fc_part["thoughtSignature"] = _encode_thought_signature(signed.reasoning)
+        parts.append(fc_part)
 
-    if output.message.tool_calls:
-        working_reasoning_block = gemini_first_call_signature(output.message)
-        for idx, tc in enumerate(output.message.tool_calls):
-            if tc.function == "computer":
-                name, args = gemini_action_from_tool_call(tc)
-            else:
-                name, args = tc.function, tc.arguments
-            function_call: dict[str, Any] = {"name": name, "args": args}
-            if tc.id:
-                function_call = {"id": tc.id, **function_call}
-            fc_part: dict[str, Any] = {"functionCall": function_call}
-
-            if idx == 0 and working_reasoning_block is not None:
-                fc_part["thoughtSignature"] = _encode_thought_signature(
-                    working_reasoning_block.reasoning
+    contents: Sequence[Content] = (
+        [ContentText(text=message.content)]
+        if isinstance(message.content, str)
+        else gemini_anchors_with_functions(message) or message.content
+    )
+    for i, c in enumerate(contents):
+        signature = _native_signature(contents, i)
+        signed = {"thoughtSignature": signature} if signature else {}
+        match c:
+            case ContentText():
+                embedded = i > 0 and contents[i - 1] is working_reasoning_block
+                if c.text or signed or embedded:
+                    parts.append({"text": c.text, **signed})
+            case ContentReasoning(redacted=False):
+                if c.reasoning:
+                    parts.append({"text": c.reasoning, "thought": True})
+            case ContentReasoning() if is_gemini_thought(c):
+                parts.append(
+                    {
+                        "text": c.summary or "",
+                        "thought": True,
+                        "thoughtSignature": _encode_thought_signature(c.reasoning),
+                    }
                 )
+            case ContentReasoning() if i + 1 < len(contents) and _native_signature(
+                contents, i + 1
+            ):
+                if c.summary:
+                    parts.append({"text": c.summary, "thought": True})
+            case ContentReasoning() if first_call is not None:
+                # a call goes where the model made it, among server tool parts
+                anchored = next(
+                    (tc for tc in calls if tc.id == gemini_anchor_call_id(c)), None
+                )
+                if anchored is not None and gemini_anchor_fits(c, anchored):
+                    calls = [tc for tc in calls if tc is not anchored]
+                    append_call(anchored, c)
+            case ContentReasoning():
+                if c.reasoning:
+                    working_reasoning_block = c
+                    reasoning_pos = len(parts)
+            case ContentImage() | ContentAudio() | ContentVideo() | ContentDocument():
+                if (media_part := _inline_data_part(c)) is None:
+                    continue
+                if is_gemini_thought(c):
+                    media_part["thought"] = True
+                parts.append({**media_part, **signed})
+            case ContentToolUse():
+                parts.extend(_server_tool_parts(c))
+            case ContentData():
+                _warn_not_sent(c)
+            case _:
+                assert_never(c)
 
-            parts.append(fc_part)
+    for tc in calls:
+        append_call(tc)
 
     # Embed reasoning as a <think> tag text part so it survives the CLI's history
     # reconstruction (which strips API-level thoughtSignature but preserves text).
     if working_reasoning_block is not None:
         think_tag = reasoning_to_think_tag(working_reasoning_block)
-        insert_pos = next((i for i, p in enumerate(parts) if "functionCall" in p), 0)
+        insert_pos = next(
+            (i for i, p in enumerate(parts) if "functionCall" in p), reasoning_pos
+        )
         parts.insert(insert_pos, {"text": think_tag})
+    parts = server_tool_responses_after_unsigned_calls(parts)
 
     if not parts:
         parts.append({"text": ""})

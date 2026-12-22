@@ -50,9 +50,9 @@ from inspect_ai.model import ChatMessageAssistant, ChatMessageTool, ModelOutput
 from inspect_ai.model._chat_message import ChatMessageUser
 from inspect_ai.model._compaction.edit import _clear_reasoning
 from inspect_ai.model._generate_config import GenerateConfig
+from inspect_ai.model._google_parts import server_tool_responses_after_unsigned_calls
 from inspect_ai.model._providers.google import (
     GoogleGenAIAPI,
-    _replay_server_tool_responses_after_unsigned_calls,
     completion_choice_from_candidate,
     content,
     gemini_native_tool_combination,
@@ -700,7 +700,7 @@ _SERVER_TOOL_RESPONSE_ORDER: dict[str, tuple[list[Part], list[Part]]] = {
 @pytest.mark.parametrize("case", list(_SERVER_TOOL_RESPONSE_ORDER))
 def test_gemini_server_tool_response_replays_after_unsigned_calls(case: str) -> None:
     rebuilt, sent = _SERVER_TOOL_RESPONSE_ORDER[case]
-    assert _replay_server_tool_responses_after_unsigned_calls(rebuilt) == sent
+    assert server_tool_responses_after_unsigned_calls(rebuilt) == sent
 
 
 def test_gemini_unsupported_server_tool_call_is_omitted() -> None:
@@ -815,9 +815,8 @@ async def test_gemini_visible_thought_followed_by_signed_function_call_preserves
 
     A visible thought-text followed by a signed function_call must round-trip
     with both the visible text AND the function_call signature intact. Previous
-    behavior overwrote the visible text onto a redacted ContentReasoning via
-    _consolidate_thought_signature, then dropped it on replay, which Gemini's
-    next-turn validator rejected.
+    behavior overwrote the visible text onto a redacted ContentReasoning, then
+    dropped it on replay, which Gemini's next-turn validator rejected.
     """
     candidate = Candidate(
         finish_reason=FinishReason.STOP,

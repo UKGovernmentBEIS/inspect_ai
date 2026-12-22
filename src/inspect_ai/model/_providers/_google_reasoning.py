@@ -253,7 +253,7 @@ def gemini_anchors_with_functions(
     so it fits no call. None when every anchor has its function.
     """
     if isinstance(message.content, str) or not any(
-        _anchor_call_id(part) is not None
+        gemini_anchor_call_id(part) is not None
         and GEMINI_FUNCTION_KEY not in _anchor_internal(part)
         for part in message.content
     ):
@@ -265,7 +265,7 @@ def gemini_anchors_with_functions(
     orphans: list[int] = []
     content = list(message.content)
     for i, part in enumerate(content):
-        call_id = _anchor_call_id(part)
+        call_id = gemini_anchor_call_id(part)
         if call_id is None:
             continue
         nth = named[call_id]
@@ -316,18 +316,13 @@ def _legacy_computer_action(call_id: str) -> str | None:
     return action if action in GEMINI_COMPUTER_ACTIONS else None
 
 
-def _anchor_call_id(part: Content) -> str | None:
+def gemini_anchor_call_id(part: Content) -> str | None:
     """The call a reasoning anchor names, or None for other content."""
     if isinstance(part, ContentReasoning) and isinstance(part.internal, dict):
         call_id = part.internal.get(GEMINI_FUNCTION_CALL_ID_KEY)
         if isinstance(call_id, str):
             return call_id
     return None
-
-
-def is_gemini_call_anchor(part: Content) -> bool:
-    """Whether the content is the reasoning anchor of a function call."""
-    return _anchor_call_id(part) is not None
 
 
 def _anchor_internal(anchor: Content) -> dict[str, JsonValue]:

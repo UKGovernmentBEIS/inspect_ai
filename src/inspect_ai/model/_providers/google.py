@@ -109,8 +109,9 @@ from inspect_ai.model._google_parts import (
     NoContentPart,
     TextPart,
     google_part,
-    is_gemini_thought_media,
+    is_gemini_thought,
     parts_to_inspect_content,
+    server_tool_responses_after_unsigned_calls,
 )
 from inspect_ai.model._model import RetryDecision
 from inspect_ai.model._model_call import ModelCall
@@ -559,9 +560,10 @@ def _merge_streamed_parts(
 
     A signature ends the text or thought it is on. A signed part with no
     content (metadata such as `part_metadata` is not content) signs the output
-    text before it, or the thought before it if it is marked as a thought;
-    with nothing to sign it is dropped, unless `keep_unattached_signatures`,
-    which keeps its part as it came. Every other part is kept as it came.
+    text before it, or the thought before it if it is marked as a thought.
+    With nothing to sign, a thought is kept as it came and any other is
+    dropped, unless `keep_unattached_signatures`. Every other part is kept as
+    it came.
     """
     merged: list[Part] = []
     # fragments of the text (or thought) being joined
@@ -589,11 +591,12 @@ def _merge_streamed_parts(
                 if part.thought_signature:
                     flush(part.thought_signature)
             case TextPart() | NoContentPart() if part.thought_signature:
-                if fragments and (part.thought is True or not thinking):
+                signed_thought = part.thought is True
+                if fragments and signed_thought == thinking:
                     flush(part.thought_signature)
                 else:
                     flush()
-                    if keep_unattached_signatures:
+                    if signed_thought or keep_unattached_signatures:
                         merged.append(part)
             case _:
                 flush()
@@ -2051,7 +2054,11 @@ async def content(
                     else:
                         # if this is encrypted reasoning, save it for applying the thought_signature
                         # to the next part (don't emit a separate thought part during replay)
-                        if content.redacted:
+                        if content.redacted and is_gemini_thought(content):
+                            part = Part(text=content.summary or "", thought=True)
+                            apply_reasoning_signature(part, content)
+                            content_parts.append(part)
+                        elif content.redacted:
                             function_call_id = (
                                 content.internal.get(_GEMINI_FUNCTION_CALL_ID_KEY)
                                 if isinstance(content.internal, dict)
@@ -2116,7 +2123,7 @@ async def content(
                     # other content
                     else:
                         parts_to_append = [await content_part(client, content)]
-                        if is_gemini_thought_media(content):
+                        if is_gemini_thought(content):
                             parts_to_append[0].thought = True
 
                     if not parts_to_append:
@@ -2132,9 +2139,11 @@ async def content(
                             working_reasoning_block.reasoning is not None
                             and working_reasoning_block.redacted
                         ):
-                            parts_to_append[0].thought_signature = base64.b64decode(
-                                working_reasoning_block.reasoning.encode()
-                            )
+                            # a server tool call keeps the signature it came with
+                            if parts_to_append[0].thought_signature is None:
+                                parts_to_append[0].thought_signature = base64.b64decode(
+                                    working_reasoning_block.reasoning.encode()
+                                )
                         else:
                             logger.warning(
                                 "Reasoning block must have a reasoning signature to set thought_signature."
@@ -2142,17 +2151,15 @@ async def content(
                         # Now, reset the previous reasoning block.
                         working_reasoning_block = None
                     content_parts.extend(parts_to_append)
-            content_parts = _replay_server_tool_responses_after_unsigned_calls(
-                content_parts
-            )
+            content_parts = server_tool_responses_after_unsigned_calls(content_parts)
 
         # Now handle tool calls
         if message.tool_calls is not None:
             # New captures anchor every function_call by id in the content list,
             # so this loop is a fallback path for tool_calls that did NOT get
             # an anchor — typically legacy eval logs from before
-            # anchors-for-all, any captured function_call without a name, or a
-            # call whose anchor is for another function (`gemini_anchor_fits`).
+            # anchors-for-all, or a call whose anchor is for another function
+            # (`gemini_anchor_fits`).
             #
             # If a working_reasoning_block is in flight (visible thought-text
             # consolidation), its signature goes on the first call; the rest
@@ -2170,7 +2177,7 @@ async def content(
 
                 content_parts.append(part)
 
-        # a turn with only a signed thought, as one cut off while thinking has
+        # a turn with only a signature, or a thought signed by a part after it
         if not content_parts and working_reasoning_block is not None:
             thought = working_reasoning_block.summary
             part = Part(text=thought or "", thought=True if thought else None)
@@ -2566,37 +2573,6 @@ def usage_metadata_to_model_usage(
         input_tokens_cache_read=cached or None,
         reasoning_tokens=thoughts,
     )
-
-
-def _replay_server_tool_responses_after_unsigned_calls(parts: list[Part]) -> list[Part]:
-    """Move each server tool response after the unsigned function calls that follow it.
-
-    Gemini sends a step that runs a server tool (such as search) and calls
-    functions in parallel as `[tool_call (signed), function_call (unsigned),
-    ..., tool_response (signed)]`. Inspect stores the server tool's call and
-    response together in one `ContentToolUse`, so they are rebuilt next to each
-    other. Gemini rejects an unsigned function_call placed after the response
-    ("Function call is missing a thought_signature") and one given the server
-    tool's signature ("Tool type of function_call part does not match with tool
-    call context"). This restores the order Gemini sent.
-
-    A run ends at any part other than an unsigned function_call: a signed
-    function_call starts a new step, and text, thoughts and other tool parts
-    came after the response.
-    """
-    replayed: list[Part] = []
-    held_responses: list[Part] = []
-    for part in parts:
-        if part.function_call is not None and part.thought_signature is None:
-            replayed.append(part)
-        elif part.tool_response is not None:
-            held_responses.append(part)
-        else:
-            replayed.extend(held_responses)
-            held_responses.clear()
-            replayed.append(part)
-    replayed.extend(held_responses)
-    return replayed
 
 
 def parts_from_server_tool_use(tool: ContentToolUse) -> list[Part]:

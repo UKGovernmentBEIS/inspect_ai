@@ -818,7 +818,7 @@ async def test_messages_from_google_inline_data_without_mime_type(
         ),
     ]
 
-    with caplog.at_level(logging.WARNING, logger="inspect_ai.model._google_convert"):
+    with caplog.at_level(logging.WARNING, logger="inspect_ai.model._google_parts"):
         result = await messages_from_google(contents)
 
     message = result[0]
@@ -910,7 +910,7 @@ async def test_messages_from_google_inline_audio_unsupported_skipped(
         ),
     ]
 
-    with caplog.at_level(logging.WARNING, logger="inspect_ai.model._google_convert"):
+    with caplog.at_level(logging.WARNING, logger="inspect_ai.model._google_parts"):
         result = await messages_from_google(contents)
 
     message = result[0]
@@ -950,7 +950,7 @@ async def test_messages_from_google_inline_data_non_image_skipped(
         ),
     ]
 
-    with caplog.at_level(logging.WARNING, logger="inspect_ai.model._google_convert"):
+    with caplog.at_level(logging.WARNING, logger="inspect_ai.model._google_parts"):
         result = await messages_from_google(contents)
 
     message = result[0]
@@ -1132,9 +1132,8 @@ async def test_every_converter_reads_a_model_turn_alike(reader: str, turn: str) 
 
 @pytest.mark.parametrize("reader", ["provider", "convert"])
 async def test_file_data_is_converted_only_by_messages_from_google(
-    reader: str, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    reader: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    monkeypatch.setattr("inspect_ai._util.logger._warned", [])
     file = FileData(mime_type="application/pdf", file_uri="gs://bucket/a.pdf")
 
     message = await _read_model_turn(reader, [Part(file_data=file)])
@@ -1147,6 +1146,27 @@ async def test_file_data_is_converted_only_by_messages_from_google(
         # replaying the reference would fail the next request
         assert message.content == ""
         assert "Skipping file_data content" in caplog.text
+
+
+async def test_every_response_with_dropped_media_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Each sample's log says what its response lost."""
+    for _ in range(2):
+        await _read_model_turn(
+            "provider", [Part(inline_data=Blob(mime_type="image/png"))]
+        )
+    assert caplog.text.count("content dropped") == 2
+
+
+async def test_a_skipped_part_leaves_no_signature() -> None:
+    file = FileData(mime_type="application/pdf", file_uri="gs://bucket/a.pdf")
+    parts = [
+        Part(file_data=file, thought_signature=_SIGNATURE),
+        Part(text="hi"),
+    ]
+    message = await _read_model_turn("provider", parts)
+    assert message.content == [ContentText(text="hi")]
 
 
 async def test_messages_from_google_skips_a_function_call_in_a_user_turn() -> None:

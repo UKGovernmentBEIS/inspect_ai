@@ -28,6 +28,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from google.genai import types
+from pydantic import JsonValue
 from test_helpers.message_ids import edited_id, handed_calls, recording_placements
 
 from inspect_ai._sentinel._config import resolve_sentinel_root, resolve_sentinel_spec
@@ -1348,24 +1349,6 @@ async def test_google_bridge_reads_snake_case_litellm_request() -> None:
     assert tool_message.tool_call_id == assistant.tool_calls[0].id
 
 
-@pytest.mark.parametrize("google_tool", [{"codeExecution": {}}, {"code_execution": {}}])
-def test_google_bridge_reads_code_execution_tool(
-    google_tool: dict[str, object],
-) -> None:
-    from inspect_ai.agent._bridge.google_api_impl import tools_from_google_tools
-    from inspect_ai.tool._tool_def import ToolDef
-
-    tools = tools_from_google_tools(
-        [google_tool],
-        web_search_providers=None,
-        code_execution_providers={"google": True},
-    )
-    assert len(tools) == 1
-    tool = tools[0]
-    assert not isinstance(tool, ToolInfo)
-    assert ToolDef(tool).name == "code_execution"
-
-
 @pytest.mark.parametrize("snake_case", [False, True])
 @pytest.mark.parametrize(
     ("mime_type", "expected"),
@@ -1401,6 +1384,14 @@ def test_google_bridge_reads_user_media(
         ),
         ({"inlineData": "x"}, "inlineData: input should be an object, got str"),
         ({"text": 5}, "text: input should be a string, got int"),
+        (
+            {"toolCall": {"toolType": "GOOGLE_SEARCH_WEB", "toolName": 5}},
+            "input should be a string, got int",
+        ),
+        (
+            {"executableCode": {"id": 5, "code": "1"}},
+            "input should be a string, got int",
+        ),
     ],
 )
 def test_google_bridge_rejects_malformed_parts(
@@ -1427,7 +1418,7 @@ _GEMINI_SEARCH = [
     ),
 ]
 
-# Gemini turns (with no user-visible loss through the bridge)
+# turns as Gemini sends them
 _BRIDGED_TURNS: dict[str, list[types.Part]] = {
     "thought, text": [
         types.Part(text="hmm", thought=True),
@@ -1473,7 +1464,56 @@ _BRIDGED_TURNS: dict[str, list[types.Part]] = {
         ),
         types.Part(text="2"),
     ],
+    "code execution in a thought": [
+        types.Part(
+            executable_code=types.ExecutableCode(
+                code="1+1", language=types.Language.PYTHON
+            ),
+            thought=True,
+            thought_signature=b"code",
+        ),
+        types.Part(text="2"),
+    ],
     "search": [*_GEMINI_SEARCH, types.Part(text="b")],
+    "search, signed text": [
+        *_GEMINI_SEARCH,
+        types.Part(text="b", thought_signature=b"\xfb\xfftext"),
+    ],
+    "search beside an unsigned call, text": [
+        _GEMINI_SEARCH[0],
+        _read_part(),
+        _GEMINI_SEARCH[1],
+        types.Part(text="b"),
+    ],
+    "search, signed empty text, unsigned call": [
+        *_GEMINI_SEARCH,
+        types.Part(text="", thought_signature=b"text-signature"),
+        _read_part(),
+    ],
+    "signed text, signed call": [
+        types.Part(text="Reading.", thought_signature=b"text-signature"),
+        _read_part(signed=True),
+    ],
+    "search beside an unsigned call, signed call": [
+        _GEMINI_SEARCH[0],
+        _read_part(),
+        _GEMINI_SEARCH[1],
+        _read_part("b.txt", signed=True),
+    ],
+    "unsigned call, signed call": [_read_part(), _read_part("b.txt", signed=True)],
+    "signed call, text": [_read_part(signed=True), types.Part(text="b")],
+    "signed text, signed text": [
+        types.Part(text="a", thought_signature=b"first"),
+        types.Part(text="b", thought_signature=b"second"),
+    ],
+    "text, signed empty text": [
+        types.Part(text="a"),
+        types.Part(text="", thought_signature=b"text-signature"),
+    ],
+    "signed thought, search": [
+        types.Part(text="hmm", thought=True, thought_signature=b"\xfb\xffthought"),
+        *_GEMINI_SEARCH,
+    ],
     "search beside an unsigned call": [
         _GEMINI_SEARCH[0],
         _read_part(),
@@ -1505,8 +1545,71 @@ async def test_gemini_turn_survives_the_bridge(turn: str, sdk_client: bool) -> N
     )
 
     assert isinstance(messages[-1], ChatMessageAssistant)
-    replayed = (await google_content(MagicMock(), messages[-1])).parts
+    # Go and Java clients read only standard base64
+    for part in response["candidates"][0]["content"]["parts"]:
+        base64.b64decode(part.get("thoughtSignature", ""), validate=True)
+
+    # the replay is the unbridged one, with every part but the thoughts that a
+    # later part's signature stands for
+    replayed = (await google_content(MagicMock(), messages[-1])).parts or []
     assert replayed == (await google_content(MagicMock(), choice.message)).parts
+    assert [p.thought_signature for p in replayed if p.thought_signature] == [
+        p.thought_signature for p in _BRIDGED_TURNS[turn] if p.thought_signature
+    ]
+    order = ["function_call", "tool_call", "tool_response", "inline_data"]
+    sent = types.Content.model_validate(response["candidates"][0]["content"]).parts
+    for parts in (replayed, sent or []):
+        assert [[f for f in order if getattr(p, f)] for p in parts if not p.text] == [
+            [f for f in order if getattr(p, f)]
+            for p in _BRIDGED_TURNS[turn]
+            if not p.text
+        ]
+
+
+@pytest.mark.parametrize(
+    ("generation_config", "included"),
+    [
+        (None, False),
+        ({"thinkingConfig": {"thinkingBudget": 100}}, False),
+        ({"thinkingConfig": {"includeThoughts": True}}, True),
+        ({"thinking_config": {"include_thoughts": True}}, True),
+    ],
+)
+async def test_google_bridge_sends_thoughts_only_when_asked(
+    generation_config: dict[str, Any] | None, included: bool
+) -> None:
+    from inspect_ai.agent._bridge.google_api import inspect_google_api_request
+
+    code: dict[str, JsonValue] = {
+        "executableCode": {"code": "1", "language": "PYTHON"},
+        "thought": True,
+    }
+    output = ModelOutput.from_content("mockllm/model", "")
+    output.message.content = [
+        ContentReasoning(reasoning="hmm"),
+        ContentToolUse(
+            tool_type="code_execution",
+            id="c",
+            name="code_execution",
+            arguments="1",
+            result="",
+            internal={"gemini_parts": [code]},
+        ),
+        ContentText(text="hi"),
+    ]
+    google = _google_bridge(output)
+    response = await inspect_google_api_request(
+        {
+            "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+            "generationConfig": generation_config,
+        },
+        None,
+        None,
+        google.bridge,
+    )
+    thought = [{"text": "hmm", "thought": True}] if included else []
+    parts = response["candidates"][0]["content"]["parts"]
+    assert parts == [*thought, code, {"text": "hi"}]
 
 
 def test_google_response_text_leaves_out_thoughts() -> None:
@@ -1542,6 +1645,19 @@ def test_google_response_sends_media(content: Content, mime_type: str) -> None:
     assert response["candidates"][0]["content"]["parts"] == [
         {"inlineData": {"mimeType": mime_type, "data": "+/8="}}
     ]
+    [echoed] = messages_from_google_contents(
+        [response["candidates"][0]["content"]], None
+    )
+    assert echoed.content == [content]
+
+
+def test_google_response_sends_an_image_without_a_mime_type() -> None:
+    output = ModelOutput.from_content("mockllm/model", "")
+    output.message.content = [ContentImage(image="data:;base64,iVBORw0KGgo=")]
+    response = gemini_response_from_output(output, "model")
+    assert response["candidates"][0]["content"]["parts"] == [
+        {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}
+    ]
 
 
 @pytest.mark.parametrize(
@@ -1556,11 +1672,56 @@ def test_google_response_sends_media(content: Content, mime_type: str) -> None:
     ids=["remote image", "data", "other provider's tool use"],
 )
 def test_google_response_warns_of_content_it_leaves_out(
-    content: Content, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+    content: Content, caplog: pytest.LogCaptureFixture
 ) -> None:
-    monkeypatch.setattr("inspect_ai._util.logger._warned", [])
     output = ModelOutput.from_content("mockllm/model", "")
     output.message.content = [content, ContentText(text="done")]
+    # each response's sample log says what it lost
+    gemini_response_from_output(output, "model")
     response = gemini_response_from_output(output, "model")
     assert response["candidates"][0]["content"]["parts"] == [{"text": "done"}]
-    assert f"can't send {content.type} content" in caplog.text
+    assert caplog.text.count(f"can't send {content.type} content") == 2
+
+
+@pytest.mark.parametrize("token", ["ab-_cdef", "YWJjZA"])
+def test_google_bridge_keeps_another_providers_token_as_issued(token: str) -> None:
+    output = ModelOutput.for_tool_call("mockllm/model", "read_file", {"path": "a"})
+    output.message.content = [ContentReasoning(reasoning=token, redacted=True)]
+    parts = gemini_response_from_output(output, "model")["candidates"][0]["content"][
+        "parts"
+    ]
+    assert _reasoning(_assistant_from_parts(parts)).reasoning == token
+
+
+def test_google_bridge_puts_a_result_before_the_file_after_it() -> None:
+    """Gemini CLI sends a PDF its `read_file` read in the turn of the tool's result."""
+    pdf = {"inlineData": {"mimeType": "application/pdf", "data": "+/8="}}
+    contents = echoed_contents("read-1")
+    result_parts = contents[-1]["parts"]
+    assert isinstance(result_parts, list)
+    contents[-1]["parts"] = [*result_parts, pdf]
+
+    result, file = messages_from_google_contents(contents, None)[2:]
+
+    assert isinstance(result, ChatMessageTool)
+    assert file.content == [
+        ContentDocument(document="data:application/pdf;base64,+/8=")
+    ]
+
+
+@pytest.mark.parametrize("google_tool", [{"codeExecution": {}}, {"code_execution": {}}])
+def test_google_bridge_reads_code_execution_tool(
+    google_tool: dict[str, object],
+) -> None:
+    from inspect_ai.agent._bridge.google_api_impl import tools_from_google_tools
+    from inspect_ai.tool._tool_def import ToolDef
+
+    tools = tools_from_google_tools(
+        [google_tool],
+        web_search_providers=None,
+        code_execution_providers={"google": True},
+    )
+    assert len(tools) == 1
+    tool = tools[0]
+    assert not isinstance(tool, ToolInfo)
+    assert ToolDef(tool).name == "code_execution"

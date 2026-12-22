@@ -12289,9 +12289,10 @@ async def test_a_google_scaffold_is_handed_no_other_parts_signature_on_a_call(
     `shared`: two calls share an id, so their anchors' signatures are dropped
     (`gemini_shared_call_ids`). `anchor_removed`: a response filter
     removes the one call's anchor. Either way the call is unsigned, and the
-    text part's signature goes on no call, in the response the scaffold gets
-    (its `thoughtSignature` and the embedded reasoning) and in the request
-    built from the history the scaffold sends back.
+    text part's signature stays on the text and goes on no call, in the
+    response the scaffold gets (its `thoughtSignature` and the embedded
+    reasoning) and in the request built from the history the scaffold sends
+    back.
     """
     from contextlib import nullcontext
 
@@ -12390,7 +12391,7 @@ async def test_a_google_scaffold_is_handed_no_other_parts_signature_on_a_call(
     assert capsules == []
     [replayed] = model.wire[1]
     assert replayed == [
-        ("Reading.", None, None),
+        ("Reading.", None, b"text-signature"),
         *[(None, path, None) for _, path, _ in calls],
     ]
 
