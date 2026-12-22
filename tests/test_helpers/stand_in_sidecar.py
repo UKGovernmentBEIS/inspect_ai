@@ -126,6 +126,18 @@ class StandInSidecar:
     names_attempt: bool = True
     """Whether a `sample_result` answer names the attempt it is of, when the test's own answer doesn't. False answers as a sidecar from before it did."""
 
+    closes_attempts: bool = True
+    """Whether a `sample_result` that names the sample's attempt in `close_attempt` closes it, and every answer says whether it is `final`, when the test's own answer doesn't. False answers as a sidecar from before it could."""
+
+    closed: dict[str, str] = field(default_factory=dict)
+    """The attempt at each sample that a `sample_result` closed, by the sample's uuid. A later model call of it is refused, as a sidecar refuses it."""
+
+    _unkept: set[str] = field(default_factory=set)
+    """The `x-irid` of each model call refused as a closed attempt's, which `request_result` says it has no record of, as a sidecar keeps none."""
+
+    _judging: dict[tuple[str, str], int] = field(default_factory=dict)
+    """How many model calls of each sample's attempt are held, or were when their client gave up on them: a sidecar goes on judging a call its client abandoned."""
+
     @property
     def probes(self) -> list[httpx2.Request]:
         return [r for r in self.requests if r.url.path == "/sentinel/info"]
@@ -155,7 +167,11 @@ class StandInSidecar:
         # held as a proxy holds a call while its sidecar judges
         hold = self._holds.pop(id(request), 0.0)
         if hold:
+            attempt = _attempt(request)
+            self._judging[attempt] = self._judging.get(attempt, 0) + 1
             await anyio.sleep(hold)
+            # not if the client gave up meanwhile: the call is judged all the same
+            self._judging[attempt] -= 1
         return response
 
     def _handle(self, request: httpx2.Request) -> httpx2.Response:
@@ -194,6 +210,21 @@ class StandInSidecar:
                 and params.get("sample_uuid") in self.attempts
             ):
                 answer = answer | {"attempt": self.attempts[params["sample_uuid"]]}
+            if (
+                method == "sample_result"
+                and self.closes_attempts
+                and "error" not in answer
+            ):
+                # closed whatever `final` the test's own answer gives
+                sample = params.get("sample_uuid")
+                closing = params.get("close_attempt")
+                if closing is not None and closing == self.attempts.get(sample):
+                    self.closed[sample] = closing
+                if "final" not in answer:
+                    answer = answer | {
+                        "final": sample in self.closed
+                        and not self._judging.get((sample, self.closed[sample]))
+                    }
             if method == "register_task" and "error" not in answer:
                 # kept only once the registration succeeds
                 token = params.get("token")
@@ -205,6 +236,9 @@ class StandInSidecar:
             else:
                 body["result"] = answer
             return httpx2.Response(200, json=body)
+        if path == "/v1/messages/count_tokens":
+            # counted as Anthropic counts a message's tokens; not a model call
+            return httpx2.Response(200, json={"input_tokens": 1})
         route = model_route(path)
         if route is not None:
             asked = json.loads(request.content)
@@ -218,6 +252,14 @@ class StandInSidecar:
                         400, json={"error": {"type": "error", "message": unread}}
                     )
                 self._took(context)
+                named = json.loads(context)
+                if self.closed.get(named["sample_uuid"]) == named["attempt"]:
+                    ended = "This sample has ended."
+                    self.refused.append(ended)
+                    self._unkept.add(request.headers["x-irid"])
+                    return httpx2.Response(
+                        400, json={"error": {"type": "error", "message": ended}}
+                    )
             turn = self.turns.pop(0) if self.turns else Turn()
             if turn.then is not None:
                 turn.then()
@@ -287,6 +329,23 @@ class StandInSidecar:
             params["timestamp"],
             params["mac"],
         )
+        closing = params.get("close_attempt")
+        if why is None and method == "sample_result" and closing is not None:
+            # a call's mac covers none of its params, so one that closes an
+            # attempt proves which with a second
+            if self.closes_attempts:
+                why = self._signed(
+                    held,
+                    [
+                        method,
+                        eval_id,
+                        params["timestamp"],
+                        params.get("sample_uuid"),
+                        closing,
+                    ],
+                    params["timestamp"],
+                    params.get("close_mac"),
+                )
         return self._refuse(UNAUTHORIZED, why) if why is not None else None
 
     def _took(self, header: str) -> None:
@@ -299,6 +358,8 @@ class StandInSidecar:
         if number > self._attempt_numbers.get(sample_uuid, 0):
             self._attempt_numbers[sample_uuid] = number
             self.attempts[sample_uuid] = context["attempt"]
+            # a later attempt begins open
+            self.closed.pop(sample_uuid, None)
 
     def _refuse(self, code: int, message: str) -> dict[str, Any]:
         self.refused.append(message)
@@ -350,7 +411,11 @@ class StandInSidecar:
                     **self.judging[params["id"]],
                 }
                 if params["id"] in self.judgments
-                else {}
+                else (
+                    {"id": params["id"], "records": "unknown"}
+                    if params["id"] in self._unkept
+                    else {}
+                )
             )
         if method == "sample_result":
             # a sidecar's answer always holds the store, if only an empty one
@@ -360,6 +425,18 @@ class StandInSidecar:
                 "store": {},
             }
         return lambda params: {}
+
+
+def _attempt(request: httpx2.Request) -> tuple[str, str]:
+    # the sample and the attempt at it that a model request names, each ""
+    # where it names none
+    try:
+        context = json.loads(request.headers.get("x-inspect-context", ""))
+    except ValueError:
+        return "", ""
+    if not isinstance(context, dict):
+        return "", ""
+    return str(context.get("sample_uuid", "")), str(context.get("attempt", ""))
 
 
 def _holds_nothing(method: str, params: dict[str, Any]) -> dict[str, Any]:

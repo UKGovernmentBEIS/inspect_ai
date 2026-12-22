@@ -546,7 +546,8 @@ WIRES: dict[str, Wire] = {
             endpoints=(
                 r"/v1beta/models/[^/:]+:(generateContent|streamGenerateContent)",
             ),
-            allowed_headers=frozenset({"content-type"}),
+            # Inspect's HttpHooks reads x-request-id into ModelEvent.request_ids
+            allowed_headers=frozenset({"content-type", "x-request-id"}),
             sse_event_names=False,
             stop_reasons={"STOP": "stop", "MAX_TOKENS": "max_tokens"},
         ),

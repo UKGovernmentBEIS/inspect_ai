@@ -6073,3 +6073,632 @@ def test_anthropic_version_first_name_keeps_its_line() -> None:
     assert api.max_tokens_for_config(GenerateConfig(reasoning_effort="high")) == 32_000
     api = AnthropicAPI(model_name="claude-4-sonnet-20250514", api_key="test-key")
     assert api.max_tokens_for_config(GenerateConfig(reasoning_effort="high")) == 48_000
+
+
+def _sdk_assistant_block_types() -> list[str]:
+    """The `type` of every block in the SDK's assistant content unions.
+
+    The provider calls the non-beta client, which also receives beta-only block
+    types (under the beta headers it sends), so both unions count.
+    """
+    from typing import get_args
+
+    from anthropic.types import ContentBlock
+    from anthropic.types.beta import BetaContentBlock
+
+    types: set[str] = set()
+    for union in (ContentBlock, BetaContentBlock):
+        for block_cls in get_args(get_args(union)[0]):
+            types.update(get_args(block_cls.model_fields["type"].annotation))
+    return sorted(types)
+
+
+# Block types the conversion skips with a warning. Inspect's own requests don't
+# produce them (it declares no tool search tool and uploads no container
+# files, and its MCP beta doesn't list tools); the public converters can meet
+# them in replies to requests Inspect didn't build.
+_UNSUPPORTED_ASSISTANT_BLOCK_TYPES = {
+    "container_upload",
+    "mcp_tool_listing",
+    "tool_search_tool_result",
+}
+
+_UNKNOWN_BLOCK_TYPE = "a_block_type_from_the_future"
+
+
+@pytest.mark.parametrize(
+    "block_type", [*_sdk_assistant_block_types(), _UNKNOWN_BLOCK_TYPE]
+)
+def test_anthropic_assistant_block_types_are_read_or_warned(
+    block_type: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every assistant block type reaches a handler or the default warning arm.
+
+    The block is built as the non-beta client builds a response, which parses a
+    type it doesn't know as a loose `TextBlock`. A new SDK block type fails here
+    until it is handled or listed in `_UNSUPPORTED_ASSISTANT_BLOCK_TYPES`. A
+    skipped block leaves the rest of the reply. This checks dispatch only; each
+    handler's conversion has its own tests.
+    """
+    from anthropic.types import Message
+
+    from inspect_ai._util import logger as util_logger
+    from inspect_ai.model._providers.anthropic import (
+        content_and_tool_calls_from_assistant_content_blocks,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    monkeypatch.setattr(util_logger, "_warned", [])
+    message = Message.model_construct(
+        id="msg",
+        type="message",
+        role="assistant",
+        model="claude",
+        content=[{"type": "text", "text": "kept"}, {"type": block_type}],
+        stop_reason="end_turn",
+        usage={"input_tokens": 1, "output_tokens": 1},
+    )
+    init_sample_anthropic_assistant_internal()
+    skipped = f"'{block_type}' is not supported and was skipped"
+
+    if block_type in {*_UNSUPPORTED_ASSISTANT_BLOCK_TYPES, _UNKNOWN_BLOCK_TYPE}:
+        content, _ = content_and_tool_calls_from_assistant_content_blocks(
+            message.content, []
+        )
+        assert content == [ContentText(text="kept")]
+        assert skipped in caplog.text
+    else:
+        try:
+            content_and_tool_calls_from_assistant_content_blocks(message.content, [])
+        except Exception:
+            # a handler may fail on the empty block; only the default arm matters
+            pass
+        assert skipped not in caplog.text
+
+
+def _sdk_server_tool_names() -> list[str]:
+    from typing import get_args
+
+    from anthropic.types import ServerToolUseBlock
+    from anthropic.types.beta import BetaServerToolUseBlock
+
+    names: set[str] = set()
+    for block_cls in (ServerToolUseBlock, BetaServerToolUseBlock):
+        names.update(get_args(block_cls.model_fields["name"].annotation))
+    return sorted(names)
+
+
+_UNSUPPORTED_SERVER_TOOL_NAMES = {
+    "tool_search_tool_bm25",
+    "tool_search_tool_regex",
+}
+
+_UNKNOWN_SERVER_TOOL_NAME = "a_server_tool_from_the_future"
+
+
+@pytest.mark.parametrize(
+    "tool_name", [*_sdk_server_tool_names(), _UNKNOWN_SERVER_TOOL_NAME]
+)
+def test_anthropic_server_tool_names_are_read_or_warned(
+    tool_name: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every SDK server_tool_use name is either handled or warned and skipped."""
+    from anthropic.types import Message, ServerToolUseBlock
+    from anthropic.types.beta import BetaServerToolUseBlock
+
+    from inspect_ai._util import logger as util_logger
+    from inspect_ai.model._providers.anthropic import (
+        _ServerToolSpanRecorder,
+        content_and_tool_calls_from_assistant_content_blocks,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    monkeypatch.setattr(util_logger, "_warned", [])
+    message = Message.model_construct(
+        id="msg",
+        type="message",
+        role="assistant",
+        model="claude",
+        content=[
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_1",
+                "name": tool_name,
+                "input": {},
+            },
+            {"type": "text", "text": "kept"},
+        ],
+        stop_reason="end_turn",
+        usage={"input_tokens": 1, "output_tokens": 1},
+    )
+    init_sample_anthropic_assistant_internal()
+    pending_tool_uses: dict[str, ServerToolUseBlock | BetaServerToolUseBlock] = {}
+    span_recorder = _ServerToolSpanRecorder()
+
+    content, _ = content_and_tool_calls_from_assistant_content_blocks(
+        message.content,
+        [],
+        pending_tool_uses=pending_tool_uses,
+        span_recorder=span_recorder,
+    )
+    skipped = f"'{tool_name}' is not supported and was skipped"
+
+    if tool_name in {*_UNSUPPORTED_SERVER_TOOL_NAMES, _UNKNOWN_SERVER_TOOL_NAME}:
+        assert content == [ContentText(text="kept")]
+        assert pending_tool_uses == {}
+        assert span_recorder.take_spans(include_open=True) == []
+        assert skipped in caplog.text
+    elif tool_name == "advisor":
+        assert len(content) == 2
+        assert content[1] == ContentText(text="kept")
+        assert skipped not in caplog.text
+    else:
+        assert "srvtoolu_1" in pending_tool_uses
+        assert len(span_recorder.take_spans(include_open=True)) == 1
+        assert skipped not in caplog.text
+
+
+@pytest.mark.parametrize("tool_name", sorted(_UNSUPPORTED_SERVER_TOOL_NAMES))
+@pytest.mark.parametrize("beta", [False, True])
+async def test_anthropic_skipped_tool_search_replays_cleanly(
+    tool_name: str,
+    beta: bool,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skipping tool_search_tool_result drops its server_tool_use so replay stays valid."""
+    from anthropic.types import Message
+    from anthropic.types.beta import BetaMessage
+
+    from inspect_ai._util import logger as util_logger
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_block_params,
+        has_pending_server_work,
+        init_sample_anthropic_assistant_internal,
+        model_output_from_message,
+    )
+
+    monkeypatch.setattr(util_logger, "_warned", [])
+    init_sample_anthropic_assistant_internal()
+    msg_cls = BetaMessage if beta else Message
+    message: Any = msg_cls.model_validate(
+        {
+            "id": "msg_ts",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-4-8",
+            "content": [
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_ts",
+                    "name": tool_name,
+                    "input": {"query": "weather"},
+                    **({"caller": {"type": "direct"}} if beta else {}),
+                },
+                {
+                    "type": "tool_search_tool_result",
+                    "tool_use_id": "srvtoolu_ts",
+                    "content": {
+                        "type": "tool_search_tool_search_result",
+                        "tool_references": [],
+                    },
+                },
+                {"type": "text", "text": "Here is the answer."},
+            ],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+    )
+
+    output, _ = await model_output_from_message(None, "claude-opus-4-8", message, [])
+    assistant_msg = output.choices[0].message
+
+    assert assistant_msg.content == [ContentText(text="Here is the answer.")]
+    assert assistant_msg.id is not None
+    assert not has_pending_server_work(assistant_msg.id)
+    assert "'tool_search_tool_result' is not supported and was skipped" in caplog.text
+
+    replayed = await assistant_message_block_params(assistant_msg)
+    assert len(replayed) == 1
+    assert replayed[0]["type"] == "text"
+    assert replayed[0]["text"] == "Here is the answer."
+
+
+async def test_anthropic_skipped_tool_search_preserves_supported_server_tool_span(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A skipped tool search in the same turn does not corrupt a supported span."""
+    from anthropic.types import Message
+
+    from inspect_ai._util import logger as util_logger
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_block_params,
+        has_pending_server_work,
+        init_sample_anthropic_assistant_internal,
+        model_output_from_message,
+    )
+
+    monkeypatch.setattr(util_logger, "_warned", [])
+    init_sample_anthropic_assistant_internal()
+    message = Message.model_validate(
+        {
+            "id": "msg_mixed",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-4-8",
+            "content": [
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_ts",
+                    "name": "tool_search_tool_bm25",
+                    "input": {"query": "weather"},
+                },
+                {
+                    "type": "tool_search_tool_result",
+                    "tool_use_id": "srvtoolu_ts",
+                    "content": {
+                        "type": "tool_search_tool_search_result",
+                        "tool_references": [],
+                    },
+                },
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_ws",
+                    "name": "web_search",
+                    "input": {"query": "iceland"},
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_ws",
+                    "content": [
+                        {
+                            "type": "web_search_result",
+                            "encrypted_content": "enc",
+                            "title": "Iceland",
+                            "url": "https://example.com/iceland",
+                        }
+                    ],
+                },
+                {"type": "text", "text": "Done."},
+            ],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+    )
+
+    output, _ = await model_output_from_message(None, "claude-opus-4-8", message, [])
+    assistant_msg = output.choices[0].message
+
+    assert assistant_msg.id is not None
+    assert not has_pending_server_work(assistant_msg.id)
+    replayed = await assistant_message_block_params(assistant_msg)
+    assert [b["type"] for b in replayed] == [
+        "server_tool_use",
+        "web_search_tool_result",
+        "text",
+    ]
+    assert replayed[0]["type"] == "server_tool_use"
+    assert replayed[0]["id"] == "srvtoolu_ws"
+
+
+@pytest.mark.parametrize("beta", [False, True])
+async def test_assistant_message_blocks_matches_sdk_types_without_warnings(
+    beta: bool,
+) -> None:
+    """`assistant_message_blocks` returns the matching beta or non-beta SDK block classes."""
+    import warnings
+
+    from anthropic.types import (
+        BashCodeExecutionToolResultBlock,
+        CodeExecutionToolResultBlock,
+        Message,
+        RedactedThinkingBlock,
+        ServerToolUseBlock,
+        TextBlock,
+        TextEditorCodeExecutionToolResultBlock,
+        ThinkingBlock,
+        ToolUseBlock,
+        WebFetchToolResultBlock,
+        WebSearchToolResultBlock,
+    )
+    from anthropic.types.beta import (
+        BetaBashCodeExecutionToolResultBlock,
+        BetaCodeExecutionToolResultBlock,
+        BetaMessage,
+        BetaRedactedThinkingBlock,
+        BetaServerToolUseBlock,
+        BetaTextBlock,
+        BetaTextEditorCodeExecutionToolResultBlock,
+        BetaThinkingBlock,
+        BetaToolUseBlock,
+        BetaWebFetchToolResultBlock,
+        BetaWebSearchToolResultBlock,
+    )
+
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_blocks,
+        init_sample_anthropic_assistant_internal,
+        model_output_from_message,
+    )
+
+    init_sample_anthropic_assistant_internal()
+    msg_cls = BetaMessage if beta else Message
+    caller = {"caller": {"type": "direct"}} if beta else {}
+    wire_message: Any = msg_cls.model_validate(
+        {
+            "id": "msg_all",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-4-8",
+            "content": [
+                {"type": "thinking", "thinking": "plan", "signature": "sig"},
+                {"type": "redacted_thinking", "data": "opaque"},
+                {
+                    "type": "server_tool_use",
+                    "id": "srv_ws",
+                    "name": "web_search",
+                    "input": {"query": "iceland"},
+                    **caller,
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srv_ws",
+                    "content": [
+                        {
+                            "type": "web_search_result",
+                            "encrypted_content": "enc",
+                            "title": "Iceland",
+                            "url": "https://example.com/iceland",
+                        }
+                    ],
+                    **caller,
+                },
+                {
+                    "type": "server_tool_use",
+                    "id": "srv_wf",
+                    "name": "web_fetch",
+                    "input": {"url": "https://example.com/iceland"},
+                    **caller,
+                },
+                {
+                    "type": "web_fetch_tool_result",
+                    "tool_use_id": "srv_wf",
+                    "content": {
+                        "type": "web_fetch_tool_result_error",
+                        "error_code": "unavailable",
+                    },
+                    **caller,
+                },
+                {
+                    "type": "server_tool_use",
+                    "id": "srv_ce",
+                    "name": "code_execution",
+                    "input": {"code": "print(1)"},
+                    **caller,
+                },
+                {
+                    "type": "code_execution_tool_result",
+                    "tool_use_id": "srv_ce",
+                    "content": {
+                        "type": "code_execution_result",
+                        "stdout": "1\n",
+                        "stderr": "",
+                        "return_code": 0,
+                        "content": [],
+                    },
+                },
+                {
+                    "type": "server_tool_use",
+                    "id": "srv_bash",
+                    "name": "bash_code_execution",
+                    "input": {"command": "echo 1"},
+                    **caller,
+                },
+                {
+                    "type": "bash_code_execution_tool_result",
+                    "tool_use_id": "srv_bash",
+                    "content": {
+                        "type": "bash_code_execution_result",
+                        "stdout": "1\n",
+                        "stderr": "",
+                        "return_code": 0,
+                        "content": [],
+                    },
+                },
+                {
+                    "type": "server_tool_use",
+                    "id": "srv_edit",
+                    "name": "text_editor_code_execution",
+                    "input": {"command": "view", "path": "a.py"},
+                    **caller,
+                },
+                {
+                    "type": "text_editor_code_execution_tool_result",
+                    "tool_use_id": "srv_edit",
+                    "content": {
+                        "type": "text_editor_code_execution_tool_result_error",
+                        "error_code": "unavailable",
+                    },
+                },
+                {"type": "text", "text": "Done."},
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "lookup",
+                    "input": {"q": "x"},
+                },
+            ],
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+    )
+
+    output, _ = await model_output_from_message(
+        None, "claude-opus-4-8", wire_message, []
+    )
+    blocks = await assistant_message_blocks(output.choices[0].message, beta=beta)
+
+    expected_types = (
+        [
+            BetaThinkingBlock,
+            BetaRedactedThinkingBlock,
+            BetaServerToolUseBlock,
+            BetaWebSearchToolResultBlock,
+            BetaServerToolUseBlock,
+            BetaWebFetchToolResultBlock,
+            BetaServerToolUseBlock,
+            BetaCodeExecutionToolResultBlock,
+            BetaServerToolUseBlock,
+            BetaBashCodeExecutionToolResultBlock,
+            BetaServerToolUseBlock,
+            BetaTextEditorCodeExecutionToolResultBlock,
+            BetaTextBlock,
+            BetaToolUseBlock,
+        ]
+        if beta
+        else [
+            ThinkingBlock,
+            RedactedThinkingBlock,
+            ServerToolUseBlock,
+            WebSearchToolResultBlock,
+            ServerToolUseBlock,
+            WebFetchToolResultBlock,
+            ServerToolUseBlock,
+            CodeExecutionToolResultBlock,
+            ServerToolUseBlock,
+            BashCodeExecutionToolResultBlock,
+            ServerToolUseBlock,
+            TextEditorCodeExecutionToolResultBlock,
+            TextBlock,
+            ToolUseBlock,
+        ]
+    )
+    assert [type(b) for b in blocks] == expected_types
+
+    rebuilt = msg_cls.model_construct(
+        id="msg_rebuilt",
+        type="message",
+        role="assistant",
+        model="claude-opus-4-8",
+        content=blocks,
+        stop_reason="tool_use",
+        stop_sequence=None,
+        usage={"input_tokens": 1, "output_tokens": 1},
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        rebuilt.model_dump()
+    assert [str(w.message) for w in caught] == []
+
+
+@pytest.mark.parametrize("beta", [False, True])
+async def test_assistant_message_blocks_handles_advisor_on_both_paths(
+    beta: bool,
+) -> None:
+    """Beta-only `advisor` server_tool_use still validates when `beta=False`."""
+    from anthropic.types.beta import BetaAdvisorToolResultBlock, BetaServerToolUseBlock
+
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_blocks,
+        content_and_tool_calls_from_assistant_content_blocks,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    init_sample_anthropic_assistant_internal()
+    raw_blocks: list[Any] = [
+        {
+            "type": "server_tool_use",
+            "id": "srvtoolu_adv",
+            "name": "advisor",
+            "input": {},
+            "caller": {"type": "direct"},
+        },
+        {
+            "type": "advisor_tool_result",
+            "tool_use_id": "srvtoolu_adv",
+            "content": {
+                "type": "advisor_redacted_result",
+                "encrypted_content": "enc",
+            },
+        },
+    ]
+    content, tool_calls = content_and_tool_calls_from_assistant_content_blocks(
+        raw_blocks, []
+    )
+    blocks = await assistant_message_blocks(
+        ChatMessageAssistant(content=content, tool_calls=tool_calls), beta=beta
+    )
+    assert [type(b) for b in blocks] == [
+        BetaServerToolUseBlock,
+        BetaAdvisorToolResultBlock,
+    ]
+
+
+async def test_assistant_message_blocks_warns_on_unexpected_block_type(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Unsupported assistant block params warn cleanly and keep remaining blocks."""
+    from anthropic.types import TextBlock
+
+    from inspect_ai._util.content import ContentImage
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_blocks,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    init_sample_anthropic_assistant_internal()
+    assistant = ChatMessageAssistant(
+        content=[
+            ContentText(text="kept"),
+            ContentImage(image="data:image/png;base64,AAAA"),
+        ]
+    )
+
+    blocks = await assistant_message_blocks(assistant, beta=False)
+
+    assert blocks == [TextBlock(type="text", text="kept")]
+    assert "Unexpected assistant message block type: image" in caplog.text
+
+
+def test_anthropic_assistant_block_table_matches_sdk_unions() -> None:
+    """Every supported SDK assistant block type maps to its non-beta and beta classes."""
+    from typing import get_args
+
+    from anthropic.types import ContentBlock, ServerToolUseBlock
+    from anthropic.types.beta import BetaContentBlock, BetaServerToolUseBlock
+
+    from inspect_ai.model._providers.anthropic import _ASSISTANT_BLOCK_CLASSES
+
+    def by_type(union: Any) -> dict[str, type[Any]]:
+        mapping: dict[str, type[Any]] = {}
+        for cls in get_args(get_args(union)[0]):
+            for block_type in get_args(cls.model_fields["type"].annotation):
+                mapping[block_type] = cls
+        return mapping
+
+    non_beta_by_type = by_type(ContentBlock)
+    beta_by_type = by_type(BetaContentBlock)
+
+    assert set(_ASSISTANT_BLOCK_CLASSES).isdisjoint(_UNSUPPORTED_ASSISTANT_BLOCK_TYPES)
+    assert set(_ASSISTANT_BLOCK_CLASSES) | _UNSUPPORTED_ASSISTANT_BLOCK_TYPES == set(
+        _sdk_assistant_block_types()
+    )
+
+    for block_type, classes in _ASSISTANT_BLOCK_CLASSES.items():
+        assert classes.beta is beta_by_type[block_type]
+        expected_non_beta = non_beta_by_type.get(block_type, beta_by_type[block_type])
+        assert classes.non_beta is expected_non_beta
+
+    # `_assistant_block_from_param` routes beta-only server tool names to
+    # BetaServerToolUseBlock; fail here if an SDK bump adds another one.
+    beta_only_server_tools = set(
+        get_args(BetaServerToolUseBlock.model_fields["name"].annotation)
+    ) - set(get_args(ServerToolUseBlock.model_fields["name"].annotation))
+    assert beta_only_server_tools == {"advisor"}

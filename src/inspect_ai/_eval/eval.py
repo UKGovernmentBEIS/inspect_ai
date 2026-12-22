@@ -113,6 +113,7 @@ from inspect_ai.review._policy import (
 from inspect_ai.scorer._reducer import reducer_log_names
 from inspect_ai.solver._chain import chain, is_solver_sequence
 from inspect_ai.solver._solver import Solver, SolverSpec
+from inspect_ai.tool._mcp._config import redacted_mcp_server_names
 from inspect_ai.util import SandboxEnvironmentType
 from inspect_ai.util._checkpoint import CheckpointConfig, normalize_checkpoint
 from inspect_ai.util._concurrency import AdaptiveConcurrency
@@ -1997,6 +1998,31 @@ async def eval_retry_async(
     ]
     for eval_log in retry_eval_logs:
         _check_merged_log_retry(eval_log)
+        # everything the retry rebuilds from arguments saved in the log: when
+        # it rebuilds something else from them, add it here
+        redacted_servers = redacted_mcp_server_names(
+            [
+                eval_log.eval.task_args_passed,
+                eval_log.eval.solver_args_passed,
+                eval_log.eval.config.approval.model_dump()
+                if eval_log.eval.config.approval
+                else None,
+                eval_log.eval.config.review.model_dump()
+                if eval_log.eval.config.review
+                else None,
+                eval_log.eval.config.sentinel.model_dump()
+                if eval_log.eval.config.sentinel
+                else None,
+            ]
+        )
+        if redacted_servers:
+            names = ", ".join(dict.fromkeys(redacted_servers))
+            raise PrerequisiteError(
+                f"Log '{eval_log.location}' can't be retried: the credentials of "
+                f"its MCP servers are redacted ({names}). Run the eval again with "
+                "the servers' credentials, or use an eval set, which takes its "
+                "configuration from the call instead of the log."
+            )
     # opportunistically recover crashed logs before retrying
     from inspect_ai.log._recover import (
         RecoveryNotAvailable,
