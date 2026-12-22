@@ -3881,6 +3881,14 @@ async def test_alpha_search_rejects_non_json_and_array_bodies() -> None:
             429,
             "rate_limit_exceeded",
         ),
+        (
+            {
+                "status": 502,
+                "message": "Unexpected /alpha/search response payload",
+            },
+            502,
+            None,
+        ),
     ],
 )
 async def test_alpha_search_forwards_provider_errors(

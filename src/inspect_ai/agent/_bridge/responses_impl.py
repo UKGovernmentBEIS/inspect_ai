@@ -525,6 +525,25 @@ def _narrow_alpha_search_web_access(current: Any, value: Any) -> Any:
     return None
 
 
+def _validate_alpha_search_content_block(block: Any, location: str) -> None:
+    if not isinstance(block, dict):
+        raise BridgePolicyError(
+            "invalid request field in bridged request "
+            f"({location}: input should be an object, got {type(block).__name__})"
+        )
+    if "type" not in block:
+        raise BridgePolicyError(
+            "invalid request field in bridged request "
+            f"({location}: missing required 'type' field)"
+        )
+    block_type = block["type"]
+    if not isinstance(block_type, str) or not block_type.strip():
+        raise BridgePolicyError(
+            "invalid request field in bridged request "
+            f"({location}.type: expected a non-empty string, got {type(block_type).__name__})"
+        )
+
+
 def _validate_alpha_search_input(
     raw_input: Any,
 ) -> str | list[dict[str, Any]] | None:
@@ -540,11 +559,82 @@ def _validate_alpha_search_input(
                     "invalid request field in bridged request "
                     f"(input[{index}]: input should be an object, got {type(item).__name__})"
                 )
-            if is_item_reference(cast(ResponseInputItemParam, item)):
-                raise BridgePolicyError(
-                    "item_reference is not supported by the agent bridge on "
-                    "/v1/alpha/search; send full input items instead"
-                )
+            item_type: str | None
+            if "type" in item:
+                raw_type = item["type"]
+                if not isinstance(raw_type, str) or not raw_type.strip():
+                    raise BridgePolicyError(
+                        "invalid request field in bridged request "
+                        f"(input[{index}].type: expected a non-empty string, got {type(raw_type).__name__})"
+                    )
+                if is_item_reference(cast(ResponseInputItemParam, item)):
+                    raise BridgePolicyError(
+                        "item_reference is not supported by the agent bridge on "
+                        "/v1/alpha/search; send full input items instead"
+                    )
+                item_type = raw_type
+            else:
+                role = item.get("role")
+                if (
+                    not isinstance(role, str)
+                    or not role.strip()
+                    or "content" not in item
+                ):
+                    raise BridgePolicyError(
+                        "invalid request field in bridged request "
+                        f"(input[{index}]: missing required 'type' field)"
+                    )
+                item_type = None
+
+            if item_type in (None, "message", "agent_message"):
+                if item_type in (None, "message") and "role" in item:
+                    role = item["role"]
+                    if not isinstance(role, str) or not role.strip():
+                        raise BridgePolicyError(
+                            "invalid request field in bridged request "
+                            f"(input[{index}].role: expected a non-empty string, got {type(role).__name__})"
+                        )
+                content = item.get("content")
+                if content is None:
+                    if item_type != "agent_message":
+                        raise BridgePolicyError(
+                            "invalid request field in bridged request "
+                            f"(input[{index}].content: input should be a string, object, or list, got NoneType)"
+                        )
+                elif isinstance(content, str):
+                    pass
+                elif isinstance(content, list):
+                    for part_index, part in enumerate(content):
+                        _validate_alpha_search_content_block(
+                            part, f"input[{index}].content[{part_index}]"
+                        )
+                elif isinstance(content, dict):
+                    _validate_alpha_search_content_block(
+                        content, f"input[{index}].content"
+                    )
+                else:
+                    raise BridgePolicyError(
+                        "invalid request field in bridged request "
+                        f"(input[{index}].content: input should be a string, object, or list, got {type(content).__name__})"
+                    )
+            elif item_type in ("function_call_output", "custom_tool_call_output"):
+                output = item.get("output")
+                if isinstance(output, list):
+                    for part_index, part in enumerate(output):
+                        _validate_alpha_search_content_block(
+                            part, f"input[{index}].output[{part_index}]"
+                        )
+            elif item_type == "computer_call_output":
+                output = item.get("output")
+                if isinstance(output, dict):
+                    _validate_alpha_search_content_block(
+                        output, f"input[{index}].output"
+                    )
+                elif isinstance(output, list):
+                    for part_index, part in enumerate(output):
+                        _validate_alpha_search_content_block(
+                            part, f"input[{index}].output[{part_index}]"
+                        )
             validated.append(item)
         return validated
     raise BridgePolicyError(
@@ -553,16 +643,84 @@ def _validate_alpha_search_input(
     )
 
 
+def _validate_alpha_search_response(response: object) -> dict[str, JsonValue]:
+    """Validate the upstream `/alpha/search` JSON payload against Codex `SearchResponse`.
+
+    Requires `output: str`, optional `encrypted_output: str | None`, and optional
+    `results: list[Any] | None`. Result elements and unknown top-level fields
+    are kept opaque for forward compatibility. Error messages omit response
+    body values so upstream content is never leaked.
+    """
+    if not isinstance(response, dict):
+        raise ModelGenerateError(
+            f"Unexpected /alpha/search response type from provider: {type(response).__name__}",
+            status_code=502,
+            provider_message=(
+                f"Upstream /alpha/search returned {type(response).__name__} instead of a JSON object"
+            ),
+        )
+    if "output" not in response:
+        raise ModelGenerateError(
+            "Invalid /alpha/search response from provider: missing required field 'output'",
+            status_code=502,
+            provider_message=(
+                "Upstream /alpha/search response is missing required field 'output'"
+            ),
+        )
+    output = response["output"]
+    if not isinstance(output, str):
+        raise ModelGenerateError(
+            f"Invalid /alpha/search response field 'output': expected str, got {type(output).__name__}",
+            status_code=502,
+            provider_message=(
+                f"Upstream /alpha/search response field 'output' must be a string, got {type(output).__name__}"
+            ),
+        )
+    if "encrypted_output" in response:
+        encrypted_output = response["encrypted_output"]
+        if encrypted_output is not None and not isinstance(encrypted_output, str):
+            raise ModelGenerateError(
+                "Invalid /alpha/search response field 'encrypted_output': "
+                f"expected str or null, got {type(encrypted_output).__name__}",
+                status_code=502,
+                provider_message=(
+                    "Upstream /alpha/search response field 'encrypted_output' must be a string or null, "
+                    f"got {type(encrypted_output).__name__}"
+                ),
+            )
+    if "results" in response:
+        results = response["results"]
+        if results is not None and not isinstance(results, list):
+            raise ModelGenerateError(
+                "Invalid /alpha/search response field 'results': "
+                f"expected list or null, got {type(results).__name__}",
+                status_code=502,
+                provider_message=(
+                    "Upstream /alpha/search response field 'results' must be an array or null, "
+                    f"got {type(results).__name__}"
+                ),
+            )
+    return cast(dict[str, JsonValue], response)
+
+
 async def _validate_alpha_search_media_block(
     bridge: AgentBridge, block: dict[str, Any]
 ) -> None:
     block_type = block.get("type")
+    is_media_type = (
+        isinstance(block_type, str) and block_type in _ALPHA_SEARCH_MEDIA_TYPES
+    )
     has_media_key = "file_id" in block or any(
         key in block for key in _ALPHA_SEARCH_MEDIA_URI_KEYS
     )
-    if block_type not in _ALPHA_SEARCH_MEDIA_TYPES and not has_media_key:
+    if not is_media_type and not has_media_key:
         return
-    if block.get("file_id") is not None and not bridge.allow_remote_media:
+    raw_file_id = block.get("file_id")
+    if (
+        raw_file_id is not None
+        and (is_media_type or isinstance(raw_file_id, str))
+        and not bridge.allow_remote_media
+    ):
         raise BridgePolicyError(
             "Bridged media content in /v1/alpha/search input cannot reference a "
             "provider 'file_id'; send an inline 'data:' URI instead."
@@ -644,10 +802,12 @@ async def inspect_alpha_search_request_impl(
     supported. Outgoing payloads are built from an explicit allowlist of
     Codex `SearchRequest` fields; `max_output_tokens` is preserved as a
     response-size budget, while `reasoning` is forwarded only when
-    `bridge.forward_generation_config` is `True`. Because `/v1/alpha/search`
-    returns no token usage and is not an assistant turn, this route emits no
-    `ModelEvent` (Codex feeds the returned `output` text into the next
-    `/v1/responses` turn as a `function_call_output`).
+    `bridge.forward_generation_config` is `True`. Shares the model's connection
+    pool (`Model._connection_concurrency`) with `Model.generate()` and
+    validates responses against Codex `SearchResponse`. Because
+    `/v1/alpha/search` returns no token usage and is not an assistant turn,
+    this route emits no `ModelEvent` (Codex feeds the returned `output` text
+    into the next `/v1/responses` turn as a `function_call_output`).
     """
     _reject_previous_response_id(json_data)
     bridge_model_name = client_request_string(json_data.get("model", None), "model")
@@ -734,23 +894,37 @@ async def inspect_alpha_search_request_impl(
     client_settings = client_tool_options(settings) if settings is not None else {}
 
     # Preserve equivalent `external_web_access` aliases (e.g. "live" vs True,
-    # "cached" vs False) without triggering a spurious override warning.
+    # "cached" vs False) without triggering a spurious override warning, and
+    # avoid Python's 1 == True / 0 == False silently dropping non-bool ints.
     eval_access = eval_options.get("external_web_access", True)
     client_access = client_settings.get("external_web_access")
     equivalent_access: Any = None
     has_equivalent_access = False
-    if "external_web_access" in client_settings and (
-        not isinstance(client_access, int) or isinstance(client_access, bool)
-    ):
-        eval_rank = _alpha_search_access_rank(eval_access)
-        client_rank = _alpha_search_access_rank(client_access)
-        if (
-            eval_rank is not None
-            and client_rank is not None
-            and eval_rank == client_rank
-        ):
-            has_equivalent_access = True
-            equivalent_access = client_settings.pop("external_web_access")
+    ignored_int_access: dict[str, Any] | None = None
+    if "external_web_access" in client_settings:
+        if isinstance(client_access, int) and not isinstance(client_access, bool):
+            ignored_int_access = {
+                "external_web_access": client_settings.pop("external_web_access")
+            }
+        else:
+            eval_rank = _alpha_search_access_rank(eval_access)
+            client_rank = _alpha_search_access_rank(client_access)
+            if (
+                eval_rank is not None
+                and client_rank is not None
+                and eval_rank == client_rank
+            ):
+                has_equivalent_access = True
+                equivalent_access = client_settings.pop("external_web_access")
+
+    if ignored_int_access is not None:
+        warn_ignored_client_setting(
+            bridge,
+            "/v1/alpha/search settings",
+            ignored_int_access,
+            {},
+            "set them with the bridge's web_search option",
+        )
 
     governed_options = eval_tool_options(
         bridge,
@@ -786,28 +960,32 @@ async def inspect_alpha_search_request_impl(
     if effective_settings:
         payload["settings"] = effective_settings
 
-    config = resolve_generate_config(model, GenerateConfig(extra_headers=headers))
+    from inspect_ai._control.pause import wait_generate_dispatch
+
+    merged_headers = resolve_generate_config(
+        model, GenerateConfig(extra_headers=headers)
+    ).extra_headers
+    config = model._resolve_config(GenerateConfig(extra_headers=merged_headers))
     _check_limits_before_dispatch(model)
     model.verify_model_apis()
     model._refuse_redacted_credentials(config)
 
-    await model.api._client_requests.wait_available()
-    with model.api._client_requests.request():
-        response = await model.api.client.post(
-            "/alpha/search",
-            cast_to=object,
-            body=payload,
-            options={"headers": config.extra_headers} if config.extra_headers else {},
-        )
-    if not isinstance(response, dict):
-        raise ModelGenerateError(
-            f"Unexpected /alpha/search response type from provider: {type(response).__name__}",
-            status_code=502,
-            provider_message=(
-                f"Upstream /alpha/search returned {type(response).__name__} instead of a JSON object"
-            ),
-        )
-    return cast(dict[str, JsonValue], response)
+    async with model._connection_concurrency(config) as connection:
+        await wait_generate_dispatch(model, connection)
+        await model.api._client_requests.wait_available()
+        # A concurrent call can hit a limit while queued for a slot or refresh.
+        _check_limits_before_dispatch(model)
+        model.verify_model_apis()
+        with model.api._client_requests.request():
+            response = await model.api.client.post(
+                "/alpha/search",
+                cast_to=object,
+                body=payload,
+                options=(
+                    {"headers": config.extra_headers} if config.extra_headers else {}
+                ),
+            )
+    return _validate_alpha_search_response(response)
 
 
 def _reject_previous_response_id(json_data: dict[str, Any]) -> None:

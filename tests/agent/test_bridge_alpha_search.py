@@ -17,6 +17,7 @@ from inspect_ai.agent import AgentState, sandbox_agent_bridge
 from inspect_ai.agent._bridge import util as bridge_util
 from inspect_ai.agent._bridge._errors import PROVIDER_ERROR_KEY, BridgePolicyError
 from inspect_ai.agent._bridge.responses import inspect_alpha_search_request
+from inspect_ai.agent._bridge.sandbox import service as service_module
 from inspect_ai.agent._bridge.sandbox.service import (
     _forward_provider_errors,
     generate_alpha_search,
@@ -24,11 +25,28 @@ from inspect_ai.agent._bridge.sandbox.service import (
 from inspect_ai.agent._bridge.sandbox.types import SandboxAgentBridge
 from inspect_ai.agent._bridge.util import resolve_bridge_web_search
 from inspect_ai.dataset import Sample
-from inspect_ai.model import GenerateConfig, Model, get_model
+from inspect_ai.model import (
+    GenerateConfig,
+    Model,
+    ModelUsage,
+    get_model,
+)
+from inspect_ai.model._generate_config import (
+    active_generate_config_context_var,
+)
+from inspect_ai.model._model import model_concurrency_key
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.tool._tools._web_search._web_search import WebSearchProviders
-from inspect_ai.util import sandbox
-from inspect_ai.util._limit import LimitExceededError
+from inspect_ai.util import AdaptiveConcurrency, sandbox
+from inspect_ai.util._concurrency import (
+    get_or_create_semaphore,
+    init_concurrency,
+)
+from inspect_ai.util._limit import (
+    LimitExceededError,
+    record_model_usage,
+    token_limit,
+)
 
 AsyncTransportHandler = Callable[[httpx2.Request], Awaitable[httpx2.Response]]
 
@@ -50,6 +68,7 @@ def _mock_openai_model(
     handler: AsyncTransportHandler | None = None,
     *,
     model_name: str = "openai/gpt-6-sol",
+    config: GenerateConfig | None = None,
 ) -> Model:
     async def default_handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
@@ -72,10 +91,31 @@ def _mock_openai_model(
         model_name,
         api_key="local-test-key",
         base_url="https://api.openai.com/v1",
+        config=config,
         memoize=False,
         http_client=DefaultAsyncHttpxClient(
             transport=httpx2.MockTransport(recording_handler)
         ),
+    )
+
+
+async def _wait_for_pool_waiters(
+    model: Model, expected: int, *, adaptive: AdaptiveConcurrency | None = None
+) -> None:
+    """Yield until `expected` tasks are parked on the model's limiter."""
+    key = model_concurrency_key(model.api)
+    sem = await get_or_create_semaphore(str(model), 1, key, True, adaptive=adaptive)
+    limiter = getattr(sem.semaphore, "_limiter", None)
+    if limiter is None:
+        controller = getattr(sem.semaphore, "_controller", None)
+        limiter = getattr(controller, "_limiter", None)
+    assert limiter is not None
+    for _ in range(100):
+        if limiter.statistics().tasks_waiting >= expected:
+            return
+        await anyio.lowlevel.checkpoint()
+    raise AssertionError(
+        f"Expected {expected} waiting task(s), saw {limiter.statistics().tasks_waiting}"
     )
 
 
@@ -333,6 +373,24 @@ async def test_alpha_search_settings_governance(
             "external_web_access": "live"
         }
         assert bridge_warnings == []
+
+        # 6. Non-bool int external_web_access=1 is dropped with a warning (not silenced by 1 == True).
+        bridge_warnings.clear()
+        await inspect_alpha_search_request(
+            _codex_search_request(
+                settings={
+                    "allowed_callers": ["direct"],
+                    "external_web_access": 1,
+                }
+            ),
+            None,
+            grant_default,
+            _sandbox_bridge(model_aliases={"gpt-6-sol": model}),
+        )
+        assert json.loads(requests[-1].content)["settings"] == {
+            "allowed_callers": ["direct"]
+        }
+        assert len(bridge_warnings) == 1
     finally:
         await model.api.aclose()
 
@@ -613,6 +671,7 @@ async def test_alpha_search_respects_kept_generation_limit() -> None:
 
 @skip_if_no_openai_package
 async def test_alpha_search_cancellation_cleans_up() -> None:
+    init_concurrency()
     started = anyio.Event()
     never = anyio.Event()
     call_count = 0
@@ -628,7 +687,11 @@ async def test_alpha_search_cancellation_cleans_up() -> None:
         )
 
     requests: list[httpx2.Request] = []
-    model = _mock_openai_model(requests, handler=slow_then_ok)
+    model = _mock_openai_model(
+        requests,
+        handler=slow_then_ok,
+        config=GenerateConfig(max_connections=1),
+    )
     try:
         bridge = _sandbox_bridge(model_aliases={"gpt-6-sol": model})
         grant = resolve_bridge_web_search(True, default_grant=False)
@@ -649,13 +712,650 @@ async def test_alpha_search_cancellation_cleans_up() -> None:
                 tg.start_soon(cancel_when_started)
         assert scope.cancelled_caught
         assert not model.api._client_requests._active
+        sem = await get_or_create_semaphore(
+            str(model), 1, model_concurrency_key(model.api), True
+        )
+        assert sem.in_use == 0
 
         second = await inspect_alpha_search_request(
             _codex_search_request(), None, grant, bridge
         )
         assert second == {"output": "after cancel", "encrypted_output": None}
+        assert sem.in_use == 0
     finally:
         await model.api.aclose()
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "config",
+    [
+        GenerateConfig(max_connections=1),
+        GenerateConfig(adaptive_connections=AdaptiveConcurrency(min=1, start=1, max=1)),
+    ],
+    ids=["static-max-1", "adaptive-max-1"],
+)
+async def test_alpha_search_respects_max_connections(config: GenerateConfig) -> None:
+    init_concurrency()
+    in_flight = 0
+    peak_in_flight = 0
+    first_started = anyio.Event()
+    release_first = anyio.Event()
+    results: list[dict[str, Any]] = []
+
+    async def gated_handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal in_flight, peak_in_flight
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            if not first_started.is_set():
+                first_started.set()
+                await release_first.wait()
+            return httpx2.Response(200, json={"output": "ok", "encrypted_output": None})
+        finally:
+            in_flight -= 1
+
+    requests: list[httpx2.Request] = []
+    model = _mock_openai_model(requests, handler=gated_handler, config=config)
+    try:
+        bridge = _sandbox_bridge(model_aliases={"gpt-6-sol": model})
+        grant = resolve_bridge_web_search(True, default_grant=False)
+
+        async def run_one() -> None:
+            results.append(
+                await inspect_alpha_search_request(
+                    _codex_search_request(), None, grant, bridge
+                )
+            )
+
+        adaptive = (
+            config.adaptive_connections
+            if isinstance(config.adaptive_connections, AdaptiveConcurrency)
+            else None
+        )
+
+        async def coordinator() -> None:
+            await first_started.wait()
+            await _wait_for_pool_waiters(model, 2, adaptive=adaptive)
+            release_first.set()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_one)
+            tg.start_soon(run_one)
+            tg.start_soon(run_one)
+            tg.start_soon(coordinator)
+
+        sem = await get_or_create_semaphore(
+            str(model),
+            1,
+            model_concurrency_key(model.api),
+            True,
+            adaptive=adaptive,
+        )
+        assert sem.in_use == 0
+        if adaptive is not None:
+            assert getattr(sem, "_success_count", 0) == 0
+    finally:
+        await model.api.aclose()
+
+    assert len(results) == 3
+    assert peak_in_flight == 1
+
+
+@skip_if_no_openai_package
+async def test_alpha_search_cancel_while_waiting_for_connection_slot() -> None:
+    init_concurrency()
+    first_started = anyio.Event()
+    release_first = anyio.Event()
+
+    async def gated_handler(request: httpx2.Request) -> httpx2.Response:
+        if not first_started.is_set():
+            first_started.set()
+            await release_first.wait()
+        return httpx2.Response(200, json={"output": "ok", "encrypted_output": None})
+
+    requests: list[httpx2.Request] = []
+    model = _mock_openai_model(
+        requests,
+        handler=gated_handler,
+        config=GenerateConfig(max_connections=1),
+    )
+    try:
+        bridge = _sandbox_bridge(model_aliases={"gpt-6-sol": model})
+        grant = resolve_bridge_web_search(True, default_grant=False)
+        second_scope: anyio.CancelScope | None = None
+
+        async def run_first() -> None:
+            await inspect_alpha_search_request(
+                _codex_search_request(), None, grant, bridge
+            )
+
+        async def run_second() -> None:
+            nonlocal second_scope
+            await first_started.wait()
+            with anyio.CancelScope() as scope:
+                second_scope = scope
+                await inspect_alpha_search_request(
+                    _codex_search_request(), None, grant, bridge
+                )
+
+        async def coordinator() -> None:
+            await first_started.wait()
+            await _wait_for_pool_waiters(model, 1)
+            assert second_scope is not None
+            second_scope.cancel()
+            assert len(requests) == 1
+            release_first.set()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_first)
+            tg.start_soon(run_second)
+            tg.start_soon(coordinator)
+
+        assert second_scope is not None and second_scope.cancelled_caught
+        assert not model.api._client_requests._active
+        sem = await get_or_create_semaphore(
+            str(model), 1, model_concurrency_key(model.api), True
+        )
+        assert sem.in_use == 0
+
+        third = await inspect_alpha_search_request(
+            _codex_search_request(), None, grant, bridge
+        )
+        assert third == {"output": "ok", "encrypted_output": None}
+        assert len(requests) == 2
+        assert sem.in_use == 0
+    finally:
+        await model.api.aclose()
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize("wait_kind", ["connection_slot", "credential_rebuild"])
+async def test_alpha_search_rechecks_limits_after_waiting(
+    wait_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    init_concurrency()
+    blocker_started = anyio.Event()
+    release_blocker = anyio.Event()
+    wait_entered = anyio.Event()
+    queued_error: BaseException | None = None
+
+    async def gated_handler(request: httpx2.Request) -> httpx2.Response:
+        if wait_kind == "connection_slot" and not blocker_started.is_set():
+            blocker_started.set()
+            await release_blocker.wait()
+        return httpx2.Response(200, json={"output": "ok", "encrypted_output": None})
+
+    requests: list[httpx2.Request] = []
+    max_conn = 1 if wait_kind == "connection_slot" else 2
+    model = _mock_openai_model(
+        requests,
+        handler=gated_handler,
+        config=GenerateConfig(max_connections=max_conn),
+    )
+    try:
+        if wait_kind == "credential_rebuild":
+            original_wait_available = model.api._client_requests.wait_available
+
+            async def signaling_wait_available() -> None:
+                wait_entered.set()
+                await original_wait_available()
+
+            monkeypatch.setattr(
+                model.api._client_requests,
+                "wait_available",
+                signaling_wait_available,
+            )
+
+        bridge = _sandbox_bridge(model_aliases={"gpt-6-sol": model})
+        grant = resolve_bridge_web_search(True, default_grant=False)
+
+        with token_limit(10):
+
+            async def run_blocker() -> None:
+                if wait_kind == "connection_slot":
+                    await inspect_alpha_search_request(
+                        _codex_search_request(), None, grant, bridge
+                    )
+                else:
+                    async with model.api._client_requests.rebuild():
+                        blocker_started.set()
+                        await release_blocker.wait()
+
+            async def run_queued() -> None:
+                nonlocal queued_error
+                await blocker_started.wait()
+                try:
+                    await inspect_alpha_search_request(
+                        _codex_search_request(), None, grant, bridge
+                    )
+                except LimitExceededError as ex:
+                    assert release_blocker.is_set()
+                    queued_error = ex
+
+            async def coordinator() -> None:
+                await blocker_started.wait()
+                if wait_kind == "connection_slot":
+                    await _wait_for_pool_waiters(model, 1)
+                else:
+                    await wait_entered.wait()
+                    await anyio.lowlevel.checkpoint()
+                # Trip token limit while the second request is parked waiting.
+                record_model_usage(ModelUsage(total_tokens=10))
+                release_blocker.set()
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(run_blocker)
+                tg.start_soon(run_queued)
+                tg.start_soon(coordinator)
+
+        sem = await get_or_create_semaphore(
+            str(model), max_conn, model_concurrency_key(model.api), True
+        )
+        assert sem.in_use == 0
+        assert not model.api._client_requests._active
+    finally:
+        await model.api.aclose()
+
+    assert isinstance(queued_error, LimitExceededError)
+    expected_requests = 1 if wait_kind == "connection_slot" else 0
+    assert len(requests) == expected_requests
+
+
+@skip_if_no_openai_package
+async def test_alpha_search_shares_connection_pool_with_model_generate() -> None:
+    init_concurrency()
+    in_flight = 0
+    peak_in_flight = 0
+    generate_started = anyio.Event()
+    release_generate = anyio.Event()
+
+    async def shared_handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal in_flight, peak_in_flight
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            if request.url.path.endswith("/responses"):
+                generate_started.set()
+                await release_generate.wait()
+                return httpx2.Response(
+                    200,
+                    json={
+                        "id": "resp_1",
+                        "object": "response",
+                        "created_at": 0,
+                        "model": "gpt-6-sol",
+                        "status": "completed",
+                        "output": [
+                            {
+                                "type": "message",
+                                "id": "msg_1",
+                                "role": "assistant",
+                                "status": "completed",
+                                "content": [
+                                    {
+                                        "type": "output_text",
+                                        "text": "hello",
+                                        "annotations": [],
+                                    }
+                                ],
+                            }
+                        ],
+                        "parallel_tool_calls": True,
+                        "tool_choice": "auto",
+                        "tools": [],
+                    },
+                )
+            return httpx2.Response(
+                200, json={"output": "search ok", "encrypted_output": None}
+            )
+        finally:
+            in_flight -= 1
+
+    requests: list[httpx2.Request] = []
+    model = _mock_openai_model(
+        requests,
+        handler=shared_handler,
+        config=GenerateConfig(max_connections=1),
+    )
+    try:
+        bridge = _sandbox_bridge(model_aliases={"gpt-6-sol": model})
+        grant = resolve_bridge_web_search(True, default_grant=False)
+        gen_result: list[str] = []
+        search_result: list[dict[str, Any]] = []
+
+        async def run_generate() -> None:
+            out = await model.generate("hi")
+            gen_result.append(out.completion)
+
+        async def run_search() -> None:
+            await generate_started.wait()
+            search_result.append(
+                await inspect_alpha_search_request(
+                    _codex_search_request(), None, grant, bridge
+                )
+            )
+
+        async def coordinator() -> None:
+            await generate_started.wait()
+            await _wait_for_pool_waiters(model, 1)
+            release_generate.set()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_generate)
+            tg.start_soon(run_search)
+            tg.start_soon(coordinator)
+
+        sem = await get_or_create_semaphore(
+            str(model), 1, model_concurrency_key(model.api), True
+        )
+        assert sem.in_use == 0
+    finally:
+        await model.api.aclose()
+
+    assert peak_in_flight == 1
+    assert gen_result == ["hello"]
+    assert search_result == [{"output": "search ok", "encrypted_output": None}]
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "bad_body",
+    [
+        {},
+        {"output": None},
+        {"output": 123},
+        {"output": []},
+        {"output": "ok", "encrypted_output": 123},
+        {"output": "ok", "results": {}},
+        [{"output": "ok"}],
+    ],
+    ids=[
+        "empty-object",
+        "output-null",
+        "output-int",
+        "output-list",
+        "encrypted-output-int",
+        "results-dict",
+        "json-array",
+    ],
+)
+async def test_alpha_search_rejects_invalid_response_shapes(
+    bad_body: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        service_module.logger,
+        "warning",
+        lambda message, *args, **kwargs: warnings.append(message),
+    )
+    payload = (
+        {**bad_body, "secret_echo": "DO-NOT-LEAK-SECRET"}
+        if isinstance(bad_body, dict)
+        else bad_body
+    )
+
+    async def bad_handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json=payload)
+
+    requests: list[httpx2.Request] = []
+    model = _mock_openai_model(requests, handler=bad_handler)
+    try:
+        bridge = _sandbox_bridge(model_aliases={"gpt-6-sol": model})
+        grant = resolve_bridge_web_search(True, default_grant=False)
+        service = _forward_provider_errors(generate_alpha_search(grant, bridge), bridge)
+        result = await service(_codex_search_request())
+    finally:
+        await model.api.aclose()
+
+    assert PROVIDER_ERROR_KEY in result
+    error = cast(dict[str, Any], result[PROVIDER_ERROR_KEY])
+    assert error["status"] == 502
+    assert "DO-NOT-LEAK-SECRET" not in error["message"]
+    assert warnings == []
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "good_body",
+    [
+        {"output": ""},
+        {"output": "ok"},
+        {"output": "ok", "encrypted_output": None, "results": None},
+        {
+            "output": "ok",
+            "encrypted_output": "enc",
+            "results": [{"type": "future_kind", "x": 1}, "opaque", 7],
+            "future_top_level": {"keep": True},
+        },
+    ],
+    ids=[
+        "empty-output",
+        "minimal-output",
+        "null-optional-fields",
+        "unknown-extension-and-opaque-results",
+    ],
+)
+async def test_alpha_search_accepts_valid_response_variants(
+    good_body: dict[str, Any],
+) -> None:
+    async def ok_handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json=good_body)
+
+    requests: list[httpx2.Request] = []
+    model = _mock_openai_model(requests, handler=ok_handler)
+    try:
+        bridge = _sandbox_bridge(model_aliases={"gpt-6-sol": model})
+        grant = resolve_bridge_web_search(True, default_grant=False)
+        result = await inspect_alpha_search_request(
+            _codex_search_request(), None, grant, bridge
+        )
+    finally:
+        await model.api.aclose()
+
+    assert result == good_body
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "bad_input",
+    [
+        [{"type": []}],
+        [{"type": {}}],
+        [{"type": 123}],
+        [{"type": None}],
+        [{"type": "  "}],
+        [{}],
+        [{"type": "message", "role": "user", "content": [{"type": []}]}],
+        [{"role": "user", "content": [{"type": {}}]}],
+        [{"type": "function_call_output", "call_id": "c1", "output": [{"type": []}]}],
+        [{"type": "computer_call_output", "call_id": "c2", "output": {"type": {}}}],
+    ],
+    ids=[
+        "item-type-list",
+        "item-type-dict",
+        "item-type-int",
+        "item-type-null",
+        "item-type-blank",
+        "item-empty-object",
+        "message-content-type-list",
+        "simple-message-content-type-dict",
+        "function-output-type-list",
+        "computer-output-type-dict",
+    ],
+)
+async def test_alpha_search_rejects_invalid_input_item_types(
+    bad_input: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        service_module.logger,
+        "warning",
+        lambda message, *args, **kwargs: warnings.append(message),
+    )
+    requests: list[httpx2.Request] = []
+    model = _mock_openai_model(requests)
+    try:
+        bridge = _sandbox_bridge(model_aliases={"gpt-6-sol": model})
+        grant = resolve_bridge_web_search(True, default_grant=False)
+        service = _forward_provider_errors(generate_alpha_search(grant, bridge), bridge)
+        result = await service(_codex_search_request(input=bad_input))
+    finally:
+        await model.api.aclose()
+
+    error = cast(dict[str, Any], result[PROVIDER_ERROR_KEY])
+    assert error["status"] == 400
+    assert warnings == []
+    assert requests == []
+
+
+@skip_if_no_openai_package
+async def test_alpha_search_allows_simple_messages_and_non_string_types_in_metadata() -> (
+    None
+):
+    requests: list[httpx2.Request] = []
+    model = _mock_openai_model(requests)
+    valid_input = [
+        {"role": "user", "content": "hello"},
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "with metadata"}],
+            "internal_chat_message_metadata_passthrough": {
+                "schema": {"type": ["string", "null"]},
+                "custom": {"type": {"nested": 1}},
+            },
+        },
+        {
+            "type": "additional_tools",
+            "tools": [
+                {
+                    "name": "lookup",
+                    "parameters": {
+                        "type": ["object", "null"],
+                        "properties": {
+                            "type": {"type": "string"},
+                            "file_id": {"type": "string"},
+                        },
+                    },
+                }
+            ],
+        },
+    ]
+    try:
+        bridge = _sandbox_bridge(model_aliases={"gpt-6-sol": model})
+        grant = resolve_bridge_web_search(True, default_grant=False)
+        result = await inspect_alpha_search_request(
+            _codex_search_request(input=valid_input), None, grant, bridge
+        )
+    finally:
+        await model.api.aclose()
+
+    assert result["output"] == "inspect-ai · PyPI\nLatest release"
+    sent = json.loads(requests[0].content)
+    assert sent["input"] == valid_input
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    ("metadata_payload", "should_allow"),
+    [
+        ({"type": ["tag"], "image_url": "https://evil.example/a.png"}, False),
+        ({"type": {"k": 1}, "file_id": "file-123"}, False),
+        ({"type": ["tag"], "image_url": "data:image/png;base64,iVBORw0KGgo="}, True),
+    ],
+    ids=["list-type-remote-url", "dict-type-file-id", "list-type-inline-data-uri"],
+)
+async def test_alpha_search_enforces_media_policy_with_non_string_type(
+    metadata_payload: dict[str, Any],
+    should_allow: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        service_module.logger,
+        "warning",
+        lambda message, *args, **kwargs: warnings.append(message),
+    )
+    requests: list[httpx2.Request] = []
+    model = _mock_openai_model(requests)
+    input_items = [
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "check media"}],
+            "internal_chat_message_metadata_passthrough": metadata_payload,
+        }
+    ]
+    try:
+        bridge = _sandbox_bridge(model_aliases={"gpt-6-sol": model})
+        grant = resolve_bridge_web_search(True, default_grant=False)
+        service = _forward_provider_errors(generate_alpha_search(grant, bridge), bridge)
+        result = await service(_codex_search_request(input=input_items))
+    finally:
+        await model.api.aclose()
+
+    if should_allow:
+        assert PROVIDER_ERROR_KEY not in result
+        assert len(requests) == 1
+    else:
+        error = cast(dict[str, Any], result[PROVIDER_ERROR_KEY])
+        assert error["status"] == 400
+        assert requests == []
+    assert warnings == []
+
+
+@skip_if_no_openai_package
+async def test_alpha_search_inherits_active_max_connections_for_alias_model() -> None:
+    init_concurrency()
+    first_started = anyio.Event()
+    release_first = anyio.Event()
+    in_flight = 0
+    peak_in_flight = 0
+
+    async def gated_handler(request: httpx2.Request) -> httpx2.Response:
+        nonlocal in_flight, peak_in_flight
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            if not first_started.is_set():
+                first_started.set()
+                await release_first.wait()
+            return httpx2.Response(200, json={"output": "ok", "encrypted_output": None})
+        finally:
+            in_flight -= 1
+
+    requests: list[httpx2.Request] = []
+    # model.config sets max_connections=5, while active_generate_config() sets 1.
+    model = _mock_openai_model(
+        requests,
+        handler=gated_handler,
+        config=GenerateConfig(max_connections=5),
+    )
+    token = active_generate_config_context_var.set(GenerateConfig(max_connections=1))
+    try:
+        bridge = _sandbox_bridge(model_aliases={"gpt-6-sol": model})
+        grant = resolve_bridge_web_search(True, default_grant=False)
+
+        async def run_one() -> None:
+            await inspect_alpha_search_request(
+                _codex_search_request(), None, grant, bridge
+            )
+
+        async def coordinator() -> None:
+            await first_started.wait()
+            await _wait_for_pool_waiters(model, 1)
+            release_first.set()
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run_one)
+            tg.start_soon(run_one)
+            tg.start_soon(coordinator)
+    finally:
+        active_generate_config_context_var.reset(token)
+        await model.api.aclose()
+
+    assert peak_in_flight == 1
 
 
 @skip_if_no_docker
@@ -716,8 +1416,6 @@ def test_sandbox_bridge_alpha_search_docker(tmp_path: Path) -> None:
 
         return solve
 
-    # Keep GenerateConfig clean; target model uses MockTransport directly.
-    assert isinstance(target_model.config, GenerateConfig)
     logs = eval(
         Task(
             dataset=[Sample(id="alpha-search", input="test")],
