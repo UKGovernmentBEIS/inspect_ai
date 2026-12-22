@@ -352,6 +352,11 @@ class TaskSidecars:
                     if registration.tally.held_at is None:
                         registration.tally.held_at = anyio.current_time()
                     last = result.get("final")
+                    if final and isinstance(last, bool):
+                        # at once, and not as the copy settles: a late call of
+                        # the attempt may be refused while another sidecar of
+                        # the copy is still asked
+                        registration.tally.closed = True
                     answered.append(
                         (
                             registration,

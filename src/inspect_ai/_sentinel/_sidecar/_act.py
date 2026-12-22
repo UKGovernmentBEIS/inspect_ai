@@ -217,10 +217,14 @@ async def refusal_after_error(
         await cancel_paused_call(received)
     # A sidecar the task requires that keeps no record of the call may have
     # lost the eval in a restart, and what it holds for the attempt may have
-    # begun afresh since, so it is never copied, as for a lost sample.
-    if lost_sample(
-        received.looked, received.registered_beforehand
-    ) or unknown_to_required(received.looked, received.mode):
+    # begun afresh since, so it is never copied, as for a lost sample. Not
+    # once the sidecar closed the attempt: it refuses a later call of the
+    # attempt and keeps no record of it, as for a lost eval. A restart since
+    # is found when the task is registered again.
+    closed = received.registration is not None and received.registration.tally.closed
+    if lost_sample(received.looked, received.registered_beforehand) or (
+        unknown_to_required(received.looked, received.mode) and not closed
+    ):
         _note_lost(received)
     unjudged_error(
         received.looked, error, received.registered_beforehand, received.mode

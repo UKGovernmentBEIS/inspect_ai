@@ -131,6 +131,9 @@ class StandInSidecar:
     closed: dict[str, str] = field(default_factory=dict)
     """The attempt at each sample that a `sample_result` closed, by the sample's uuid. A later model call of it is refused, as a sidecar refuses it."""
 
+    _unkept: set[str] = field(default_factory=set)
+    """The `x-irid` of each model call refused as a closed attempt's, which `request_result` says it has no record of, as a sidecar keeps none."""
+
     _judging: dict[tuple[str, str], int] = field(default_factory=dict)
     """How many model calls of each sample's attempt are held, or were when their client gave up on them: a sidecar goes on judging a call its client abandoned."""
 
@@ -250,6 +253,7 @@ class StandInSidecar:
                 if self.closed.get(named["sample_uuid"]) == named["attempt"]:
                     ended = "This sample has ended."
                     self.refused.append(ended)
+                    self._unkept.add(request.headers["x-irid"])
                     return httpx2.Response(
                         400, json={"error": {"type": "error", "message": ended}}
                     )
@@ -402,7 +406,11 @@ class StandInSidecar:
                     **self.judging[params["id"]],
                 }
                 if params["id"] in self.judgments
-                else {}
+                else (
+                    {"id": params["id"], "records": "unknown"}
+                    if params["id"] in self._unkept
+                    else {}
+                )
             )
         if method == "sample_result":
             # a sidecar's answer always holds the store, if only an empty one
