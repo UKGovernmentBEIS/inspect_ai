@@ -281,8 +281,8 @@ async def recover_eval_log_async(
     for url in (log, output):
         if url is not None and is_s3_glob(url):
             raise RecoveryNotAvailable(
-                f"{url} cannot be recovered: an S3 path with '*', '?' or '[' "
-                "is not supported."
+                f"{url} cannot be recovered: an S3 path with a '?', or "
+                "with a '#' and a '*' or '[', is not supported."
             )
 
     # Step 1: Read the crashed .eval file metadata

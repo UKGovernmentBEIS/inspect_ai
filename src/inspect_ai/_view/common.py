@@ -521,8 +521,8 @@ async def get_log_info(
 async def delete_log(log_file: str) -> None:
     if is_s3_glob(log_file):
         raise ValueError(
-            f"{log_file} cannot be deleted: an S3 name with '*', '?' or '[' "
-            "is not supported."
+            f"{log_file} cannot be deleted: an S3 name with a '?', or with a "
+            "'#' and a '*' or '[', is not supported."
         )
     fs = filesystem(log_file)
     fs.rm(log_file)

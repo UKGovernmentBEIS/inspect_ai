@@ -2444,7 +2444,7 @@ def latest_completed_task_eval_logs(
                     continue
                 if is_s3_glob(id_log.info.name):
                     logger.info(
-                        f"Not removing '{id_log.info.name}': it has a '*', '?' or '['"
+                        f"Not removing '{id_log.info.name}': S3 would read it as a glob"
                     )
                     continue
                 try:

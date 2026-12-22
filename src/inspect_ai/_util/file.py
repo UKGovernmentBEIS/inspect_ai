@@ -517,8 +517,16 @@ class FileSystem:
 
 
 def is_s3_glob(path: str) -> bool:
-    """Whether s3fs `rm`, `mv` and `find` would read `path` as a glob pattern."""
-    return any(c in path for c in "*?[") and filesystem(path).is_s3()
+    """Whether `path` is an S3 path with a `#` or `?` that s3fs would glob.
+
+    s3fs `rm`, `mv` and `find` read `*`, `?` and `[` as a glob. Only paths
+    with a `#` or `?` are refused; other names are handled as before.
+    """
+    return (
+        any(c in path for c in "#?")
+        and any(c in path for c in "*?[")
+        and filesystem(path).is_s3()
+    )
 
 
 def filesystem(path: str, fs_options: dict[str, Any] = {}) -> FileSystem:

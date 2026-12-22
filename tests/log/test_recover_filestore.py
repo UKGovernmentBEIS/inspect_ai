@@ -2230,6 +2230,32 @@ async def test_recover_s3_log_under_a_glob_directory_is_refused(
     assert _s3_keys(s3, f"{root}/{neighbor_dir}/") == neighbor
 
 
+# a glob character without '#' or '?' is recovered as on main
+@skip_if_trio
+@pytest.mark.parametrize("name", ["jobs*1", "jobs[1]"])
+async def test_recover_s3_log_under_a_plain_glob_directory_runs(
+    mock_s3: None, tmp_path: Path, name: str
+) -> None:
+    import boto3
+    import shortuuid
+
+    s3 = boto3.client("s3")
+    root = f"glob-{shortuuid.uuid()}"
+    eval_path, _ = _create_filestore_fixture(str(tmp_path), num_segments=2)
+    _write_crashed_eval(eval_path)
+    _upload_tree(s3, str(tmp_path), f"{root}/{name}")
+
+    async with AsyncFilesystem():
+        log = await recover_eval_log_async(
+            f"s3://test-bucket/{root}/{name}/test.eval",
+            output=str(tmp_path / "recovered.eval"),
+            cleanup=False,
+            _db_dir=tmp_path / "empty_db_dir",
+        )
+
+    assert log.samples is not None and len(log.samples) == 1
+
+
 # s3fs reads `s3://bucket//x` as the key `/x`, the recorder writes `x`: the
 # check for an earlier recovery missed it and recovery replaced it
 @skip_if_trio

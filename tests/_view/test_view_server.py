@@ -3957,3 +3957,35 @@ def test_fastapi_log_delete_of_an_s3_glob_name_is_refused(
     for stem in (name, neighbor):
         body = s3.get_object(Bucket="test-bucket", Key=f"{root}/{stem}.eval")["Body"]
         assert body.read() == stem.encode()
+
+
+# a glob character without '#' or '?' is deleted as on main
+@pytest.mark.parametrize("name", ["run*1"])
+def test_fastapi_log_delete_of_a_plain_s3_glob_name_deletes_it(
+    mock_s3: None, name: str
+) -> None:
+    import boto3
+    import shortuuid
+
+    root = f"delete-{shortuuid.uuid()}"
+    s3 = boto3.client("s3")
+    s3.put_object(Bucket="test-bucket", Key=f"{root}/{name}.eval", Body=name)
+
+    class mapping_policy(FileMappingPolicy):
+        async def map(self, request: Request, file: str) -> str:
+            return f"s3://test-bucket/{file}"
+
+        async def unmap(self, request: Request, file: str) -> str:
+            return file.removeprefix("s3://test-bucket/")
+
+    with fastapi.testclient.TestClient(
+        fastapi_server.view_server_app(mapping_policy=mapping_policy())
+    ) as client:
+        response = client.request(
+            "DELETE",
+            f"/log-delete/{urllib.parse.quote(f'{root}/{name}.eval')}",
+            headers=FRONTEND_REQUEST_HEADERS,
+        )
+
+    assert response.status_code == 200
+    assert "Contents" not in s3.list_objects_v2(Bucket="test-bucket", Prefix=root)

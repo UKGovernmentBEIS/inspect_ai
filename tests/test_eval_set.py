@@ -619,6 +619,38 @@ def test_retry_cleanup_keeps_owned_started_log_while_its_buffer_is_in_use(
     assert not older.exists() and not buffer.db_path.exists()
 
 
+# a glob character without '#' or '?' is cleaned up as on main
+@pytest.mark.parametrize("name", ["rt*1"])
+def test_retry_cleanup_removes_an_older_s3_log_with_a_plain_glob_name(
+    mock_s3: None, name: str
+) -> None:
+    import boto3
+
+    run = uuid.uuid4().hex
+    s3 = boto3.client("s3")
+    keys = [f"{run}/{name}/earlier.eval", f"{run}/{name}/later.eval"]
+    for key in keys:
+        s3.put_object(Bucket="test-bucket", Key=key, Body=b"log")
+
+    latest_completed_task_eval_logs(
+        logs=[
+            _sweep_log(
+                f"s3://test-bucket/{key}",
+                eval_id,
+                mtime=mtime,
+                status="success",
+                run_id="mine",
+            )
+            for key, eval_id, mtime in [(keys[0], "a1", 1.0), (keys[1], "a2", 2.0)]
+        ],
+        cleanup_older=True,
+    )
+
+    listed = s3.list_objects_v2(Bucket="test-bucket", Prefix=f"{run}/")
+    assert [o["Key"] for o in listed["Contents"]] == [keys[1]]
+    s3.delete_object(Bucket="test-bucket", Key=keys[1])
+
+
 # s3fs `rm` reads '*', '?' and '[' as a glob, so removing `rt?1/earlier.eval`
 # also removed `rtA1/earlier.eval`
 @pytest.mark.parametrize("name", ["rt?1", "rt#*1", "rt#[A]1"])
