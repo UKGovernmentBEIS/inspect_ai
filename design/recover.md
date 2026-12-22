@@ -237,7 +237,7 @@ Creates a new file alongside the original: `<name>-recovered.eval`. The original
 
 The buffer DB `events` table stores the full event stream. `MessageAccumulator` (`src/inspect_ai/log/_recover/_reconstruct.py`) walks it in order to extract the messages of a recovered `EvalSample`:
 
-1. Leave out what a scorer recorded: model events with `origin="scorer"`, compactions that follow them in their span, and, in buffers from before `ModelEvent.origin`, everything in the top-level `scorers` span
+1. Leave out scoring: everything from the top-level `scorers` span to the next top-level span, and the model events of a `score()` made while solving (`origin="scorer"`)
 2. Follow the primary role only (the role of the first remaining `ModelEvent`), so that the conversations of other agents stay out
 3. Take the last such `ModelEvent`'s `input` messages + assistant output message (from `output.choices[0].message`)
 4. Handle `CompactionEvent` boundaries (summary grafts pre+post, trim prepends prefix, edit is transparent)

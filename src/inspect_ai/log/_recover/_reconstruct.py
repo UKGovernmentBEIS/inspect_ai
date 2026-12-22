@@ -496,9 +496,11 @@ class MessageAccumulator:
     turn before it stays the conversation and the output (see
     `adds_no_turn`); a failed compaction is no boundary.
 
-    Scoring is not part of the conversation either. A grader often has the
-    same role as the evaluated model (none), so a scorer's events are left out
-    by where they were recorded (see `_is_scoring`).
+    Scoring is not part of the conversation either, and a grader often has the
+    same role as the evaluated model (none). The top-level `scorers` span comes
+    after solving and ends it. `ModelEvent.origin` marks the calls of a
+    `score()` made while solving, which has no such span; buffers from before
+    `origin` cannot tell them apart.
     """
 
     def __init__(self) -> None:
@@ -509,16 +511,18 @@ class MessageAccumulator:
         self._primary_role: str | None = None
         self._primary_role_set = False
         self._last_event_role: str | None = None
-        self._scoring_spans: set[str | None] = set()
+        self._scoring = False
 
     def process_events(self, events: list[Event]) -> None:
         """Feed a batch of deserialized events (typically one segment)."""
         for event in events:
-            if self._is_scoring(event):
+            if isinstance(event, SpanBeginEvent) and event.parent_id is None:
+                self._scoring = event.name == SCORERS_SPAN_NAME
+            if self._scoring:
                 continue
 
             if isinstance(event, ModelEvent):
-                if adds_no_turn(event):
+                if adds_no_turn(event) or event.origin == "scorer":
                     continue
                 if not self._primary_role_set:
                     self._primary_role = event.role
@@ -559,33 +563,6 @@ class MessageAccumulator:
                             self._last_model_event.input
                         )
                     self._last_model_event = None
-
-    def _is_scoring(self, event: Event) -> bool:
-        """Whether a scorer recorded the event; call once per event, in order.
-
-        `ModelEvent.origin` decides where it was recorded. Without it (older
-        buffers) the top-level `scorers` span does, so the calls of a `score()`
-        made in a solver, which opens no span, are not recognised.
-
-        A `CompactionEvent` has no origin: it is a scorer's when the latest
-        model call in its span was, unless that `score()` has since recorded
-        its score. A span without a model call yet is taken as its parent.
-        """
-        if isinstance(event, SpanBeginEvent):
-            if (
-                event.name == SCORERS_SPAN_NAME
-                if event.parent_id is None
-                else event.parent_id in self._scoring_spans
-            ):
-                self._scoring_spans.add(event.id)
-        elif isinstance(event, ModelEvent) and event.origin is not None:
-            if event.origin == "scorer":
-                self._scoring_spans.add(event.span_id)
-            else:
-                self._scoring_spans.discard(event.span_id)
-        elif isinstance(event, ScoreEvent) and event.intermediate:
-            self._scoring_spans.discard(event.span_id)
-        return event.span_id in self._scoring_spans
 
     def result(self) -> tuple[list[ChatMessage], ModelOutput]:
         """Return accumulated (messages, output)."""
