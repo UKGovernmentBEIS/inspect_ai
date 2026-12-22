@@ -79,6 +79,7 @@ def supports_native_max_reasoning_effort(model_name: str) -> bool:
     return version is not None and version >= (5, 6)
 
 
+ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 TopEffort = Literal["high", "xhigh", "max"]
 _EFFORTS_ABOVE: dict[TopEffort, tuple[str, ...]] = {
     "high": ("xhigh", "max"),
@@ -103,9 +104,27 @@ def top_reasoning_effort_model(model_name: str) -> TopEffort:
     return "xhigh"
 
 
-def cap_reasoning_effort(
-    effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"],
-    top: TopEffort,
-) -> Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]:
+def cap_reasoning_effort(effort: ReasoningEffort, top: TopEffort) -> ReasoningEffort:
     """`effort`, or `top` when `effort` is above it."""
     return top if effort in _EFFORTS_ABOVE[top] else effort
+
+
+def accepted_reasoning_effort_model(
+    effort: ReasoningEffort, model_name: str
+) -> ReasoningEffort | None:
+    """The effort to send to an OpenAI model for `effort`, or None to send none.
+
+    A model that always reasons does not take `none`, so nothing is sent and
+    its default applies. From gpt-5.1 no model takes `minimal`, and a `-pro`
+    model takes nothing below `medium`: those get the lowest effort the model
+    takes.
+    """
+    if effort == "none":
+        return None if always_reasons_model(model_name) else effort
+    version = openai_gpt_version(model_name)
+    if version is not None and version >= (5, 1):
+        if "-pro" in model_name.lower() and effort in ("minimal", "low"):
+            return "medium"
+        if effort == "minimal":
+            return "low"
+    return effort

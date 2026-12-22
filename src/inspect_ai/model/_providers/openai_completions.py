@@ -37,7 +37,7 @@ from .._openai import (
     resolve_explicit_prompt_cache,
 )
 from .._openai_models import TopEffort, cap_reasoning_effort
-from .._openai_responses import reasons_at_effort
+from .._openai_responses import reasoning_effort_to_send, reasons_at_effort
 from .util.hooks import HttpxHooks
 
 if TYPE_CHECKING:
@@ -203,9 +203,15 @@ def completion_params_completions(
             params["max_completion_tokens"] = config.max_tokens
             del params["max_tokens"]
 
-    if openai_api.has_reasoning_options() and reasons_at_effort(
-        openai_api, config.reasoning_effort
-    ):
+    effort = config.reasoning_effort
+    if effort is not None:
+        effort = reasoning_effort_to_send(
+            openai_api, openai_api.service_model_name(), effort
+        )
+        if effort is None:
+            del params["reasoning_effort"]
+
+    if openai_api.has_reasoning_options() and reasons_at_effort(openai_api, effort):
         for param in ("temperature", "top_p", "logprobs", "top_logprobs"):
             if params.pop(param, None) is not None:
                 warn_once(
@@ -233,8 +239,7 @@ def completion_params_completions(
     ):
         del params["reasoning_effort"]
 
-    effort = params.get("reasoning_effort")
-    if effort is not None:
+    if effort is not None and "reasoning_effort" in params:
         top = _chat_completions_top_effort(openai_api)
         params["reasoning_effort"] = cap_reasoning_effort(effort, top)
         if (

@@ -27,14 +27,16 @@ eval("math.py", model="openai/gpt-6-luna", reasoning_effort="high")
 
 #### OpenAI
 
-| Inspect input                         | API value                                                             |
-|---------------------------------------|-----------------------------------------------------------------------|
-| `none`                                | reasoning omitted                                                     |
-| `minimal` / `low` / `medium` / `high` | identical                                                             |
-| `xhigh`                               | `xhigh` on GPT-5.2+; `high` on GPT-5, GPT-5.1 and the o-series        |
-| `max`                                 | `max` on GPT-5.6+; otherwise as `xhigh`                               |
+| Inspect input     | API value                                                                        |
+|-------------------|----------------------------------------------------------------------------------|
+| `none`            | `none`; left out, with a warning, for models that always reason                  |
+| `minimal`         | `low` on GPT-5.1+ (`medium` on `-pro` models); `minimal` on GPT-5                 |
+| `low`             | `low`; `medium` on `-pro` models (GPT-5.2 Pro and later)                         |
+| `medium` / `high` | identical                                                                        |
+| `xhigh`           | `xhigh` on GPT-5.2+; `high` on GPT-5, GPT-5.1 and the o-series                   |
+| `max`             | `max` on GPT-5.6+; otherwise as `xhigh`                                          |
 
-An effort above the highest a model accepts is sent as that highest effort. On Azure (`openai/azure`), where a deployment name need not name the model, nothing is lowered below `xhigh`.
+An effort above the highest a model accepts is sent as that highest effort, and `minimal` or `low` below the lowest it accepts is sent as that lowest effort. A model that always reasons rejects `none`, so Inspect sends no effort and logs a warning, and the model reasons at its default effort. On Azure (`openai/azure`), where a deployment name need not name the model, nothing is lowered below `xhigh` and `none`, `minimal` and `low` are sent unchanged.
 
 The Chat Completions API, which the `openai` provider uses when `responses_api=False` or `num_choices` is set, does not accept `max` for any model. The most Inspect sends there is `xhigh`, with a warning for GPT-5.6 and later. That API accepts `xhigh` for the o-series, so `xhigh` is sent unchanged to those models. Bedrock's Chat Completions endpoint (`openai/bedrock`) accepts `max` from GPT-5.6, so it is sent unchanged.
 
@@ -42,7 +44,7 @@ GPT-5.5 and later reason at the server default effort when `reasoning_effort` is
 
 The o-series and GPT-5 (5.0) models always reason, so Inspect drops those options for them at any effort. On the Chat Completions API, Inspect also leaves out `temperature` for `-chat` models and for Azure deployments of GPT-5 and later models, whatever the effort.
 
-GPT-6 Sol, GPT-6 Luna, and GPT-6.1 Terra accept `none` and `low` through `max` (the API rejects `minimal`) and follow the GPT-5.5+ rules above (they reason at `medium` unless `reasoning_effort` is set). GPT-6 Astra and GPT-6.1 Sol always reason: they accept `low` through `max` only, and the API rejects `none` and `minimal` with an error. They also reject `temperature`, `top_p`, and `logprobs` regardless of effort, so Inspect drops those options with a warning for these models. GPT-6.2 Astra, GPT-6.2 Sol, and GPT-6.3 Astra also always reason: the API rejects `none`, and Inspect drops `temperature`, `top_p`, and `logprobs` with a warning regardless of effort.
+GPT-6 Sol, GPT-6 Luna, and GPT-6.1 Terra accept `none` and `low` through `max` (the API rejects `minimal`, so Inspect sends `low`) and follow the GPT-5.5+ rules above (they reason at `medium` unless `reasoning_effort` is set). GPT-6 Astra and GPT-6.1 Sol always reason: they accept `low` through `max` only, so Inspect sends `minimal` as `low` and leaves `none` out with a warning. They also reject `temperature`, `top_p`, and `logprobs` regardless of effort, so Inspect drops those options with a warning for these models. GPT-6.2 Astra, GPT-6.2 Sol, and GPT-6.3 Astra also always reason: Inspect leaves `none` out with a warning, and drops `temperature`, `top_p`, and `logprobs` with a warning regardless of effort.
 
 Note that GPT-5.6 models treat `reasoning_effort` as a ceiling rather than a floor: on prompts the model judges easy it may perform no reasoning at all (producing zero reasoning tokens), even at higher effort levels.
 

@@ -1336,6 +1336,32 @@ def test_chat_completions_sampling_params_dropped_while_reasoning(
 
 
 @pytest.mark.parametrize(
+    "model_name,effort,expected",
+    [
+        ("gpt-5.4", "minimal", "low"),
+        ("gpt-6-sol", "minimal", "low"),
+        ("gpt-6.3-astra", "minimal", "low"),
+        ("bedrock/gpt-5.6-sol", "minimal", "low"),
+        ("gpt-5.4", "none", "none"),
+        ("gpt-6-astra", "none", None),
+        ("gpt-5", "minimal", "minimal"),
+        ("azure/gpt-5.4", "minimal", "minimal"),
+    ],
+)
+def test_chat_completions_effort_the_model_does_not_take(
+    model_name: str, effort: str, expected: str | None
+) -> None:
+    """The API rejects an effort the model does not take, as on the Responses API."""
+    from unittest.mock import patch
+
+    with patch("inspect_ai.model._openai_responses.warn_once") as mock_warn:
+        params = _chat_completions_params(model_name, reasoning_effort=effort)
+
+    assert params.get("reasoning_effort") == expected
+    assert mock_warn.called is (expected is None)
+
+
+@pytest.mark.parametrize(
     "model_name,effort",
     [
         ("gpt-5-chat-latest", None),

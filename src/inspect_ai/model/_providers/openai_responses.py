@@ -74,6 +74,7 @@ from .._openai_responses import (
     openai_responses_inputs,
     openai_responses_tool_choice,
     openai_responses_tools,
+    reasoning_effort_to_send,
     reasons_at_effort,
     responses_extra_body_fields,
     should_swap_todo_write,
@@ -661,8 +662,12 @@ def completion_params_responses(
     if config.seed is not None:
         unsupported_warning("seed")
 
+    effort = config.reasoning_effort
+    if effort is not None:
+        effort = reasoning_effort_to_send(model_info, model_name, effort)
+
     # models with reasoning enabled don't do sampling params
-    reasoning_enabled = reasons_at_effort(model_info, config.reasoning_effort) or (
+    reasoning_enabled = reasons_at_effort(model_info, effort) or (
         model_info.is_gpt_5_plus() and config.reasoning_mode == "pro"
     )
 
@@ -708,9 +713,9 @@ def completion_params_responses(
         params["parallel_tool_calls"] = config.parallel_tool_calls
 
     reasoning: dict[str, Any] = {}
-    if config.reasoning_effort is not None:
+    if effort is not None:
         reasoning["effort"] = cap_reasoning_effort(
-            config.reasoning_effort, model_info.top_reasoning_effort()
+            effort, model_info.top_reasoning_effort()
         )
     if config.reasoning_mode is not None:
         # passed through for all models: the API accepts "pro" wherever it can
