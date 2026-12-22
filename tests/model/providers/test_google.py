@@ -19,6 +19,7 @@ from google.genai.types import (
     Candidate,
     CodeExecutionResult,
     Content,
+    CountTokensConfig,
     ExecutableCode,
     File,
     FileState,
@@ -1250,6 +1251,46 @@ async def test_google_count_tokens_none_config_uses_default_http_timeout() -> No
     assert http_options.timeout == 3_600_000
 
 
+@pytest.mark.anyio
+async def test_google_count_tokens_preserves_request_extra_headers() -> None:
+    mock_client = _create_mock_google_count_tokens_client()
+
+    with patch("inspect_ai.model._providers.google.Client", return_value=mock_client):
+        api = GoogleGenAIAPI(
+            model_name="gemini-2.0-flash",
+            base_url=None,
+            api_key="test-key",
+        )
+
+        tokens = await api.count_tokens(
+            "Hello",
+            config=GenerateConfig(extra_headers={"x-test-header": "present"}),
+        )
+
+    assert tokens == 7
+    request_config = mock_client.aio.models.count_tokens.call_args.kwargs["config"]
+    assert isinstance(request_config, CountTokensConfig)
+    assert request_config.http_options is not None
+    assert request_config.http_options.headers == {"x-test-header": "present"}
+
+
+@pytest.mark.anyio
+async def test_google_count_tokens_no_extra_headers() -> None:
+    mock_client = _create_mock_google_count_tokens_client()
+
+    with patch("inspect_ai.model._providers.google.Client", return_value=mock_client):
+        api = GoogleGenAIAPI(
+            model_name="gemini-2.0-flash",
+            base_url=None,
+            api_key="test-key",
+        )
+
+        tokens = await api.count_tokens("Hello", config=GenerateConfig())
+
+    assert tokens == 7
+    assert mock_client.aio.models.count_tokens.call_args.kwargs["config"] is None
+
+
 def _capture_google_warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     import inspect_ai._util.logger as logger_module
     import inspect_ai.model._providers.google as google_module
@@ -1287,6 +1328,40 @@ async def test_google_count_tokens_falls_back_when_endpoint_unavailable(
     assert mock_client.aio.models.count_tokens.await_count == 1
     assert len(warnings) == 1
     assert "not available" in warnings[0]
+
+
+@pytest.mark.anyio
+async def test_google_count_tokens_header_404_does_not_disable_other_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    warnings = _capture_google_warnings(monkeypatch)
+    mock_client = _create_mock_google_count_tokens_client()
+    mock_client.aio.models.count_tokens.side_effect = [
+        ClientError(404, {"error": {"code": 404, "message": "Not Found"}}),
+        MagicMock(total_tokens=7),
+    ]
+
+    with patch("inspect_ai.model._providers.google.Client", return_value=mock_client):
+        api = GoogleGenAIAPI(
+            model_name="gemini-2.0-flash", base_url=None, api_key="test-key"
+        )
+        first = await api.count_tokens(
+            "Hello world", config=GenerateConfig(extra_headers={"x-backend": "a"})
+        )
+        assert isinstance(first, int)
+        # a 404 for one backend must not disable counting for another
+        second = await api.count_tokens(
+            "Hello world", config=GenerateConfig(extra_headers={"x-backend": "b"})
+        )
+        assert second == 7
+        # the 404 is remembered for the headers that hit it
+        third = await api.count_tokens(
+            "Hello world", config=GenerateConfig(extra_headers={"x-backend": "a"})
+        )
+        assert isinstance(third, int)
+
+    assert mock_client.aio.models.count_tokens.await_count == 2
+    assert len(warnings) == 1
 
 
 @pytest.mark.anyio

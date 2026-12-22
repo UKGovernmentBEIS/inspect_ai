@@ -27,6 +27,7 @@ from google.genai.types import (
     ContentListUnion,
     ContentListUnionDict,
     ContentUnion,
+    CountTokensConfig,
     File,
     FinishReason,
     FunctionCall,
@@ -688,9 +689,10 @@ class GoogleGenAIAPI(ModelAPI):
         # the endpoint a client of this model resolves (`_client_endpoint`)
         self._resolved_endpoint: str | None = None
 
-        # set when the countTokens endpoint returns 404 (no route for this
-        # configuration); later counts use the local estimate
-        self._count_tokens_unavailable = False
+        # header sets for which the countTokens endpoint returned 404 (no
+        # route for that configuration); later counts with the same headers
+        # use the local estimate
+        self._count_tokens_unavailable: set[frozenset[tuple[str, str]]] = set()
 
         # record streaming preference (unset/"auto" streams when the caller
         # passes on_stream to generate; an explicit True/False overrides)
@@ -1271,11 +1273,13 @@ class GoogleGenAIAPI(ModelAPI):
 
         Falls back to the local tiktoken-based estimate when the endpoint
         fails with a non-retryable API error (e.g. 400). A 404 means the
-        endpoint isn't available for this configuration, so it is not called
-        again for this model. Retryable and auth errors propagate so that
-        `Model.count_tokens` can retry them.
+        endpoint isn't available for that request's headers, so it is not
+        called again for this model with the same headers. Retryable and auth
+        errors propagate so that `Model.count_tokens` can retry them.
         """
-        if self._count_tokens_unavailable:
+        extra_headers = config.extra_headers if config is not None else None
+        headers_key = frozenset((extra_headers or {}).items())
+        if headers_key in self._count_tokens_unavailable:
             return await super().count_tokens(input, config)
 
         await self._ensure_oauth_token()
@@ -1300,9 +1304,16 @@ class GoogleGenAIAPI(ModelAPI):
             ]
             acknowledge_safety_decisions(count_contents)
             contents: list[ContentUnion] = list(count_contents)
+            count_config = (
+                CountTokensConfig(http_options=HttpOptions(headers=extra_headers))
+                if extra_headers
+                else None
+            )
             try:
                 response = await client.aio.models.count_tokens(
-                    model=self.service_model_name(), contents=contents
+                    model=self.service_model_name(),
+                    contents=contents,
+                    config=count_config,
                 )
             except APIError as ex:
                 # leave retryable and auth errors to Model.count_tokens' retry
@@ -1314,7 +1325,7 @@ class GoogleGenAIAPI(ModelAPI):
                 if retryable or self.is_auth_failure(ex):
                     raise
                 if ex.code == 404:
-                    self._count_tokens_unavailable = True
+                    self._count_tokens_unavailable.add(headers_key)
                     warn_once(
                         logger,
                         "Gemini countTokens endpoint not available for "
