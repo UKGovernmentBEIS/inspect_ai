@@ -33,6 +33,7 @@ from inspect_ai.model._chat_message import (
 )
 from inspect_ai.model._generate_config import GenerateConfig, ResponseSchema
 from inspect_ai.model._google_parts import (
+    EmbeddedReasoningPart,
     FileMediaPart,
     FunctionCallPart,
     FunctionResponsePart,
@@ -49,6 +50,7 @@ from inspect_ai.model._google_parts import (
     parts_to_inspect_content,
     server_tool_responses_after_unsigned_calls,
     signature_text,
+    unsupported_media_selection,
 )
 from inspect_ai.model._message_ids import canonical_tool_arguments
 from inspect_ai.model._model import Model, ModelName
@@ -1003,7 +1005,8 @@ def _bridge_part(part: Any) -> GooglePart:
 
     Raises:
         BridgePolicyError: If the part refers to a file, which the bridge
-            doesn't read for a client, or is malformed.
+            doesn't read for a client, selects some of its audio or pages, or
+            is malformed.
     """
     if isinstance(part, str):
         return TextPart(text=part)
@@ -1017,6 +1020,11 @@ def _bridge_part(part: Any) -> GooglePart:
         raise BridgePolicyError(
             "The Google agent bridge does not support fileData media; "
             "send the bytes as inlineData instead."
+        )
+    if (selection := unsupported_media_selection(part)) is not None:
+        raise BridgePolicyError(
+            f"The Google agent bridge does not support {selection}; "
+            "send only the audio or pages the model should get."
         )
     signature = read.thought_signature
     if isinstance(signature, bytes) and signature.startswith(
@@ -1115,30 +1123,23 @@ def _extract_model_parts(
         isinstance(part, FunctionCallPart) for part in model_parts
     ):
         # no call: the reasoning is for the content its text comes before
-        before = parts_to_inspect_content(model_parts[:capsule_idx]).content
-        summary = embedded_capsule.summary
-        internal = embedded_capsule.internal
-        if internal == _THOUGHT_BEFORE:
-            internal = None
+        before_thought = embedded_capsule.internal == _THOUGHT_BEFORE
+        reasoning = ContentReasoning(
+            reasoning=embedded_capsule.reasoning,
+            signature=embedded_capsule.signature,
+            redacted=embedded_capsule.redacted,
+            summary=embedded_capsule.summary,
+            internal=None if before_thought else embedded_capsule.internal,
+        )
+        model_parts.insert(capsule_idx, EmbeddedReasoningPart(reasoning=reasoning))
+        content_parts = parts_to_inspect_content(model_parts).content
+        if before_thought:
+            at = next(i for i, c in enumerate(content_parts) if c is reasoning)
+            thought = content_parts[at - 1] if at > 0 else None
             # a client may have dropped the thought
-            if (
-                before
-                and isinstance(thought := before[-1], ContentReasoning)
-                and not thought.redacted
-            ):
-                summary = thought.reasoning
-                before.pop()
-        content_parts = [
-            *before,
-            ContentReasoning(
-                reasoning=embedded_capsule.reasoning,
-                signature=embedded_capsule.signature,
-                redacted=embedded_capsule.redacted,
-                summary=summary,
-                internal=internal,
-            ),
-            *parts_to_inspect_content(model_parts[capsule_idx:]).content,
-        ]
+            if isinstance(thought, ContentReasoning) and not thought.redacted:
+                reasoning.summary = thought.reasoning
+                del content_parts[at - 1]
         return content_parts, []
 
     converted, tool_calls = parts_to_inspect_content(model_parts)
@@ -1330,8 +1331,13 @@ def gemini_response_from_output(
     )
 
     def native_signature(index: int) -> str | None:
-        # another provider's token (Claude's thinking) is never a part's own
-        return _native_signature(contents, index) if from_gemini else None
+        # another provider's token (Claude's thinking) is never a part's own,
+        # nor is the first call's
+        if not from_gemini or (
+            first_call is not None and contents[index - 1] is working_reasoning_block
+        ):
+            return None
+        return _native_signature(contents, index)
 
     for i, c in enumerate(contents):
         signature = native_signature(i)

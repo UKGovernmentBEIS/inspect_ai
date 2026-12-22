@@ -139,6 +139,13 @@ class NoContentPart(_SignedPart):
     """A part with only a signature, or with nothing Inspect reads."""
 
 
+@dataclass(frozen=True, kw_only=True)
+class EmbeddedReasoningPart(_SignedPart):
+    """Reasoning the agent bridge put in a turn's text, where it was."""
+
+    reasoning: ContentReasoning
+
+
 GooglePart: TypeAlias = (
     TextPart
     | InlineMediaPart
@@ -150,6 +157,7 @@ GooglePart: TypeAlias = (
     | ServerToolCallPart
     | ServerToolResponsePart
     | NoContentPart
+    | EmbeddedReasoningPart
 )
 
 
@@ -285,6 +293,17 @@ class VideoMetadataNotSupported(ValueError):
         )
 
 
+def unsupported_media_selection(part: Any) -> str | None:
+    """The field of a part that selects some of an audio or document file, if any.
+
+    Inspect has nowhere to keep it, so the model would get the whole file.
+    """
+    for name in ("audio_metadata", "document_metadata"):
+        if _field(part, name) is not None:
+            return to_camel(name)
+    return None
+
+
 class InspectParts(NamedTuple):
     """A model turn's parts as Inspect content and tool calls."""
 
@@ -396,6 +415,10 @@ def parts_to_inspect_content(
                     content.append(tool_use)
                     thought = None
 
+            case EmbeddedReasoningPart():
+                content.append(part.reasoning)
+                thought = None
+
             case CodeExecutionResultPart() | ServerToolResponsePart():
                 # the others are read with the code or call they answer
                 if i not in answers:
@@ -449,8 +472,8 @@ def _server_tool_results(parts: Sequence[GooglePart]) -> dict[int, int]:
     previous = -1
     for i, part in enumerate(parts):
         if i in matched:
-            continue
-        if isinstance(part, ExecutableCodePart | ServerToolCallPart):
+            pass
+        elif isinstance(part, ExecutableCodePart | ServerToolCallPart):
             tool_type = part.tool_type if isinstance(part, ServerToolCallPart) else None
             waiting = named if part.id else unnamed
             waiting.setdefault((type(part), tool_type), []).append(i)

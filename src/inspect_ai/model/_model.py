@@ -2030,7 +2030,6 @@ class Model:
 
         input = collapse_consecutive_messages_for_api(input, self.api)
         _validate_model_input_media(input)
-        _refuse_video_metadata(input, self)
         return _PreparedInput(input, tdefs, base_tools, tool_choice)
 
     async def _generate(
@@ -2162,6 +2161,7 @@ class Model:
                 cache=cache_mode,
             )
             _validate_model_input_media(input)
+            _refuse_video_metadata(input, self)
 
             event_tools = (
                 snapshot_tools_for_event(call_tools, base_tools)

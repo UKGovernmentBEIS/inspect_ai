@@ -1,6 +1,7 @@
 """Conversion functions for Google GenAI models."""
 
 import json
+from logging import getLogger
 from typing import TYPE_CHECKING, Any, Sequence, Union
 
 from pydantic_core import to_jsonable_python
@@ -18,12 +19,16 @@ from inspect_ai.model._chat_message import (
     ChatMessageUser,
 )
 from inspect_ai.model._google_parts import (
-    FunctionCallPart,
+    FileMediaPart,
     FunctionResponsePart,
+    GooglePart,
+    InlineMediaPart,
     InspectParts,
+    TextPart,
     google_part,
     join_split_server_tools,
     parts_to_inspect_content,
+    unsupported_media_selection,
 )
 from inspect_ai.model._model_output import ModelOutput
 from inspect_ai.model._providers._google_reasoning import gemini_anchor_call_id
@@ -32,6 +37,8 @@ from inspect_ai.tool import ToolCallError
 
 if TYPE_CHECKING:
     from google.genai.types import Content, ContentDict, GenerateContentResponse, Part
+
+logger = getLogger(__name__)
 
 
 async def messages_from_google(
@@ -48,6 +55,9 @@ async def messages_from_google(
 
     Returns:
         List of Inspect ChatMessage objects.
+
+    Raises:
+        ValueError: If a server tool result can answer more than one call.
     """
     validate_google_client("messages_from_google()")
 
@@ -92,6 +102,7 @@ async def model_output_from_google(
 
     Raises:
         ValidationError: If the dict can't be converted into a GenerateContentResponse.
+        ValueError: If a server tool result can answer more than one call.
     """
     validate_google_client("model_output_from_google()")
 
@@ -155,7 +166,7 @@ async def chat_message_from_google_content(
         pending_content: list[InspectContent] = []
 
         for part in parts:
-            read = google_part(part)
+            read = _read_part(part)
             if isinstance(read, FunctionResponsePart):
                 # Flush pending content as user message first
                 if pending_content:
@@ -163,8 +174,7 @@ async def chat_message_from_google_content(
                     pending_content = []
                 # Add tool message
                 messages.append(await tool_message_from_parts([part]))
-            elif not isinstance(read, FunctionCallPart):
-                # Accumulate non-function-response content
+            elif isinstance(read, TextPart | InlineMediaPart | FileMediaPart):
                 pending_content.extend(
                     parts_to_inspect_content([read], allow_file_data=True).content
                 )
@@ -178,6 +188,14 @@ async def chat_message_from_google_content(
         raise ValueError(f"Unknown role in Google Content: {content.role}")
 
 
+def _read_part(part: "Part") -> GooglePart:
+    if (selection := unsupported_media_selection(part)) is not None:
+        logger.warning(
+            f"Ignoring {selection} on a Gemini part: keeping the whole file."
+        )
+    return google_part(part)
+
+
 def _model_turn(parts: "list[Part]") -> InspectParts:
     """A model turn's content and tool calls.
 
@@ -185,7 +203,7 @@ def _model_turn(parts: "list[Part]") -> InspectParts:
     in a turn with a signature or a server tool call.
     """
     turn = parts_to_inspect_content(
-        [google_part(part) for part in parts], allow_file_data=True
+        [_read_part(part) for part in parts], allow_file_data=True
     )
     if any(
         isinstance(c, ContentToolUse)

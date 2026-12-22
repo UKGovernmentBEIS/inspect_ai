@@ -152,6 +152,22 @@ def test_google_bridge_rejects_file_data_parts(role: str) -> None:
         messages_from_google_contents(contents, None)
 
 
+@pytest.mark.parametrize("role", ["user", "model"])
+@pytest.mark.parametrize(
+    ("mime_type", "selection"),
+    [
+        ("audio/mpeg", {"audioMetadata": {"startOffset": "3s"}}),
+        ("application/pdf", {"document_metadata": {"start_page": 2}}),
+    ],
+)
+def test_google_bridge_rejects_a_selection_it_would_ignore(
+    role: str, mime_type: str, selection: dict[str, Any]
+) -> None:
+    part = {"inlineData": {"mimeType": mime_type, "data": "AAAA"}, **selection}
+    with pytest.raises(BridgePolicyError, match="audioMetadata|documentMetadata"):
+        messages_from_google_contents([{"role": role, "parts": [part]}], None)
+
+
 def test_google_response_preserves_token_logprobs() -> None:
     output = ModelOutput.from_content("mockllm/model", "Hello 世界")
     output.choices[0].logprobs = Logprobs(
@@ -2179,6 +2195,37 @@ async def test_a_clip_is_checked_against_the_model_that_receives_it(
             await _bridge_reply(google, [_CLIPPED], False)
         assert status_code_of(error.value) == 400
         assert not received
+
+
+async def test_a_clip_a_hook_adds_is_not_sent_to_another_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.hooks import _hooks
+    from inspect_ai.model import get_model
+
+    async def add_clip(*, input: list[ChatMessage], **_: object) -> None:
+        input.extend(messages_from_google_contents([_CLIPPED], None))
+
+    monkeypatch.setattr(_hooks, "emit_before_model_generate", add_clip)
+    with pytest.raises(ValueError, match="only a Google model"):
+        await get_model("mockllm/model").generate("Hi.")
+
+
+def test_a_call_signature_from_an_old_log_does_not_sign_an_image() -> None:
+    """Without anchors, the provider replays a turn's signature on its first call."""
+    output = ModelOutput.from_content("gemini-3-pro-image", "")
+    output.message.content = [
+        ContentReasoning(reasoning="c2ln", redacted=True),
+        ContentImage(image="data:image/png;base64,AAAA"),
+    ]
+    output.message.tool_calls = [ToolCall(id="c1", function="bash", arguments={})]
+    response = gemini_response_from_output(output, "model", from_gemini=True)
+    signed = [
+        [name for name in ("inlineData", "functionCall") if name in part]
+        for part in response["candidates"][0]["content"]["parts"]
+        if "thoughtSignature" in part
+    ]
+    assert signed == [["functionCall"]]
 
 
 async def test_a_clip_is_not_sent_to_another_model_to_compact() -> None:

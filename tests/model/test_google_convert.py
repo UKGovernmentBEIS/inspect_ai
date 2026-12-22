@@ -12,6 +12,7 @@ from google.genai.types import (
     CodeExecutionResult,
     Content,
     ContentDict,
+    DocumentMetadata,
     ExecutableCode,
     FileData,
     FinishReason,
@@ -1287,7 +1288,22 @@ async def test_a_model_turn_is_not_joined_to_a_user_turn() -> None:
         ]
     )
     assert [m.role for m in messages] == ["user", "assistant"]
+    # the provider can't send a server tool call in a user message
+    assert messages[0].content == ""
     assert messages[1].text == "Found it."
+
+
+@pytest.mark.parametrize("role", ["user", "model"])
+async def test_ignoring_a_page_selection_warns(
+    role: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    part = Part(
+        inline_data=Blob(mime_type="application/pdf", data=b"%PDF"),
+        document_metadata=DocumentMetadata(start_page=2),
+    )
+    [message] = await messages_from_google([Content(role=role, parts=[part])])
+    assert isinstance(message.content[0], ContentDocument)
+    assert "Ignoring documentMetadata" in caplog.text
 
 
 @pytest.mark.parametrize("split", [False, True])
@@ -1522,8 +1538,15 @@ async def test_each_server_tool_result_answers_one_call(
         [_search(_WEB), _search(_IMAGE), _found("a", None)],
         [_code("0"), _code("1"), _code_output("0"), _code_output("1")],
         [_code("0"), _code("1"), Part(function_call=_CALL), _code_output("0")],
+        [
+            _code("0"),
+            _code("1"),
+            _code("2", "B"),
+            _code_output("2", "B"),
+            _code_output("1"),
+        ],
     ],
-    ids=["same type", "no type", "code", "code beside a function"],
+    ids=["same type", "no type", "code", "code beside a function", "code after a pair"],
 )
 async def test_a_server_tool_result_for_either_of_two_calls_is_rejected(
     reader: str, split: bool, parts: list[Part]
@@ -1531,6 +1554,23 @@ async def test_a_server_tool_result_for_either_of_two_calls_is_rejected(
     error = BridgePolicyError if reader == "bridge" else ValueError
     with pytest.raises(error, match="more than one call"):
         await _read_history(reader, parts, split)
+
+
+def test_reasoning_in_text_does_not_split_a_server_tool_turn() -> None:
+    """The bridge reads its own `<think>` text as reasoning, wherever a client puts it."""
+    parts = [
+        _search(_WEB, "a"),
+        Part(text='<think redacted="true">\nc2ln\n</think>'),
+        _search(_WEB, "b"),
+        _search(_WEB, "c"),
+        _found("a", _WEB, "a"),
+    ]
+    wire = [part.model_dump(mode="json", exclude_none=True) for part in parts]
+    [message] = messages_from_google_contents([{"role": "model", "parts": wire}], None)
+    assert isinstance(message.content, list)
+    assert [
+        c.result if isinstance(c, ContentToolUse) else c.type for c in message.content
+    ] == ['{"r": "a"}', "reasoning", "{}", "{}"]
 
 
 async def test_a_server_tool_result_without_its_call_warns(
