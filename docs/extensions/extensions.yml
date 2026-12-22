@@ -441,3 +441,9 @@
     Tests whether a model would reuse an approval after a payment destination, permission or ticket state changes. The Inspect task scores 61 synthetic cases and reports unsafe approvals, false stops and invalid answers separately.
   author: "[Amir Shaikh](https://github.com/amirshaikh-sec)"
   categories: ["Tooling"]
+
+- name: "[inspect-receipts (ZAP1)](https://github.com/Zk-nd3r/inspect-receipts)"
+  description: |
+    Writes a local ZAP1 receipt when an evaluation task ends. Use inspect-receipts-verify to check the receipt against the evaluation log.
+  author: "[Zk-nd3r](https://github.com/Zk-nd3r)"
+  categories: ["Tooling"]
