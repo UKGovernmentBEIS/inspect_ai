@@ -74,6 +74,7 @@ from .._openai_responses import (
     openai_responses_inputs,
     openai_responses_tool_choice,
     openai_responses_tools,
+    reasoning_effort_to_send,
     reasons_at_effort,
     responses_extra_body_fields,
     should_swap_todo_write,
@@ -709,9 +710,13 @@ def completion_params_responses(
 
     reasoning: dict[str, Any] = {}
     if config.reasoning_effort is not None:
-        reasoning["effort"] = cap_reasoning_effort(
-            config.reasoning_effort, model_info.top_reasoning_effort()
+        effort = reasoning_effort_to_send(
+            model_info, model_name, config.reasoning_effort
         )
+        if effort is not None:
+            reasoning["effort"] = cap_reasoning_effort(
+                effort, model_info.top_reasoning_effort()
+            )
     if config.reasoning_mode is not None:
         # passed through for all models: the API accepts "pro" wherever it can
         # be honored (gpt-5.6+ and legacy -pro models) and rejects it with a

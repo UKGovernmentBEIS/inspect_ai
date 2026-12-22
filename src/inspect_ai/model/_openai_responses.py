@@ -159,6 +159,7 @@ from inspect_ai._util.content import (
 )
 from inspect_ai._util.images import inline_media_data_uri
 from inspect_ai._util.json import json_equal, to_json_str_safe
+from inspect_ai._util.logger import warn_once
 from inspect_ai._util.text import truncate_string_to_bytes
 from inspect_ai.model._agent_message import validate_agent_message
 from inspect_ai.model._call_tools import parse_tool_call, repeated_call_ids
@@ -187,7 +188,11 @@ from inspect_ai.model._model_output import (
     TopLogprob,
     collect_stop_details,
 )
-from inspect_ai.model._openai_models import TopEffort, is_gpt_5_model
+from inspect_ai.model._openai_models import (
+    ReasoningEffort,
+    TopEffort,
+    is_gpt_5_model,
+)
 from inspect_ai.model._tool_search_policy import apply_tool_search_tools_policy
 from inspect_ai.tool._mcp._remote import is_mcp_server_tool, mcp_server_config
 from inspect_ai.tool._tool_call import ToolCall
@@ -241,6 +246,12 @@ class ResponsesModelInfo(Protocol):
     def always_reasons(self) -> bool: ...
     def is_gpt_5_pro(self) -> bool: ...
     def top_reasoning_effort(self) -> TopEffort: ...
+    def accepted_reasoning_effort(
+        self, effort: ReasoningEffort
+    ) -> ReasoningEffort | None:
+        """The effort to send for `effort`, or None to send none."""
+        ...
+
     def reasons_by_default(self) -> bool: ...
     def is_gpt_5_chat(self) -> bool: ...
     def is_o_series(self) -> bool: ...
@@ -266,6 +277,25 @@ class ResponsesModelInfo(Protocol):
         assistant message with empty text content.
         """
         ...
+
+
+def reasoning_effort_to_send(
+    model_info: ResponsesModelInfo, model_name: str, effort: ReasoningEffort
+) -> ReasoningEffort | None:
+    """The effort the model takes for `effort`, or None to send none.
+
+    Warns when `none` is left out because the model always reasons. A model
+    with no reasoning options gets `effort` unchanged.
+    """
+    if not model_info.has_reasoning_options():
+        return effort
+    accepted = model_info.accepted_reasoning_effort(effort)
+    if accepted is None:
+        warn_once(
+            logger,
+            f"{model_name} always reasons, so reasoning_effort='none' is ignored and the model's default applies.",
+        )
+    return accepted
 
 
 def reasons_at_effort(model_info: ResponsesModelInfo, effort: str | None) -> bool:
