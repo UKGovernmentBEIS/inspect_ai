@@ -6385,3 +6385,320 @@ async def test_anthropic_skipped_tool_search_preserves_supported_server_tool_spa
     ]
     assert replayed[0]["type"] == "server_tool_use"
     assert replayed[0]["id"] == "srvtoolu_ws"
+
+
+@pytest.mark.parametrize("beta", [False, True])
+async def test_assistant_message_blocks_matches_sdk_types_without_warnings(
+    beta: bool,
+) -> None:
+    """`assistant_message_blocks` returns the matching beta or non-beta SDK block classes."""
+    import warnings
+
+    from anthropic.types import (
+        BashCodeExecutionToolResultBlock,
+        CodeExecutionToolResultBlock,
+        Message,
+        RedactedThinkingBlock,
+        ServerToolUseBlock,
+        TextBlock,
+        TextEditorCodeExecutionToolResultBlock,
+        ThinkingBlock,
+        ToolUseBlock,
+        WebFetchToolResultBlock,
+        WebSearchToolResultBlock,
+    )
+    from anthropic.types.beta import (
+        BetaBashCodeExecutionToolResultBlock,
+        BetaCodeExecutionToolResultBlock,
+        BetaMessage,
+        BetaRedactedThinkingBlock,
+        BetaServerToolUseBlock,
+        BetaTextBlock,
+        BetaTextEditorCodeExecutionToolResultBlock,
+        BetaThinkingBlock,
+        BetaToolUseBlock,
+        BetaWebFetchToolResultBlock,
+        BetaWebSearchToolResultBlock,
+    )
+
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_blocks,
+        init_sample_anthropic_assistant_internal,
+        model_output_from_message,
+    )
+
+    init_sample_anthropic_assistant_internal()
+    msg_cls = BetaMessage if beta else Message
+    caller = {"caller": {"type": "direct"}} if beta else {}
+    wire_message: Any = msg_cls.model_validate(
+        {
+            "id": "msg_all",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-4-8",
+            "content": [
+                {"type": "thinking", "thinking": "plan", "signature": "sig"},
+                {"type": "redacted_thinking", "data": "opaque"},
+                {
+                    "type": "server_tool_use",
+                    "id": "srv_ws",
+                    "name": "web_search",
+                    "input": {"query": "iceland"},
+                    **caller,
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srv_ws",
+                    "content": [
+                        {
+                            "type": "web_search_result",
+                            "encrypted_content": "enc",
+                            "title": "Iceland",
+                            "url": "https://example.com/iceland",
+                        }
+                    ],
+                    **caller,
+                },
+                {
+                    "type": "server_tool_use",
+                    "id": "srv_wf",
+                    "name": "web_fetch",
+                    "input": {"url": "https://example.com/iceland"},
+                    **caller,
+                },
+                {
+                    "type": "web_fetch_tool_result",
+                    "tool_use_id": "srv_wf",
+                    "content": {
+                        "type": "web_fetch_tool_result_error",
+                        "error_code": "unavailable",
+                    },
+                    **caller,
+                },
+                {
+                    "type": "server_tool_use",
+                    "id": "srv_ce",
+                    "name": "code_execution",
+                    "input": {"code": "print(1)"},
+                    **caller,
+                },
+                {
+                    "type": "code_execution_tool_result",
+                    "tool_use_id": "srv_ce",
+                    "content": {
+                        "type": "code_execution_result",
+                        "stdout": "1\n",
+                        "stderr": "",
+                        "return_code": 0,
+                        "content": [],
+                    },
+                },
+                {
+                    "type": "server_tool_use",
+                    "id": "srv_bash",
+                    "name": "bash_code_execution",
+                    "input": {"command": "echo 1"},
+                    **caller,
+                },
+                {
+                    "type": "bash_code_execution_tool_result",
+                    "tool_use_id": "srv_bash",
+                    "content": {
+                        "type": "bash_code_execution_result",
+                        "stdout": "1\n",
+                        "stderr": "",
+                        "return_code": 0,
+                        "content": [],
+                    },
+                },
+                {
+                    "type": "server_tool_use",
+                    "id": "srv_edit",
+                    "name": "text_editor_code_execution",
+                    "input": {"command": "view", "path": "a.py"},
+                    **caller,
+                },
+                {
+                    "type": "text_editor_code_execution_tool_result",
+                    "tool_use_id": "srv_edit",
+                    "content": {
+                        "type": "text_editor_code_execution_tool_result_error",
+                        "error_code": "unavailable",
+                    },
+                },
+                {"type": "text", "text": "Done."},
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "lookup",
+                    "input": {"q": "x"},
+                },
+            ],
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+    )
+
+    output, _ = await model_output_from_message(
+        None, "claude-opus-4-8", wire_message, []
+    )
+    blocks = await assistant_message_blocks(output.choices[0].message, beta=beta)
+
+    expected_types = (
+        [
+            BetaThinkingBlock,
+            BetaRedactedThinkingBlock,
+            BetaServerToolUseBlock,
+            BetaWebSearchToolResultBlock,
+            BetaServerToolUseBlock,
+            BetaWebFetchToolResultBlock,
+            BetaServerToolUseBlock,
+            BetaCodeExecutionToolResultBlock,
+            BetaServerToolUseBlock,
+            BetaBashCodeExecutionToolResultBlock,
+            BetaServerToolUseBlock,
+            BetaTextEditorCodeExecutionToolResultBlock,
+            BetaTextBlock,
+            BetaToolUseBlock,
+        ]
+        if beta
+        else [
+            ThinkingBlock,
+            RedactedThinkingBlock,
+            ServerToolUseBlock,
+            WebSearchToolResultBlock,
+            ServerToolUseBlock,
+            WebFetchToolResultBlock,
+            ServerToolUseBlock,
+            CodeExecutionToolResultBlock,
+            ServerToolUseBlock,
+            BashCodeExecutionToolResultBlock,
+            ServerToolUseBlock,
+            TextEditorCodeExecutionToolResultBlock,
+            TextBlock,
+            ToolUseBlock,
+        ]
+    )
+    assert [type(b) for b in blocks] == expected_types
+
+    rebuilt = msg_cls.model_construct(
+        id="msg_rebuilt",
+        type="message",
+        role="assistant",
+        model="claude-opus-4-8",
+        content=blocks,
+        stop_reason="tool_use",
+        stop_sequence=None,
+        usage={"input_tokens": 1, "output_tokens": 1},
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        rebuilt.model_dump()
+    assert [str(w.message) for w in caught] == []
+
+
+@pytest.mark.parametrize("beta", [False, True])
+async def test_assistant_message_blocks_handles_advisor_on_both_paths(
+    beta: bool,
+) -> None:
+    """Beta-only `advisor` server_tool_use still validates when `beta=False`."""
+    from anthropic.types.beta import BetaAdvisorToolResultBlock, BetaServerToolUseBlock
+
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_blocks,
+        content_and_tool_calls_from_assistant_content_blocks,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    init_sample_anthropic_assistant_internal()
+    raw_blocks: list[Any] = [
+        {
+            "type": "server_tool_use",
+            "id": "srvtoolu_adv",
+            "name": "advisor",
+            "input": {},
+            "caller": {"type": "direct"},
+        },
+        {
+            "type": "advisor_tool_result",
+            "tool_use_id": "srvtoolu_adv",
+            "content": {
+                "type": "advisor_redacted_result",
+                "encrypted_content": "enc",
+            },
+        },
+    ]
+    content, tool_calls = content_and_tool_calls_from_assistant_content_blocks(
+        raw_blocks, []
+    )
+    blocks = await assistant_message_blocks(
+        ChatMessageAssistant(content=content, tool_calls=tool_calls), beta=beta
+    )
+    assert [type(b) for b in blocks] == [
+        BetaServerToolUseBlock,
+        BetaAdvisorToolResultBlock,
+    ]
+
+
+async def test_assistant_message_blocks_warns_on_unexpected_block_type(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Unsupported assistant block params warn cleanly and keep remaining blocks."""
+    from anthropic.types import TextBlock
+
+    from inspect_ai._util.content import ContentImage
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_blocks,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    init_sample_anthropic_assistant_internal()
+    assistant = ChatMessageAssistant(
+        content=[
+            ContentText(text="kept"),
+            ContentImage(image="data:image/png;base64,AAAA"),
+        ]
+    )
+
+    blocks = await assistant_message_blocks(assistant, beta=False)
+
+    assert blocks == [TextBlock(type="text", text="kept")]
+    assert "Unexpected assistant message block type: image" in caplog.text
+
+
+def test_anthropic_assistant_block_table_matches_sdk_unions() -> None:
+    """Every supported SDK assistant block type maps to its non-beta and beta classes."""
+    from typing import get_args
+
+    from anthropic.types import ContentBlock, ServerToolUseBlock
+    from anthropic.types.beta import BetaContentBlock, BetaServerToolUseBlock
+
+    from inspect_ai.model._providers.anthropic import _ASSISTANT_BLOCK_CLASSES
+
+    def by_type(union: Any) -> dict[str, type[Any]]:
+        mapping: dict[str, type[Any]] = {}
+        for cls in get_args(get_args(union)[0]):
+            for block_type in get_args(cls.model_fields["type"].annotation):
+                mapping[block_type] = cls
+        return mapping
+
+    non_beta_by_type = by_type(ContentBlock)
+    beta_by_type = by_type(BetaContentBlock)
+
+    assert set(_ASSISTANT_BLOCK_CLASSES).isdisjoint(_UNSUPPORTED_ASSISTANT_BLOCK_TYPES)
+    assert set(_ASSISTANT_BLOCK_CLASSES) | _UNSUPPORTED_ASSISTANT_BLOCK_TYPES == set(
+        _sdk_assistant_block_types()
+    )
+
+    for block_type, classes in _ASSISTANT_BLOCK_CLASSES.items():
+        assert classes.beta is beta_by_type[block_type]
+        expected_non_beta = non_beta_by_type.get(block_type, beta_by_type[block_type])
+        assert classes.non_beta is expected_non_beta
+
+    # `_assistant_block_from_param` routes beta-only server tool names to
+    # BetaServerToolUseBlock; fail here if an SDK bump adds another one.
+    beta_only_server_tools = set(
+        get_args(BetaServerToolUseBlock.model_fields["name"].annotation)
+    ) - set(get_args(ServerToolUseBlock.model_fields["name"].annotation))
+    assert beta_only_server_tools == {"advisor"}
