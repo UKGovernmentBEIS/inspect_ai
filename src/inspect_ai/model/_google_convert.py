@@ -22,6 +22,7 @@ from inspect_ai.model._google_parts import (
     FunctionResponsePart,
     InspectParts,
     google_part,
+    join_split_server_tools,
     parts_to_inspect_content,
 )
 from inspect_ai.model._model_output import ModelOutput
@@ -58,12 +59,18 @@ async def messages_from_google(
     if system_instruction:
         messages.append(ChatMessageSystem(content=system_instruction))
 
-    # Convert each Content to ChatMessage (may produce multiple messages per Content)
-    for content in contents:
-        # Convert dict to Content if needed
-        if isinstance(content, dict):
-            content = Content.model_validate(content)
+    # Convert dicts to Content if needed
+    read = [
+        Content.model_validate(content) if isinstance(content, dict) else content
+        for content in contents
+    ]
+    joined = join_split_server_tools(
+        [(content.role, content.parts or []) for content in read]
+    )
 
+    # Convert each Content to ChatMessage (may produce multiple messages per Content)
+    for role, parts in joined:
+        content = Content(role=role, parts=parts)
         message_list = await chat_message_from_google_content(content, model)
         messages.extend(message_list)  # Flatten: extend instead of append
 

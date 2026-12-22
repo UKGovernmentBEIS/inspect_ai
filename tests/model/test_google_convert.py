@@ -49,6 +49,7 @@ from inspect_ai.model._chat_message import (
     ChatMessageTool,
     ChatMessageUser,
 )
+from inspect_ai.model._model import collapse_consecutive_assistant_messages
 from inspect_ai.model._model_output import ModelOutput
 from inspect_ai.model._providers.google import (
     completion_choice_from_candidate,
@@ -1196,3 +1197,150 @@ async def test_messages_from_google_pairs_results_by_id() -> None:
     assert isinstance(call, ChatMessageAssistant) and call.tool_calls
     assert isinstance(result, ChatMessageTool)
     assert result.tool_call_id == call.tool_calls[0].id == "call-1"
+
+
+_CODE_TURN = [
+    Part(
+        executable_code=ExecutableCode(code="1+1", language=Language.PYTHON),
+        thought_signature=_SIGNATURE,
+    ),
+    Part(
+        code_execution_result=CodeExecutionResult(
+            outcome=Outcome.OUTCOME_OK, output="2"
+        ),
+        thought_signature=b"result-signature",
+    ),
+    Part(text="It is 2."),
+]
+_SEARCH_TURN = [
+    Part(
+        tool_call=GoogleToolCall(
+            id="s1", tool_type=ToolType.GOOGLE_SEARCH_WEB, args={"queries": ["x"]}
+        ),
+        thought_signature=_SIGNATURE,
+    ),
+    Part(function_call=_CALL),
+    Part(
+        tool_response=ToolResponse(
+            id="s1", tool_type=ToolType.GOOGLE_SEARCH_WEB, response={"a": "b"}
+        ),
+        thought_signature=b"result-signature",
+    ),
+]
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("reader", ["messages_from_google", "bridge"])
+@pytest.mark.parametrize("turn", [_CODE_TURN, _SEARCH_TURN], ids=["code", "search"])
+async def test_a_result_in_a_later_chunk_stays_with_its_call(
+    turn: list[Part], reader: str, split: bool
+) -> None:
+    """`Chat.send_message_stream()` records each chunk of a turn as its own `Content`."""
+    history = [Content(role="user", parts=[Part(text="Go.")])]
+    history += (
+        [Content(role="model", parts=[part]) for part in turn]
+        if split
+        else [Content(role="model", parts=turn)]
+    )
+    if reader == "bridge":
+        messages = messages_from_google_contents(
+            [c.model_dump(mode="json", exclude_none=True) for c in history],
+            None,
+            handed=lambda _: frozenset({"bash"}),
+        )
+    else:
+        messages = await messages_from_google(history)
+
+    replies = [m for m in messages if isinstance(m, ChatMessageAssistant)]
+    assert all(m.content or m.tool_calls for m in replies)
+    [collapsed] = collapse_consecutive_assistant_messages(list(replies))
+    assert isinstance(collapsed, ChatMessageAssistant)
+    replayed = (await google_content(MagicMock(), collapsed)).parts
+    assert replayed == turn
+
+
+async def test_a_result_is_not_matched_across_a_user_turn() -> None:
+    search, _, response = _SEARCH_TURN
+    messages = await messages_from_google(
+        [
+            Content(role="model", parts=[search]),
+            Content(role="user", parts=[Part(text="Wait.")]),
+            Content(role="model", parts=[response]),
+        ]
+    )
+    assert isinstance(messages[0].content, list)
+    [tool_use] = messages[0].content
+    assert isinstance(tool_use, ContentToolUse)
+    assert tool_use.result == "{}"
+
+
+async def test_a_model_turn_is_not_joined_to_a_user_turn() -> None:
+    search, _, response = _SEARCH_TURN
+    messages = await messages_from_google(
+        [
+            Content(role="user", parts=[search]),
+            Content(role="model", parts=[response, Part(text="Found it.")]),
+        ]
+    )
+    assert [m.role for m in messages] == ["user", "assistant"]
+    assert messages[1].text == "Found it."
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("reader", ["messages_from_google", "bridge"])
+async def test_a_code_result_answers_the_code_with_its_id(
+    reader: str, split: bool
+) -> None:
+    parts = [
+        *(
+            Part(
+                executable_code=ExecutableCode(id=id, code=id, language=Language.PYTHON)
+            )
+            for id in ("a", "b")
+        ),
+        *(
+            Part(
+                code_execution_result=CodeExecutionResult(
+                    id=id, outcome=Outcome.OUTCOME_OK, output=f"{id} output"
+                )
+            )
+            for id in ("a", "b")
+        ),
+    ]
+    history = [
+        Content(role="model", parts=chunk)
+        for chunk in ([[p] for p in parts] if split else [parts])
+    ]
+    [message] = (
+        await messages_from_google(history)
+        if reader == "messages_from_google"
+        else messages_from_google_contents(
+            [c.model_dump(mode="json", exclude_none=True) for c in history], None
+        )
+    )
+    assert [
+        (c.arguments, c.result)
+        for c in message.content
+        if isinstance(c, ContentToolUse)
+    ] == [("a", "a output"), ("b", "b output")]
+
+
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize(("code_id", "result_id"), [("e1", None), (None, "e1")])
+async def test_a_code_result_answers_the_code_before_it_unless_both_have_ids(
+    code_id: str | None, result_id: str | None, split: bool
+) -> None:
+    code = Part(
+        executable_code=ExecutableCode(id=code_id, code="1", language=Language.PYTHON)
+    )
+    result = Part(
+        code_execution_result=CodeExecutionResult(
+            id=result_id, outcome=Outcome.OUTCOME_OK, output="1"
+        )
+    )
+    chunks = [[code], [result]] if split else [[code, result]]
+    [message] = await messages_from_google(
+        [Content(role="model", parts=chunk) for chunk in chunks]
+    )
+    [tool_use] = [c for c in message.content if isinstance(c, ContentToolUse)]
+    assert tool_use.result == "1"

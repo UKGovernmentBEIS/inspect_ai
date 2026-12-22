@@ -12,10 +12,12 @@ import base64
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import cache
 from logging import getLogger
+from math import isfinite
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias, TypeVar
 
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 from pydantic.alias_generators import to_camel
 from shortuuid import uuid
 
@@ -68,12 +70,16 @@ class InlineMediaPart(_SignedPart):
     mime_type: str
     data: bytes | None
     thought: bool = False
+    video_metadata: dict[str, JsonValue] | None = None
+    """The clip and sampling rate of a video, as `VideoMetadata` JSON."""
 
 
 @dataclass(frozen=True, kw_only=True)
 class FileMediaPart(_SignedPart):
     mime_type: str
     uri: str
+    video_metadata: dict[str, JsonValue] | None = None
+    """The clip and sampling rate of a video, as `VideoMetadata` JSON."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -92,6 +98,7 @@ class FunctionResponsePart(_SignedPart):
 
 @dataclass(frozen=True, kw_only=True)
 class ExecutableCodePart(_SignedPart):
+    id: str | None
     language: str | None
     code: str
     wire: dict[str, JsonValue]
@@ -100,6 +107,7 @@ class ExecutableCodePart(_SignedPart):
 
 @dataclass(frozen=True, kw_only=True)
 class CodeExecutionResultPart(_SignedPart):
+    id: str | None
     outcome: str | None
     output: str
     wire: dict[str, JsonValue]
@@ -192,6 +200,7 @@ def google_part(part: "Part | Mapping[str, Any]") -> GooglePart:
     if (code := _object(part, "executable_code")) is not None:
         return ExecutableCodePart(
             thought_signature=signature,
+            id=_string(code, "id"),
             language=_string(code, "language"),
             code=_string(code, "code") or "",
             wire=_wire(part, "executable_code", ("id", "language", "code"), signature),
@@ -199,6 +208,7 @@ def google_part(part: "Part | Mapping[str, Any]") -> GooglePart:
     if (result := _object(part, "code_execution_result")) is not None:
         return CodeExecutionResultPart(
             thought_signature=signature,
+            id=_string(result, "id"),
             outcome=_string(result, "outcome"),
             output=_string(result, "output") or "",
             wire=_wire(
@@ -212,12 +222,14 @@ def google_part(part: "Part | Mapping[str, Any]") -> GooglePart:
             mime_type=_string(blob, "mime_type") or "",
             data=_media_bytes(data) if data is not None else None,
             thought=_field(part, "thought") is True,
+            video_metadata=_video_metadata(part),
         )
     if (file := _object(part, "file_data")) is not None:
         return FileMediaPart(
             thought_signature=signature,
             mime_type=_string(file, "mime_type") or "",
             uri=_string(file, "file_uri") or "",
+            video_metadata=_video_metadata(part),
         )
     text = _string(part, "text")
     thought = _field(part, "thought") is True
@@ -237,6 +249,22 @@ def is_gemini_thought(content: Content) -> bool:
     Gemini rejects as an unsigned image if it isn't marked as a thought.
     """
     return isinstance(content.internal, dict) and _THOUGHT_KEY in content.internal
+
+
+_VIDEO_METADATA_KEY = "gemini_video_metadata"
+
+
+def gemini_video_metadata(content: Content) -> dict[str, JsonValue] | None:
+    """The clip and sampling rate a Gemini client set for a video, if any.
+
+    `VideoMetadata` JSON, which `ContentVideo` has no field for. Only the
+    `google` provider sends it.
+    """
+    if isinstance(content, ContentVideo) and isinstance(content.internal, dict):
+        metadata = content.internal.get(_VIDEO_METADATA_KEY)
+        if isinstance(metadata, dict):
+            return metadata
+    return None
 
 
 class InspectParts(NamedTuple):
@@ -311,7 +339,14 @@ def parts_to_inspect_content(
                     if part.thought_signature:
                         sign(part.thought_signature)
                     if isinstance(part, InlineMediaPart) and part.thought:
-                        media.internal = {_THOUGHT_KEY: True}
+                        media.internal = {
+                            **(
+                                media.internal
+                                if isinstance(media.internal, dict)
+                                else {}
+                            ),
+                            _THOUGHT_KEY: True,
+                        }
                     content.append(media)
                     thought = None
 
@@ -324,14 +359,8 @@ def parts_to_inspect_content(
                 thought = None
 
             case ExecutableCodePart():
-                following = parts[i + 1] if i + 1 < len(parts) else None
                 content.append(
-                    _code_execution(
-                        part,
-                        following
-                        if isinstance(following, CodeExecutionResultPart)
-                        else None,
-                    )
+                    _code_execution(part, _code_result(part, parts[i + 1 :]))
                 )
                 thought = None
 
@@ -365,6 +394,73 @@ def parts_to_inspect_content(
     return InspectParts(content, tool_calls)
 
 
+def join_split_server_tools(
+    contents: Sequence[tuple[str | None, list[PartT]]],
+) -> list[tuple[str | None, list[PartT]]]:
+    """Join the contents of a model turn that split a server tool call from its result.
+
+    `Chat.send_message_stream()` records each chunk of a turn as its own
+    `Content`. Those from a call's to its result's become one, which
+    `parts_to_inspect_content` reads as if the turn had not been split. As
+    within one content, a result answers the call or code with its id, and a
+    code execution result the code right before it when either has none.
+
+    Args:
+        contents: The role and parts of each content.
+    """
+    # the last content to join to a content, by index
+    join_to: dict[int, int] = {}
+    # the content of each unanswered call and code of the turn by id, and of the
+    # code just before with its id
+    calls: dict[str | None, int] = {}
+    codes: dict[str, int] = {}
+    code: tuple[int, str | None] | None = None
+    for i, (role, parts) in enumerate(contents):
+        # a function's result, which some clients send in a model turn, ends it
+        if role != "model" or any(
+            _field(part, "function_response") is not None for part in parts
+        ):
+            calls.clear()
+            codes.clear()
+            code = None
+        if role != "model":
+            continue
+        for part in parts:
+            asked: int | None = None
+            if (result := _field(part, "code_execution_result")) is not None:
+                result_id = _call_id(result)
+                if result_id and result_id in codes:
+                    asked = codes.pop(result_id)
+                elif code is not None and not (result_id and code[1]):
+                    asked = code[0]
+            elif (response := _field(part, "tool_response")) is not None:
+                asked = calls.pop(_call_id(response), None)
+            elif (call := _field(part, "tool_call")) is not None:
+                calls[_call_id(call)] = i
+            if asked is not None:
+                join_to[asked] = i
+            code = None
+            if (executable := _field(part, "executable_code")) is not None:
+                code = (i, _call_id(executable))
+                if code[1]:
+                    codes[code[1]] = i
+
+    joined: list[tuple[str | None, list[PartT]]] = []
+    last = -1
+    for i, (role, parts) in enumerate(contents):
+        if i <= last:
+            joined[-1][1].extend(parts)
+        else:
+            joined.append((role, list(parts)))
+        last = max(last, join_to.get(i, i))
+    return joined
+
+
+def _call_id(value: Any) -> str | None:
+    found = _field(value, "id")
+    return found if isinstance(found, str) else None
+
+
 def server_tool_responses_after_unsigned_calls(parts: list[PartT]) -> list[PartT]:
     """Move each server tool response after the unsigned function calls that follow it.
 
@@ -375,7 +471,8 @@ def server_tool_responses_after_unsigned_calls(parts: list[PartT]) -> list[PartT
     other. Gemini rejects an unsigned function_call placed after the response
     ("Function call is missing a thought_signature") and one given the server
     tool's signature ("Tool type of function_call part does not match with tool
-    call context"). This restores the order Gemini sent.
+    call context"). This restores the order Gemini sent. The same goes for code
+    execution and its result, which has an id when a call can come before it.
 
     A run ends at any part other than an unsigned function_call: a signed
     function_call starts a new step, and text, thoughts and other tool parts
@@ -387,7 +484,7 @@ def server_tool_responses_after_unsigned_calls(parts: list[PartT]) -> list[PartT
         match google_part(part):
             case FunctionCallPart(thought_signature=None):
                 ordered.append(part)
-            case ServerToolResponsePart():
+            case ServerToolResponsePart() | CodeExecutionResultPart(id=str()):
                 held_responses.append(part)
             case _:
                 ordered.extend(held_responses)
@@ -400,6 +497,8 @@ def server_tool_responses_after_unsigned_calls(parts: list[PartT]) -> list[PartT
 def media_content(part: InlineMediaPart | FileMediaPart) -> Content | None:
     """The content for a part's media, or None (with a warning) if unsupported."""
     mime_type = part.mime_type.lower()
+    if part.video_metadata and "video" not in mime_type:
+        logger.warning(f"Ignoring videoMetadata on '{part.mime_type}' content.")
     if isinstance(part, FileMediaPart):
         if not part.uri:
             logger.warning("file_data without a URI, skipping file content.")
@@ -409,9 +508,7 @@ def media_content(part: InlineMediaPart | FileMediaPart) -> Content | None:
                 audio=part.uri, format="wav" if "wav" in mime_type else "mp3"
             )
         if "video" in mime_type:
-            return ContentVideo(
-                video=part.uri, format=_video_format(mime_type) or "mp4"
-            )
+            return _video(part.uri, _video_format(mime_type) or "mp4", part)
         return ContentDocument(
             document=part.uri, mime_type=part.mime_type or "application/octet-stream"
         )
@@ -438,7 +535,7 @@ def media_content(part: InlineMediaPart | FileMediaPart) -> Content | None:
         )
         return None
     if mime_type.startswith("video/") and (video_format := _video_format(mime_type)):
-        return ContentVideo(video=data_uri, format=video_format)
+        return _video(data_uri, video_format, part)
     if mime_type.partition(";")[0].strip() == "application/pdf":
         return ContentDocument(document=data_uri, mime_type="application/pdf")
     logger.warning(
@@ -446,6 +543,17 @@ def media_content(part: InlineMediaPart | FileMediaPart) -> Content | None:
         "skipping inline content."
     )
     return None
+
+
+def _video(
+    video: str, format: ContentVideoFormat, part: InlineMediaPart | FileMediaPart
+) -> ContentVideo:
+    metadata = part.video_metadata
+    return ContentVideo(
+        video=video,
+        format=format,
+        internal={_VIDEO_METADATA_KEY: metadata} if metadata else None,
+    )
 
 
 def _video_format(mime_type: str) -> ContentVideoFormat | None:
@@ -492,6 +600,22 @@ def _call_anchor(part: FunctionCallPart, call: ToolCall) -> ContentReasoning:
 
 # Server tool calls read as ContentToolUse(tool_type="web_search")
 _WEB_SEARCH_TOOL_TYPES = frozenset({"GOOGLE_SEARCH_WEB", "GOOGLE_SEARCH_IMAGE"})
+
+
+def _code_result(
+    code: ExecutableCodePart, later: Sequence[GooglePart]
+) -> CodeExecutionResultPart | None:
+    """The result with the code's id, or right after it when either has none."""
+    if code.id:
+        for part in later:
+            if isinstance(part, CodeExecutionResultPart) and part.id == code.id:
+                return part
+    following = later[0] if later else None
+    if isinstance(following, CodeExecutionResultPart) and not (
+        code.id and following.id
+    ):
+        return following
+    return None
 
 
 def _code_execution(
@@ -542,9 +666,13 @@ def _replayed_parts(
     return {"gemini_parts": wire}
 
 
+# called for every field of every part of a history
+_camel = cache(to_camel)
+
+
 def _field(value: Any, name: str) -> Any:
     if isinstance(value, Mapping):
-        found = value.get(to_camel(name))
+        found = value.get(_camel(name))
         return found if found is not None else value.get(name)
     return getattr(value, name, None)
 
@@ -580,6 +708,27 @@ def _string(value: Any, name: str) -> str | None:
             f"{to_camel(name)}: input should be a string, got {type(found).__name__}"
         )
     return found
+
+
+def _video_metadata(part: Any) -> dict[str, JsonValue] | None:
+    value = _field(part, "video_metadata")
+    if value is None:
+        return None
+    from google.genai.types import VideoMetadata
+
+    try:
+        metadata = VideoMetadata.model_validate(value)
+    except ValidationError as ex:
+        raise ValueError(f"videoMetadata: {ex.errors()[0]['msg']}") from ex
+    except AttributeError as ex:
+        # the SDK's enums raise it for a value that isn't a string
+        raise ValueError("videoMetadata: contentLayers should be strings") from ex
+    if metadata.fps is not None and not isfinite(metadata.fps):
+        raise ValueError("videoMetadata: fps should be a finite number")
+    dumped: dict[str, JsonValue] = metadata.model_dump(
+        exclude_none=True, by_alias=True, mode="json"
+    )
+    return dumped
 
 
 def _wire(

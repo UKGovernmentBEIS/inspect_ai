@@ -56,6 +56,7 @@ from google.genai.types import (
     ToolCodeExecution,
     ToolConfig,
     ToolListUnion,
+    VideoMetadata,
 )
 from pydantic import JsonValue
 from typing_extensions import override
@@ -108,6 +109,7 @@ from inspect_ai.model._google_parts import (
     GooglePart,
     NoContentPart,
     TextPart,
+    gemini_video_metadata,
     google_part,
     is_gemini_thought,
     parts_to_inspect_content,
@@ -2256,7 +2258,10 @@ async def content_part(client: Client, content: InspectContent | str) -> Part:
     elif isinstance(content, ContentToolUse):
         raise RuntimeError("Google provider should never encounter ContentToolUse")
     else:
-        return await chat_content_to_part(client, content)
+        part = await chat_content_to_part(client, content)
+        if (metadata := gemini_video_metadata(content)) is not None:
+            part.video_metadata = VideoMetadata.model_validate(metadata)
+        return part
 
 
 async def chat_content_to_part(
