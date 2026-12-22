@@ -553,6 +553,16 @@ class AzureAIAPI(ModelAPI):
     def handle_azure_error(self, ex: AzureError) -> ModelOutput | Exception:
         if isinstance(ex, HttpResponseError):
             response = str(ex.message)
+            if (
+                ex.status_code == 400
+                and ex.error is not None
+                and ex.error.code == "content_filter"
+            ):
+                return ModelOutput.from_content(
+                    model=self.model_name,
+                    content="Blocked by the Azure AI content filter.",
+                    stop_reason="content_filter",
+                )
             if "maximum context length" in response.lower():
                 return ModelOutput.from_content(
                     model=self.model_name,
