@@ -10,9 +10,11 @@ google-genai is an optional dependency, so it is not imported at module level.
 
 import base64
 import json
-from collections.abc import Mapping, Sequence
+from collections import deque
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
+from itertools import islice
 from logging import getLogger
 from math import isfinite
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias, TypeVar
@@ -126,6 +128,7 @@ class ServerToolCallPart(_SignedPart):
 @dataclass(frozen=True, kw_only=True)
 class ServerToolResponsePart(_SignedPart):
     id: str | None
+    tool_type: str | None
     response: dict[str, Any] | None
     wire: dict[str, JsonValue]
     """The part's JSON, which replay sends back."""
@@ -192,6 +195,7 @@ def google_part(part: "Part | Mapping[str, Any]") -> GooglePart:
         return ServerToolResponsePart(
             thought_signature=signature,
             id=_string(tool_response, "id"),
+            tool_type=_string(tool_response, "tool_type"),
             response=_dict(tool_response, "response"),
             wire=_wire(
                 part, "tool_response", ("id", "tool_type", "response"), signature
@@ -258,13 +262,27 @@ def gemini_video_metadata(content: Content) -> dict[str, JsonValue] | None:
     """The clip and sampling rate a Gemini client set for a video, if any.
 
     `VideoMetadata` JSON, which `ContentVideo` has no field for. Only the
-    `google` provider sends it.
+    `google` provider sends it, so `Model` refuses it for any other
+    (`VideoMetadataNotSupported`).
     """
     if isinstance(content, ContentVideo) and isinstance(content.internal, dict):
         metadata = content.internal.get(_VIDEO_METADATA_KEY)
         if isinstance(metadata, dict):
             return metadata
     return None
+
+
+class VideoMetadataNotSupported(ValueError):
+    """A model that isn't Google's was sent a video with `gemini_video_metadata`."""
+
+    # the agent bridge gives its client this status
+    status_code = 400
+
+    def __init__(self, model: str) -> None:
+        super().__init__(
+            "videoMetadata: only a Google model takes a video's clip or frame rate, "
+            f"and '{model}' would get the whole video"
+        )
 
 
 class InspectParts(NamedTuple):
@@ -297,9 +315,15 @@ def parts_to_inspect_content(
         allow_file_data: Convert `file_data` references. Inspect can't replay
             them, so they are otherwise skipped with a warning.
         computer_use: Read Gemini computer actions as calls to `computer`.
+
+    Raises:
+        ValueError: If a server tool result can answer more than one call.
     """
     content: list[Content] = []
     tool_calls: list[ToolCall] = []
+    # the index of each server tool result, by that of its call
+    results = _server_tool_results(parts)
+    answers = set(results.values())
     # the last thought, while a signature that arrives next is its own
     thought: ContentReasoning | None = None
 
@@ -359,30 +383,25 @@ def parts_to_inspect_content(
                 thought = None
 
             case ExecutableCodePart():
-                content.append(
-                    _code_execution(part, _code_result(part, parts[i + 1 :]))
-                )
+                result = parts[results[i]] if i in results else None
+                assert result is None or isinstance(result, CodeExecutionResultPart)
+                content.append(_code_execution(part, result))
                 thought = None
 
             case ServerToolCallPart():
-                tool_use = _server_tool_use(
-                    part,
-                    next(
-                        (
-                            later
-                            for later in parts[i + 1 :]
-                            if isinstance(later, ServerToolResponsePart)
-                            and later.id == part.id
-                        ),
-                        None,
-                    ),
-                )
+                response = parts[results[i]] if i in results else None
+                assert response is None or isinstance(response, ServerToolResponsePart)
+                tool_use = _server_tool_use(part, response)
                 if tool_use is not None:
                     content.append(tool_use)
                     thought = None
 
             case CodeExecutionResultPart() | ServerToolResponsePart():
-                pass  # read with the code or call they answer
+                # the others are read with the code or call they answer
+                if i not in answers:
+                    logger.warning(
+                        "Skipping a Gemini server tool result without its call."
+                    )
 
             case FunctionResponsePart():
                 pass  # a tool message, which callers read
@@ -394,6 +413,103 @@ def parts_to_inspect_content(
     return InspectParts(content, tool_calls)
 
 
+_CallKind = tuple[type[GooglePart], str | None]
+"""The type of a call part, and the tool type of a server tool call."""
+
+
+def _server_tool_results(parts: Sequence[GooglePart]) -> dict[int, int]:
+    """The index of each server tool result in a turn, by the index of its call.
+
+    A result answers one call, and a call has one result. They match by id. If
+    either has no id, a code execution result answers the code directly before
+    it, and any result answers the only call of its kind that is waiting for one.
+    A result with no call that fits it isn't in the return value.
+
+    Raises:
+        ValueError: If a result can answer more than one call.
+    """
+    results: dict[int, int] = {}
+
+    by_id: dict[tuple[bool, str], deque[int]] = {}
+    for i, part in enumerate(parts):
+        if isinstance(part, ExecutableCodePart | ServerToolCallPart) and part.id:
+            key = (isinstance(part, ExecutableCodePart), part.id)
+            by_id.setdefault(key, deque()).append(i)
+        elif isinstance(part, CodeExecutionResultPart | ServerToolResponsePart):
+            key = (isinstance(part, CodeExecutionResultPart), part.id or "")
+            if part.id and (called := by_id.get(key)):
+                results[called.popleft()] = i
+    matched = {*results, *results.values()}
+
+    # the other calls waiting for a result, with no id and with one
+    unnamed: dict[_CallKind, list[int]] = {}
+    named: dict[_CallKind, list[int]] = {}
+    # whether a result answered code with other code waiting before it
+    skipped_code = False
+    previous = -1
+    for i, part in enumerate(parts):
+        if i in matched:
+            continue
+        if isinstance(part, ExecutableCodePart | ServerToolCallPart):
+            tool_type = part.tool_type if isinstance(part, ServerToolCallPart) else None
+            waiting = named if part.id else unnamed
+            waiting.setdefault((type(part), tool_type), []).append(i)
+        elif isinstance(part, CodeExecutionResultPart | ServerToolResponsePart):
+            # two different ids don't match
+            fitting = (unnamed,) if part.id else (unnamed, named)
+            # two are enough to say that there is more than one
+            fits = list(islice(_waiting_calls(fitting, part), 2))
+            is_code = isinstance(part, CodeExecutionResultPart)
+            if is_code and any(
+                previous in calls.get(_CODE, ())[-1:] for calls in fitting
+            ):
+                results[previous] = i
+                skipped_code = skipped_code or len(fits) > 1
+                for calls in fitting:
+                    calls.pop(_CODE, None)
+            elif len(fits) == 1:
+                [(calls, kind, call)] = fits
+                results[call] = i
+                del calls[kind]
+            elif fits or (is_code and skipped_code):
+                name = "codeExecutionResult" if is_code else "toolResponse"
+                raise ValueError(f"{name}: can answer more than one call")
+        previous = i
+    return results
+
+
+_CODE: _CallKind = (ExecutableCodePart, None)
+
+
+def _waiting_calls(
+    waiting: Sequence[dict[_CallKind, list[int]]],
+    result: CodeExecutionResultPart | ServerToolResponsePart,
+) -> Iterator[tuple[dict[_CallKind, list[int]], _CallKind, int]]:
+    """The waiting calls that are of the result's kind, each with where it waits.
+
+    A server tool response without a type fits a call of any type.
+    """
+    for calls in waiting:
+        kinds: Iterable[_CallKind]
+        if isinstance(result, CodeExecutionResultPart):
+            kinds = (_CODE,)
+        elif result.tool_type is None:
+            kinds = (kind for kind in calls if kind != _CODE)
+        else:
+            kinds = ((ServerToolCallPart, result.tool_type),)
+        for kind in kinds:
+            for call in calls.get(kind, ()):
+                yield calls, kind, call
+
+
+_SERVER_TOOL_FIELDS = (
+    "executable_code",
+    "code_execution_result",
+    "tool_call",
+    "tool_response",
+)
+
+
 def join_split_server_tools(
     contents: Sequence[tuple[str | None, list[PartT]]],
 ) -> list[tuple[str | None, list[PartT]]]:
@@ -401,49 +517,42 @@ def join_split_server_tools(
 
     `Chat.send_message_stream()` records each chunk of a turn as its own
     `Content`. Those from a call's to its result's become one, which
-    `parts_to_inspect_content` reads as if the turn had not been split. As
-    within one content, a result answers the call or code with its id, and a
-    code execution result the code right before it when either has none.
+    `parts_to_inspect_content` reads as if the turn had not been split.
 
     Args:
         contents: The role and parts of each content.
+
+    Raises:
+        ValueError: If a result can answer more than one call, or a server tool
+            part is malformed (`google_part`).
     """
     # the last content to join to a content, by index
     join_to: dict[int, int] = {}
-    # the content of each unanswered call and code of the turn by id, and of the
-    # code just before with its id
-    calls: dict[str | None, int] = {}
-    codes: dict[str, int] = {}
-    code: tuple[int, str | None] | None = None
+    # the turn's parts, read only if they are a server tool's, and their contents
+    turn: list[GooglePart] = []
+    turn_contents: list[int] = []
+
+    def end_turn() -> None:
+        for call, result in _server_tool_results(turn).items():
+            first, last = turn_contents[call], turn_contents[result]
+            join_to[first] = max(last, join_to.get(first, last))
+        turn.clear()
+        turn_contents.clear()
+
     for i, (role, parts) in enumerate(contents):
         # a function's result, which some clients send in a model turn, ends it
         if role != "model" or any(
             _field(part, "function_response") is not None for part in parts
         ):
-            calls.clear()
-            codes.clear()
-            code = None
-        if role != "model":
-            continue
-        for part in parts:
-            asked: int | None = None
-            if (result := _field(part, "code_execution_result")) is not None:
-                result_id = _call_id(result)
-                if result_id and result_id in codes:
-                    asked = codes.pop(result_id)
-                elif code is not None and not (result_id and code[1]):
-                    asked = code[0]
-            elif (response := _field(part, "tool_response")) is not None:
-                asked = calls.pop(_call_id(response), None)
-            elif (call := _field(part, "tool_call")) is not None:
-                calls[_call_id(call)] = i
-            if asked is not None:
-                join_to[asked] = i
-            code = None
-            if (executable := _field(part, "executable_code")) is not None:
-                code = (i, _call_id(executable))
-                if code[1]:
-                    codes[code[1]] = i
+            end_turn()
+        if role == "model":
+            for part in parts:
+                is_server_tool = any(
+                    _field(part, name) is not None for name in _SERVER_TOOL_FIELDS
+                )
+                turn.append(google_part(part) if is_server_tool else NoContentPart())
+                turn_contents.append(i)
+    end_turn()
 
     joined: list[tuple[str | None, list[PartT]]] = []
     last = -1
@@ -454,11 +563,6 @@ def join_split_server_tools(
             joined.append((role, list(parts)))
         last = max(last, join_to.get(i, i))
     return joined
-
-
-def _call_id(value: Any) -> str | None:
-    found = _field(value, "id")
-    return found if isinstance(found, str) else None
 
 
 def server_tool_responses_after_unsigned_calls(parts: list[PartT]) -> list[PartT]:
@@ -600,22 +704,6 @@ def _call_anchor(part: FunctionCallPart, call: ToolCall) -> ContentReasoning:
 
 # Server tool calls read as ContentToolUse(tool_type="web_search")
 _WEB_SEARCH_TOOL_TYPES = frozenset({"GOOGLE_SEARCH_WEB", "GOOGLE_SEARCH_IMAGE"})
-
-
-def _code_result(
-    code: ExecutableCodePart, later: Sequence[GooglePart]
-) -> CodeExecutionResultPart | None:
-    """The result with the code's id, or right after it when either has none."""
-    if code.id:
-        for part in later:
-            if isinstance(part, CodeExecutionResultPart) and part.id == code.id:
-                return part
-    following = later[0] if later else None
-    if isinstance(following, CodeExecutionResultPart) and not (
-        code.id and following.id
-    ):
-        return following
-    return None
 
 
 def _code_execution(

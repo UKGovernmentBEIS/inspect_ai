@@ -1548,7 +1548,9 @@ async def test_gemini_turn_survives_the_bridge(turn: str, sdk_client: bool) -> N
         ),
     )
     response = gemini_response_from_output(
-        ModelOutput(model="gemini-3-pro-preview", choices=[choice]), "model"
+        ModelOutput(model="gemini-3-pro-preview", choices=[choice]),
+        "model",
+        from_gemini=True,
     )
     echo = response["candidates"][0]["content"]
     if sdk_client:
@@ -1969,7 +1971,6 @@ async def test_google_bridge_sends_a_clipped_video_as_clipped(
 @pytest.mark.parametrize(
     ("metadata", "error"),
     [
-        (_CLIP, "only a Google model"),
         ({"fps": "fast"}, "contents.parts.videoMetadata"),
         ({"contentLayers": [1]}, "contents.parts.videoMetadata"),
         ({"fps": "NaN"}, "videoMetadata: fps should be a finite number"),
@@ -2117,3 +2118,116 @@ def test_google_bridge_tells_a_gemini_output_by_its_model(
 
     model = get_model(routed, api_key="unused", memoize=False)
     assert _is_from_gemini(ModelOutput(model=reported), model) == from_gemini
+
+
+_CLIPPED: dict[str, Any] = {
+    "role": "user",
+    "parts": [
+        {
+            "inlineData": {"mimeType": "video/mp4", "data": "AAAA"},
+            "videoMetadata": _CLIP,
+        }
+    ],
+}
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize("receiver", ["google", "other"])
+async def test_a_clip_is_checked_against_the_model_that_receives_it(
+    receiver: str, filtered: bool
+) -> None:
+    """A request filter can send the client's video to another model than the routed one."""
+    from inspect_ai._util.http import status_code_of
+    from inspect_ai.model import Model, get_model
+
+    received: list[ChatMessage] = []
+
+    async def generate(input: list[ChatMessage], **_: object) -> ModelOutput:
+        received.extend(input)
+        return ModelOutput.from_content("model", "done")
+
+    google_model = get_model(
+        "google/gemini-3-pro-preview", api_key="unused", memoize=False
+    )
+    other_model = get_model("mockllm/model", memoize=False)
+    for model in (google_model, other_model):
+        setattr(model.api, "generate", generate)
+    target, unused = (
+        (google_model, other_model)
+        if receiver == "google"
+        else (other_model, google_model)
+    )
+
+    async def send_to_target(
+        model: Model, messages: list[ChatMessage], *_: object
+    ) -> ModelOutput:
+        return await target.generate(messages)
+
+    google = _google_bridge()
+    google.bridge.model_aliases = {"inspect": unused if filtered else target}
+    if filtered:
+        google.bridge.filter = send_to_target
+
+    if receiver == "google":
+        await _bridge_reply(google, [_CLIPPED], False)
+        assert isinstance(received[0].content, list)
+        [video] = received[0].content
+        assert isinstance(video, ContentVideo)
+        assert video.internal == {"gemini_video_metadata": _CLIP}
+    else:
+        with pytest.raises(ValueError, match="only a Google model") as error:
+            await _bridge_reply(google, [_CLIPPED], False)
+        assert status_code_of(error.value) == 400
+        assert not received
+
+
+async def test_a_clip_is_not_sent_to_another_model_to_compact() -> None:
+    from inspect_ai.model import get_model
+
+    [message] = messages_from_google_contents([_CLIPPED], None)
+    with pytest.raises(ValueError, match="only a Google model"):
+        await get_model("mockllm/model").compact([message], [])
+
+
+@pytest.mark.parametrize("include_thoughts", [False, True])
+@pytest.mark.parametrize(
+    "media",
+    [
+        ContentImage(image="data:image/png;base64,AAAA"),
+        ContentAudio(audio="data:audio/mpeg;base64,AAAA", format="mp3"),
+        ContentVideo(video="data:video/mp4;base64,AAAA", format="mp4"),
+        ContentDocument(
+            document="data:application/pdf;base64,AAAA", mime_type="application/pdf"
+        ),
+    ],
+    ids=lambda media: media.type,
+)
+async def test_google_bridge_keeps_claudes_thinking_before_media_from_a_filter(
+    media: Content, include_thoughts: bool
+) -> None:
+    thinking = ContentReasoning(
+        reasoning="Y2xhdWRl", summary="Let me think.", redacted=True
+    )
+    output = ModelOutput.from_content("claude-opus-5-6", "")
+    output.message.content = [thinking, ContentText(text="Hi.")]
+    google = _google_bridge(output, _DONE)
+
+    async def to_media(
+        model: object, output: ModelOutput, *_: object
+    ) -> ModelOutput | None:
+        if output.completion == "done":
+            return None
+        output.message.content = [thinking, media]
+        return output
+
+    google.bridge.response_filter = to_media
+    contents: list[dict[str, Any]] = [{"role": "user", "parts": [{"text": "Go."}]}]
+    response = await _bridge_reply(google, contents, include_thoughts)
+    assert response.candidates and response.candidates[0].content
+    echo = response.candidates[0].content.model_dump(mode="json", exclude_none=True)
+    await _bridge_reply(google, [*contents, echo, contents[0]], include_thoughts)
+
+    [reply] = [m for m in google.inputs[1] if isinstance(m, ChatMessageAssistant)]
+    assert isinstance(reply.content, list)
+    assert reply.content[0] == thinking
+    assert [c.type for c in reply.content] == ["reasoning", media.type]

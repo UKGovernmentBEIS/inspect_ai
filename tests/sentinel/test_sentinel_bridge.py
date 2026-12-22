@@ -12260,7 +12260,7 @@ def _google_after_signed_text(*calls: tuple[str, str, bytes | None]) -> ModelOut
             finish_reason=FinishReason.STOP,
         ),
     )
-    return ModelOutput(model="mockllm/model", choices=[choice])
+    return ModelOutput(model="gemini-3-flash-preview", choices=[choice])
 
 
 async def _google_wire(input: list[ChatMessage]) -> Any:

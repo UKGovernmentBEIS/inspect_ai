@@ -182,7 +182,6 @@ async def inspect_google_api_request_impl(
         inferred_results,
         handed=bridge._handouts.wire_names,
     )
-    _require_google_for_video_metadata(messages, model)
     await validate_bridge_media(bridge, messages)
     debug_log("INSPECT MESSAGES", messages)
 
@@ -273,22 +272,6 @@ def _includes_thoughts(generation_config: Any) -> bool:
         )
         is True
     )
-
-
-def _require_google_for_video_metadata(
-    messages: list[ChatMessage], model: Model
-) -> None:
-    """Reject a video's clip or sampling rate for a model that would get it all."""
-    if ModelName(model).api != "google" and any(
-        gemini_video_metadata(c) is not None
-        for message in messages
-        if not isinstance(message.content, str)
-        for c in message.content
-    ):
-        raise BridgePolicyError(
-            "invalid request field in bridged request (contents.parts.videoMetadata: "
-            f"only a Google model takes it, got '{ModelName(model)}')"
-        )
 
 
 def _without_thoughts(response: dict[str, Any]) -> dict[str, Any]:
@@ -690,12 +673,15 @@ def messages_from_google_contents(
                 messages.append(ChatMessageSystem(content=combined_text))
                 system_prompt_text = combined_text
 
-    joined = join_split_server_tools(
-        [
-            (content.get("role", "user"), content.get("parts", []))
-            for content in contents
-        ]
-    )
+    try:
+        joined = join_split_server_tools(
+            [
+                (content.get("role", "user"), content.get("parts", []))
+                for content in contents
+            ]
+        )
+    except ValueError as ex:
+        raise _invalid_part(ex) from ex
     # prepend a user message if history starts with model function calls
     # (Gemini API requires function call turns to follow a user turn)
     if joined:
@@ -1004,6 +990,12 @@ def _encode_thought_signature(signature: str) -> str:
     return base64.b64encode(payload).decode("ascii")
 
 
+def _invalid_part(error: ValueError) -> BridgePolicyError:
+    return BridgePolicyError(
+        f"invalid request field in bridged request (contents.parts.{error})"
+    )
+
+
 def _bridge_part(part: Any) -> GooglePart:
     """Read a part of a request.
 
@@ -1020,9 +1012,7 @@ def _bridge_part(part: Any) -> GooglePart:
     try:
         read = google_part(part)
     except ValueError as ex:
-        raise BridgePolicyError(
-            f"invalid request field in bridged request (contents.parts.{ex})"
-        ) from ex
+        raise _invalid_part(ex) from ex
     if isinstance(read, FileMediaPart):
         raise BridgePolicyError(
             "The Google agent bridge does not support fileData media; "
@@ -1289,9 +1279,9 @@ def gemini_response_from_output(
     with the call and its response.
 
     Readable reasoning is a thought part, media is inline data, and a Gemini
-    server tool call is the parts Gemini sent. Media has its own signature, as
-    does text whose signature isn't the embedded one. Content with no Gemini
-    form is left out with a warning.
+    server tool call is the parts Gemini sent. In a Gemini output, media has its
+    own signature, as does text whose signature isn't the embedded one. Content
+    with no Gemini form is left out with a warning.
     """
     parts: list[dict[str, Any]] = []
     message = output.message
@@ -1338,8 +1328,13 @@ def gemini_response_from_output(
         if isinstance(message.content, str)
         else message.content
     )
+
+    def native_signature(index: int) -> str | None:
+        # another provider's token (Claude's thinking) is never a part's own
+        return _native_signature(contents, index) if from_gemini else None
+
     for i, c in enumerate(contents):
-        signature = _native_signature(contents, i)
+        signature = native_signature(i)
         signed = {"thoughtSignature": signature} if signature else {}
         match c:
             case ContentText():
@@ -1357,8 +1352,8 @@ def gemini_response_from_output(
                         "thoughtSignature": _encode_thought_signature(c.reasoning),
                     }
                 )
-            case ContentReasoning() if i + 1 < len(contents) and _native_signature(
-                contents, i + 1
+            case ContentReasoning() if i + 1 < len(contents) and native_signature(
+                i + 1
             ):
                 if c.summary:
                     parts.append({"text": c.summary, "thought": True})

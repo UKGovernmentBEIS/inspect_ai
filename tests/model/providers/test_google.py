@@ -2598,7 +2598,9 @@ async def test_continuation_bridges_like_one_response(bridge: str) -> None:
 
     async def round_trip(output: ModelOutput) -> tuple[Any, list[Part] | None]:
         if bridge == "google":
-            response = gemini_response_from_output(output, "gemini-2.5-pro")
+            response = gemini_response_from_output(
+                output, "gemini-2.5-pro", from_gemini=True
+            )
             wire = response["candidates"][0]["content"]
             messages = messages_from_google_contents([wire], None)
         else:

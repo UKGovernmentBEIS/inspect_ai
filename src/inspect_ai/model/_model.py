@@ -243,6 +243,27 @@ def _validate_model_input_media(messages: Sequence[ChatMessage]) -> None:
                 )
 
 
+def _refuse_video_metadata(messages: Sequence[ChatMessage], model: "Model") -> None:
+    """Refuse a video's clip or frame rate if the model would get the whole video.
+
+    Checked where a request is made rather than where a client's is read, as an
+    agent bridge filter can send the messages to another model. Token counting
+    doesn't call it: it is an estimate, and for a model a filter can replace.
+    """
+    videos = [
+        content
+        for message in messages
+        if not isinstance(message.content, str)
+        for content in message.content
+        if isinstance(content, ContentVideo) and content.internal is not None
+    ]
+    if videos and ModelName(model).api != "google":
+        from ._google_parts import VideoMetadataNotSupported, gemini_video_metadata
+
+        if any(gemini_video_metadata(video) is not None for video in videos):
+            raise VideoMetadataNotSupported(str(model))
+
+
 def _validate_inline_media(
     reference: str,
     kind: Literal["image", "audio", "video", "document"],
@@ -1798,6 +1819,7 @@ class Model:
             NotImplementedError: For providers without native compaction support.
         """
         _validate_model_input_media(input)
+        _refuse_video_metadata(input, self)
         config = self._resolve_config(None)
         self._refuse_redacted_credentials(config)
         refuse_batch_transient_retries(config)
@@ -2008,6 +2030,7 @@ class Model:
 
         input = collapse_consecutive_messages_for_api(input, self.api)
         _validate_model_input_media(input)
+        _refuse_video_metadata(input, self)
         return _PreparedInput(input, tdefs, base_tools, tool_choice)
 
     async def _generate(

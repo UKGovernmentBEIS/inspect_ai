@@ -2,6 +2,7 @@
 
 import base64
 import logging
+import time
 from unittest.mock import MagicMock
 
 import pytest
@@ -38,17 +39,20 @@ from inspect_ai._util.content import (
     ContentText,
     ContentToolUse,
 )
+from inspect_ai.agent._bridge._errors import BridgePolicyError
 from inspect_ai.agent._bridge.google_api_impl import messages_from_google_contents
 from inspect_ai.model import (
     messages_from_google,
     model_output_from_google,
 )
 from inspect_ai.model._chat_message import (
+    ChatMessage,
     ChatMessageAssistant,
     ChatMessageSystem,
     ChatMessageTool,
     ChatMessageUser,
 )
+from inspect_ai.model._google_parts import join_split_server_tools
 from inspect_ai.model._model import collapse_consecutive_assistant_messages
 from inspect_ai.model._model_output import ModelOutput
 from inspect_ai.model._providers.google import (
@@ -1344,3 +1348,232 @@ async def test_a_code_result_answers_the_code_before_it_unless_both_have_ids(
     )
     [tool_use] = [c for c in message.content if isinstance(c, ContentToolUse)]
     assert tool_use.result == "1"
+
+
+def _code(code: str, id: str | None = None) -> Part:
+    return Part(
+        executable_code=ExecutableCode(id=id, code=code, language=Language.PYTHON)
+    )
+
+
+def _code_output(output: str, id: str | None = None) -> Part:
+    return Part(
+        code_execution_result=CodeExecutionResult(
+            id=id, outcome=Outcome.OUTCOME_OK, output=output
+        )
+    )
+
+
+def _search(tool_type: ToolType | None, id: str | None = None) -> Part:
+    return Part(
+        tool_call=GoogleToolCall(
+            id=id, tool_type=tool_type or ToolType.GOOGLE_SEARCH_WEB
+        )
+    )
+
+
+def _found(result: str, tool_type: ToolType | None, id: str | None = None) -> Part:
+    return Part(
+        tool_response=ToolResponse(id=id, tool_type=tool_type, response={"r": result})
+    )
+
+
+_WEB, _IMAGE = ToolType.GOOGLE_SEARCH_WEB, ToolType.GOOGLE_SEARCH_IMAGE
+
+
+async def _read_history(
+    reader: str, parts: list[Part], split: bool
+) -> list[ContentToolUse]:
+    """The server tool uses a reader makes of a turn, whole or a part to a chunk."""
+    history = [
+        Content(role="model", parts=chunk)
+        for chunk in ([[p] for p in parts] if split else [parts])
+    ]
+    if reader == "provider":
+        choice = completion_choice_from_candidate(
+            "gemini-3-pro-preview", Candidate(content=history[0])
+        )
+        messages: list[ChatMessage] = [choice.message]
+    elif reader == "messages_from_google":
+        messages = await messages_from_google(history)
+    else:
+        messages = messages_from_google_contents(
+            [c.model_dump(mode="json", exclude_none=True) for c in history], None
+        )
+    return [c for m in messages for c in m.content if isinstance(c, ContentToolUse)]
+
+
+_READERS = [
+    ("provider", False),
+    *(
+        (reader, split)
+        for reader in ("messages_from_google", "bridge")
+        for split in (False, True)
+    ),
+]
+
+
+@pytest.mark.parametrize(("reader", "split"), _READERS)
+@pytest.mark.parametrize(
+    ("parts", "results"),
+    [
+        (
+            [
+                _search(_WEB),
+                _search(_IMAGE),
+                _found("web", _WEB),
+                _found("image", _IMAGE),
+            ],
+            ['{"r": "web"}', '{"r": "image"}'],
+        ),
+        (
+            [
+                _search(_WEB, "s1"),
+                _search(_WEB),
+                _found("first", _WEB, "s1"),
+                _found("second", _WEB),
+            ],
+            ['{"r": "first"}', '{"r": "second"}'],
+        ),
+        (
+            [
+                _search(_WEB),
+                _found("first", _WEB),
+                _search(_WEB),
+                _found("second", _WEB),
+            ],
+            ['{"r": "first"}', '{"r": "second"}'],
+        ),
+        ([_search(_WEB), _found("web", None)], ['{"r": "web"}']),
+        (
+            [
+                _code("print(0)", "A"),
+                _code("print(1)"),
+                _code_output("0", "A"),
+                _code_output("1"),
+            ],
+            ["0", "1"],
+        ),
+        (
+            [
+                _code("print(0)"),
+                _code("print(1)", "B"),
+                _code_output("1", "B"),
+                _code_output("0"),
+            ],
+            ["0", "1"],
+        ),
+        ([_code("print(0)"), _code("print(1)"), _code_output("1")], ["", "1"]),
+        ([_code("print(0)", "A"), _code_output("9", "Z")], [""]),
+        (
+            [_code("print(0)"), Part(function_call=_CALL), _code_output("0")],
+            ["0"],
+        ),
+        (
+            # Inspect has no use for this search, which must not take the output
+            [
+                _code("print(0)"),
+                _search(ToolType("code")),
+                _code_output("0"),
+                _found("s", ToolType("code")),
+            ],
+            ["0"],
+        ),
+        (
+            [_code("print(0)"), _search(_WEB), _found("web", None), _code_output("0")],
+            ["0", '{"r": "web"}'],
+        ),
+        (
+            [
+                _code("print(0)", "A"),
+                _code("print(1)", "A"),
+                _code_output("0", "A"),
+                _code_output("1", "A"),
+            ],
+            ["0", "1"],
+        ),
+    ],
+    ids=[
+        "searches of two types",
+        "searches with and without an id",
+        "searches in turn",
+        "response without a type",
+        "code with and without an id",
+        "code without and with an id",
+        "code without a result",
+        "another code's result",
+        "code beside a function",
+        "a tool type named code",
+        "code beside a response without a type",
+        "a repeated id",
+    ],
+)
+async def test_each_server_tool_result_answers_one_call(
+    reader: str, split: bool, parts: list[Part], results: list[str]
+) -> None:
+    assert [c.result for c in await _read_history(reader, parts, split)] == results
+
+
+@pytest.mark.parametrize(("reader", "split"), _READERS)
+@pytest.mark.parametrize(
+    "parts",
+    [
+        [_search(_WEB), _search(_WEB), _found("a", _WEB), _found("b", _WEB)],
+        [_search(_WEB), _search(_IMAGE), _found("a", None)],
+        [_code("0"), _code("1"), _code_output("0"), _code_output("1")],
+        [_code("0"), _code("1"), Part(function_call=_CALL), _code_output("0")],
+    ],
+    ids=["same type", "no type", "code", "code beside a function"],
+)
+async def test_a_server_tool_result_for_either_of_two_calls_is_rejected(
+    reader: str, split: bool, parts: list[Part]
+) -> None:
+    error = BridgePolicyError if reader == "bridge" else ValueError
+    with pytest.raises(error, match="more than one call"):
+        await _read_history(reader, parts, split)
+
+
+async def test_a_server_tool_result_without_its_call_warns(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    assert await _read_history("bridge", [_found("web", _WEB)], False) == []
+    assert "without its call" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("contents", "joined"),
+    [
+        (
+            [
+                [_search(_WEB, "s1"), _search(_IMAGE)],
+                [_found("image", _IMAGE)],
+                [_found("web", _WEB, "s1")],
+            ],
+            [4],
+        ),
+        (
+            [
+                [_code("print(0)")],
+                [Part(function_response=FunctionResponse(name="f", response={}))],
+                [_code_output("0")],
+            ],
+            [1, 1, 1],
+        ),
+    ],
+    ids=["to the last result", "not across a function's result"],
+)
+def test_join_split_server_tools(contents: list[list[Part]], joined: list[int]) -> None:
+    result = join_split_server_tools([("model", parts) for parts in contents])
+    assert [len(parts) for _, parts in result] == joined
+
+
+def test_matching_server_tool_results_is_linear() -> None:
+    """A client's history can hold any number of calls, each of its own type."""
+    n = 20_000
+    calls = [{"toolCall": {"toolType": f"t{i}"}} for i in range(n)]
+    results = [{"toolResponse": {"toolType": f"t{i}"}} for i in range(n)]
+    start = time.perf_counter()
+    [(_, parts)] = join_split_server_tools([("model", calls), ("model", results)])
+    assert len(parts) == 2 * n
+    # about 0.2s; quadratic matching takes over a minute
+    assert time.perf_counter() - start < 20
