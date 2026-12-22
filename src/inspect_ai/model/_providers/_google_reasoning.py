@@ -325,6 +325,11 @@ def _anchor_call_id(part: Content) -> str | None:
     return None
 
 
+def is_gemini_call_anchor(part: Content) -> bool:
+    """Whether the content is the reasoning anchor of a function call."""
+    return _anchor_call_id(part) is not None
+
+
 def _anchor_internal(anchor: Content) -> dict[str, JsonValue]:
     assert isinstance(anchor, ContentReasoning) and isinstance(anchor.internal, dict)
     return anchor.internal

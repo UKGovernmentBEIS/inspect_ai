@@ -2489,7 +2489,7 @@ def resolve_bridge_code_execution(
     return providers
 
 
-def _bridge_media_uri(content: Content) -> str | None:
+def bridge_media_uri(content: Content) -> str | None:
     match content:
         case ContentImage():
             return content.image
@@ -2503,7 +2503,7 @@ def _bridge_media_uri(content: Content) -> str | None:
             return None
 
 
-def _bridge_media_mime_type(content: Content) -> str | None:
+def bridge_media_mime_type(content: Content) -> str | None:
     if isinstance(content, ContentAudio):
         return "audio/mpeg" if content.format == "mp3" else "audio/wav"
     elif isinstance(content, ContentVideo):
@@ -2560,7 +2560,7 @@ async def validate_bridge_media(
                     except ValueError as ex:
                         raise BridgePolicyError(str(ex)) from ex
                 continue
-            uri = _bridge_media_uri(content)
+            uri = bridge_media_uri(content)
             if uri is None or is_data_uri(uri):
                 continue
             if not bridge.allow_remote_media:
@@ -2572,9 +2572,7 @@ async def validate_bridge_media(
                 )
             _set_bridge_media_uri(
                 content,
-                await materialize_media(
-                    uri, mime_type=_bridge_media_mime_type(content)
-                ),
+                await materialize_media(uri, mime_type=bridge_media_mime_type(content)),
             )
 
 

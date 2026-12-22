@@ -1,28 +1,44 @@
 """Tests for Google GenAI model API conversion functions."""
 
+import base64
 import logging
+from unittest.mock import MagicMock
 
 import pytest
 from google.genai.types import (
     Blob,
     Candidate,
+    CodeExecutionResult,
     Content,
     ContentDict,
+    ExecutableCode,
+    FileData,
     FinishReason,
     FunctionCall,
     FunctionResponse,
     GenerateContentResponse,
     GenerateContentResponseUsageMetadata,
+    Language,
+    Outcome,
     Part,
+    ToolResponse,
+    ToolType,
 )
+from google.genai.types import ToolCall as GoogleToolCall
 from test_helpers.utils import skip_if_no_mcp_package
 
 from inspect_ai._util.content import (
+    Content as InspectContent,
+)
+from inspect_ai._util.content import (
     ContentAudio,
+    ContentDocument,
     ContentImage,
     ContentReasoning,
     ContentText,
+    ContentToolUse,
 )
+from inspect_ai.agent._bridge.google_api_impl import messages_from_google_contents
 from inspect_ai.model import (
     messages_from_google,
     model_output_from_google,
@@ -34,6 +50,12 @@ from inspect_ai.model._chat_message import (
     ChatMessageUser,
 )
 from inspect_ai.model._model_output import ModelOutput
+from inspect_ai.model._providers.google import (
+    completion_choice_from_candidate,
+)
+from inspect_ai.model._providers.google import (
+    content as google_content,
+)
 
 
 async def test_messages_from_google_basic() -> None:
@@ -907,21 +929,21 @@ async def test_messages_from_google_inline_audio_unsupported_skipped(
 async def test_messages_from_google_inline_data_non_image_skipped(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Test non-image, non-audio inline_data is skipped with a warning.
+    """Test inline_data of an unsupported type is skipped with a warning.
 
-    The convert path only builds ContentImage for image bytes and ContentAudio
-    for wav/mp3, so inline data with any other MIME type must be dropped with
-    a warning rather than mis-typed.
+    Only images, wav/mp3 audio and PDFs have Inspect content, so inline data
+    with any other MIME type must be dropped with a warning rather than
+    mis-typed.
     """
     contents = [
         Content(
             role="model",
             parts=[
-                Part(text="Here is the document:"),
+                Part(text="Here is the archive:"),
                 Part(
                     inline_data=Blob(
-                        mime_type="application/pdf",
-                        data=b"%PDF-1.4\n%fake\n",
+                        mime_type="application/zip",
+                        data=b"PK",
                     )
                 ),
             ],
@@ -936,6 +958,221 @@ async def test_messages_from_google_inline_data_non_image_skipped(
     assert isinstance(message.content, list)
     assert len(message.content) == 1
     assert isinstance(message.content[0], ContentText)
-    assert message.content[0].text == "Here is the document:"
+    assert message.content[0].text == "Here is the archive:"
 
-    assert any("application/pdf" in record.getMessage() for record in caplog.records)
+    assert any("application/zip" in record.getMessage() for record in caplog.records)
+
+
+_SIGNATURE = b"\xfb\xff\xfesignature"
+_SIGNED = base64.b64encode(_SIGNATURE).decode()
+_CALL = FunctionCall(id="call-1", name="bash", args={"cmd": "ls"})
+
+
+def _reasoning(summary: str | None = None) -> ContentReasoning:
+    return ContentReasoning(reasoning=_SIGNED, summary=summary, redacted=True)
+
+
+# parts, the content every converter reads them as, and the functions called
+_MODEL_TURNS: dict[str, tuple[list[Part], list[InspectContent], list[str]]] = {
+    "signed thought": (
+        [Part(text="hmm", thought=True, thought_signature=_SIGNATURE)],
+        [_reasoning("hmm")],
+        [],
+    ),
+    "thought, signed text": (
+        [
+            Part(text="hmm", thought=True),
+            Part(text="hi", thought_signature=_SIGNATURE),
+        ],
+        [_reasoning("hmm"), ContentText(text="hi")],
+        [],
+    ),
+    "text, bare signature": (
+        [Part(text="hi"), Part(thought_signature=_SIGNATURE)],
+        [ContentText(text="hi"), _reasoning()],
+        [],
+    ),
+    "signed image": (
+        [
+            Part(
+                inline_data=Blob(mime_type="image/png", data=b"\xfb\xffPNG"),
+                thought_signature=_SIGNATURE,
+            )
+        ],
+        [_reasoning(), ContentImage(image="data:image/png;base64,+/9QTkc=")],
+        [],
+    ),
+    "thought, unsigned image, signed text": (
+        [
+            Part(text="hmm", thought=True),
+            Part(inline_data=Blob(mime_type="image/png", data=b"PNG")),
+            Part(text="hi", thought_signature=_SIGNATURE),
+        ],
+        [
+            ContentReasoning(reasoning="hmm"),
+            ContentImage(image="data:image/png;base64,UE5H"),
+            _reasoning(),
+            ContentText(text="hi"),
+        ],
+        [],
+    ),
+    "thought, signed call": (
+        [
+            Part(text="hmm", thought=True),
+            Part(function_call=_CALL, thought_signature=_SIGNATURE),
+        ],
+        [ContentReasoning(reasoning="hmm"), _reasoning()],
+        ["bash"],
+    ),
+    "code execution": (
+        [
+            Part(
+                executable_code=ExecutableCode(code="1+1", language=Language.PYTHON),
+                thought_signature=_SIGNATURE,
+            ),
+            Part(
+                code_execution_result=CodeExecutionResult(
+                    outcome=Outcome.OUTCOME_OK, output="2"
+                )
+            ),
+        ],
+        [
+            ContentToolUse(
+                tool_type="code_execution",
+                id="",
+                name="PYTHON",
+                arguments="1+1",
+                result="2",
+            )
+        ],
+        [],
+    ),
+    "web search": (
+        [
+            Part(
+                tool_call=GoogleToolCall(
+                    id="s1",
+                    tool_type=ToolType.GOOGLE_SEARCH_WEB,
+                    args={"queries": ["x"]},
+                ),
+                thought_signature=_SIGNATURE,
+            ),
+            Part(
+                tool_response=ToolResponse(
+                    id="s1",
+                    tool_type=ToolType.GOOGLE_SEARCH_WEB,
+                    response={"answer": "y"},
+                )
+            ),
+        ],
+        [
+            ContentToolUse(
+                tool_type="web_search",
+                id="s1",
+                name="GOOGLE_SEARCH_WEB",
+                arguments='{"queries": ["x"]}',
+                result='{"answer": "y"}',
+            )
+        ],
+        [],
+    ),
+    "pdf": (
+        [Part(inline_data=Blob(mime_type="application/pdf", data=b"%PDF"))],
+        [ContentDocument(document="data:application/pdf;base64,JVBERg==")],
+        [],
+    ),
+    "audio": (
+        [Part(inline_data=Blob(mime_type="audio/wav", data=b"RIFF"))],
+        [ContentAudio(audio="data:audio/wav;base64,UklGRg==", format="wav")],
+        [],
+    ),
+}
+
+
+async def _read_model_turn(reader: str, parts: list[Part]) -> ChatMessageAssistant:
+    content = Content(role="model", parts=parts)
+    if reader == "provider":
+        return completion_choice_from_candidate(
+            "gemini-3-pro-preview", Candidate(content=content)
+        ).message
+    if reader == "convert":
+        messages = await messages_from_google([content])
+    else:
+        wire = content.model_dump(
+            mode="json", exclude_none=True, by_alias=reader == "bridge camelCase"
+        )
+        messages = messages_from_google_contents([wire], None)
+    message = messages[-1]
+    assert isinstance(message, ChatMessageAssistant)
+    return message
+
+
+@pytest.mark.parametrize("turn", _MODEL_TURNS)
+@pytest.mark.parametrize(
+    "reader", ["provider", "convert", "bridge camelCase", "bridge snake_case"]
+)
+async def test_every_converter_reads_a_model_turn_alike(reader: str, turn: str) -> None:
+    parts, expected, functions = _MODEL_TURNS[turn]
+
+    message = await _read_model_turn(reader, parts)
+
+    assert isinstance(message.content, list)
+    read = [c.model_copy(update={"internal": None}) for c in message.content]
+    assert read == expected
+    assert [call.function for call in message.tool_calls or []] == functions
+    if message.tool_calls and reader in ("provider", "convert"):
+        assert message.tool_calls[0].id == "call-1"
+
+    # replay sends a signature with the content after it, so not one after all of it
+    if turn not in ("text, bare signature", "pdf", "audio"):
+        replayed = (await google_content(MagicMock(), message)).parts or []
+        signatures = [p.thought_signature for p in replayed if p.thought_signature]
+        assert signatures == [_SIGNATURE]
+
+
+@pytest.mark.parametrize("reader", ["provider", "convert"])
+async def test_file_data_is_converted_only_by_messages_from_google(
+    reader: str, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("inspect_ai._util.logger._warned", [])
+    file = FileData(mime_type="application/pdf", file_uri="gs://bucket/a.pdf")
+
+    message = await _read_model_turn(reader, [Part(file_data=file)])
+
+    if reader == "convert":
+        assert message.content == [
+            ContentDocument(document="gs://bucket/a.pdf", mime_type="application/pdf")
+        ]
+    else:
+        # replaying the reference would fail the next request
+        assert message.content == ""
+        assert "Skipping file_data content" in caplog.text
+
+
+async def test_messages_from_google_skips_a_function_call_in_a_user_turn() -> None:
+    [message] = await messages_from_google(
+        [Content(role="user", parts=[Part(text="hi"), Part(function_call=_CALL)])]
+    )
+    assert message.content == [ContentText(text="hi")]
+
+
+async def test_messages_from_google_pairs_results_by_id() -> None:
+    call, result = await messages_from_google(
+        [
+            Content(role="model", parts=[Part(function_call=_CALL)]),
+            Content(
+                role="user",
+                parts=[
+                    Part(
+                        function_response=FunctionResponse(
+                            id="call-1", name="bash", response={"output": "a.txt"}
+                        )
+                    )
+                ],
+            ),
+        ]
+    )
+
+    assert isinstance(call, ChatMessageAssistant) and call.tool_calls
+    assert isinstance(result, ChatMessageTool)
+    assert result.tool_call_id == call.tool_calls[0].id == "call-1"

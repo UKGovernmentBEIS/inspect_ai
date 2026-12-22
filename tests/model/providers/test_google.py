@@ -2301,6 +2301,50 @@ async def test_streamed_signed_non_text_parts_are_kept(case: str) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("streaming", [False, True], ids=["plain", "streamed"])
+async def test_draft_image_replays_as_a_thought(streaming: bool) -> None:
+    """Gemini rejects a turn whose thought image comes back as an unsigned image."""
+    draft = Part(inline_data=Blob(mime_type="image/png", data=b"draft"), thought=True)
+    parts = [_thought("hmm"), draft, _SIGNED_IMAGE]
+    if streaming:
+        last = _chunk([parts[-1]], FinishReason.STOP)
+        output, _, _ = await _generate_streamed(
+            [[*(_chunk([part]) for part in parts[:-1]), last]]
+        )
+    else:
+        output, _, _ = await _generate_with_legs([_leg(parts, FinishReason.STOP)])
+
+    stored = ModelOutput.model_validate_json(output.model_dump_json())
+    assert (await content(MagicMock(), stored.message)).parts == parts
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "last",
+    [
+        Part(text="king", thought=True, thought_signature=b"S"),
+        Part(text="", thought=True, thought_signature=b"S"),
+    ],
+    ids=["with-text", "signature-only"],
+)
+async def test_streamed_signed_thought_stays_a_thought(last: Part) -> None:
+    """A signature on a streamed thought is the thought's, and its text is not output."""
+    chunks = [_chunk([_thought("thin")]), _chunk([last])]
+    output, _, _ = await _generate_streamed(
+        [[*chunks, _chunk([Part(text="answer")], FinishReason.STOP)]]
+    )
+
+    assert output.message.content == [
+        ContentReasoning(
+            reasoning=base64.b64encode(b"S").decode(),
+            summary="thin" + (last.text or ""),
+            redacted=True,
+        ),
+        ContentText(text="answer"),
+    ]
+
+
+@pytest.mark.anyio
 async def test_streamed_signature_with_metadata_goes_on_text() -> None:
     """A streamed signature with only metadata is a bare signature for the text before it."""
     signature = Part(thought_signature=b"S", part_metadata={"source": "x"})

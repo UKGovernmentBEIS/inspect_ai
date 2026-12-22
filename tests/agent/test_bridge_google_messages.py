@@ -24,6 +24,7 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
+from unittest.mock import MagicMock
 
 import pytest
 from google.genai import types
@@ -31,7 +32,17 @@ from test_helpers.message_ids import edited_id, handed_calls, recording_placemen
 
 from inspect_ai._sentinel._config import resolve_sentinel_root, resolve_sentinel_spec
 from inspect_ai._sentinel._context import init_sentinel
-from inspect_ai._util.content import ContentReasoning, ContentText
+from inspect_ai._util.content import (
+    Content,
+    ContentAudio,
+    ContentData,
+    ContentDocument,
+    ContentImage,
+    ContentReasoning,
+    ContentText,
+    ContentToolUse,
+    ContentVideo,
+)
 from inspect_ai.agent._bridge._errors import BridgePolicyError
 from inspect_ai.agent._bridge.google_api_impl import (
     gemini_response_from_output,
@@ -51,6 +62,7 @@ from inspect_ai.model._openrouter_reasoning import (
     reasoning_to_openrouter_reasoning_details,
 )
 from inspect_ai.model._providers.google import completion_choice_from_candidate
+from inspect_ai.model._providers.google import content as google_content
 from inspect_ai.tool import ToolCall
 from inspect_ai.tool._tool_info import ToolInfo
 
@@ -1352,3 +1364,203 @@ def test_google_bridge_reads_code_execution_tool(
     tool = tools[0]
     assert not isinstance(tool, ToolInfo)
     assert ToolDef(tool).name == "code_execution"
+
+
+@pytest.mark.parametrize("snake_case", [False, True])
+@pytest.mark.parametrize(
+    ("mime_type", "expected"),
+    [
+        ("image/png", ContentImage(image="data:image/png;base64,+/8=")),
+        ("audio/wav", ContentAudio(audio="data:audio/wav;base64,+/8=", format="wav")),
+        (
+            "application/pdf",
+            ContentDocument(document="data:application/pdf;base64,+/8="),
+        ),
+    ],
+)
+@pytest.mark.parametrize("data", ["+/8=", "-_8", "+/\n8="])
+def test_google_bridge_reads_user_media(
+    data: str, mime_type: str, expected: Content, snake_case: bool
+) -> None:
+    part = (
+        {"inline_data": {"mime_type": mime_type, "data": data}}
+        if snake_case
+        else {"inlineData": {"mimeType": mime_type, "data": data}}
+    )
+    [message] = messages_from_google_contents([{"role": "user", "parts": [part]}], None)
+    assert message.content == [expected]
+
+
+@pytest.mark.parametrize("role", ["user", "model"])
+@pytest.mark.parametrize(
+    ("part", "error"),
+    [
+        (
+            {"inlineData": {"mimeType": "image/png", "data": "not base64!"}},
+            "inlineData.data: input should be base64",
+        ),
+        ({"inlineData": "x"}, "inlineData: input should be an object, got str"),
+        ({"text": 5}, "text: input should be a string, got int"),
+    ],
+)
+def test_google_bridge_rejects_malformed_parts(
+    role: str, part: dict[str, Any], error: str
+) -> None:
+    with pytest.raises(BridgePolicyError, match=error):
+        messages_from_google_contents([{"role": role, "parts": [part]}], None)
+
+
+_GEMINI_SEARCH = [
+    types.Part(
+        tool_call=types.ToolCall(
+            id="s1",
+            tool_type=types.ToolType.GOOGLE_SEARCH_WEB,
+            args={"queries": ["x"]},
+        ),
+        thought_signature=b"\xfb\xffsearch",
+    ),
+    types.Part(
+        tool_response=types.ToolResponse(
+            id="s1", tool_type=types.ToolType.GOOGLE_SEARCH_WEB, response={"a": "b"}
+        ),
+        thought_signature=b"\xfb\xffresult",
+    ),
+]
+
+# Gemini turns (with no user-visible loss through the bridge)
+_BRIDGED_TURNS: dict[str, list[types.Part]] = {
+    "thought, text": [
+        types.Part(text="hmm", thought=True),
+        types.Part(text="hi"),
+    ],
+    "text, signed image": [
+        types.Part(text="Here:"),
+        types.Part(
+            inline_data=types.Blob(mime_type="image/png", data=b"\xfb\xffPNG"),
+            thought_signature=b"image-signature",
+        ),
+    ],
+    "signed text, thought, signed image": [
+        types.Part(text="Here:", thought_signature=b"text-signature"),
+        types.Part(text="hmm", thought=True),
+        types.Part(
+            inline_data=types.Blob(mime_type="image/png", data=b"PNG"),
+            thought_signature=b"image-signature",
+        ),
+    ],
+    "draft image, signed image": [
+        types.Part(text="hmm", thought=True),
+        types.Part(
+            inline_data=types.Blob(mime_type="image/png", data=b"draft"), thought=True
+        ),
+        types.Part(text="better", thought=True),
+        types.Part(
+            inline_data=types.Blob(mime_type="image/png", data=b"PNG"),
+            thought_signature=b"image-signature",
+        ),
+    ],
+    "code execution": [
+        types.Part(
+            executable_code=types.ExecutableCode(
+                code="1+1", language=types.Language.PYTHON
+            ),
+            thought_signature=b"\xfb\xffcode",
+        ),
+        types.Part(
+            code_execution_result=types.CodeExecutionResult(
+                outcome=types.Outcome.OUTCOME_OK, output="2"
+            )
+        ),
+        types.Part(text="2"),
+    ],
+    "search": [*_GEMINI_SEARCH, types.Part(text="b")],
+    "search beside an unsigned call": [
+        _GEMINI_SEARCH[0],
+        _read_part(),
+        _GEMINI_SEARCH[1],
+    ],
+}
+
+
+@pytest.mark.parametrize("sdk_client", [False, True])
+@pytest.mark.parametrize("turn", _BRIDGED_TURNS)
+async def test_gemini_turn_survives_the_bridge(turn: str, sdk_client: bool) -> None:
+    """A bridged client's echo of a Gemini turn is replayed to Gemini as Gemini sent it."""
+    choice = completion_choice_from_candidate(
+        "gemini-3-pro-preview",
+        types.Candidate(
+            content=types.Content(role="model", parts=_BRIDGED_TURNS[turn])
+        ),
+    )
+    response = gemini_response_from_output(
+        ModelOutput(model="gemini-3-pro-preview", choices=[choice]), "model"
+    )
+    echo = response["candidates"][0]["content"]
+    if sdk_client:
+        echo = types.Content.model_validate(echo).model_dump(
+            mode="json", exclude_none=True
+        )
+    messages = messages_from_google_contents(
+        [echo], None, handed=lambda _: frozenset({"read_file"})
+    )
+
+    assert isinstance(messages[-1], ChatMessageAssistant)
+    replayed = (await google_content(MagicMock(), messages[-1])).parts
+    assert replayed == (await google_content(MagicMock(), choice.message)).parts
+
+
+def test_google_response_text_leaves_out_thoughts() -> None:
+    output = ModelOutput.from_content("mockllm/model", "")
+    output.message.content = [
+        ContentReasoning(reasoning="hmm"),
+        ContentText(text="hi"),
+    ]
+    response = gemini_response_from_output(output, "model")
+    assert response["candidates"][0]["content"]["parts"] == [
+        {"text": "hmm", "thought": True},
+        {"text": "hi"},
+    ]
+    assert response["text"] == "hi"
+
+
+@pytest.mark.parametrize(
+    ("content", "mime_type"),
+    [
+        (ContentImage(image="data:image/png;base64,+/8="), "image/png"),
+        (ContentAudio(audio="data:audio/wav;base64,+/8=", format="wav"), "audio/wav"),
+        (ContentVideo(video="data:video/mp4;base64,+/8=", format="mp4"), "video/mp4"),
+        (
+            ContentDocument(document="data:application/pdf;base64,+/8="),
+            "application/pdf",
+        ),
+    ],
+)
+def test_google_response_sends_media(content: Content, mime_type: str) -> None:
+    output = ModelOutput.from_content("mockllm/model", "")
+    output.message.content = [content]
+    response = gemini_response_from_output(output, "model")
+    assert response["candidates"][0]["content"]["parts"] == [
+        {"inlineData": {"mimeType": mime_type, "data": "+/8="}}
+    ]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        ContentImage(image="https://example.com/a.png"),
+        ContentData(data={"x": 1}),
+        ContentToolUse(
+            tool_type="web_search", id="w", name="web_search", arguments="", result=""
+        ),
+    ],
+    ids=["remote image", "data", "other provider's tool use"],
+)
+def test_google_response_warns_of_content_it_leaves_out(
+    content: Content, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("inspect_ai._util.logger._warned", [])
+    output = ModelOutput.from_content("mockllm/model", "")
+    output.message.content = [content, ContentText(text="done")]
+    response = gemini_response_from_output(output, "model")
+    assert response["candidates"][0]["content"]["parts"] == [{"text": "done"}]
+    assert f"can't send {content.type} content" in caplog.text
