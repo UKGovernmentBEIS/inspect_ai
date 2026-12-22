@@ -6073,3 +6073,315 @@ def test_anthropic_version_first_name_keeps_its_line() -> None:
     assert api.max_tokens_for_config(GenerateConfig(reasoning_effort="high")) == 32_000
     api = AnthropicAPI(model_name="claude-4-sonnet-20250514", api_key="test-key")
     assert api.max_tokens_for_config(GenerateConfig(reasoning_effort="high")) == 48_000
+
+
+def _sdk_assistant_block_types() -> list[str]:
+    """The `type` of every block in the SDK's assistant content unions.
+
+    The provider calls the non-beta client, which also receives beta-only block
+    types (under the beta headers it sends), so both unions count.
+    """
+    from typing import get_args
+
+    from anthropic.types import ContentBlock
+    from anthropic.types.beta import BetaContentBlock
+
+    types: set[str] = set()
+    for union in (ContentBlock, BetaContentBlock):
+        for block_cls in get_args(get_args(union)[0]):
+            types.update(get_args(block_cls.model_fields["type"].annotation))
+    return sorted(types)
+
+
+# Block types the conversion skips with a warning. Inspect's own requests don't
+# produce them (it declares no tool search tool and uploads no container
+# files, and its MCP beta doesn't list tools); the public converters can meet
+# them in replies to requests Inspect didn't build.
+_UNSUPPORTED_ASSISTANT_BLOCK_TYPES = {
+    "container_upload",
+    "mcp_tool_listing",
+    "tool_search_tool_result",
+}
+
+_UNKNOWN_BLOCK_TYPE = "a_block_type_from_the_future"
+
+
+@pytest.mark.parametrize(
+    "block_type", [*_sdk_assistant_block_types(), _UNKNOWN_BLOCK_TYPE]
+)
+def test_anthropic_assistant_block_types_are_read_or_warned(
+    block_type: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every assistant block type reaches a handler or the default warning arm.
+
+    The block is built as the non-beta client builds a response, which parses a
+    type it doesn't know as a loose `TextBlock`. A new SDK block type fails here
+    until it is handled or listed in `_UNSUPPORTED_ASSISTANT_BLOCK_TYPES`. A
+    skipped block leaves the rest of the reply. This checks dispatch only; each
+    handler's conversion has its own tests.
+    """
+    from anthropic.types import Message
+
+    from inspect_ai._util import logger as util_logger
+    from inspect_ai.model._providers.anthropic import (
+        content_and_tool_calls_from_assistant_content_blocks,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    monkeypatch.setattr(util_logger, "_warned", [])
+    message = Message.model_construct(
+        id="msg",
+        type="message",
+        role="assistant",
+        model="claude",
+        content=[{"type": "text", "text": "kept"}, {"type": block_type}],
+        stop_reason="end_turn",
+        usage={"input_tokens": 1, "output_tokens": 1},
+    )
+    init_sample_anthropic_assistant_internal()
+    skipped = f"'{block_type}' is not supported and was skipped"
+
+    if block_type in {*_UNSUPPORTED_ASSISTANT_BLOCK_TYPES, _UNKNOWN_BLOCK_TYPE}:
+        content, _ = content_and_tool_calls_from_assistant_content_blocks(
+            message.content, []
+        )
+        assert content == [ContentText(text="kept")]
+        assert skipped in caplog.text
+    else:
+        try:
+            content_and_tool_calls_from_assistant_content_blocks(message.content, [])
+        except Exception:
+            # a handler may fail on the empty block; only the default arm matters
+            pass
+        assert skipped not in caplog.text
+
+
+def _sdk_server_tool_names() -> list[str]:
+    from typing import get_args
+
+    from anthropic.types import ServerToolUseBlock
+    from anthropic.types.beta import BetaServerToolUseBlock
+
+    names: set[str] = set()
+    for block_cls in (ServerToolUseBlock, BetaServerToolUseBlock):
+        names.update(get_args(block_cls.model_fields["name"].annotation))
+    return sorted(names)
+
+
+_UNSUPPORTED_SERVER_TOOL_NAMES = {
+    "tool_search_tool_bm25",
+    "tool_search_tool_regex",
+}
+
+_UNKNOWN_SERVER_TOOL_NAME = "a_server_tool_from_the_future"
+
+
+@pytest.mark.parametrize(
+    "tool_name", [*_sdk_server_tool_names(), _UNKNOWN_SERVER_TOOL_NAME]
+)
+def test_anthropic_server_tool_names_are_read_or_warned(
+    tool_name: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every SDK server_tool_use name is either handled or warned and skipped."""
+    from anthropic.types import Message, ServerToolUseBlock
+    from anthropic.types.beta import BetaServerToolUseBlock
+
+    from inspect_ai._util import logger as util_logger
+    from inspect_ai.model._providers.anthropic import (
+        _ServerToolSpanRecorder,
+        content_and_tool_calls_from_assistant_content_blocks,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    monkeypatch.setattr(util_logger, "_warned", [])
+    message = Message.model_construct(
+        id="msg",
+        type="message",
+        role="assistant",
+        model="claude",
+        content=[
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_1",
+                "name": tool_name,
+                "input": {},
+            },
+            {"type": "text", "text": "kept"},
+        ],
+        stop_reason="end_turn",
+        usage={"input_tokens": 1, "output_tokens": 1},
+    )
+    init_sample_anthropic_assistant_internal()
+    pending_tool_uses: dict[str, ServerToolUseBlock | BetaServerToolUseBlock] = {}
+    span_recorder = _ServerToolSpanRecorder()
+
+    content, _ = content_and_tool_calls_from_assistant_content_blocks(
+        message.content,
+        [],
+        pending_tool_uses=pending_tool_uses,
+        span_recorder=span_recorder,
+    )
+    skipped = f"'{tool_name}' is not supported and was skipped"
+
+    if tool_name in {*_UNSUPPORTED_SERVER_TOOL_NAMES, _UNKNOWN_SERVER_TOOL_NAME}:
+        assert content == [ContentText(text="kept")]
+        assert pending_tool_uses == {}
+        assert span_recorder.take_spans(include_open=True) == []
+        assert skipped in caplog.text
+    elif tool_name == "advisor":
+        assert len(content) == 2
+        assert content[1] == ContentText(text="kept")
+        assert skipped not in caplog.text
+    else:
+        assert "srvtoolu_1" in pending_tool_uses
+        assert len(span_recorder.take_spans(include_open=True)) == 1
+        assert skipped not in caplog.text
+
+
+@pytest.mark.parametrize("tool_name", sorted(_UNSUPPORTED_SERVER_TOOL_NAMES))
+@pytest.mark.parametrize("beta", [False, True])
+async def test_anthropic_skipped_tool_search_replays_cleanly(
+    tool_name: str,
+    beta: bool,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skipping tool_search_tool_result drops its server_tool_use so replay stays valid."""
+    from anthropic.types import Message
+    from anthropic.types.beta import BetaMessage
+
+    from inspect_ai._util import logger as util_logger
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_block_params,
+        has_pending_server_work,
+        init_sample_anthropic_assistant_internal,
+        model_output_from_message,
+    )
+
+    monkeypatch.setattr(util_logger, "_warned", [])
+    init_sample_anthropic_assistant_internal()
+    msg_cls = BetaMessage if beta else Message
+    message: Any = msg_cls.model_validate(
+        {
+            "id": "msg_ts",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-4-8",
+            "content": [
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_ts",
+                    "name": tool_name,
+                    "input": {"query": "weather"},
+                    **({"caller": {"type": "direct"}} if beta else {}),
+                },
+                {
+                    "type": "tool_search_tool_result",
+                    "tool_use_id": "srvtoolu_ts",
+                    "content": {
+                        "type": "tool_search_tool_search_result",
+                        "tool_references": [],
+                    },
+                },
+                {"type": "text", "text": "Here is the answer."},
+            ],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+    )
+
+    output, _ = await model_output_from_message(None, "claude-opus-4-8", message, [])
+    assistant_msg = output.choices[0].message
+
+    assert assistant_msg.content == [ContentText(text="Here is the answer.")]
+    assert assistant_msg.id is not None
+    assert not has_pending_server_work(assistant_msg.id)
+    assert "'tool_search_tool_result' is not supported and was skipped" in caplog.text
+
+    replayed = await assistant_message_block_params(assistant_msg)
+    assert len(replayed) == 1
+    assert replayed[0]["type"] == "text"
+    assert replayed[0]["text"] == "Here is the answer."
+
+
+async def test_anthropic_skipped_tool_search_preserves_supported_server_tool_span(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A skipped tool search in the same turn does not corrupt a supported span."""
+    from anthropic.types import Message
+
+    from inspect_ai._util import logger as util_logger
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_block_params,
+        has_pending_server_work,
+        init_sample_anthropic_assistant_internal,
+        model_output_from_message,
+    )
+
+    monkeypatch.setattr(util_logger, "_warned", [])
+    init_sample_anthropic_assistant_internal()
+    message = Message.model_validate(
+        {
+            "id": "msg_mixed",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-4-8",
+            "content": [
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_ts",
+                    "name": "tool_search_tool_bm25",
+                    "input": {"query": "weather"},
+                },
+                {
+                    "type": "tool_search_tool_result",
+                    "tool_use_id": "srvtoolu_ts",
+                    "content": {
+                        "type": "tool_search_tool_search_result",
+                        "tool_references": [],
+                    },
+                },
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_ws",
+                    "name": "web_search",
+                    "input": {"query": "iceland"},
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_ws",
+                    "content": [
+                        {
+                            "type": "web_search_result",
+                            "encrypted_content": "enc",
+                            "title": "Iceland",
+                            "url": "https://example.com/iceland",
+                        }
+                    ],
+                },
+                {"type": "text", "text": "Done."},
+            ],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+    )
+
+    output, _ = await model_output_from_message(None, "claude-opus-4-8", message, [])
+    assistant_msg = output.choices[0].message
+
+    assert assistant_msg.id is not None
+    assert not has_pending_server_work(assistant_msg.id)
+    replayed = await assistant_message_block_params(assistant_msg)
+    assert [b["type"] for b in replayed] == [
+        "server_tool_use",
+        "web_search_tool_result",
+        "text",
+    ]
+    assert replayed[0]["type"] == "server_tool_use"
+    assert replayed[0]["id"] == "srvtoolu_ws"

@@ -680,16 +680,21 @@ def content_block_to_contents(
     | BrowserStateBlockParam,
 ) -> list[Content]:
     if block["type"] == "text":
+        raw_citations = block.get("citations", None)
+        citations = (
+            [
+                citation
+                for cite in raw_citations
+                if (citation := to_inspect_citation(cite)) is not None
+            ]
+            if raw_citations
+            else None
+        )
         return [
             ContentText(
                 text=parsed.text,
                 internal=parsed.internal,
-                citations=[
-                    to_inspect_citation(cite)
-                    for cite in block.get("citations", []) or []
-                ]
-                if block.get("citations", None) is not None
-                else None,
+                citations=list(citations) if citations else None,
             )
             for parsed in parse_content_with_internal_blocks(
                 block["text"], CONTENT_INTERNAL_TAG

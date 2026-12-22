@@ -125,7 +125,9 @@ from anthropic.types.beta import (
     BetaWebFetchTool20260209Param,
     BetaWebFetchToolResultBlock,
     BetaWebFetchToolResultBlockParam,
+    BetaWebSearchResultBlock,
     BetaWebSearchToolResultBlock,
+    BetaWebSearchToolResultError,
 )
 from anthropic.types.document_block_param import Source
 from anthropic.types.web_search_tool_result_block_param_content_param import (
@@ -4849,6 +4851,22 @@ def _partial_output(model: str, progress: _RequestProgress) -> ModelOutput:
     )
 
 
+# Server tools whose result blocks are handled by
+# `content_and_tool_calls_from_assistant_content_blocks` (`advisor` is handled
+# ahead of the loop in `_advisor_block`). Other server tools (e.g. tool search)
+# have their results skipped by the default `case _:` arm, so their use blocks
+# are skipped too rather than left in an open span to replay without a result.
+_SUPPORTED_SERVER_TOOL_NAMES = frozenset(
+    {
+        "web_search",
+        "web_fetch",
+        "code_execution",
+        "bash_code_execution",
+        "text_editor_code_execution",
+    }
+)
+
+
 content_block_adapter = TypeAdapter[
     BetaCompactionBlock
     | BetaServerToolUseBlock
@@ -4953,291 +4971,328 @@ def content_and_tool_calls_from_assistant_content_blocks(
             last_fallback_index = i
 
     for index, content_block in enumerate(content_blocks):
-        before_fallback_boundary = index < last_fallback_index
-        if before_fallback_boundary and isinstance(
-            content_block, (ThinkingBlock, RedactedThinkingBlock, ToolUseBlock)
-        ):
-            continue
         if isinstance(content_block, ContentData):
             content.append(content_block)
-        elif content_block.type == "mcp_tool_use":  # type: ignore[comparison-overlap]
-            tool_use_block = BetaMCPToolUseBlock.model_validate(
-                content_block.model_dump()
-            )
-            pending_mcp_tool_uses[tool_use_block.id] = tool_use_block
-        elif content_block.type == "mcp_tool_result":  # type: ignore[comparison-overlap]
-            tool_result_block = BetaMCPToolResultBlock.model_validate(
-                content_block.model_dump()
-            )
-            pending_mcp_tool_use = pending_mcp_tool_uses.pop(
-                tool_result_block.tool_use_id, None
-            )
-            if pending_mcp_tool_use is None:
-                raise RuntimeError(
-                    "MCPToolResultBlock without previous MCPToolUseBlock"
-                )
-
-            # record in internal
-            assistant_internal().server_mcp_tool_uses[tool_result_block.tool_use_id] = (
-                pending_mcp_tool_use.model_dump(exclude_none=True),
-                tool_result_block.model_dump(exclude_none=True),
-            )
-
-            content.append(
-                ContentToolUse(
-                    tool_type="mcp_call",
-                    id=tool_result_block.tool_use_id,
-                    name=pending_mcp_tool_use.name,
-                    context=pending_mcp_tool_use.server_name,
-                    arguments=to_json_str_safe(pending_mcp_tool_use.input),
-                    result=tool_result_block.content
-                    if isinstance(tool_result_block.content, str)
-                    else to_json_str_safe(
-                        [
-                            c.model_dump(exclude_none=True)
-                            for c in tool_result_block.content
-                        ]
-                    ),
-                    error="error" if tool_result_block.is_error else None,
-                )
-            )
-        elif content_block.type == "web_fetch_tool_result":
-            # confirm that there is a pending tool use
-            pending_tool_use = pending_tool_uses.pop(content_block.tool_use_id, None)
-            prior_turn_use = (
-                _prior_turn_server_tool_use(content_block.tool_use_id)
-                if pending_tool_use is None
-                else None
-            )
-            if pending_tool_use is None:
-                if prior_turn_use is None:
-                    raise RuntimeError(
-                        "BetaWebFetchToolResultBlock without previous ServerToolUseBlock"
-                    )
-                pending_tool_use = prior_turn_use
-
-            # record span block params for verbatim replay
-            fetch_result_param = cast(
-                BetaWebFetchToolResultBlockParam,
-                content_block.model_dump(exclude_none=True),
-            )
-            if prior_turn_use is not None:
-                span_recorder.add_prior_turn_result(
-                    fetch_result_param, pending_tool_use.id
-                )
-            else:
-                span_recorder.add_result(
-                    pending_tool_use, fetch_result_param, pending_tool_use.id
-                )
-
-            # append content
-            content.append(
-                ContentToolUse(
-                    tool_type="web_search",
-                    id=pending_tool_use.id,
-                    name="web_fetch",
-                    arguments=to_json_str_safe(pending_tool_use.input),
-                    result=to_json_tool_result_safe(content_block),
-                )
-            )
-
-        elif (
-            content_block.type == "bash_code_execution_tool_result"
-            or content_block.type == "text_editor_code_execution_tool_result"
-            or content_block.type == "code_execution_tool_result"
+            continue
+        if index < last_fallback_index and content_block.type in (
+            "thinking",
+            "redacted_thinking",
+            "tool_use",
         ):
-            # confirm that there is a pending tool use (falling back to a use
-            # block recorded in a prior turn -- the turn can end with the call
-            # still running, its result arriving in a later response)
-            pending_tool_use = pending_tool_uses.pop(content_block.tool_use_id, None)
-            prior_turn_use = (
-                _prior_turn_server_tool_use(content_block.tool_use_id)
-                if pending_tool_use is None
-                else None
-            )
-            if pending_tool_use is None:
-                if prior_turn_use is None:
+            continue
+        # dispatch on the wire `type` rather than the SDK class: the non-beta
+        # client parses a block type it doesn't know as a loose TextBlock
+        match content_block.type:
+            case "mcp_tool_use":
+                tool_use_block = BetaMCPToolUseBlock.model_validate(
+                    content_block.model_dump()
+                )
+                pending_mcp_tool_uses[tool_use_block.id] = tool_use_block
+            case "mcp_tool_result":
+                tool_result_block = BetaMCPToolResultBlock.model_validate(
+                    content_block.model_dump()
+                )
+                pending_mcp_tool_use = pending_mcp_tool_uses.pop(
+                    tool_result_block.tool_use_id, None
+                )
+                if pending_mcp_tool_use is None:
                     raise RuntimeError(
-                        "CodeExecutionToolResultBlock without previous ServerToolUseBlock"
+                        "MCPToolResultBlock without previous MCPToolUseBlock"
                     )
-                pending_tool_use = prior_turn_use
 
-            # record span block params for verbatim replay
-            code_result_param = cast(
-                BetaBashCodeExecutionToolResultBlockParam
-                | BetaTextEditorCodeExecutionToolResultBlockParam
-                | CodeExecutionToolResultBlockParam,
-                content_block.model_dump(exclude_none=True),
-            )
-            if prior_turn_use is not None:
-                span_recorder.add_prior_turn_result(
-                    code_result_param, pending_tool_use.id
-                )
-            else:
-                span_recorder.add_result(
-                    pending_tool_use, code_result_param, pending_tool_use.id
+                # record in internal
+                assistant_internal().server_mcp_tool_uses[
+                    tool_result_block.tool_use_id
+                ] = (
+                    pending_mcp_tool_use.model_dump(exclude_none=True),
+                    tool_result_block.model_dump(exclude_none=True),
                 )
 
-            # append to content
-            content.append(
-                ContentToolUse(
-                    tool_type="code_execution",
-                    id=pending_tool_use.id,
-                    name=pending_tool_use.name,
-                    arguments=to_json_str_safe(pending_tool_use.input),
-                    result=to_json_tool_result_safe(content_block),
-                )
-            )
-        elif content_block.type == "compaction":
-            content.append(_content_data_for_compaction(content_block))
-
-        elif content_block.type == "fallback":
-            # server-side refusal fallback handoff marker. wrap as ContentData
-            # (mirroring compaction) so it round-trips replay and the bridge.
-            # NOTE: this must precede the TextBlock branch — the non-beta SDK
-            # client parses the unknown block as a loose TextBlock.
-            content.append(_content_data_for_fallback(content_block))
-
-        elif isinstance(content_block, TextBlock):
-            if content_block.text is None:
-                continue
-            # if this was a tool call then remove <result></result> tags that
-            # claude sometimes likes to insert!
-            content_text = content_block.text
-            if len(tools) > 0:
-                content_text = content_text.replace("<result>", "").replace(
-                    "</result>", ""
-                )
-
-            for parsed_block in parse_content_with_internal_blocks(
-                content_text, CONTENT_INTERNAL_TAG
-            ):
                 content.append(
-                    ContentText(
-                        type="text",
-                        text=parsed_block.text,
-                        internal=parsed_block.internal,
-                        citations=(
+                    ContentToolUse(
+                        tool_type="mcp_call",
+                        id=tool_result_block.tool_use_id,
+                        name=pending_mcp_tool_use.name,
+                        context=pending_mcp_tool_use.server_name,
+                        arguments=to_json_str_safe(pending_mcp_tool_use.input),
+                        result=tool_result_block.content
+                        if isinstance(tool_result_block.content, str)
+                        else to_json_str_safe(
                             [
-                                to_inspect_citation(citation)
-                                for citation in content_block.citations
+                                c.model_dump(exclude_none=True)
+                                for c in tool_result_block.content
                             ]
-                            if content_block.citations
-                            else None
                         ),
+                        error="error" if tool_result_block.is_error else None,
                     )
                 )
-        elif isinstance(content_block, ToolUseBlock):
-            tool_calls = tool_calls or []
-            arguments: dict[str, Any] = content_block.model_dump().get("input", {})
-            if getattr(content_block, "toolset_name", None) == COMPUTER_TOOLSET_NAME:
-                # computer toolset member: dispatch to the inspect computer
-                # tool with the member name as its `action`
-                tool_name, internal_name = _names_for_computer_toolset_call(
-                    content_block.name, tools
+            case "web_fetch_tool_result":
+                # confirm that there is a pending tool use
+                pending_tool_use = pending_tool_uses.pop(
+                    content_block.tool_use_id, None
                 )
-                # the member name is authoritative for `action`
-                arguments = arguments | {"action": content_block.name}
-            else:
-                (tool_name, internal_name) = _names_for_tool_call(
-                    content_block.name, tools
+                prior_turn_use = (
+                    _prior_turn_server_tool_use(content_block.tool_use_id)
+                    if pending_tool_use is None
+                    else None
                 )
-            assistant_internal().tool_call_internal_names[content_block.id] = (
-                internal_name
-            )
-            # record where this client tool call sits in the content stream so
-            # the rebuild can splice it back at its interleaved position rather
-            # than front-loading the surrounding thinking blocks (see
-            # `_AssistantInternal.client_tool_call_positions`)
-            assistant_internal().client_tool_call_positions[content_block.id] = len(
-                content
-            )
-            assistant_internal().client_tool_call_functions[content_block.id] = (
-                tool_name
-            )
-            tool_calls.append(
-                ToolCall(
-                    id=content_block.id,
-                    function=tool_name,
-                    arguments=arguments,
+                if pending_tool_use is None:
+                    if prior_turn_use is None:
+                        raise RuntimeError(
+                            "BetaWebFetchToolResultBlock without previous ServerToolUseBlock"
+                        )
+                    pending_tool_use = prior_turn_use
+
+                # record span block params for verbatim replay
+                fetch_result_param = cast(
+                    BetaWebFetchToolResultBlockParam,
+                    content_block.model_dump(exclude_none=True),
                 )
-            )
-        elif isinstance(content_block, (ServerToolUseBlock, BetaServerToolUseBlock)):
-            pending_tool_uses[content_block.id] = content_block
-            span_recorder.add_use(content_block)
-        elif isinstance(
-            content_block, (WebSearchToolResultBlock, BetaWebSearchToolResultBlock)
-        ):
-            pending_tool_use = pending_tool_uses.pop(content_block.tool_use_id, None)
-            prior_turn_use = (
-                _prior_turn_server_tool_use(content_block.tool_use_id)
-                if pending_tool_use is None
-                else None
-            )
-            if pending_tool_use is None:
-                if prior_turn_use is None:
-                    raise RuntimeError(
-                        "WebSearchToolResultBlock without previous ServerToolUseBlock"
+                if prior_turn_use is not None:
+                    span_recorder.add_prior_turn_result(
+                        fetch_result_param, pending_tool_use.id
                     )
-                pending_tool_use = prior_turn_use
+                else:
+                    span_recorder.add_result(
+                        pending_tool_use, fetch_result_param, pending_tool_use.id
+                    )
 
-            # record span block params for verbatim replay
-            search_result_param = cast(
-                WebSearchToolResultBlockParam,
-                content_block.model_dump(exclude_none=True),
-            )
-            if prior_turn_use is not None:
-                span_recorder.add_prior_turn_result(
-                    search_result_param, pending_tool_use.id
+                # append content
+                content.append(
+                    ContentToolUse(
+                        tool_type="web_search",
+                        id=pending_tool_use.id,
+                        name="web_fetch",
+                        arguments=to_json_str_safe(pending_tool_use.input),
+                        result=to_json_tool_result_safe(content_block),
+                    )
                 )
-            else:
-                span_recorder.add_result(
-                    pending_tool_use, search_result_param, pending_tool_use.id
+
+            case (
+                "bash_code_execution_tool_result"
+                | "text_editor_code_execution_tool_result"
+                | "code_execution_tool_result"
+            ):
+                # confirm that there is a pending tool use (falling back to a use
+                # block recorded in a prior turn -- the turn can end with the call
+                # still running, its result arriving in a later response)
+                pending_tool_use = pending_tool_uses.pop(
+                    content_block.tool_use_id, None
+                )
+                prior_turn_use = (
+                    _prior_turn_server_tool_use(content_block.tool_use_id)
+                    if pending_tool_use is None
+                    else None
+                )
+                if pending_tool_use is None:
+                    if prior_turn_use is None:
+                        raise RuntimeError(
+                            "CodeExecutionToolResultBlock without previous ServerToolUseBlock"
+                        )
+                    pending_tool_use = prior_turn_use
+
+                # record span block params for verbatim replay
+                code_result_param = cast(
+                    BetaBashCodeExecutionToolResultBlockParam
+                    | BetaTextEditorCodeExecutionToolResultBlockParam
+                    | CodeExecutionToolResultBlockParam,
+                    content_block.model_dump(exclude_none=True),
+                )
+                if prior_turn_use is not None:
+                    span_recorder.add_prior_turn_result(
+                        code_result_param, pending_tool_use.id
+                    )
+                else:
+                    span_recorder.add_result(
+                        pending_tool_use, code_result_param, pending_tool_use.id
+                    )
+
+                # append to content
+                content.append(
+                    ContentToolUse(
+                        tool_type="code_execution",
+                        id=pending_tool_use.id,
+                        name=pending_tool_use.name,
+                        arguments=to_json_str_safe(pending_tool_use.input),
+                        result=to_json_tool_result_safe(content_block),
+                    )
+                )
+            case "compaction":
+                content.append(_content_data_for_compaction(content_block))
+
+            case "fallback":
+                # server-side refusal fallback handoff marker. wrap as ContentData
+                # (mirroring compaction) so it round-trips replay and the bridge.
+                content.append(_content_data_for_fallback(content_block))
+
+            case "text":
+                if content_block.text is None:
+                    continue
+                # if this was a tool call then remove <result></result> tags that
+                # claude sometimes likes to insert!
+                content_text = content_block.text
+                if len(tools) > 0:
+                    content_text = content_text.replace("<result>", "").replace(
+                        "</result>", ""
+                    )
+
+                citations = (
+                    [
+                        converted
+                        for citation in content_block.citations
+                        if (converted := to_inspect_citation(citation)) is not None
+                    ]
+                    if content_block.citations
+                    else None
+                )
+                for parsed_block in parse_content_with_internal_blocks(
+                    content_text, CONTENT_INTERNAL_TAG
+                ):
+                    content.append(
+                        ContentText(
+                            type="text",
+                            text=parsed_block.text,
+                            internal=parsed_block.internal,
+                            citations=list(citations) if citations else None,
+                        )
+                    )
+            case "tool_use":
+                tool_calls = tool_calls or []
+                arguments: dict[str, Any] = content_block.model_dump().get("input", {})
+                if (
+                    getattr(content_block, "toolset_name", None)
+                    == COMPUTER_TOOLSET_NAME
+                ):
+                    # computer toolset member: dispatch to the inspect computer
+                    # tool with the member name as its `action`
+                    tool_name, internal_name = _names_for_computer_toolset_call(
+                        content_block.name, tools
+                    )
+                    # the member name is authoritative for `action`
+                    arguments = arguments | {"action": content_block.name}
+                else:
+                    (tool_name, internal_name) = _names_for_tool_call(
+                        content_block.name, tools
+                    )
+                assistant_internal().tool_call_internal_names[content_block.id] = (
+                    internal_name
+                )
+                # record where this client tool call sits in the content stream so
+                # the rebuild can splice it back at its interleaved position rather
+                # than front-loading the surrounding thinking blocks (see
+                # `_AssistantInternal.client_tool_call_positions`)
+                assistant_internal().client_tool_call_positions[content_block.id] = len(
+                    content
+                )
+                assistant_internal().client_tool_call_functions[content_block.id] = (
+                    tool_name
+                )
+                tool_calls.append(
+                    ToolCall(
+                        id=content_block.id,
+                        function=tool_name,
+                        arguments=arguments,
+                    )
+                )
+            case "server_tool_use":
+                if content_block.name not in _SUPPORTED_SERVER_TOOL_NAMES:
+                    warn_once(
+                        logger,
+                        "Anthropic server tool "
+                        f"'{content_block.name}' is not supported and was skipped.",
+                    )
+                    continue
+                pending_tool_uses[content_block.id] = content_block
+                span_recorder.add_use(content_block)
+            case "web_search_tool_result":
+                pending_tool_use = pending_tool_uses.pop(
+                    content_block.tool_use_id, None
+                )
+                prior_turn_use = (
+                    _prior_turn_server_tool_use(content_block.tool_use_id)
+                    if pending_tool_use is None
+                    else None
+                )
+                if pending_tool_use is None:
+                    if prior_turn_use is None:
+                        raise RuntimeError(
+                            "WebSearchToolResultBlock without previous ServerToolUseBlock"
+                        )
+                    pending_tool_use = prior_turn_use
+
+                # record span block params for verbatim replay
+                search_result_param = cast(
+                    WebSearchToolResultBlockParam,
+                    content_block.model_dump(exclude_none=True),
+                )
+                if prior_turn_use is not None:
+                    span_recorder.add_prior_turn_result(
+                        search_result_param, pending_tool_use.id
+                    )
+                else:
+                    span_recorder.add_result(
+                        pending_tool_use, search_result_param, pending_tool_use.id
+                    )
+
+                content.append(
+                    ContentToolUse(
+                        tool_type="web_search",
+                        id=pending_tool_use.id,
+                        name=pending_tool_use.name,
+                        arguments=to_json_str_safe(pending_tool_use.input),
+                        result=web_search_result_block_adapter.dump_json(
+                            content_block.content, exclude_none=True
+                        ).decode(),
+                        error=content_block.content.error_code
+                        if isinstance(
+                            content_block.content,
+                            (WebSearchToolResultError, BetaWebSearchToolResultError),
+                        )
+                        else None,
+                    )
                 )
 
-            content.append(
-                ContentToolUse(
-                    tool_type="web_search",
-                    id=pending_tool_use.id,
-                    name=pending_tool_use.name,
-                    arguments=to_json_str_safe(pending_tool_use.input),
-                    result=web_search_result_block_adapter.dump_json(
-                        content_block.content, exclude_none=True
-                    ).decode(),
-                    error=content_block.content.error_code
-                    if isinstance(content_block.content, WebSearchToolResultError)
-                    else None,
+            case "thinking":
+                # anthropic reasoning is now always a summary (save for Sonnet 3.7):
+                # https://platform.claude.com/docs/en/build-with-claude/extended-thinking#differences-in-thinking-across-model-versions
+                content.append(
+                    ContentReasoning(
+                        summary=content_block.thinking,
+                        reasoning=content_block.signature,
+                        redacted=True,
+                    )
                 )
-            )
 
-        elif isinstance(content_block, ThinkingBlock):
-            # anthropic reasoning is now always a summary (save for Sonnet 3.7):
-            # https://platform.claude.com/docs/en/build-with-claude/extended-thinking#differences-in-thinking-across-model-versions
-            content.append(
-                ContentReasoning(
-                    summary=content_block.thinking,
-                    reasoning=content_block.signature,
-                    redacted=True,
+                # reasoning won't round trip through bridges w/ simplistic handling
+                # (e.g. OpenAI completions) so we also save for replay)
+                assistant_internal().thinking_blocks[
+                    mm3_hash(content_block.signature)
+                ] = cast(
+                    ThinkingBlockParam, content_block.model_dump(exclude_none=True)
                 )
-            )
 
-            # reasoning won't round trip through bridges w/ simplistic handling
-            # (e.g. OpenAI completions) so we also save for replay)
-            assistant_internal().thinking_blocks[mm3_hash(content_block.signature)] = (
-                cast(ThinkingBlockParam, content_block.model_dump(exclude_none=True))
-            )
+            case "redacted_thinking":
+                # redacted reasoning has no summary
+                content.append(
+                    ContentReasoning(reasoning=content_block.data, redacted=True)
+                )
 
-        elif isinstance(content_block, RedactedThinkingBlock):
-            # redacted reasoning has no summary
-            content.append(
-                ContentReasoning(reasoning=content_block.data, redacted=True)
-            )
-
-            # reasoning won't round trip through bridges w/ simplistic handling
-            # (e.g. OpenAI completions) so we also save for replay
-            assistant_internal().thinking_blocks[mm3_hash(content_block.data)] = cast(
-                RedactedThinkingBlockParam, content_block.model_dump(exclude_none=True)
-            )
+                # reasoning won't round trip through bridges w/ simplistic handling
+                # (e.g. OpenAI completions) so we also save for replay
+                assistant_internal().thinking_blocks[mm3_hash(content_block.data)] = (
+                    cast(
+                        RedactedThinkingBlockParam,
+                        content_block.model_dump(exclude_none=True),
+                    )
+                )
+            case _:
+                # skip rather than raise: the public converters read replies to
+                # requests Inspect didn't build, and the rest of the reply stands
+                warn_once(
+                    logger,
+                    "Anthropic assistant content block type "
+                    f"'{content_block.type}' is not supported and was skipped.",
+                )
 
     # locally recorded spans (history re-parse) fill gaps in the tool use id
     # index (spans recorded at generate time are keyed by message id by our
@@ -5892,7 +5947,7 @@ def _computer_toolset_fail_fast_tools(
     member_ids = {
         block.id
         for block in message.content
-        if isinstance(block, ToolUseBlock)
+        if block.type == "tool_use"
         and getattr(block, "toolset_name", None) == COMPUTER_TOOLSET_NAME
     }
     if not member_ids:
@@ -6003,8 +6058,16 @@ web_search_result_block_param_adapter = TypeAdapter[
 
 
 web_search_result_block_adapter = TypeAdapter[
-    WebSearchToolResultError | list[WebSearchResultBlock]
-](WebSearchToolResultError | list[WebSearchResultBlock])
+    WebSearchToolResultError
+    | BetaWebSearchToolResultError
+    | list[WebSearchResultBlock]
+    | list[BetaWebSearchResultBlock]
+](
+    WebSearchToolResultError
+    | BetaWebSearchToolResultError
+    | list[WebSearchResultBlock]
+    | list[BetaWebSearchResultBlock]
+)
 
 
 beta_text_block_param_adapter = TypeAdapter[Union[str, Iterable[BetaTextBlockParam]]](
