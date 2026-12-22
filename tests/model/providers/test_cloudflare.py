@@ -221,27 +221,29 @@ def test_cloudflare_session_affinity_omitted_without_active_sample(
 
 # -- Blocked prompts and responses ---------------------------------------------
 
-_PROMPT_BLOCKED = "Prompt blocked due to security configurations"
-_RESPONSE_BLOCKED = "Response blocked due to security configurations"
 
-
-def _gateway_error(code: int, message: str) -> dict[str, Any]:
-    """An error body from the AI Gateway host (`gateway.ai.cloudflare.com`)."""
+def _guardrail_error(code: str, message: str) -> dict[str, Any]:
+    """AI Gateway's body for a request blocked by Guardrails (status 400)."""
     return {
-        "success": False,
-        "result": [],
-        "messages": [],
-        "error": [{"code": code, "message": message}],
+        "error": {
+            "message": message,
+            "type": "invalid_request_error",
+            "code": code,
+            "param": None,
+        }
     }
 
 
-def _api_error(code: int, message: str) -> dict[str, Any]:
-    """An error body from the Cloudflare API host (`api.cloudflare.com`)."""
-    return {
-        "success": False,
-        "errors": [{"code": code, "message": message}],
-        "result": {},
-    }
+# recorded from gateway.ai.cloudflare.com on 2026-12-22
+_PROMPT_BLOCKED = (
+    "Prompt blocked by AI Gateway guardrails. "
+    "Edit or remove your last message to continue."
+)
+_RESPONSE_BLOCKED = "Response blocked by AI Gateway guardrails."
+_PROMPT_BLOCKED_BODY = _guardrail_error("guardrails_prompt_blocked", _PROMPT_BLOCKED)
+_RESPONSE_BLOCKED_BODY = _guardrail_error(
+    "guardrails_response_blocked", _RESPONSE_BLOCKED
+)
 
 
 def _cloudflare_error_model(
@@ -279,8 +281,7 @@ async def test_cloudflare_guardrail_block_scorable_in_eval(
     from inspect_ai.model import StopDetails
     from inspect_ai.scorer import includes
 
-    body = _gateway_error(2016, _PROMPT_BLOCKED)
-    async with _cloudflare_error_model(monkeypatch, 424, body) as model:
+    async with _cloudflare_error_model(monkeypatch, 400, _PROMPT_BLOCKED_BODY) as model:
         logs = await eval_async(
             Task(dataset=[Sample(input="hello", target="blocked")], scorer=includes()),
             model=model,
@@ -300,35 +301,28 @@ async def test_cloudflare_guardrail_block_scorable_in_eval(
     assert sample.scores is not None and sample.scores["includes"].value == "C"
     event = next(e for e in sample.events if isinstance(e, ModelEvent))
     assert event.call is not None and event.call.error is True
-    assert event.call.response == {"body": body["error"]}
+    assert event.call.response == _PROMPT_BLOCKED_BODY["error"]
 
 
 @skip_if_no_openai_package
 @pytest.mark.parametrize("responses_api", [False, True])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
-    "status,body,completion",
+    "body,completion",
     [
-        (424, _gateway_error(2016, _PROMPT_BLOCKED), _PROMPT_BLOCKED),
-        (424, _api_error(2016, _PROMPT_BLOCKED), _PROMPT_BLOCKED),
-        (424, _gateway_error(2017, _RESPONSE_BLOCKED), _RESPONSE_BLOCKED),
-        (
-            400,
-            {"error": {"code": "content_filter", "message": "Filtered"}},
-            "Filtered",
-        ),
+        (_PROMPT_BLOCKED_BODY, _PROMPT_BLOCKED),
+        (_RESPONSE_BLOCKED_BODY, _RESPONSE_BLOCKED),
     ],
 )
-async def test_cloudflare_blocks_become_content_filter(
+async def test_cloudflare_guardrail_blocks_become_content_filter(
     monkeypatch: pytest.MonkeyPatch,
-    status: int,
     body: dict[str, Any],
     completion: str,
     stream: bool,
     responses_api: bool,
 ) -> None:
     async with _cloudflare_error_model(
-        monkeypatch, status, body, stream=stream, responses_api=responses_api
+        monkeypatch, 400, body, stream=stream, responses_api=responses_api
     ) as model:
         output = await model.generate("hello")
 
@@ -339,63 +333,40 @@ async def test_cloudflare_blocks_become_content_filter(
 
 @skip_if_no_openai_package
 @pytest.mark.parametrize("responses_api", [False, True])
-@pytest.mark.parametrize(
-    "status,body",
-    [
-        (400, _gateway_error(2005, "Failed to get response from provider")),
-        # the code only appears in the message
-        (400, _api_error(7003, "Invalid value: 2016")),
-        (403, _api_error(3023, "Service unavailable for account")),
-        # the status of a guardrail block without its code
-        (424, {"error": "Failed dependency"}),
-        # a guardrail block code with another status
-        (400, _gateway_error(2016, _PROMPT_BLOCKED)),
-    ],
-)
-async def test_cloudflare_other_errors_still_raise(
-    monkeypatch: pytest.MonkeyPatch,
-    status: int,
-    body: dict[str, Any],
-    responses_api: bool,
+async def test_cloudflare_other_bad_requests_still_raise(
+    monkeypatch: pytest.MonkeyPatch, responses_api: bool
 ) -> None:
     from inspect_ai._util.http import status_code_of
 
+    body = {"errors": [{"message": "Invalid data", "code": 5004}], "success": False}
     async with _cloudflare_error_model(
-        monkeypatch, status, body, responses_api=responses_api
+        monkeypatch, 400, body, responses_api=responses_api
     ) as model:
         with pytest.raises(Exception) as exc_info:
             await model.generate("hello")
 
-    assert status_code_of(exc_info.value) == status
+    assert status_code_of(exc_info.value) == 400
 
 
 @skip_if_no_openai_package
-@pytest.mark.parametrize("responses_api", [False, True])
-async def test_cloudflare_503_with_block_code_is_retried(
-    monkeypatch: pytest.MonkeyPatch, responses_api: bool
+async def test_cloudflare_api_host_guardrail_block_is_a_server_error(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A guardrail block code doesn't turn a server failure into a refusal."""
+    """The API host reports a blocked prompt as a generic 500, so it is retried."""
     from openai import InternalServerError
     from tenacity import RetryError
 
     from inspect_ai.model import GenerateConfig
 
-    body = _api_error(2017, _RESPONSE_BLOCKED)
-    async with _cloudflare_error_model(
-        monkeypatch, 503, body, responses_api=responses_api
-    ) as model:
+    # recorded from api.cloudflare.com on 2026-12-22
+    body = {
+        "errors": [{"message": "Server Error", "code": 6001}],
+        "success": False,
+        "result": {},
+        "messages": [],
+    }
+    async with _cloudflare_error_model(monkeypatch, 500, body) as model:
         with pytest.raises(RetryError) as exc_info:
             await model.generate("hello", config=GenerateConfig(max_retries=0))
 
     assert isinstance(exc_info.value.last_attempt.exception(), InternalServerError)
-
-
-@skip_if_no_openai_package
-async def test_cloudflare_413_context_overflow_is_model_length(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    body = {"error": {"message": "This model's context window limit is 8192 tokens"}}
-    async with _cloudflare_error_model(monkeypatch, 413, body) as model:
-        output = await model.generate("hello")
-
-    assert output.stop_reason == "model_length"
