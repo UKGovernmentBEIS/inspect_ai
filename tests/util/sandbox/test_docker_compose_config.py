@@ -1100,7 +1100,11 @@ def test_internet_access_without_opt_in_warns(
     [warning] = internet_warnings
     assert "Docker service 'default' of task 'task' has internet access" in warning
     assert reason in warning
-    assert "x-inspect_docker_sandbox.allow_internet" in warning
+    assert "set network_mode: none on the service" in warning
+    assert (
+        "at the top level of the task's Compose configuration:\n\n"
+        "    x-inspect_docker_sandbox:\n      allow_internet: true"
+    ) in warning
 
 
 @pytest.mark.parametrize(("service", "networks", "reason"), _UNVERIFIABLE)
@@ -1114,10 +1118,7 @@ def test_unverifiable_networking_without_opt_in_warns(
         _internet_config(service, networks), "inspect-test", task_name="task"
     )
     [warning] = internet_warnings
-    assert (
-        "can't verify that Docker service 'default' of task 'task' has no internet"
-        in warning
-    )
+    assert "Docker service 'default' of task 'task' may have internet access" in warning
     assert reason in warning
 
 
@@ -1133,7 +1134,7 @@ def test_internet_opt_in_set_to_false_rejects_possible_internet_access(
     config = _internet_config(
         service, networks, **{"x-inspect_docker_sandbox": {"allow_internet": False}}
     )
-    with pytest.raises(PrerequisiteError, match="allow_internet is false") as ex:
+    with pytest.raises(PrerequisiteError, match="sets allow_internet: false") as ex:
         validate_compose_internet_access(config, "inspect-test", task_name="task")
     assert reason in str(ex.value)
     assert "Docker service 'default' of task 'task'" in str(ex.value)
@@ -1196,7 +1197,7 @@ def test_shared_service_network_follows_the_other_service(
 
     config["services"]["vpn"] = {"network_mode": "container:other"}
     validate_compose_internet_access(config, "inspect-test", task_name="other")
-    assert "can't verify that Docker service 'default'" in internet_warnings[1]
+    assert "Docker service 'default' of task 'other' may have" in internet_warnings[1]
     assert "shares the network of service 'proxy'" in internet_warnings[1]
 
 
@@ -1219,7 +1220,9 @@ def test_internet_access_report_names_file_and_every_service(
         "Docker service 'proxy' in /evals/ctf/compose.yaml has internet access"
         in warning
     )
-    assert "Also not shown to be without internet access: 'default'." in warning
+    assert "Other services to check: 'default'." in warning
+    assert "set network_mode: none on each of these services" in warning
+    assert "at the top level of the Compose file:" in warning
     assert "'offline'" not in warning
 
 
@@ -1242,7 +1245,6 @@ def test_internet_access_warns_once_for_each_task(
         )
     [warning] = internet_warnings
     assert "in /cache/1-compose.yaml has internet access" in warning
-    assert "reported once for each task" in warning
 
     # another task with the same finding is reported too, with its own file
     validate_compose_internet_access(
@@ -1416,7 +1418,7 @@ async def test_compose_config_internet_access_omits_generated_file(
 @skip_if_no_docker
 @pytest.mark.parametrize(
     ("allow", "error"),
-    [("false", "allow_internet is false"), ("${ALLOW:-true}", "literal boolean")],
+    [("false", "sets allow_internet: false"), ("${ALLOW:-true}", "literal boolean")],
 )
 async def test_compose_resolved_internet_opt_in_rejected(
     allow: str, error: str, tmp_path: Path

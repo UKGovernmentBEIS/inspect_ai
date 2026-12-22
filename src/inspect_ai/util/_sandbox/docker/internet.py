@@ -8,14 +8,6 @@ from .config import docker_sandbox_settings
 logger = getLogger(__name__)
 
 _SETTING = "allow_internet"
-_GUIDANCE = (
-    "If internet access is acceptable, set top-level "
-    f"x-inspect_docker_sandbox.{_SETTING} to true, which turns off this check for "
-    "every service. To block internet access, set network_mode: none on the "
-    "service, or attach it only to internal networks (internal: true) without a "
-    "custom name, driver, driver options or external definition.\n\n"
-    "See https://inspect.aisi.org.uk/sandboxing.html#internet-access"
-)
 
 # Tasks already warned. One warning covers a task, which can use a Compose
 # file per sample.
@@ -85,19 +77,35 @@ def validate_compose_internet_access(
     if not findings:
         return
     description = _describe(findings, location)
+    source = "the Compose file" if compose_file else "the task's Compose configuration"
     if allow is False:
         raise PrerequisiteError(
-            f"{description} This is not permitted because "
-            f"x-inspect_docker_sandbox.{_SETTING} is false. {_GUIDANCE}"
+            f"{description} Because {source} sets {_SETTING}: false, Inspect will "
+            "not start this sandbox"
+            + _resolutions(findings, f"set {_SETTING} to true.")
         )
     if task_name is None or task_name in _warned:
         return
     _warned.add(task_name)
     logger.warning(
-        f"{description} A future release of Inspect will not start this sandbox "
-        "unless internet access is allowed. This is reported once for each task, "
-        "so the task's other Compose configurations may need the same change. "
-        f"{_GUIDANCE}"
+        f"{description} A future release of Inspect will not start this sandbox"
+        + _resolutions(
+            findings,
+            f"add this at the top level of {source}:\n\n"
+            f"    x-inspect_docker_sandbox:\n      {_SETTING}: true",
+        )
+    )
+
+
+def _resolutions(findings: dict[str, _Finding], accept: str) -> str:
+    """Finish a message with the two ways to resolve findings."""
+    services = "the service" if len(findings) == 1 else "each of these services"
+    return (
+        " until you do one of these:\n\n"
+        f"- Block internet access: set network_mode: none on {services}, or attach "
+        "it only to internal: true networks.\n"
+        f"- Accept internet access: {accept}\n\n"
+        "See https://inspect.aisi.org.uk/sandboxing.html#internet-access"
     )
 
 
@@ -108,17 +116,13 @@ def _describe(findings: dict[str, _Finding], location: str) -> str:
         (item for item in findings.items() if item[1].certain),
         next(iter(findings.items())),
     )
-    subject = f"Docker service '{service_name}'{location}"
+    verb = "has" if finding.certain else "may have"
     description = (
-        f"{subject} has internet access: {finding.reason}."
-        if finding.certain
-        else f"Inspect can't verify that {subject} has no internet access: "
+        f"Docker service '{service_name}'{location} {verb} internet access: "
         f"{finding.reason}."
     )
     if others := [f"'{name}'" for name in findings if name != service_name]:
-        description += (
-            f" Also not shown to be without internet access: {', '.join(others)}."
-        )
+        description += f" Other services to check: {', '.join(others)}."
     return description
 
 
