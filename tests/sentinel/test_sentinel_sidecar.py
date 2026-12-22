@@ -6666,10 +6666,11 @@ def test_a_scorers_token_count_with_an_agent_calls_config_is_sent_without_its_he
     assert "x-inspect-context" not in counted.headers
 
 
-@scorer(metrics=[mean()])
-def _grades_with_the_agents_config(
-    configured: Literal["call", "model"], sent: list[GenerateConfig]
-) -> Scorer:
+def _records(
+    sent: list[GenerateConfig],
+) -> Callable[
+    [list[ChatMessage], list[ToolInfo], ToolChoice, GenerateConfig], ModelOutput
+]:
     # a grader whose provider sends without Inspect's HTTP hooks, as Google's
     # under asyncio does; it would send the header as the config gives it
     def record(
@@ -6681,8 +6682,16 @@ def _grades_with_the_agents_config(
         sent.append(config)
         return ModelOutput.from_content("mockllm/grader", "Graded.")
 
+    return record
+
+
+@scorer(metrics=[mean()])
+def _grades_with_the_agents_config(
+    configured: Literal["call", "model"], sent: list[GenerateConfig]
+) -> Scorer:
     async def score(state: TaskState, target: Target) -> Score:
         config = _agents_config()
+        record = _records(sent)
         if configured == "call":
             grader = get_model("mockllm/grader", custom_outputs=record, memoize=False)
             await grader.generate("Grade it.", config=config)
@@ -6715,6 +6724,55 @@ def test_a_grader_given_an_agent_calls_config_gets_it_without_its_header(
     [graded] = sent
     assert "x-inspect-context" in agents.headers
     assert "x-inspect-context" not in (graded.extra_headers or {})
+
+
+@scorer(metrics=[mean()])
+def _grades_with_a_context_header(
+    header: Callable[[str], str], sent: list[GenerateConfig]
+) -> Scorer:
+    # the header is the caller's own, given the running eval's id
+    async def score(state: TaskState, target: Target) -> Score:
+        active = sample_active()
+        assert active is not None
+        grader = get_model(
+            "mockllm/grader", custom_outputs=_records(sent), memoize=False
+        )
+        config = GenerateConfig(
+            extra_headers={"x-inspect-context": header(active.eval_id)}
+        )
+        await grader.generate("Grade it.", config=config)
+        return Score(value=1)
+
+    return score
+
+
+@pytest.mark.parametrize(
+    ("found_a_sidecar", "header"),
+    [
+        (False, lambda eval_id: json.dumps({"eval_id": eval_id})),
+        (True, lambda eval_id: json.dumps({"eval_id": "an-eval-not-running"})),
+        (True, lambda eval_id: "not JSON"),
+    ],
+    ids=["this eval, which found no sidecar", "an eval not running", "not JSON"],
+)
+def test_a_graders_own_context_header_reaches_its_provider_as_given(
+    found_a_sidecar: bool, header: Callable[[str], str]
+) -> None:
+    # Only a header naming an eval whose task found a sidecar is taken for an
+    # agent call's, and removed.
+    stand_in = StandInSidecar(info=_NAMED if found_a_sidecar else None)
+    sent: list[GenerateConfig] = []
+    task = Task(
+        dataset=[Sample(input="Hi.")],
+        solver=generate(),
+        scorer=_grades_with_a_context_header(header, sent),
+    )
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    assert log.status == "success", log.error
+    [graded] = sent
+    assert graded.extra_headers == {"x-inspect-context": header(log.eval.eval_id)}
 
 
 @solver
@@ -6946,6 +7004,53 @@ def test_a_failed_sample_closes_its_attempt_as_it_is_saved() -> None:
     ]
     stats = _stats_of(sample)
     assert stats.complete, stats.incomplete_reason
+
+
+@scorer(metrics=[mean()])
+def _fails_at_first() -> Scorer:
+    scored = 0
+
+    async def score(state: TaskState, target: Target) -> Score:
+        nonlocal scored
+        scored += 1
+        if scored == 1:
+            raise RuntimeError("The first scoring fails.")
+        return Score(value=1)
+
+    return score
+
+
+def test_a_sample_retried_after_its_attempt_closed_is_counted_by_the_retry() -> None:
+    # The copy before the first scoring closes the first attempt, then the
+    # scorer fails. The retry is a new attempt, which the sidecar takes, and
+    # whose own copy closes it in turn.
+    stand_in = StandInSidecar(
+        info=_NAMED, methods={"sample_result": _counts(_COUNTED, _COUNTED_LATER)}
+    )
+    task = Task(
+        dataset=[Sample(input="Hi.")], solver=generate(), scorer=_fails_at_first()
+    )
+
+    [log] = eval(task, model=_model(stand_in), retry_on_error=1, display="none")
+
+    assert log.status == "success", log.error
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is None
+    # each attempt's copy closes the attempt its own call named
+    called = [_context(call) for call in stand_in.model_calls]
+    first, retry = [context["attempt"] for context in called if context is not None]
+    assert first != retry
+    closed = [
+        params["close_attempt"] for params in _registered(stand_in, "sample_result")
+    ]
+    assert closed == [first, retry]
+    assert stand_in.refused == []
+    # the retry's counts, from its own copy
+    stats = _stats_of(sample)
+    assert stats.complete, stats.incomplete_reason
+    assert stats.steps == {"model_output": SentinelStepCounts(total=5, judged=5)}
+    assert stats.remote is not None and stats.remote.model_calls == 1
 
 
 _COUNTED: dict[str, Any] = {

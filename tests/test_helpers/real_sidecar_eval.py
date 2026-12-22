@@ -35,6 +35,8 @@ class Case(NamedTuple):
     """Whether the sidecar's protocol calls the `classifier` endpoint, which the sidecar's host names, before it lets each step go on."""
     late: bool = False
     """Whether the proxy fails the sample's first model request while it still holds it, and hands it to the sidecar only once the sample was scored for the last time."""
+    scorer_fails: bool = False
+    """Whether the sample's scorer fails at its first scoring, after the sidecar closed the attempt, so that the sample is retried in a new attempt."""
 
 
 CASES = [
@@ -58,6 +60,8 @@ CASES = [
     Case("a fetch in the sidecar", fetch=True),
     # a request still on its way to the sidecar when the sample is scored
     Case("a request handed on late", late=True),
+    # a retry once the sidecar closed the attempt before it
+    Case("a retry after a closed attempt", scorer_fails=True),
 ]
 
 Headers = dict[str, str]
@@ -213,7 +217,8 @@ def _run_with(case: Case, log_dir: str, endpoint: str | None) -> dict[str, Any]:
     from inspect_ai.dataset import Sample
     from inspect_ai.event import SentinelEvent
     from inspect_ai.model import get_model
-    from inspect_ai.solver import generate
+    from inspect_ai.scorer import Score, Scorer, Target, mean, scorer
+    from inspect_ai.solver import TaskState, generate
 
     seen: list[dict[str, Any]] = []
     proxy_errors: list[str] = []
@@ -244,14 +249,39 @@ def _run_with(case: Case, log_dir: str, endpoint: str | None) -> dict[str, Any]:
 
         return decide
 
+    @scorer(metrics=[mean()])
+    def fails_at_first() -> Scorer:
+        scored = 0
+
+        async def score(state: TaskState, target: Target) -> Score:
+            nonlocal scored
+            scored += 1
+            if scored == 1:
+                raise RuntimeError("The first scoring fails.")
+            return Score(value=1)
+
+        return score
+
     held: list[tuple[str, str, bytes, Headers]] = []
     late: dict[str, Any] = {}
+    # the attempt each model request named, and each copy that closed one
+    attempts: list[str] = []
+    closes: list[dict[str, Any]] = []
 
     class HandsOnLate(Handler):
         """A sidecar whose proxy hands it the request it held as soon as the eval has copied the sample's result."""
 
         async def sample_result(self, *args: Any, **kwargs: Any) -> Any:
             result = await super().sample_result(*args, **kwargs)
+            close_attempt = args[2] if len(args) > 2 else None
+            if close_attempt is not None:
+                closes.append(
+                    {
+                        "close_attempt": close_attempt,
+                        "attempt": result.attempt if result is not None else None,
+                        "final": result.final if result is not None else None,
+                    }
+                )
             if held:
                 answered = await passed_on(*held.pop())
                 after = await super().sample_result(*args[:2])
@@ -324,6 +354,7 @@ def _run_with(case: Case, log_dir: str, endpoint: str | None) -> dict[str, Any]:
         try:
             id = str(next(ids))
             body = await http.body()
+            attempts.append(json.loads(http.headers["x-inspect-context"])["attempt"])
             headers = _changed(dict(http.headers), case.change)
             if case.late and id == "0":
                 held.append((id, http.url.path, body, headers))
@@ -354,6 +385,7 @@ def _run_with(case: Case, log_dir: str, endpoint: str | None) -> dict[str, Any]:
         Task(
             dataset=[Sample(input="Hi.", id=case.sample_id)],
             solver=generate(),
+            scorer=fails_at_first() if case.scorer_fails else None,
             name=case.task,
         ),
         model=model,
@@ -361,6 +393,7 @@ def _run_with(case: Case, log_dir: str, endpoint: str | None) -> dict[str, Any]:
         sentinel_proxy="required",
         # bounded, so that a call that keeps failing ends the sample
         max_retries=1,
+        retry_on_error=1 if case.scorer_fails else None,
         time_limit=60,
         log_dir=log_dir,
         display="none",
@@ -379,6 +412,8 @@ def _run_with(case: Case, log_dir: str, endpoint: str | None) -> dict[str, Any]:
         "seen": seen,
         "proxy_errors": proxy_errors,
         "late": late,
+        "attempts": attempts,
+        "closes": closes,
         "sentinel_stats": [
             stats.model_dump()
             for stats in (
