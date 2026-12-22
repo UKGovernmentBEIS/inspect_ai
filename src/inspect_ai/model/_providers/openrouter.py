@@ -448,7 +448,7 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         # send OpenRouter's request fields and adapt its output items) and
         # post-process usage to surface Anthropic-style cache_creation_input_tokens
         # (which OpenRouter passes through for Anthropic-routed models but the
-        # base does not parse) and server tool usage.
+        # base does not parse), OpenRouter's reported cost and server tool usage.
         if self.uses_responses_api(tools, config):
             result = await self._generate_responses(input, tools, tool_choice, config)
         else:
@@ -483,7 +483,7 @@ class OpenRouterAPI(OpenAICompatibleAPI):
             output, call = result
             if isinstance(output, ModelOutput):
                 _apply_cache_creation_usage(output, call)
-                _add_server_tool_usage(output, call)
+                _add_reported_usage(output, call)
         return result
 
     async def _generate_responses(
@@ -718,16 +718,22 @@ def _web_search_item_action(action: Any) -> Action | None:
         return None
 
 
-def _add_server_tool_usage(output: ModelOutput, call: ModelCall | None) -> None:
-    """Record OpenRouter's search count and reported cost in the output metadata.
+def _add_reported_usage(output: ModelOutput, call: ModelCall | None) -> None:
+    """Record OpenRouter's reported cost and search count in the output metadata.
 
-    The reported cost includes per-search fees, which Inspect's cost (priced
-    from token rates) does not.
+    OpenRouter reports the billed cost of every response in `usage.cost`, so it
+    is recorded whenever it is present. It includes per-search fees, which
+    Inspect's cost (priced from token rates) does not. The search count is
+    recorded only for responses that report server tool usage.
     """
     raw = call.response if call is not None else None
     usage = raw.get("usage") if isinstance(raw, dict) else None
     if not isinstance(usage, dict):
         return
+    cost = usage.get("cost")
+    if isinstance(cost, int | float) and not isinstance(cost, bool):
+        output.metadata = output.metadata or {}
+        output.metadata["openrouter_cost"] = cost
     details = usage.get("server_tool_use_details")
     if not isinstance(details, dict):
         return
@@ -735,9 +741,6 @@ def _add_server_tool_usage(output: ModelOutput, call: ModelCall | None) -> None:
     searches = details.get("web_search_requests")
     if isinstance(searches, int) and not isinstance(searches, bool):
         output.metadata["num_search_queries"] = searches
-    cost = usage.get("cost")
-    if isinstance(cost, int | float) and not isinstance(cost, bool):
-        output.metadata["openrouter_cost"] = cost
 
 
 def _requires_reasoning_content(model_name: str) -> bool:
