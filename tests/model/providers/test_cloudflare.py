@@ -348,6 +348,8 @@ async def test_cloudflare_blocks_become_content_filter(
         (403, _api_error(3023, "Service unavailable for account")),
         # the status of a guardrail block without its code
         (424, {"error": "Failed dependency"}),
+        # a guardrail block code with another status
+        (400, _gateway_error(2016, _PROMPT_BLOCKED)),
     ],
 )
 async def test_cloudflare_other_errors_still_raise(
@@ -365,6 +367,27 @@ async def test_cloudflare_other_errors_still_raise(
             await model.generate("hello")
 
     assert status_code_of(exc_info.value) == status
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize("responses_api", [False, True])
+async def test_cloudflare_503_with_block_code_is_retried(
+    monkeypatch: pytest.MonkeyPatch, responses_api: bool
+) -> None:
+    """A guardrail block code doesn't turn a server failure into a refusal."""
+    from openai import InternalServerError
+    from tenacity import RetryError
+
+    from inspect_ai.model import GenerateConfig
+
+    body = _api_error(2017, _RESPONSE_BLOCKED)
+    async with _cloudflare_error_model(
+        monkeypatch, 503, body, responses_api=responses_api
+    ) as model:
+        with pytest.raises(RetryError) as exc_info:
+            await model.generate("hello", config=GenerateConfig(max_retries=0))
+
+    assert isinstance(exc_info.value.last_attempt.exception(), InternalServerError)
 
 
 @skip_if_no_openai_package

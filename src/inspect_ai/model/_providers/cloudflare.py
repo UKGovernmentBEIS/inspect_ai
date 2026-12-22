@@ -26,8 +26,10 @@ CLOUDFLARE_API_TOKEN = "CLOUDFLARE_API_TOKEN"
 # https://developers.cloudflare.com/workers-ai/features/prompt-caching/
 SESSION_AFFINITY_HEADER = "x-session-affinity"
 
-# Error codes for a prompt (2016) or response (2017) blocked by Guardrails.
+# Status and error codes for a prompt (2016) or response (2017) blocked by Guardrails.
 # https://developers.cloudflare.com/ai-gateway/features/guardrails/set-up-guardrail/#error-handling-and-blocked-requests
+# https://developers.cloudflare.com/ai-search/troubleshooting/api-error-codes/#models-and-ai-gateway
+GUARDRAIL_BLOCK_STATUS = 424
 GUARDRAIL_BLOCK_CODES = (2016, 2017)
 
 
@@ -89,7 +91,6 @@ class CloudFlareAPI(OpenAICompatibleAPI):
         blocked = self._guardrail_block_output(ex)
         return blocked if blocked is not None else super().handle_bad_request(ex)
 
-    # guardrail blocks have status 424
     @override
     def is_bad_request(self, ex: APIStatusError) -> bool:
         return super().is_bad_request(ex) or _guardrail_block_message(ex) is not None
@@ -160,6 +161,8 @@ def _guardrail_block_message(ex: APIStatusError) -> str | None:
     The Cloudflare API returns a list of errors under `errors`. AI Gateway's own
     host returns it under `error`, which the SDK unwraps to the list itself.
     """
+    if ex.status_code != GUARDRAIL_BLOCK_STATUS:
+        return None
     errors = ex.body.get("errors") if isinstance(ex.body, dict) else ex.body
     if not isinstance(errors, list):
         return None
