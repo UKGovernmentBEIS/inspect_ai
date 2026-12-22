@@ -1,7 +1,9 @@
 """Tests for Anthropic model API conversion functions."""
 
-from typing import cast
+import warnings
+from typing import Any
 
+import pytest
 from anthropic.types import (
     AssistantMessageParam,
     CitationsConfigParam,
@@ -17,7 +19,12 @@ from anthropic.types import (
     UserMessageParam,
 )
 
-from inspect_ai._util.content import ContentDocument, ContentReasoning, ContentText
+from inspect_ai._util.content import (
+    ContentDocument,
+    ContentReasoning,
+    ContentText,
+    ContentToolUse,
+)
 from inspect_ai.model import model_output_from_anthropic
 from inspect_ai.model._chat_message import ChatMessageAssistant
 from inspect_ai.model._model_output import ModelOutput
@@ -400,7 +407,6 @@ async def test_messages_from_anthropic_reads_beta_client_history() -> None:
     Appending `response.content` to the history is how the SDK continues a
     conversation, so a beta client puts its own block classes there.
     """
-    from anthropic.types import MessageParam
     from anthropic.types.beta import BetaMessage
 
     from inspect_ai.model import messages_from_anthropic
@@ -438,9 +444,7 @@ async def test_messages_from_anthropic_reads_beta_client_history() -> None:
             "usage": {"input_tokens": 1, "output_tokens": 1},
         }
     )
-    history = cast(
-        list[MessageParam], [{"role": "assistant", "content": reply.content}]
-    )
+    history: list[Any] = [{"role": "assistant", "content": reply.content}]
 
     [message] = await messages_from_anthropic(history)
 
@@ -454,3 +458,335 @@ async def test_messages_from_anthropic_reads_beta_client_history() -> None:
     assert text.citations[0].cited_text == "Reykjavik is the capital of Iceland."
     assert message.tool_calls is not None
     assert message.tool_calls[0].function == "lookup"
+
+
+@pytest.mark.parametrize("beta", [False, True])
+async def test_messages_from_anthropic_skips_unsupported_citations(
+    beta: bool,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unsupported citations (search_result_location or future types) warn and skip."""
+    from anthropic.types.beta import BetaMessage
+
+    from inspect_ai._util import logger as util_logger
+    from inspect_ai.model import messages_from_anthropic
+
+    monkeypatch.setattr(util_logger, "_warned", [])
+    msg_cls = BetaMessage if beta else Message
+    reply = msg_cls.model_construct(
+        id="msg_cit",
+        type="message",
+        role="assistant",
+        model="claude-opus-4-8",
+        content=[
+            {
+                "type": "text",
+                "text": "Mixed citations.",
+                "citations": [
+                    {
+                        "type": "search_result_location",
+                        "cited_text": "From custom search.",
+                        "source": "doc-1",
+                        "title": "Search Result",
+                        "search_result_index": 0,
+                        "start_block_index": 0,
+                        "end_block_index": 1,
+                    },
+                    {
+                        "type": "web_search_result_location",
+                        "cited_text": "Reykjavik is the capital of Iceland.",
+                        "encrypted_index": "idx",
+                        "title": "Iceland",
+                        "url": "https://example.com/iceland",
+                    },
+                    {
+                        "type": "future_citation_location",
+                        "cited_text": "From the future.",
+                    },
+                ],
+            },
+            {
+                "type": "text",
+                "text": "Only unsupported citation.",
+                "citations": [
+                    {
+                        "type": "search_result_location",
+                        "cited_text": "Only this.",
+                        "source": "doc-2",
+                        "title": "Other",
+                        "search_result_index": 1,
+                        "start_block_index": 0,
+                        "end_block_index": 1,
+                    }
+                ],
+            },
+            {
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "lookup",
+                "input": {"q": "population"},
+            },
+        ],
+        stop_reason="tool_use",
+        stop_sequence=None,
+        usage={"input_tokens": 1, "output_tokens": 1},
+    )
+    history: list[Any] = [{"role": "assistant", "content": reply.content}]
+
+    [message] = await messages_from_anthropic(history)
+
+    assert isinstance(message, ChatMessageAssistant)
+    assert isinstance(message.content, list)
+    mixed_text, only_unsupported_text = message.content
+    assert isinstance(mixed_text, ContentText)
+    assert mixed_text.citations is not None
+    assert len(mixed_text.citations) == 1
+    assert mixed_text.citations[0].cited_text == "Reykjavik is the capital of Iceland."
+    assert isinstance(only_unsupported_text, ContentText)
+    assert only_unsupported_text.citations is None
+    assert message.tool_calls is not None
+    assert message.tool_calls[0].function == "lookup"
+    assert (
+        "Anthropic citation type 'search_result_location' is not supported and was skipped."
+        in caplog.text
+    )
+    assert (
+        "Anthropic citation type 'future_citation_location' is not supported and was skipped."
+        in caplog.text
+    )
+
+
+async def test_messages_from_anthropic_skips_unsupported_dict_citations(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """User text blocks with dict search_result_location citations warn and skip."""
+    from inspect_ai._util import logger as util_logger
+    from inspect_ai.model import messages_from_anthropic
+
+    monkeypatch.setattr(util_logger, "_warned", [])
+    history: list[Any] = [
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "User cited text.",
+                    "citations": [
+                        {
+                            "type": "search_result_location",
+                            "cited_text": "From custom search.",
+                            "source": "doc-1",
+                            "title": "Search Result",
+                            "search_result_index": 0,
+                            "start_block_index": 0,
+                            "end_block_index": 1,
+                        },
+                        {
+                            "type": "web_search_result_location",
+                            "cited_text": "Reykjavik is the capital of Iceland.",
+                            "encrypted_index": "idx",
+                            "title": "Iceland",
+                            "url": "https://example.com/iceland",
+                        },
+                    ],
+                },
+                {
+                    "type": "text",
+                    "text": "Only unsupported user citation.",
+                    "citations": [
+                        {
+                            "type": "search_result_location",
+                            "cited_text": "Only this.",
+                            "source": "doc-2",
+                            "title": "Other",
+                            "search_result_index": 1,
+                            "start_block_index": 0,
+                            "end_block_index": 1,
+                        }
+                    ],
+                },
+            ],
+        }
+    ]
+
+    [message] = await messages_from_anthropic(history)
+
+    assert isinstance(message.content, list)
+    mixed_text, only_unsupported_text = message.content
+    assert isinstance(mixed_text, ContentText)
+    assert mixed_text.citations is not None
+    assert len(mixed_text.citations) == 1
+    assert mixed_text.citations[0].cited_text == "Reykjavik is the capital of Iceland."
+    assert isinstance(only_unsupported_text, ContentText)
+    assert only_unsupported_text.citations is None
+    assert (
+        "Anthropic citation type 'search_result_location' is not supported and was skipped."
+        in caplog.text
+    )
+
+
+async def test_messages_from_anthropic_beta_web_search_parity() -> None:
+    """Beta web_search_tool_result matches non-beta error/result with no serializer warnings."""
+    from anthropic.types.beta import BetaMessage
+
+    from inspect_ai.model import messages_from_anthropic
+
+    def make_payload(beta: bool) -> dict[str, Any]:
+        caller = {"caller": {"type": "direct"}} if beta else {}
+        return {
+            "id": "msg_ws",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-4-8",
+            "content": [
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_err",
+                    "name": "web_search",
+                    "input": {"query": "iceland"},
+                    **caller,
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_err",
+                    "content": {
+                        "type": "web_search_tool_result_error",
+                        "error_code": "unavailable",
+                    },
+                    **caller,
+                },
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_ok",
+                    "name": "web_search",
+                    "input": {"query": "norway"},
+                    **caller,
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_ok",
+                    "content": [
+                        {
+                            "type": "web_search_result",
+                            "encrypted_content": "enc",
+                            "title": "Norway",
+                            "url": "https://example.com/norway",
+                            "page_age": "1d",
+                        }
+                    ],
+                    **caller,
+                },
+            ],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+
+    non_beta_reply = Message.model_validate(make_payload(beta=False))
+    beta_reply = BetaMessage.model_validate(make_payload(beta=True))
+
+    non_beta_history: list[Any] = [
+        {"role": "assistant", "content": non_beta_reply.content}
+    ]
+    beta_history: list[Any] = [{"role": "assistant", "content": beta_reply.content}]
+
+    [non_beta_msg] = await messages_from_anthropic(non_beta_history)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        [beta_msg] = await messages_from_anthropic(beta_history)
+
+    assert [str(w.message) for w in caught] == []
+    assert isinstance(non_beta_msg, ChatMessageAssistant)
+    assert isinstance(beta_msg, ChatMessageAssistant)
+    assert isinstance(non_beta_msg.content, list)
+    assert isinstance(beta_msg.content, list)
+    assert beta_msg.content == non_beta_msg.content
+
+    err_use, ok_use = beta_msg.content
+    assert isinstance(err_use, ContentToolUse)
+    assert err_use.error == "unavailable"
+    assert isinstance(ok_use, ContentToolUse)
+    assert ok_use.error is None
+
+
+async def test_messages_from_anthropic_beta_web_search_preserves_unrecognized_error_code() -> (
+    None
+):
+    """Leniently constructed beta web search errors/results do not fail re-validation."""
+    from anthropic.types.beta import BetaMessage
+
+    from inspect_ai.model import messages_from_anthropic
+
+    def make_reply(beta: bool) -> Message | BetaMessage:
+        cls = BetaMessage if beta else Message
+        caller = {"caller": {"type": "direct"}} if beta else {}
+        return cls.model_construct(
+            id="msg_ws_future",
+            type="message",
+            role="assistant",
+            model="claude-opus-4-8",
+            content=[
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_future_err",
+                    "name": "web_search",
+                    "input": {"query": "iceland"},
+                    **caller,
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_future_err",
+                    "content": {
+                        "type": "web_search_tool_result_error",
+                        "error_code": "timeout",
+                    },
+                    **caller,
+                },
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_lenient",
+                    "name": "web_search",
+                    "input": {"query": "norway"},
+                    **caller,
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_lenient",
+                    "content": [
+                        {
+                            "type": "web_search_result",
+                            "encrypted_content": "enc",
+                            "title": None,
+                            "url": "https://example.com/norway",
+                        }
+                    ],
+                    **caller,
+                },
+            ],
+            stop_reason="end_turn",
+            stop_sequence=None,
+            usage={"input_tokens": 1, "output_tokens": 1},
+        )
+
+    non_beta_history: list[Any] = [
+        {"role": "assistant", "content": make_reply(beta=False).content}
+    ]
+    beta_history: list[Any] = [
+        {"role": "assistant", "content": make_reply(beta=True).content}
+    ]
+
+    [non_beta_msg] = await messages_from_anthropic(non_beta_history)
+    [beta_msg] = await messages_from_anthropic(beta_history)
+
+    assert isinstance(non_beta_msg, ChatMessageAssistant)
+    assert isinstance(beta_msg, ChatMessageAssistant)
+    assert isinstance(beta_msg.content, list)
+    assert beta_msg.content == non_beta_msg.content
+
+    err_use, ok_use = beta_msg.content
+    assert isinstance(err_use, ContentToolUse)
+    assert err_use.error == "timeout"
+    assert isinstance(ok_use, ContentToolUse)
+    assert ok_use.error is None

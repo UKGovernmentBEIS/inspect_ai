@@ -125,7 +125,9 @@ from anthropic.types.beta import (
     BetaWebFetchTool20260209Param,
     BetaWebFetchToolResultBlock,
     BetaWebFetchToolResultBlockParam,
+    BetaWebSearchResultBlock,
     BetaWebSearchToolResultBlock,
+    BetaWebSearchToolResultError,
 )
 from anthropic.types.document_block_param import Source
 from anthropic.types.web_search_tool_result_block_param_content_param import (
@@ -4853,6 +4855,22 @@ def _partial_output(model: str, progress: _RequestProgress) -> ModelOutput:
     )
 
 
+# Server tools whose result blocks are handled by
+# `content_and_tool_calls_from_assistant_content_blocks` (`advisor` is handled
+# ahead of the loop in `_advisor_block`). Other server tools (e.g. tool search)
+# have their results skipped by the default `case _:` arm, so their use blocks
+# are skipped too rather than left in an open span to replay without a result.
+_SUPPORTED_SERVER_TOOL_NAMES = frozenset(
+    {
+        "web_search",
+        "web_fetch",
+        "code_execution",
+        "bash_code_execution",
+        "text_editor_code_execution",
+    }
+)
+
+
 content_block_adapter = TypeAdapter[
     BetaCompactionBlock
     | BetaServerToolUseBlock
@@ -5122,6 +5140,15 @@ def content_and_tool_calls_from_assistant_content_blocks(
                         "</result>", ""
                     )
 
+                citations = (
+                    [
+                        converted
+                        for citation in content_block.citations
+                        if (converted := to_inspect_citation(citation)) is not None
+                    ]
+                    if content_block.citations
+                    else None
+                )
                 for parsed_block in parse_content_with_internal_blocks(
                     content_text, CONTENT_INTERNAL_TAG
                 ):
@@ -5130,14 +5157,7 @@ def content_and_tool_calls_from_assistant_content_blocks(
                             type="text",
                             text=parsed_block.text,
                             internal=parsed_block.internal,
-                            citations=(
-                                [
-                                    to_inspect_citation(citation)
-                                    for citation in content_block.citations
-                                ]
-                                if content_block.citations
-                                else None
-                            ),
+                            citations=list(citations) if citations else None,
                         )
                     )
             case "tool_use":
@@ -5179,6 +5199,13 @@ def content_and_tool_calls_from_assistant_content_blocks(
                     )
                 )
             case "server_tool_use":
+                if content_block.name not in _SUPPORTED_SERVER_TOOL_NAMES:
+                    warn_once(
+                        logger,
+                        "Anthropic server tool "
+                        f"'{content_block.name}' is not supported and was skipped.",
+                    )
+                    continue
                 pending_tool_uses[content_block.id] = content_block
                 span_recorder.add_use(content_block)
             case "web_search_tool_result":
@@ -5221,7 +5248,10 @@ def content_and_tool_calls_from_assistant_content_blocks(
                             content_block.content, exclude_none=True
                         ).decode(),
                         error=content_block.content.error_code
-                        if isinstance(content_block.content, WebSearchToolResultError)
+                        if isinstance(
+                            content_block.content,
+                            (WebSearchToolResultError, BetaWebSearchToolResultError),
+                        )
                         else None,
                     )
                 )
@@ -6032,8 +6062,16 @@ web_search_result_block_param_adapter = TypeAdapter[
 
 
 web_search_result_block_adapter = TypeAdapter[
-    WebSearchToolResultError | list[WebSearchResultBlock]
-](WebSearchToolResultError | list[WebSearchResultBlock])
+    WebSearchToolResultError
+    | BetaWebSearchToolResultError
+    | list[WebSearchResultBlock]
+    | list[BetaWebSearchResultBlock]
+](
+    WebSearchToolResultError
+    | BetaWebSearchToolResultError
+    | list[WebSearchResultBlock]
+    | list[BetaWebSearchResultBlock]
+)
 
 
 beta_text_block_param_adapter = TypeAdapter[Union[str, Iterable[BetaTextBlockParam]]](

@@ -1,4 +1,4 @@
-from typing import cast
+from logging import getLogger
 
 from anthropic.types import (
     CitationCharLocation,
@@ -7,13 +7,13 @@ from anthropic.types import (
     CitationContentBlockLocationParam,
     CitationPageLocation,
     CitationPageLocationParam,
-    CitationsSearchResultLocation,
     CitationsWebSearchResultLocation,
     CitationWebSearchResultLocationParam,
     TextCitation,
     TextCitationParam,
 )
 from anthropic.types.beta import BetaTextCitation
+from pydantic import TypeAdapter
 
 from inspect_ai._util.citation import (
     Citation,
@@ -21,35 +21,50 @@ from inspect_ai._util.citation import (
     DocumentRange,
     UrlCitation,
 )
+from inspect_ai._util.logger import warn_once
+
+logger = getLogger(__name__)
+
+_SUPPORTED_CITATION_TYPES = frozenset(
+    {
+        "char_location",
+        "content_block_location",
+        "page_location",
+        "web_search_result_location",
+    }
+)
 
 _NON_BETA_CITATIONS = (
     CitationCharLocation,
     CitationContentBlockLocation,
     CitationPageLocation,
-    CitationsSearchResultLocation,
     CitationsWebSearchResultLocation,
 )
+
+_text_citation_adapter: TypeAdapter[TextCitation] = TypeAdapter(TextCitation)
 
 
 def to_inspect_citation(
     input: TextCitation | BetaTextCitation | TextCitationParam,
-) -> Citation:
-    # a beta citation has the same fields under the same `type`: read it as one
-    if not isinstance(input, dict) and not isinstance(input, _NON_BETA_CITATIONS):
-        input = cast(TextCitationParam, input.model_dump())
-    if isinstance(input, dict):
-        if input["type"] == "char_location":
-            input = CitationCharLocation.model_validate(input)
-        elif input["type"] == "content_block_location":
-            input = CitationContentBlockLocation.model_validate(input)
-        elif input["type"] == "page_location":
-            input = CitationPageLocation.model_validate(input)
-        elif input["type"] == "search_result_location":
-            input = CitationsSearchResultLocation.model_validate(input)
-        elif input["type"] == "web_search_result_location":
-            input = CitationsWebSearchResultLocation.model_validate(input)
+) -> Citation | None:
+    citation_type = input.get("type") if isinstance(input, dict) else input.type
+    if citation_type not in _SUPPORTED_CITATION_TYPES:
+        warn_once(
+            logger,
+            f"Anthropic citation type '{citation_type}' is not supported and was skipped.",
+        )
+        return None
 
-    match input:
+    # normalize dict params and beta citation models to non-beta TextCitation
+    citation: TextCitation
+    if isinstance(input, dict):
+        citation = _text_citation_adapter.validate_python(input)
+    elif isinstance(input, _NON_BETA_CITATIONS):
+        citation = input
+    else:
+        citation = _text_citation_adapter.validate_python(input.model_dump())
+
+    match citation:
         case CitationsWebSearchResultLocation(
             cited_text=cited_text,
             title=title,
@@ -118,7 +133,7 @@ def to_inspect_citation(
                 internal={"document_index": document_index},
             )
 
-    assert False, f"Unexpected citation type: {input.type}"
+    assert False, f"Unexpected citation type: {citation.type}"
 
 
 def to_anthropic_citation(input: Citation) -> TextCitationParam | None:
