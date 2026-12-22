@@ -435,16 +435,16 @@ Read-only sharing requires Docker Engine 25+, Compose 2.24+, and Linux kernel 5.
 
 Inspect also rejects read-only host mounts if the service's privileges or mount options could make them writable.
 
-Inspect blocks a host mount, even a read-only one, that puts the Docker or containerd socket inside a container. A container that can connect to either socket controls containers on the host, and `:ro` does not prevent connecting. A mount in a service's `volumes` is blocked when its host path is one of these socket paths on a Linux Docker host, or a directory above one (such as `/` or `/run`):
+Inspect blocks a host mount, even a read-only one, that puts the Docker or containerd socket inside a container. A container that can connect to either socket controls containers on the host, and `:ro` does not prevent connecting. A mount in a service's `volumes` is blocked when its host path is one of these socket paths on the Docker host, or a directory above one (such as `/` or `/run`):
 
 - `/run/docker.sock`
-- `/run/docker.sock.raw` (Docker Desktop)
-- `/run/containerd/containerd.sock`
-- `/run/user/<uid>/docker.sock` (rootless Docker)
+- `/run/containerd/containerd.sock` and `/run/docker/containerd/containerd.sock`
+- `/run/user/<uid>/docker.sock` and `/run/user/<uid>/docker/containerd/containerd.sock` (rootless Docker)
+- `/run/docker.sock.raw` and `/run/docker.raw.sock` (Docker Desktop)
 
-`/var/run` is treated as `/run`.
+`/var/run` is treated as `/run`. A mount of Docker Desktop's socket file in a home directory (`~/.docker/run/docker.sock` or `~/.docker/desktop/docker.sock`) is also blocked.
 
-This is not a complete check. Inspect checks `volumes` because that is where a Compose file could include the socket by accident, and it compares only the text of the mount's host path, without following symlinks. It does not detect a socket at any other path, for example one in your home directory. It also does not check other ways to give a container the socket, for example `use_api_socket: true` or a `secrets` entry whose file is the socket.
+This is not a complete check. Inspect checks `volumes` because that is where a Compose file could include the socket by accident, and it compares only the text of the mount's host path, without following symlinks. It does not detect a socket at any other path, for example the socket of another container engine or one at a path you configured. It also does not check other ways to give a container the socket, for example `use_api_socket: true` or a `secrets` entry whose file is the socket.
 
 These checks only cover mounts. Compose options that grant host access directly, such as `privileged` or `devices`, can still give an agent access to the host.
 

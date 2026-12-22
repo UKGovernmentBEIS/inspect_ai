@@ -746,15 +746,22 @@ async def test_read_only_host_binds_reject_remount_privileges(
     await validate_compose_mounts(read_only_bind, "inspect-test")
 
 
+# every listed socket has its own case here, so removing one from the list fails
 DOCKER_SOCKET_FILE_MOUNTS = [
     "/var/run/docker.sock",
     "/run/docker.sock",
     "//var/run/docker.sock",
     "/var/lib/../run/docker.sock",
     "/var/run/docker.sock.raw",
+    "/var/run/docker.raw.sock",
     "/run/containerd/containerd.sock",
+    "/run/docker/containerd/containerd.sock",
     "/run/user/1000/docker.sock",
     "/run/user/me/docker.sock",
+    "/run/user/1000/docker/containerd/containerd.sock",
+    "/Users/me/.docker/run/docker.sock",
+    "/home/me/.docker/desktop/docker.sock",
+    "/srv/homes/me/.docker/run/docker.sock",
 ]
 
 DOCKER_SOCKET_DIRECTORY_MOUNTS = [
@@ -764,9 +771,13 @@ DOCKER_SOCKET_DIRECTORY_MOUNTS = [
     "/var/run",
     "/run/containerd",
     "/var/run/containerd/",
+    "/run/docker",
+    "/var/run/docker/containerd",
     "/run/user",
     "/run/user/1000",
     "/var/run/user/1000/",
+    "/run/user/1000/docker",
+    "/run/user/1000/docker/containerd",
 ]
 
 # (host path, container path): no listed socket path is at or under these host
@@ -774,15 +785,18 @@ DOCKER_SOCKET_DIRECTORY_MOUNTS = [
 OTHER_MOUNTS = [
     ("/var", "/host/var"),
     ("/var/lib", "/input"),
-    ("/var/run/docker", "/input"),
     ("/run/container", "/input"),
     ("/run/docker.sock.bak", "/input"),
+    ("/run/docker/metrics.sock", "/input"),
+    ("/run/docker/plugins", "/input"),
     ("/run/containerd/io.containerd.runtime.v2.task", "/input"),
-    ("/run/user/1000/docker", "/input"),
+    ("/run/user/1000/bus", "/input"),
     ("/run/user/1000/extra/docker.sock", "/input"),
-    ("/home/me/.docker", "/input"),
-    ("/home/me/.docker/run/docker.sock", "/input"),
+    ("/Users", "/input"),
     ("/home/me", "/input"),
+    ("/home/me/.docker", "/input"),
+    ("/home/me/.docker/run", "/input"),
+    ("/home/me/docker/run/docker.sock", "/input"),
     ("/srv/engine.sock", "/var/run/docker.sock"),
     ("/host", "/var/run"),
     (".", "/input"),

@@ -56,13 +56,29 @@ def _unsafe_opt_in(config: dict[str, Any], name: str) -> bool:
     return allow
 
 
-# Known paths of the Docker and containerd API sockets on a Linux Docker host.
-# The list is not complete. "<uid>" stands for any one path segment.
-_DOCKER_SOCKET_PATHS = (
+# The default path of every socket that serves the Docker Engine API or the
+# containerd API, for Docker Engine and Docker Desktop. Each socket is listed in
+# its own right: do not leave one out, or remove one, because another entry
+# covers its directory.
+
+# Sockets on the Docker host. A mount of the path, or of a directory above it,
+# gives access. "<uid>" stands for any one path segment.
+_DOCKER_HOST_SOCKETS = (
     "/run/docker.sock",
     "/run/docker.sock.raw",  # Docker Desktop
+    "/run/docker.raw.sock",  # Docker Desktop
     "/run/containerd/containerd.sock",
+    "/run/docker/containerd/containerd.sock",  # containerd started by Docker
     "/run/user/<uid>/docker.sock",  # rootless Docker
+    "/run/user/<uid>/docker/containerd/containerd.sock",
+)
+
+# Docker Desktop's sockets in the user's home directory, wherever that is. Only
+# a mount of the socket file is matched: in tests on macOS, a mount of a
+# directory above it did not give a usable socket.
+_DOCKER_DESKTOP_HOME_SOCKETS = (
+    ".docker/run/docker.sock",  # macOS
+    ".docker/desktop/docker.sock",  # Linux
 )
 
 
@@ -118,10 +134,10 @@ def _reject_docker_socket_mounts(config: dict[str, Any]) -> None:
 def _docker_socket_access(source: Any) -> str | None:
     """Say why a bind mount's host path gives access to a socket, or None.
 
-    It does when the path is one of `_DOCKER_SOCKET_PATHS`, or a directory
-    above one. Only the path string is compared. The Docker host resolves the
-    path, and it may be a VM or another machine, so files and symlinks seen
-    from here say nothing reliable about it.
+    It does when the path is a listed socket path or, for a socket on the
+    Docker host, a directory above one. Only the path string is compared. The
+    Docker host resolves the path, and it may be a VM or another machine, so
+    files and symlinks seen from here say nothing reliable about it.
 
     A socket at any other path is not detected. Sockets are not matched by file
     name: that would catch a mount of a socket file at an unlisted path, but
@@ -133,7 +149,11 @@ def _docker_socket_access(source: Any) -> str | None:
     parts = [part for part in posixpath.normpath(source).split("/") if part]
     if parts[:2] == ["var", "run"]:
         del parts[0]
-    for socket in _DOCKER_SOCKET_PATHS:
+    for socket in _DOCKER_DESKTOP_HOME_SOCKETS:
+        socket_parts = socket.split("/")
+        if parts[-len(socket_parts) :] == socket_parts:
+            return "the host path is a Docker or containerd socket"
+    for socket in _DOCKER_HOST_SOCKETS:
         socket_parts = socket.split("/")[1:]
         if len(parts) <= len(socket_parts) and all(
             expected in (part, "<uid>")
