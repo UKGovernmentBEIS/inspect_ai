@@ -772,6 +772,23 @@ def test_react_agent_on_continue_func():
     assert messages[-1].text == "1"
 
 
+@pytest.mark.parametrize(
+    ("on_continue", "expected_error"),
+    [
+        ("keep going", "Passing a string to on_continue with no submit tool"),
+        (True, "The on_continue function must be async."),
+        (False, "The on_continue function must be async."),
+        (lambda _state: False, "The on_continue function must be async."),
+    ],
+    ids=["str", "true", "false", "sync-fn"],
+)
+def test_react_agent_no_submit_rejects_invalid_on_continue(
+    on_continue: Any, expected_error: str
+) -> None:
+    with pytest.raises(ValueError, match=expected_error):
+        react(submit=False, on_continue=on_continue)
+
+
 def test_react_agent_concatenates():
     @solver
     def validate_answer() -> Solver:
@@ -1268,7 +1285,7 @@ def test_react_agent_fail_on_refusal_no_retries() -> None:
 
 
 def test_react_agent_fail_on_refusal_no_submit() -> None:
-    """The react_no_submit() loop gets the same retry-then-fail behaviour."""
+    """react(submit=False) gets the same retry-then-fail behavior."""
     task = Task(
         dataset=addition_dataset(),
         solver=react(tools=[addition()], submit=False, retry_refusals=1),
