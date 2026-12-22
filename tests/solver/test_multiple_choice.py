@@ -1093,6 +1093,8 @@ async def test_decorated_label_letter_and_option_text(
         "* " * 50_000 + "\nANSWER: C",
         "ANSWER: `" + "a" * 50_000 + "\nANSWER: C",
         "**answer" + " " * 50_000 + "!\nANSWER: C",
+        "ANSWER: $A" + " " * 50_000 + "!\nANSWER: C",
+        "ANSWER: A" + ", {" * 25_000 + "\nANSWER: C",
     ],
 )
 @pytest.mark.anyio
@@ -1205,7 +1207,15 @@ async def test_wrapped_labels_in_a_list_are_read_in_full(
         # the last answer still wins when it is the decorated one
         ("ANSWER: A\nOn reflection...\n**ANSWER:** C", {"Paris"}),
         ("ANSWER: A\nOn reflection...\nANSWER: $C", {"Paris"}),
+        # also when a markdown pair spans lines
+        (
+            "**ANSWER:**\nA\n**Reasoning:** I reconsidered.\nFinal ANSWER: C",
+            {"Paris"},
+        ),
+        # an answer that needs its option text does not override a later one
+        ("ANSWER: A Berlin\nFinal ANSWER: C", set()),
         # unchanged from main: a strict answer line outranks a later lenient one
+        ("ANSWER:\nA\nFinal ANSWER: C", {"Berlin"}),
         ("ANSWER: A\nOn reflection...\nFinal ANSWER: C", {"Berlin"}),
     ],
 )
@@ -1251,6 +1261,60 @@ X_CHOICES = ["x < 1", "x = 1", "x > 1"]
 @pytest.mark.parametrize("multiple_correct", [False, True])
 @pytest.mark.anyio
 async def test_conflicting_option_text_gets_no_credit(
+    answer: str,
+    choices: list[str],
+    single: set[str],
+    multiple: set[str],
+    multiple_correct: bool,
+) -> None:
+    generate = generate_for_multiple_correct(answers=answer)
+    solver = multiple_choice(multiple_correct=multiple_correct)
+    state = simple_task_state(
+        choices=choices,
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    new_state = await solver(state=state, generate=generate)
+    expected = multiple if multiple_correct else single
+    assert choices_marked_correct(new_state.choices) == expected
+
+
+NUMBERS = ["5", "\u22125", "-3", "3"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "choices", "single", "multiple"),
+    [
+        # a comma list is read in full
+        ("**ANSWER:** A, [B]", CAPITALS, set(), {"Berlin", "Madrid"}),
+        ("**ANSWER:** A, B, [C]", CAPITALS, set(), {"Berlin", "Madrid", "Paris"}),
+        ("**ANSWER:**\n(A), `B`", CAPITALS, set(), {"Berlin", "Madrid"}),
+        ("**ANSWER:** *A*/$B, and $C", CAPITALS, set(), {"Berlin", "Madrid", "Paris"}),
+        # or not at all
+        ("**ANSWER:** A, {B}", CAPITALS, set(), set()),
+        ("**ANSWER:** A / {B}", CAPITALS, set(), set()),
+        ("**ANSWER:** A) Berlin, B) Madrid", CAPITALS, set(), set()),
+        # numeric signs are part of the option text
+        ("**ANSWER:** A -5", NUMBERS, set(), set()),
+        ("**ANSWER:** B -5", NUMBERS, {"\u22125"}, {"\u22125"}),
+        ("**ANSWER:** B) \u22125", NUMBERS, {"\u22125"}, {"\u22125"}),
+        ("**ANSWER:** A - 5", NUMBERS, {"5"}, {"5"}),
+        ("**ANSWER:** D) -3", NUMBERS, set(), set()),
+        # conflicting text is found across punctuation, wrappers and line breaks
+        ("**ANSWER:** C) Berlin,", CAPITALS, set(), set()),
+        ("**ANSWER:** C) Berlin;", CAPITALS, set(), set()),
+        ("**ANSWER:** C) *Berlin*.", CAPITALS, set(), set()),
+        ("**ANSWER:**\nC) Berlin", CAPITALS, set(), set()),
+        ("**ANSWER:** C\nBerlin", CAPITALS, set(), set()),
+        ("ANSWER: `C`\n**Berlin**", CAPITALS, set(), set()),
+        ("**ANSWER:** C) Paris,", CAPITALS, {"Paris"}, {"Paris"}),
+        ("**ANSWER:**\nC) Paris", CAPITALS, {"Paris"}, {"Paris"}),
+        ("**ANSWER:** C) f", ["f'", "x", "f"], {"f"}, {"f"}),
+        ("**ANSWER:** C) f'", ["f'", "x", "f"], set(), set()),
+    ],
+)
+@pytest.mark.parametrize("multiple_correct", [False, True])
+@pytest.mark.anyio
+async def test_decorated_answer_is_read_in_full_or_not_at_all(
     answer: str,
     choices: list[str],
     single: set[str],
