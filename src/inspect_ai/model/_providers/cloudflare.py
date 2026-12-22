@@ -1,18 +1,18 @@
 import os
 from typing import Any
 
-from openai import APIStatusError
+from openai import APIError, APIStatusError
 from openai.types.chat import ChatCompletionMessageParam
 from typing_extensions import override
 
 from inspect_ai._util.constants import DEFAULT_MAX_TOKENS
 from inspect_ai._util.http import parse_retry_after_from_exception, status_code_of
-from inspect_ai.model._model_output import ModelOutput
+from inspect_ai.model._model_output import ModelOutput, StopDetails
 from inspect_ai.model._providers.openai_compatible import OpenAICompatibleAPI
 
 from ...model import ChatMessage, GenerateConfig
 from .._model import RetryDecision
-from .._openai import fill_empty_assistant_content
+from .._openai import OpenAIResponseError, fill_empty_assistant_content
 from .util import environment_prerequisite_error, sample_cache_affinity_key
 
 # https://developers.cloudflare.com/workers-ai/models/#text-generation
@@ -25,6 +25,10 @@ CLOUDFLARE_API_TOKEN = "CLOUDFLARE_API_TOKEN"
 # turn can hit the prefix cache an earlier one populated.
 # https://developers.cloudflare.com/workers-ai/features/prompt-caching/
 SESSION_AFFINITY_HEADER = "x-session-affinity"
+
+# Error codes for a prompt (2016) or response (2017) blocked by Guardrails.
+# https://developers.cloudflare.com/ai-gateway/features/guardrails/set-up-guardrail/#error-handling-and-blocked-requests
+GUARDRAIL_BLOCK_CODES = (2016, 2017)
 
 
 class CloudFlareAPI(OpenAICompatibleAPI):
@@ -82,7 +86,35 @@ class CloudFlareAPI(OpenAICompatibleAPI):
                 return ModelOutput.from_content(
                     self.model_name, content=content, stop_reason="model_length"
                 )
-        return ex
+        blocked = self._guardrail_block_output(ex)
+        return blocked if blocked is not None else super().handle_bad_request(ex)
+
+    # guardrail blocks have status 424
+    @override
+    def is_bad_request(self, ex: APIStatusError) -> bool:
+        return super().is_bad_request(ex) or _guardrail_block_message(ex) is not None
+
+    # the Responses API sends a 424 here rather than to handle_bad_request
+    @override
+    def handle_stream_error(
+        self, ex: APIError | OpenAIResponseError
+    ) -> ModelOutput | None:
+        if isinstance(ex, APIStatusError):
+            blocked = self._guardrail_block_output(ex)
+            if blocked is not None:
+                return blocked
+        return super().handle_stream_error(ex)
+
+    def _guardrail_block_output(self, ex: APIStatusError) -> ModelOutput | None:
+        message = _guardrail_block_message(ex)
+        if message is None:
+            return None
+        return ModelOutput.from_content(
+            model=self.service_model_name(),
+            content=message,
+            stop_reason="content_filter",
+            stop_details=StopDetails(type="refusal", explanation=message),
+        )
 
     # the service returns 503 when overloaded -- classify as a rate limit so
     # the adaptive concurrency controller scales down (checked before the
@@ -120,3 +152,18 @@ class CloudFlareAPI(OpenAICompatibleAPI):
         if name.startswith("@cf/"):
             name = name[4:]
         return name
+
+
+def _guardrail_block_message(ex: APIStatusError) -> str | None:
+    """Cloudflare's message if Guardrails blocked the prompt or response, else None.
+
+    The Cloudflare API returns a list of errors under `errors`. AI Gateway's own
+    host returns it under `error`, which the SDK unwraps to the list itself.
+    """
+    errors = ex.body.get("errors") if isinstance(ex.body, dict) else ex.body
+    if not isinstance(errors, list):
+        return None
+    for error in errors:
+        if isinstance(error, dict) and error.get("code") in GUARDRAIL_BLOCK_CODES:
+            return str(error.get("message") or ex.message)
+    return None

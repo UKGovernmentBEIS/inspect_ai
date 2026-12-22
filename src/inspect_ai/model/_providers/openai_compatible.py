@@ -371,10 +371,7 @@ class OpenAICompatibleAPI(ModelAPI):
                     receipt.settle(handled)
                     return handled, model_call
                 except APIStatusError as ex:
-                    # 413 (payload too large) has no dedicated SDK exception type but
-                    # is a bad-request-class error (e.g. CloudFlare signals context
-                    # window overflow this way)
-                    if ex.status_code == 413:
+                    if self.is_bad_request(ex):
                         model_call.set_error(
                             as_error_response(ex.body),
                             self._http_hooks.end_request(request_id),
@@ -584,6 +581,15 @@ class OpenAICompatibleAPI(ModelAPI):
     ) -> list[ChatCompletionChoice]:
         """Hook for subclasses to do custom chat choice processing."""
         return chat_choices_from_openai(completion, tools)
+
+    def is_bad_request(self, ex: APIStatusError) -> bool:
+        """Whether `generate()` passes a status error to `handle_bad_request()`.
+
+        Not asked about 400, 403 and 422 errors, which always go there. 413
+        (payload too large) does too: e.g. CloudFlare signals context window
+        overflow this way.
+        """
+        return ex.status_code == 413
 
     def handle_bad_request(self, ex: APIStatusError) -> ModelOutput | Exception:
         """Hook for subclasses to do bad request handling"""
