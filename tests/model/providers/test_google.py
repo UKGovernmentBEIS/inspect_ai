@@ -19,6 +19,7 @@ from google.genai.types import (
     Candidate,
     CodeExecutionResult,
     Content,
+    CountTokensConfig,
     ExecutableCode,
     File,
     FileState,
@@ -1248,6 +1249,59 @@ async def test_google_count_tokens_none_config_uses_default_http_timeout() -> No
     assert tokens == 7
     http_options = _client_http_options(client)
     assert http_options.timeout == 3_600_000
+
+
+@pytest.mark.anyio
+async def test_google_count_tokens_preserves_request_extra_headers() -> None:
+    mock_client = _create_mock_google_count_tokens_client()
+
+    with patch("inspect_ai.model._providers.google.Client", return_value=mock_client):
+        api = GoogleGenAIAPI(
+            model_name="gemini-2.0-flash",
+            base_url=None,
+            api_key="test-key",
+        )
+
+        tokens = await api.count_tokens(
+            "Hello",
+            config=GenerateConfig(extra_headers={"x-test-header": "present"}),
+        )
+
+    assert tokens == 7
+    request_config = mock_client.aio.models.count_tokens.call_args.kwargs["config"]
+    assert isinstance(request_config, CountTokensConfig)
+    assert request_config.http_options is not None
+    assert request_config.http_options.headers == {"x-test-header": "present"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "config",
+    [None, GenerateConfig()],
+    ids=["config_omitted", "no_extra_headers"],
+)
+async def test_google_count_tokens_no_extra_headers(
+    config: GenerateConfig | None,
+) -> None:
+    mock_client = _create_mock_google_count_tokens_client()
+
+    with patch("inspect_ai.model._providers.google.Client", return_value=mock_client):
+        api = GoogleGenAIAPI(
+            model_name="gemini-2.0-flash",
+            base_url=None,
+            api_key="test-key",
+        )
+
+        tokens = await api.count_tokens("Hello", config=config)
+
+    assert tokens == 7
+    request_config = mock_client.aio.models.count_tokens.call_args.kwargs.get("config")
+    headers = (
+        request_config.http_options.headers
+        if request_config is not None and request_config.http_options is not None
+        else None
+    )
+    assert not headers
 
 
 def _capture_google_warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:

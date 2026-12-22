@@ -27,6 +27,7 @@ from google.genai.types import (
     ContentListUnion,
     ContentListUnionDict,
     ContentUnion,
+    CountTokensConfig,
     File,
     FinishReason,
     FunctionCall,
@@ -1278,6 +1279,7 @@ class GoogleGenAIAPI(ModelAPI):
         if self._count_tokens_unavailable:
             return await super().count_tokens(input, config)
 
+        extra_headers = config.extra_headers if config is not None else None
         await self._ensure_oauth_token()
         client = self.model_client(self._http_options(config))
         async with client.aio:
@@ -1300,9 +1302,16 @@ class GoogleGenAIAPI(ModelAPI):
             ]
             acknowledge_safety_decisions(count_contents)
             contents: list[ContentUnion] = list(count_contents)
+            count_config = (
+                CountTokensConfig(http_options=HttpOptions(headers=extra_headers))
+                if extra_headers
+                else None
+            )
             try:
                 response = await client.aio.models.count_tokens(
-                    model=self.service_model_name(), contents=contents
+                    model=self.service_model_name(),
+                    contents=contents,
+                    config=count_config,
                 )
             except APIError as ex:
                 # leave retryable and auth errors to Model.count_tokens' retry
