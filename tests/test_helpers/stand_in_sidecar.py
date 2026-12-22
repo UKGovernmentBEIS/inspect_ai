@@ -213,16 +213,17 @@ class StandInSidecar:
                 method == "sample_result"
                 and self.closes_attempts
                 and "error" not in answer
-                and "final" not in answer
             ):
+                # closed whatever `final` the test's own answer gives
                 sample = params.get("sample_uuid")
                 closing = params.get("close_attempt")
                 if closing is not None and closing == self.attempts.get(sample):
                     self.closed[sample] = closing
-                answer = answer | {
-                    "final": sample in self.closed
-                    and not self._judging.get((sample, self.closed[sample]))
-                }
+                if "final" not in answer:
+                    answer = answer | {
+                        "final": sample in self.closed
+                        and not self._judging.get((sample, self.closed[sample]))
+                    }
             if method == "register_task" and "error" not in answer:
                 # kept only once the registration succeeds
                 token = params.get("token")

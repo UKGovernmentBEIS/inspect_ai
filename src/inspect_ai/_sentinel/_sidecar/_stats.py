@@ -143,8 +143,8 @@ class AttemptTally:
         # whether a copy asked the sidecar to close the attempt, as the sample's
         # last does
         self._closing = False
-        self.closed = False
-        """Whether the sidecar closed the attempt: it answered a copy that asked it to, of this attempt, saying whether its counts are final. It then refuses a later request of the attempt, and keeps no record of it. Set as the answer arrives, before the copy settles."""
+        self.close_asked = False
+        """Whether a copy that asks the sidecar to close the attempt was sent. A sidecar that closes attempts then refuses a later request of the attempt, and keeps no record of it. Set as the copy is sent, as the sidecar closes the attempt before its answer arrives."""
         self._answered: _Answered | None = None
         # why the latest copy to begin failed, where it did
         self._failed: str | None = None

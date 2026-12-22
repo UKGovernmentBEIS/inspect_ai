@@ -287,6 +287,11 @@ class TaskSidecars:
             for registration in through:
                 assert registration.latest_request is not None
                 sidecar = registration.latest_request.through
+                if final:
+                    # As it is sent: the sidecar closes the attempt as the
+                    # call reaches it, and refuses a late call of it from
+                    # then, before its answer arrives here.
+                    registration.tally.close_asked = True
                 with anyio.move_on_after(CALL_TIMEOUT) as scope:
                     try:
                         result = await _call_through_any(
@@ -352,11 +357,6 @@ class TaskSidecars:
                     if registration.tally.held_at is None:
                         registration.tally.held_at = anyio.current_time()
                     last = result.get("final")
-                    if final and isinstance(last, bool):
-                        # at once, and not as the copy settles: a late call of
-                        # the attempt may be refused while another sidecar of
-                        # the copy is still asked
-                        registration.tally.closed = True
                     answered.append(
                         (
                             registration,
