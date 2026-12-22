@@ -2347,3 +2347,69 @@ def test_stream_convert_s3_to_a_key_with_a_fragment_or_query_keeps_the_input(
     ]
     source = s3.get_object(Bucket="test-bucket", Key=f"{root}/log.eval")
     assert source["Body"].read() == original
+
+
+# s3fs reads `s3://bucket//x` as the key `/x`, inspect's S3 reads as `x`: a
+# bucket root with a trailing slash took the header from `/x` and the samples
+# from `x`
+@pytest.mark.parametrize("char", ["#", "?"], ids=["hash", "query"])
+def test_stream_convert_s3_bucket_root_does_not_mix_logs(
+    tmp_path: pathlib.Path, mock_s3: None, char: str
+) -> None:
+    import shortuuid
+
+    bucket = f"mix-{shortuuid.uuid().lower()[:12]}"
+    name = f"2025-01-01T00-00-00+00-00_task{char}1_abc.json"
+    s3 = boto3.client("s3")
+    s3.create_bucket(
+        Bucket=bucket, CreateBucketConfiguration={"LocationConstraint": "us-west-1"}
+    )
+    for key, input in [(name, "first"), (f"/{name}", "second")]:
+        log = inspect_eval(
+            Task(dataset=[Sample(input=input, target="x")], name=input),
+            model="mockllm/model",
+            log_dir=str(tmp_path / input),
+            display="none",
+        )[0]
+        write_eval_log(log, str(tmp_path / f"{input}.json"))
+        s3.upload_file(str(tmp_path / f"{input}.json"), bucket, key)
+
+    convert_eval_logs(f"s3://{bucket}/", "json", str(tmp_path / "out"), stream=1)
+    converted = read_eval_log(str(tmp_path / "out" / name))
+    assert converted.eval.task == "first"
+    assert [sample.input for sample in converted.samples or []] == ["first"]
+
+    with pytest.raises(ValueError, match="cannot start with '/'"):
+        convert_eval_logs(
+            f"s3://{bucket}//{name}", "json", str(tmp_path / "slash"), stream=1
+        )
+
+
+# the existence check read `/out#1/log.eval` while the write went to
+# `out#1/log.eval`, so `overwrite=False` replaced it
+@pytest.mark.parametrize("stream", [False, 1])
+@pytest.mark.parametrize("format", ["eval", "json"])
+@pytest.mark.parametrize("char", ["#", "?"], ids=["hash", "query"])
+def test_convert_to_s3_through_a_leading_slash_keeps_the_existing_log(
+    tmp_path: pathlib.Path,
+    mock_s3: None,
+    char: str,
+    format: Literal["eval", "json"],
+    stream: int | bool,
+) -> None:
+    import shortuuid
+
+    out = f"out-{shortuuid.uuid()}{char}1"
+    source = tmp_path / f"log.{format}"
+    _write_four_sample_log(str(source))
+    s3 = boto3.client("s3")
+    s3.put_object(Bucket="test-bucket", Key=f"{out}/log.{format}", Body=b"existing")
+
+    # a streamed conversion raises it from its task group
+    with pytest.raises((ValueError, ExceptionGroup)):
+        convert_eval_logs(
+            str(source), format, f"s3://test-bucket//{out}", stream=stream
+        )
+
+    existing = s3.get_object(Bucket="test-bucket", Key=f"{out}/log.{format}")
+    assert existing["Body"].read() == b"existing"

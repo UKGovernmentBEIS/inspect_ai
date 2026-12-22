@@ -516,6 +516,11 @@ class FileSystem:
         return None
 
 
+def is_s3_glob(path: str) -> bool:
+    """Whether s3fs `rm`, `mv` and `find` would read `path` as a glob pattern."""
+    return any(c in path for c in "*?[") and filesystem(path).is_s3()
+
+
 def filesystem(path: str, fs_options: dict[str, Any] = {}) -> FileSystem:
     """Return the filesystem used to host the specified path.
 

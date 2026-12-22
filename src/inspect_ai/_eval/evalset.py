@@ -86,6 +86,7 @@ from inspect_ai._util.file import (
     basename,
     file,
     filesystem,
+    is_s3_glob,
 )
 from inspect_ai._util.json import to_json_safe
 from inspect_ai._util.log_layout import _SHARDS_SUFFIX
@@ -2441,9 +2442,10 @@ def latest_completed_task_eval_logs(
             for id_log in id_logs[1:]:
                 if id_log.header.eval.eval_id in keep_eval_ids:
                     continue
-                if fs.is_s3() and "?" in id_log.info.name:
-                    # s3fs `rm` reads a '?' as a wildcard
-                    logger.info(f"Not removing '{id_log.info.name}': it has a '?'")
+                if is_s3_glob(id_log.info.name):
+                    logger.info(
+                        f"Not removing '{id_log.info.name}': it has a '*', '?' or '['"
+                    )
                     continue
                 try:
                     if id_log.header.status == "started":

@@ -619,19 +619,20 @@ def test_retry_cleanup_keeps_owned_started_log_while_its_buffer_is_in_use(
     assert not older.exists() and not buffer.db_path.exists()
 
 
-# s3fs `rm` reads '?' as a wildcard, so removing `rt?1/earlier.eval` also
-# removed `rtA1/earlier.eval`
-def test_retry_cleanup_keeps_an_older_s3_log_with_a_question_mark(
-    mock_s3: None,
+# s3fs `rm` reads '*', '?' and '[' as a glob, so removing `rt?1/earlier.eval`
+# also removed `rtA1/earlier.eval`
+@pytest.mark.parametrize("name", ["rt?1", "rt#*1", "rt#[A]1"])
+def test_retry_cleanup_keeps_an_older_s3_log_with_a_glob_character(
+    mock_s3: None, name: str
 ) -> None:
     import boto3
 
     run = uuid.uuid4().hex
     s3 = boto3.client("s3")
     keys = [
-        f"{run}/rt?1/earlier.eval",
-        f"{run}/rt?1/later.eval",
-        f"{run}/rtA1/earlier.eval",
+        f"{run}/{name}/earlier.eval",
+        f"{run}/{name}/later.eval",
+        f"{run}/{'rtA1' if name == 'rt?1' else 'rt#A1'}/earlier.eval",
     ]
     for key in keys:
         s3.put_object(Bucket="test-bucket", Key=key, Body=b"log")
@@ -657,7 +658,7 @@ def test_retry_cleanup_keeps_an_older_s3_log_with_a_question_mark(
     )
 
     listed = s3.list_objects_v2(Bucket="test-bucket", Prefix=f"{run}/")
-    assert [o["Key"] for o in listed["Contents"]] == keys
+    assert [o["Key"] for o in listed["Contents"]] == sorted(keys)
     s3.delete_objects(
         Bucket="test-bucket", Delete={"Objects": [{"Key": key} for key in keys]}
     )

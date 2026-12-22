@@ -3949,3 +3949,57 @@ def test_eval_log_with_a_hash_or_query_in_the_s3_key_round_trips(
     current = read_eval_log(location)
     assert current.eval.metadata == {"edited": "etag"}
     assert current.samples == log.samples
+
+
+# s3fs reads `s3://bucket//x` as the key `/x`, inspect's S3 helpers as `x`: a
+# header-only edit through it cleared the samples of `x` (json) or replaced
+# them with those of `/x` (eval)
+@pytest.mark.parametrize(
+    "log_format,scheme,neighbor",
+    [("json", "s3", False), ("eval", "s3a", True)],
+    ids=["json", "eval-s3a"],
+)
+@pytest.mark.parametrize("char", ["#", "?"], ids=["hash", "query"])
+def test_s3_edit_through_a_leading_slash_with_a_hash_or_query_is_refused(
+    mock_s3: None,
+    tmp_path: Path,
+    char: str,
+    log_format: str,
+    scheme: str,
+    neighbor: bool,
+) -> None:
+    import boto3
+
+    def run(input: str) -> EvalLog:
+        return eval(
+            Task(dataset=[Sample(input=input, target="x")]),
+            model="mockllm/model",
+            log_dir=str(tmp_path / input),
+            display="none",
+        )[0]
+
+    key = f"slash-{uuid.uuid4().hex[:8]}/run{char}1.{log_format}"
+    first = run("first")
+    write_eval_log(first, f"s3://test-bucket/{key}")
+    s3 = boto3.client("s3")
+    if neighbor:
+        write_eval_log(run("second"), str(tmp_path / f"second.{log_format}"))
+        s3.upload_file(str(tmp_path / f"second.{log_format}"), "test-bucket", f"/{key}")
+    etag = filesystem(f"s3://test-bucket/{key}").info(f"s3://test-bucket/{key}").etag
+
+    first.eval.metadata = {"edited": "header"}
+    with pytest.raises(ValueError, match="cannot start with '/'"):
+        write_eval_log(
+            first,
+            f"{scheme}://test-bucket//{key}",
+            if_match_etag=etag,
+            header_only=True,
+        )
+
+    kept = read_eval_log(f"s3://test-bucket/{key}")
+    assert kept.eval.metadata is None
+    assert [sample.input for sample in kept.samples or []] == ["first"]
+    if neighbor:
+        s3.download_file("test-bucket", f"/{key}", str(tmp_path / f"back.{log_format}"))
+        back = read_eval_log(str(tmp_path / f"back.{log_format}"))
+        assert [sample.input for sample in back.samples or []] == ["second"]

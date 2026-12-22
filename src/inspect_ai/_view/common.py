@@ -28,6 +28,7 @@ from inspect_ai._util.file import (
     dirname,
     filesystem,
     http_redirects_refused,
+    is_s3_glob,
     size_in_mb,
 )
 from inspect_ai._view.azure import normalize_azure_listing_name
@@ -518,6 +519,11 @@ async def get_log_info(
 
 
 async def delete_log(log_file: str) -> None:
+    if is_s3_glob(log_file):
+        raise ValueError(
+            f"{log_file} cannot be deleted: an S3 name with '*', '?' or '[' "
+            "is not supported."
+        )
     fs = filesystem(log_file)
     fs.rm(log_file)
 

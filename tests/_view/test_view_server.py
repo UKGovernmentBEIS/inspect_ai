@@ -3920,3 +3920,40 @@ def test_view_server_serves_log_dir_given_with_parent_segments(
     assert listed_files.status_code == 200
     assert names == [f"{log_dir}/run.eval"]
     assert size.status_code == 200
+
+
+# s3fs `rm` reads '*', '?' and '[' as a glob: deleting `run?1.eval` also
+# deleted `runA1.eval`
+@pytest.mark.parametrize("name", ["run?1", "run#*1", "run#[A]1"])
+def test_fastapi_log_delete_of_an_s3_glob_name_is_refused(
+    mock_s3: None, name: str
+) -> None:
+    import boto3
+    import shortuuid
+
+    root = f"delete-{shortuuid.uuid()}"
+    neighbor = "runA1" if name == "run?1" else "run#A1"
+    s3 = boto3.client("s3")
+    for stem in (name, neighbor):
+        s3.put_object(Bucket="test-bucket", Key=f"{root}/{stem}.eval", Body=stem)
+
+    class mapping_policy(FileMappingPolicy):
+        async def map(self, request: Request, file: str) -> str:
+            return f"s3://test-bucket/{file}"
+
+        async def unmap(self, request: Request, file: str) -> str:
+            return file.removeprefix("s3://test-bucket/")
+
+    with fastapi.testclient.TestClient(
+        fastapi_server.view_server_app(mapping_policy=mapping_policy())
+    ) as client:
+        response = client.request(
+            "DELETE",
+            f"/log-delete/{urllib.parse.quote(f'{root}/{name}.eval')}",
+            headers=FRONTEND_REQUEST_HEADERS,
+        )
+
+    assert response.status_code == 400
+    for stem in (name, neighbor):
+        body = s3.get_object(Bucket="test-bucket", Key=f"{root}/{stem}.eval")["Body"]
+        assert body.read() == stem.encode()

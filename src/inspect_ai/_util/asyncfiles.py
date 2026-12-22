@@ -2627,9 +2627,19 @@ def s3_bucket_and_key(filename: str) -> tuple[str, str]:
     The key keeps a `#` or `?` (s3fs reads `s3://bucket/run?1.eval` as the key
     `run?1.eval`). As in s3fs, a `?versionId=` and the text after it are not
     part of the key. Slashes at the start of the key are dropped.
+
+    Raises:
+        ValueError: The key has a `#` or `?` and starts with a slash or has a
+            `?versionId=`: s3fs would read another key or version.
     """
     bucket, _, key = filename.partition("://")[2].partition("/")
-    return bucket, key.partition("?versionId=")[0].lstrip("/")
+    key, version, _ = key.partition("?versionId=")
+    if (version or key.startswith("/")) and any(c in key for c in "#?"):
+        raise ValueError(
+            f"{filename} is not supported: an S3 key with '#' or '?' cannot "
+            "start with '/' or have a '?versionId='."
+        )
+    return bucket, key.lstrip("/")
 
 
 def is_s3_filename(filename: str) -> bool:

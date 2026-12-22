@@ -2164,11 +2164,12 @@ def _s3_keys(s3: Any, prefix: str) -> list[str]:
     return sorted(o["Key"] for o in listed.get("Contents", []))
 
 
-# s3fs `rm` and `mv` read '?' as a wildcard: overwrite deleted the crashed log
-# and `runA1.eval` beside it
+# s3fs `rm` and `mv` read '*', '?' and '[' as a glob: overwrite deleted the
+# crashed log and `runA1.eval` beside it
 @skip_if_trio
-async def test_recover_s3_overwrite_of_a_question_mark_key_is_refused(
-    mock_s3: None, tmp_path: Path
+@pytest.mark.parametrize("name", ["run?1", "run#*1", "run#[A]1"])
+async def test_recover_s3_overwrite_of_a_glob_key_is_refused(
+    mock_s3: None, tmp_path: Path, name: str
 ) -> None:
     import boto3
     import shortuuid
@@ -2177,29 +2178,33 @@ async def test_recover_s3_overwrite_of_a_question_mark_key_is_refused(
     root = f"qm-{shortuuid.uuid()}"
     eval_path = str(tmp_path / "run.eval")
     _write_crashed_eval(eval_path)
-    for key in [f"{root}/run?1.eval", f"{root}/runA1.eval"]:
+    neighbor = "runA1" if name == "run?1" else "run#A1"
+    for key in [f"{root}/{name}.eval", f"{root}/{neighbor}.eval"]:
         s3.upload_file(eval_path, "test-bucket", key)
 
-    with pytest.raises(RecoveryNotAvailable, match="'\\?' is not supported"):
+    with pytest.raises(RecoveryNotAvailable, match="is not supported"):
         async with AsyncFilesystem():
             await recover_eval_log_async(
-                f"s3://test-bucket/{root}/run?1.eval",
+                f"s3://test-bucket/{root}/{name}.eval",
                 overwrite=True,
                 allow_no_buffer=True,
                 _db_dir=tmp_path / "db",
             )
 
-    assert _s3_keys(s3, f"{root}/") == [f"{root}/run?1.eval", f"{root}/runA1.eval"]
+    assert _s3_keys(s3, f"{root}/") == sorted(
+        [f"{root}/{name}.eval", f"{root}/{neighbor}.eval"]
+    )
     for key in _s3_keys(s3, f"{root}/"):
         body = s3.get_object(Bucket="test-bucket", Key=key)["Body"].read()
         assert body == Path(eval_path).read_bytes()
 
 
-# buffer cleanup with s3fs `rm` read the '?' in the parent `jobs?1` as a
-# wildcard and removed the buffer under `jobsA1`
+# buffer cleanup with s3fs `rm` read the glob in the parent directory and
+# removed the buffer under `jobsA1`
 @skip_if_trio
-async def test_recover_s3_log_under_a_question_mark_directory_is_refused(
-    mock_s3: None, tmp_path: Path
+@pytest.mark.parametrize("name", ["jobs?1", "jobs#*1", "jobs#[A]1"])
+async def test_recover_s3_log_under_a_glob_directory_is_refused(
+    mock_s3: None, tmp_path: Path, name: str
 ) -> None:
     import boto3
     import shortuuid
@@ -2208,17 +2213,51 @@ async def test_recover_s3_log_under_a_question_mark_directory_is_refused(
     root = f"qm-{shortuuid.uuid()}"
     eval_path, _ = _create_filestore_fixture(str(tmp_path), num_segments=2)
     _write_crashed_eval(eval_path)
-    own = _upload_tree(s3, str(tmp_path), f"{root}/jobs?1")
-    neighbor = _upload_tree(s3, str(tmp_path), f"{root}/jobsA1")
+    neighbor_dir = "jobsA1" if name == "jobs?1" else "jobs#A1"
+    own = _upload_tree(s3, str(tmp_path), f"{root}/{name}")
+    neighbor = _upload_tree(s3, str(tmp_path), f"{root}/{neighbor_dir}")
 
-    with pytest.raises(RecoveryNotAvailable, match="'\\?' is not supported"):
+    with pytest.raises(RecoveryNotAvailable, match="is not supported"):
         async with AsyncFilesystem():
             await recover_eval_log_async(
-                f"s3://test-bucket/{root}/jobs?1/test.eval",
+                f"s3://test-bucket/{root}/{name}/test.eval",
                 output=str(tmp_path / "recovered.eval"),
                 cleanup=True,
                 _db_dir=tmp_path / "empty_db_dir",
             )
 
-    assert _s3_keys(s3, f"{root}/jobs?1/") == own
-    assert _s3_keys(s3, f"{root}/jobsA1/") == neighbor
+    assert _s3_keys(s3, f"{root}/{name}/") == own
+    assert _s3_keys(s3, f"{root}/{neighbor_dir}/") == neighbor
+
+
+# s3fs reads `s3://bucket//x` as the key `/x`, the recorder writes `x`: the
+# check for an earlier recovery missed it and recovery replaced it
+@skip_if_trio
+@pytest.mark.parametrize("char", ["#", "?"], ids=["hash", "query"])
+async def test_recover_s3_through_a_leading_slash_keeps_an_earlier_recovery(
+    mock_s3: None, tmp_path: Path, char: str
+) -> None:
+    import boto3
+    import shortuuid
+
+    s3 = boto3.client("s3")
+    root = f"slash-{shortuuid.uuid()}/recovery{char}run"
+    eval_path, _ = _create_filestore_fixture(str(tmp_path), num_segments=2)
+    _write_crashed_eval(eval_path)
+    recovered = str(tmp_path / "test-recovered.eval")
+    await recover_eval_log_async(
+        eval_path, output=recovered, cleanup=False, _db_dir=tmp_path / "db"
+    )
+    s3.upload_file(eval_path, "test-bucket", f"{root}/test.eval")
+    s3.upload_file(recovered, "test-bucket", f"{root}/test-recovered.eval")
+
+    with pytest.raises(RecoveryNotAvailable, match="not supported"):
+        async with AsyncFilesystem():
+            await recover_eval_log_async(
+                f"s3://test-bucket//{root}/test.eval",
+                allow_no_buffer=True,
+                _db_dir=tmp_path / "db",
+            )
+
+    body = s3.get_object(Bucket="test-bucket", Key=f"{root}/test-recovered.eval")
+    assert body["Body"].read() == Path(recovered).read_bytes()

@@ -9,7 +9,7 @@ from typing import Iterator, Literal
 
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.dateutil import datetime_from_iso_format_safe
-from inspect_ai._util.file import dirname, filesystem
+from inspect_ai._util.file import dirname, filesystem, is_s3_glob
 from inspect_ai._util.registry import DisallowedRegistryArg, RegistryNameNotFound
 from inspect_ai.log._edit import LogUpdate
 from inspect_ai.log._file import (
@@ -279,10 +279,10 @@ async def recover_eval_log_async(
         )
 
     for url in (log, output):
-        # s3fs `rm`, `mv` and `find` read a '?' as a wildcard
-        if url is not None and "?" in url and filesystem(url).is_s3():
+        if url is not None and is_s3_glob(url):
             raise RecoveryNotAvailable(
-                f"{url} cannot be recovered: an S3 path with '?' is not supported."
+                f"{url} cannot be recovered: an S3 path with '*', '?' or '[' "
+                "is not supported."
             )
 
     # Step 1: Read the crashed .eval file metadata

@@ -109,7 +109,7 @@ def convert_eval_logs(
         path_is_dir = fs.info(path).type == "directory"
         if path_is_dir:
             target_dir = f"{output_dir}{output_fs.sep}{input_dir}"
-            input_file = f"{path}{fs.sep}{input_file}"
+            input_file = f"{path.removesuffix(fs.sep)}{fs.sep}{input_file}"
             output_file_basename = input_name
         else:
             target_dir = output_dir

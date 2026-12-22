@@ -4846,3 +4846,20 @@ async def test_dir_over_a_sync_filesystem_keeps_the_synchronous_path(
 )
 def test_s3_bucket_and_key(url: str, expected: tuple[str, str]) -> None:
     assert s3_bucket_and_key(url) == expected
+
+
+# s3fs keeps the slash and honors the version, so these name another object
+@pytest.mark.parametrize(
+    "url",
+    [
+        "s3://bucket//logs/run#1.eval",
+        "s3a://bucket//logs/run?1.eval",
+        "s3://bucket//logs#1/",
+        "s3://bucket/logs/run#1.json?versionId=v1",
+        "s3://bucket/logs/run?1.json?versionId=v1",
+    ],
+    ids=["slash-hash", "slash-query", "slash-dir", "version-hash", "version-query"],
+)
+def test_s3_bucket_and_key_refuses_an_ambiguous_hash_or_query(url: str) -> None:
+    with pytest.raises(ValueError, match="is not supported"):
+        s3_bucket_and_key(url)
