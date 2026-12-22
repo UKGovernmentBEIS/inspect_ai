@@ -243,13 +243,8 @@ def _validate_model_input_media(messages: Sequence[ChatMessage]) -> None:
                 )
 
 
-def _refuse_video_metadata(messages: Sequence[ChatMessage], model: "Model") -> None:
-    """Refuse a video's clip or frame rate if the model would get the whole video.
-
-    Checked where a request is made rather than where a client's is read, as an
-    agent bridge filter can send the messages to another model. Token counting
-    doesn't call it: it is an estimate, and for a model a filter can replace.
-    """
+def _ignores_video_metadata(messages: Sequence[ChatMessage], model: "Model") -> bool:
+    """Whether the model would get all of a video that has a clip or frame rate."""
     videos = [
         content
         for message in messages
@@ -257,11 +252,23 @@ def _refuse_video_metadata(messages: Sequence[ChatMessage], model: "Model") -> N
         for content in message.content
         if isinstance(content, ContentVideo) and content.internal is not None
     ]
-    if videos and ModelName(model).api != "google":
-        from ._google_parts import VideoMetadataNotSupported, gemini_video_metadata
+    if not videos or ModelName(model).api == "google":
+        return False
+    from ._google_parts import gemini_video_metadata
 
-        if any(gemini_video_metadata(video) is not None for video in videos):
-            raise VideoMetadataNotSupported(str(model))
+    return any(gemini_video_metadata(video) is not None for video in videos)
+
+
+def _refuse_video_metadata(messages: Sequence[ChatMessage], model: "Model") -> None:
+    """Refuse to send a video whose clip or frame rate the model would ignore.
+
+    Checked where a request is made rather than where a client's is read, as an
+    agent bridge filter can send the messages to another model.
+    """
+    if _ignores_video_metadata(messages, model):
+        from ._google_parts import VideoMetadataNotSupported
+
+        raise VideoMetadataNotSupported(str(model))
 
 
 def _validate_inline_media(
@@ -1653,6 +1660,12 @@ class Model:
         """
         if not isinstance(input, str):
             _validate_model_input_media(input)
+            if _ignores_video_metadata(input, self):
+                # `generate()` refuses these, but a bridge counts them before a
+                # filter can choose another model, so don't send them to count
+                return await count_tokens(
+                    input, self.api.count_text_tokens, self.api.count_media_tokens
+                )
 
         config = self._resolve_config(config)
         self._refuse_redacted_credentials(config)

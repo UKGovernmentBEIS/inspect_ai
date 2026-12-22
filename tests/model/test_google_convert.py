@@ -1279,7 +1279,9 @@ async def test_a_result_is_not_matched_across_a_user_turn() -> None:
     assert tool_use.result == "{}"
 
 
-async def test_a_model_turn_is_not_joined_to_a_user_turn() -> None:
+async def test_a_model_turn_is_not_joined_to_a_user_turn(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     search, _, response = _SEARCH_TURN
     messages = await messages_from_google(
         [
@@ -1290,6 +1292,7 @@ async def test_a_model_turn_is_not_joined_to_a_user_turn() -> None:
     assert [m.role for m in messages] == ["user", "assistant"]
     # the provider can't send a server tool call in a user message
     assert messages[0].content == ""
+    assert "Skipping a ServerToolCallPart in a user turn." in caplog.text
     assert messages[1].text == "Found it."
 
 

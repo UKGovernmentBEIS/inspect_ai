@@ -178,6 +178,9 @@ async def chat_message_from_google_content(
                 pending_content.extend(
                     parts_to_inspect_content([read], allow_file_data=True).content
                 )
+            else:
+                # the provider can't send any of these in a user message
+                logger.warning(f"Skipping a {type(read).__name__} in a user turn.")
 
         # Flush remaining content as user message
         if pending_content:

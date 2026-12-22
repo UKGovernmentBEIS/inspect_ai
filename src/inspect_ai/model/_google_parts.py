@@ -340,7 +340,6 @@ def parts_to_inspect_content(
     """
     content: list[Content] = []
     tool_calls: list[ToolCall] = []
-    # the index of each server tool result, by that of its call
     results = _server_tool_results(parts)
     answers = set(results.values())
     # the last thought, while a signature that arrives next is its own

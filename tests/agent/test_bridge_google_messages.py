@@ -24,7 +24,7 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from google.genai import types
@@ -2226,6 +2226,19 @@ def test_a_call_signature_from_an_old_log_does_not_sign_an_image() -> None:
         if "thoughtSignature" in part
     ]
     assert signed == [["functionCall"]]
+
+
+async def test_a_clip_is_not_sent_to_another_model_to_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.model import get_model
+
+    model = get_model("mockllm/model", memoize=False)
+    sent = AsyncMock(return_value=0)
+    monkeypatch.setattr(model.api, "count_tokens", sent)
+    messages = messages_from_google_contents([_CLIPPED], None)
+    assert await model.count_tokens(messages) > 0
+    sent.assert_not_called()
 
 
 async def test_a_clip_is_not_sent_to_another_model_to_compact() -> None:
