@@ -1,3 +1,7 @@
+from typing import Literal
+from uuid import uuid4
+
+import anyio
 import pytest
 from test_helpers.utils import skip_if_no_moonshot
 
@@ -507,6 +511,34 @@ async def test_moonshot_kimi_k3_reasoning_content() -> None:
     content = res.choices[0].message.content
     assert isinstance(content, list)
     assert any(isinstance(c, ContentReasoning) for c in content)
+
+
+@skip_if_no_moonshot
+@pytest.mark.parametrize(
+    "model", ["kimi-k3", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"]
+)
+@pytest.mark.parametrize("effort,alias", [("high", "medium"), ("max", "xhigh")])
+async def test_moonshot_kimi_k3_effort_aliases(
+    model: str, effort: Literal["high", "max"], alias: Literal["medium", "xhigh"]
+) -> None:
+    """The API runs `medium` as `high` and `xhigh` as `max` on these models.
+
+    It returns 200 for any effort string, so success alone proves nothing.
+    Changing the effort invalidates the prompt cache, so a cache hit shows that
+    both requests ran at the same level.
+    """
+    lines = "\n".join(f"Item {i}: value {i * 37 % 101}" for i in range(260))
+    prompt = f"Session {uuid4()}.\n{lines}\nReply with the word OK."
+    async with get_model(f"moonshot/{model}") as model_api:
+        await model_api.generate(
+            prompt, config=GenerateConfig(reasoning_effort=effort, max_tokens=600)
+        )
+        await anyio.sleep(4)  # let the server finish writing the cache
+        res = await model_api.generate(
+            prompt, config=GenerateConfig(reasoning_effort=alias, max_tokens=600)
+        )
+    assert res.usage is not None
+    assert res.usage.input_tokens_cache_read
 
 
 @skip_if_no_moonshot

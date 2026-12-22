@@ -214,7 +214,7 @@ class MoonshotAPI(OpenAICompatibleAPI):
         return params
 
     def k3_reasoning_effort_params(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Map `reasoning_effort` onto the levels Kimi K3 accepts.
+        """Replace `none` and `minimal`, which no Kimi K3 model documents.
 
         Moonshot documents `low`, `high`, and `max` for K3 and K3.1 Pro, and those
         plus `medium` and `xhigh` for K3.2 Flash. The API runs `medium` as `high`
