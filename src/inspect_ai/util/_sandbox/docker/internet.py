@@ -180,12 +180,13 @@ def _service_finding(
     if isinstance(mode, str) and mode.startswith("container:"):
         return _Finding(
             certain=False,
-            reason=f"network_mode: {mode} shares the network of a container "
-            "defined outside the Compose file",
+            reason=f"network_mode: {mode} shares another container's network, "
+            "which Inspect can't check",
         )
     return _Finding(
         certain=False,
-        reason=f"network_mode: {mode} joins a network defined outside the Compose file",
+        reason=f"network_mode: {mode} joins a network by name, which Inspect can't "
+        "check",
     )
 
 

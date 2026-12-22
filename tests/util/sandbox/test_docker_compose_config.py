@@ -991,13 +991,13 @@ _UNVERIFIABLE = [
     pytest.param(
         {"network_mode": "container:other"},
         None,
-        "container defined outside the Compose file",
+        "shares another container's network, which Inspect can't check",
         id="container",
     ),
     pytest.param(
         {"network_mode": "my-network"},
         None,
-        "network_mode: my-network joins a network defined outside",
+        "network_mode: my-network joins a network by name, which Inspect can't",
         id="network-name",
     ),
     pytest.param(

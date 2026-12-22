@@ -468,7 +468,7 @@ Docker does not publish `ports` on an internal network. A service that publishes
 
 Inspect checks the Compose configuration at task startup and again when each sample starts. At task startup, a setting that reads sample metadata may be checked with its default value, so make that default one that passes the check. The check does not cover:
 
--   Services on the Docker host. On Linux with Docker Engine, a container on an internal network can still connect to host services that listen on all interfaces, through the network's gateway address. `network_mode: none` blocks this too.
+-   Services on the Docker host. On Linux with Docker Engine, a container on an internal network can still connect to host services that listen on any address other than localhost. `network_mode: none` blocks this too.
 -   Settings that give a container control of the host, such as `privileged: true`.
 -   Network access from outside the sandbox: the evaluation process, the model provider, and tools that do not use the sandbox, such as `web_search()`.
 
