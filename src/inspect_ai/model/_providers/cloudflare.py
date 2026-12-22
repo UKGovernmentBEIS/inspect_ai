@@ -82,7 +82,7 @@ class CloudFlareAPI(OpenAICompatibleAPI):
                 return ModelOutput.from_content(
                     self.model_name, content=content, stop_reason="model_length"
                 )
-        return ex
+        return super().handle_bad_request(ex)
 
     # the service returns 503 when overloaded -- classify as a rate limit so
     # the adaptive concurrency controller scales down (checked before the
