@@ -176,10 +176,11 @@ class TestGetModelInfo:
         [
             ("kimi-k3.1-pro", "Kimi K3.1 Pro"),
             ("kimi-k3.1-pro-highspeed", "Kimi K3.1 Pro Highspeed"),
+            ("kimi-k3.2-flash", "Kimi K3.2 Flash"),
         ],
     )
-    def test_known_kimi_k3_1_pro_models(self, model, display_name):
-        """Test lookup of Kimi K3.1 Pro and its highspeed variant."""
+    def test_known_kimi_k3_series_models(self, model, display_name):
+        """Later K3-series models resolve to their own entry, not Kimi K3."""
         info = get_model_info(f"moonshot/{model}")
         assert info is not None
         assert info.organization == "Moonshot AI"
