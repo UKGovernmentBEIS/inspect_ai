@@ -560,7 +560,7 @@ export MOONSHOT_API_KEY=your-moonshot-api-key
 inspect eval arc.py --model moonshot/kimi-k3
 ```
 
-Note that Kimi K3 uses fixed sampling (Moonshot recommends omitting sampling parameters), so the `moonshot` provider does not pass `temperature`, `top_p`, or penalty options to K3 models. K3's thinking effort accepts `low`, `high`, and `max` (the default): `none` and `minimal` are submitted as `low`, `medium` as `high`, and `xhigh` as `max`. K3 always reasons, so `none` uses the lowest effort rather than the default.
+Note that Kimi K3 uses fixed sampling (Moonshot recommends omitting sampling parameters), so the `moonshot` provider does not pass `temperature`, `top_p`, or penalty options to K3 models. Thinking effort defaults to `max`. `low` through `max` are submitted unchanged, and `none` and `minimal` are submitted as `low`. Moonshot documents all five levels for Kimi K3.2 Flash. On K3 and K3.1 Pro, its API runs `medium` as `high` and `xhigh` as `max`. Moonshot documents K3 models as always reasoning, so `none` uses the lowest effort rather than the default.
 
 The `moonshot` provider streams only when the caller passes an `on_stream` callback to `generate()` or sets [`stream_idle_timeout`](models.qmd#stream-idle-timeout). Pass `-M stream=false` to never stream.
 

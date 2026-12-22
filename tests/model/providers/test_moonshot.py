@@ -68,28 +68,29 @@ def test_moonshot_kimi_k3_no_warning_when_params_unset(
     assert not any("fixed sampling" in m for m in _warn_once_messages)
 
 
+@pytest.mark.parametrize("model", ["kimi-k3", "kimi-k3.1-pro", "kimi-k3.2-flash"])
 @pytest.mark.parametrize(
     "effort,expected",
     [
         ("none", "low"),
         ("minimal", "low"),
         ("low", "low"),
-        ("medium", "high"),
+        ("medium", "medium"),
         ("high", "high"),
-        ("xhigh", "max"),
+        ("xhigh", "xhigh"),
         ("max", "max"),
     ],
 )
 def test_moonshot_kimi_k3_maps_reasoning_effort(
-    mock_moonshot_env, _warn_once_messages, effort, expected
+    mock_moonshot_env, _warn_once_messages, model, effort, expected
 ):
-    """K3 accepts low/high/max — supported values pass through, others map silently.
+    """K3 models get low through max unchanged; `none` and `minimal` map silently.
 
-    `none` maps to `low` because omitting the field would select K3's default, `max`.
+    `none` maps to `low` because omitting the field would select the default, `max`.
     """
     from inspect_ai.model._providers.moonshot import MoonshotAPI
 
-    api = MoonshotAPI(model_name="kimi-k3")
+    api = MoonshotAPI(model_name=model)
     params = api.completion_params(
         config=GenerateConfig(reasoning_effort=effort), tools=False
     )
@@ -179,11 +180,13 @@ def test_moonshot_kimi_k2_6_coerces_any_tool_choice(
     assert not _warn_once_messages
 
 
-@pytest.mark.parametrize("model", ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"])
-def test_moonshot_kimi_k3_1_pro_uses_k3_handling(
+@pytest.mark.parametrize(
+    "model", ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3.2-flash"]
+)
+def test_moonshot_later_k3_models_use_k3_handling(
     mock_moonshot_env, _warn_once_messages, model
 ):
-    """K3.1 Pro shares K3's constraints: fixed sampling, 'required' allowed, named tool_choice not."""
+    """Later K3 models share K3's constraints: fixed sampling, 'required' allowed, named tool_choice not."""
     from inspect_ai.model._providers.moonshot import MoonshotAPI
     from inspect_ai.tool import ToolFunction
 

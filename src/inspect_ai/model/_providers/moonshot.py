@@ -39,8 +39,6 @@ KIMI_FIXED_SAMPLING_WARNING = (
 KIMI_K3_REASONING_EFFORT = {
     "none": "low",
     "minimal": "low",
-    "medium": "high",
-    "xhigh": "max",
 }
 
 KIMI_TOOL_CHOICE_WARNING = (
@@ -218,10 +216,12 @@ class MoonshotAPI(OpenAICompatibleAPI):
     def k3_reasoning_effort_params(self, params: dict[str, Any]) -> dict[str, Any]:
         """Map `reasoning_effort` onto the levels Kimi K3 accepts.
 
-        K3 accepts `low`, `high`, and `max`, and defaults to `max` when the
-        field is omitted. Other efforts map silently to a supported level, as
-        other providers do. K3 always reasons, so `none` maps to `low` rather
-        than being omitted (which would give the most reasoning).
+        Moonshot documents `low`, `high`, and `max` for K3 and K3.1 Pro, and those
+        plus `medium` and `xhigh` for K3.2 Flash. The API runs `medium` as `high`
+        and `xhigh` as `max` on K3 and K3.1 Pro (undocumented, observed
+        2026-12-22), so both pass through for every K3 model. `none` maps to `low`
+        because Moonshot documents K3 models as always reasoning, and omitting the
+        field gives the default, `max`.
         """
         effort = params["reasoning_effort"]
         params["reasoning_effort"] = KIMI_K3_REASONING_EFFORT.get(effort, effort)
