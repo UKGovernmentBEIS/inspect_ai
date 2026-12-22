@@ -746,65 +746,82 @@ async def test_read_only_host_binds_reject_remount_privileges(
     await validate_compose_mounts(read_only_bind, "inspect-test")
 
 
-# (host path, container path): the socket check reads only these two strings
-ENGINE_SOCKET_FILE_MOUNTS = [
-    ("/var/run/docker.sock", "/var/run/docker.sock"),
-    ("/run/docker.sock", "/input"),
-    ("//var/run/docker.sock", "/input"),
-    ("/var/lib/../run/docker.sock", "/input"),
-    ("/var/run/docker.sock.raw", "/input"),
-    ("/Users/me/.docker/run/docker.sock", "/input"),
-    ("/home/me/.docker/desktop/docker.sock", "/input"),
-    ("/run/user/1000/docker.sock", "/input"),
-    ("/run/containerd/containerd.sock", "/input"),
-    ("/srv/engine.sock", "/var/run/docker.sock"),
+DOCKER_SOCKET_FILE_MOUNTS = [
+    "/var/run/docker.sock",
+    "/run/docker.sock",
+    "//var/run/docker.sock",
+    "/var/lib/../run/docker.sock",
+    "/var/run/docker.sock.raw",
+    "/run/containerd/containerd.sock",
+    "/run/user/1000/docker.sock",
+    "/run/user/me/docker.sock",
 ]
 
-ENGINE_SOCKET_DIRECTORY_MOUNTS = [
-    ("/", "/host"),
-    ("/run", "/host/run"),
-    ("/run/", "/host/run"),
-    ("/var/run", "/host/run"),
-    ("/run/containerd", "/input"),
-    ("/var/run/containerd/", "/input"),
+DOCKER_SOCKET_DIRECTORY_MOUNTS = [
+    "/",
+    "/run",
+    "/run/",
+    "/var/run",
+    "/run/containerd",
+    "/var/run/containerd/",
+    "/run/user",
+    "/run/user/1000",
+    "/var/run/user/1000/",
 ]
 
+# (host path, container path): no listed socket path is at or under these host
+# paths, although some hold a socket
 OTHER_MOUNTS = [
     ("/var", "/host/var"),
     ("/var/lib", "/input"),
     ("/var/run/docker", "/input"),
     ("/run/container", "/input"),
+    ("/run/docker.sock.bak", "/input"),
     ("/run/containerd/io.containerd.runtime.v2.task", "/input"),
-    ("/run/user/1000", "/input"),
+    ("/run/user/1000/docker", "/input"),
+    ("/run/user/1000/extra/docker.sock", "/input"),
     ("/home/me/.docker", "/input"),
+    ("/home/me/.docker/run/docker.sock", "/input"),
     ("/home/me", "/input"),
-    ("/srv/docker.socket", "/input"),
+    ("/srv/engine.sock", "/var/run/docker.sock"),
     ("/host", "/var/run"),
+    (".", "/input"),
 ]
 
 
 @pytest.mark.parametrize(
-    ("source", "target", "reason"),
+    ("source", "reason"),
     [
-        (*mount, "is a Docker or containerd socket")
-        for mount in ENGINE_SOCKET_FILE_MOUNTS
+        (source, "is a Docker or containerd socket")
+        for source in DOCKER_SOCKET_FILE_MOUNTS
     ]
-    + [(*mount, "contains '/run/") for mount in ENGINE_SOCKET_DIRECTORY_MOUNTS],
+    + [(source, "contains '/run/") for source in DOCKER_SOCKET_DIRECTORY_MOUNTS],
 )
-async def test_engine_socket_mounts_rejected(
-    source: str, target: str, reason: str, read_only_bind: dict[str, Any]
+async def test_docker_socket_mounts_rejected(
+    source: str, reason: str, read_only_bind: dict[str, Any]
 ) -> None:
-    read_only_bind["services"]["default"]["volumes"][0].update(
-        source=source, target=target
-    )
+    read_only_bind["services"]["default"]["volumes"][0]["source"] = source
     with pytest.raises(PrerequisiteError, match=f"default.*?{re.escape(reason)}") as ex:
         await validate_compose_mounts(read_only_bind, "inspect-test")
     assert "unsafe_allow_docker_socket_mounts" in str(ex.value)
     assert "make the mount read-only" not in str(ex.value)
 
 
+async def test_docker_socket_check_covers_every_service_and_mount(
+    read_only_bind: dict[str, Any],
+) -> None:
+    read_only_bind["services"]["sidecar"] = {
+        "volumes": [
+            {"type": "bind", "source": "/srv", "target": "/srv", "read_only": True},
+            {"type": "bind", "source": "/run", "target": "/host", "read_only": True},
+        ]
+    }
+    with pytest.raises(PrerequisiteError, match="'sidecar' mount '/run -> /host'"):
+        await validate_compose_mounts(read_only_bind, "inspect-test")
+
+
 @pytest.mark.parametrize(("source", "target"), OTHER_MOUNTS)
-async def test_mounts_without_engine_socket_supported(
+async def test_mounts_without_docker_socket_supported(
     source: str,
     target: str,
     read_only_bind: dict[str, Any],
@@ -816,7 +833,7 @@ async def test_mounts_without_engine_socket_supported(
     await validate_compose_mounts(read_only_bind, "inspect-test")
 
 
-async def test_engine_socket_check_reads_only_compose_paths(
+async def test_docker_socket_check_reads_only_compose_paths(
     read_only_bind: dict[str, Any],
     mount_daemon: dict[str, Any],
     tmp_path: Path,
@@ -834,9 +851,7 @@ async def test_engine_socket_check_reads_only_compose_paths(
     await validate_compose_mounts(read_only_bind, "inspect-test")
 
 
-# The socket check reads only the bind mounts in a service's volumes. These are
-# some of the other ways to give a container the socket, which are accepted on
-# purpose: _reject_docker_socket_mounts says why.
+# some of the routes the check leaves out: see _reject_docker_socket_mounts
 @pytest.mark.parametrize(
     "config",
     [
@@ -852,7 +867,7 @@ async def test_engine_socket_check_reads_only_compose_paths(
     ],
     ids=["use_api_socket", "configs", "secrets"],
 )
-async def test_engine_socket_check_covers_only_service_bind_mounts(
+async def test_docker_socket_check_covers_only_service_bind_mounts(
     config: dict[str, Any], mount_daemon: dict[str, Any]
 ) -> None:
     await validate_compose_mounts(config, "inspect-test")
@@ -865,7 +880,7 @@ async def test_engine_socket_check_covers_only_service_bind_mounts(
 @pytest.mark.parametrize(
     "source", ["/var/run/docker.sock", "/run/containerd/containerd.sock", "/"]
 )
-async def test_engine_socket_mount_opt_in(
+async def test_docker_socket_mount_opt_in(
     source: str,
     setting: str,
     read_only_bind: dict[str, Any],
@@ -876,14 +891,14 @@ async def test_engine_socket_mount_opt_in(
     await validate_compose_mounts(read_only_bind, "inspect-test")
 
 
-async def test_engine_socket_opt_in_keeps_writable_mounts_rejected(
+async def test_docker_socket_opt_in_keeps_writable_mounts_rejected(
     read_only_bind: dict[str, Any],
 ) -> None:
     mount = read_only_bind["services"]["default"]["volumes"][0]
     mount["source"] = "/var/run/docker.sock"
     # Compose leaves read_only out of a writable mount
     del mount["read_only"]
-    # the first error names both requirements, so one fix is enough
+    # the first error names both requirements, so the user can fix both at once
     with pytest.raises(
         PrerequisiteError, match="is a Docker or containerd socket"
     ) as ex:
@@ -898,7 +913,7 @@ async def test_engine_socket_opt_in_keeps_writable_mounts_rejected(
 
 
 @skip_if_no_docker
-async def test_compose_resolved_engine_socket_mount_rejected(tmp_path: Path) -> None:
+async def test_compose_resolved_docker_socket_mount_rejected(tmp_path: Path) -> None:
     config = tmp_path / "compose.yaml"
     config.write_text(
         "services:\n  default:\n    image: alpine\n"
