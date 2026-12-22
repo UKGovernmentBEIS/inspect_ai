@@ -1,6 +1,8 @@
 import asyncio
 import math
-from typing import cast
+from typing import Literal, cast
+
+import pytest
 
 from inspect_ai import Task, eval
 from inspect_ai.dataset import Sample
@@ -212,17 +214,30 @@ def test_cascade_as_task_scorer():
     assert sample_score.metadata["cascade_values"] == {"exact": 1.0}
 
 
-def test_cascade_values_survive_log_round_trip(tmp_path):
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+def test_cascade_values_survive_log_round_trip(
+    tmp_path, log_format: Literal["eval", "json"]
+):
     task = Task(
         dataset=[Sample(input="What is 1 + 1?", target=["2"])],
-        scorer=cascade(exact=_fixed(INCORRECT), grader=_fixed(CORRECT)),
+        scorer=cascade(z_first=_fixed(INCORRECT), a_last=_fixed(CORRECT)),
     )
-    eval_log = eval(tasks=task, model="mockllm/model", log_dir=str(tmp_path))[0]
+    eval_log = eval(
+        tasks=task,
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        log_format=log_format,
+    )[0]
     assert eval_log.location is not None
     reloaded = read_eval_log(eval_log.location)
     assert reloaded.samples is not None
+    assert reloaded.samples[0].scores is not None
     sample_score = reloaded.samples[0].scores["cascade"]
     assert sample_score.value == CORRECT
-    assert sample_score.metadata["decided_by"] == "grader"
-    assert sample_score.metadata["cascade_values"] == {"exact": 0.0, "grader": 1.0}
-    assert list(sample_score.metadata["cascade_values"].keys()) == ["exact", "grader"]
+    assert sample_score.metadata is not None
+    assert sample_score.metadata["decided_by"] == "a_last"
+    assert sample_score.metadata["cascade_values"] == {"z_first": 0.0, "a_last": 1.0}
+    assert list(sample_score.metadata["cascade_values"].keys()) == [
+        "z_first",
+        "a_last",
+    ]
