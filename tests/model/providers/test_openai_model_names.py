@@ -197,7 +197,7 @@ def test_gpt_5_helpers_are_version_based() -> None:
     assert openai_gpt_version("gpt-6.3-astra") == (6, 3)
 
 
-# -- always_reasons_model: o-series, gpt-5.0, GPT-6 Astra, GPT-6.1 Sol, GPT-6.2
+# -- always_reasons_model: o-series, gpt-5.0, `-pro` models, GPT-6 Astra, GPT-6.1 Sol, GPT-6.2
 # Astra, GPT-6.2 Sol, and GPT-6.3 Astra can't turn reasoning off with `none`; GPT-6 Sol, Luna,
 # and GPT-6.1 Terra can. OpenAIAPI / ModelInfo
 # .always_reasons() delegate to it (covered in tests/model/test_reasoning_effort.py) --
@@ -244,6 +244,10 @@ def test_gpt_5_helpers_are_version_based() -> None:
         ("gpt-7", False),
         ("gpt-5.6-sol", False),
         ("gpt-5.6-luna", False),
+        ("gpt-5-pro", True),
+        ("gpt-5.2-pro", True),
+        ("gpt-5.4-pro", True),
+        ("gpt-5.5-pro", True),
     ],
 )
 def test_always_reasons_model_helper(model_name: str, expected: bool) -> None:

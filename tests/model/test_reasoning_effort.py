@@ -766,6 +766,7 @@ def test_openai_responses_effort_above_model_top(
         # a model that always reasons does not take `none`
         ("gpt-6-astra", "none", None),
         ("gpt-6.2-sol-healthcare", "none", None),
+        ("gpt-5.4-pro", "none", None),
         ("bedrock/gpt-6.2-sol", "none", None),
         ("gpt-5", "none", None),
         ("o3", "none", None),
@@ -1299,13 +1300,13 @@ def test_openai_responses_gpt_6_effort_drops_sampling_params(model_name, effort)
     _assert_sampling_params_dropped(params)
 
 
-@pytest.mark.parametrize("model_name", ["o3", "gpt-5"])
+@pytest.mark.parametrize("model_name", ["o3", "gpt-5", "gpt-5.4-pro"])
 @pytest.mark.parametrize("effort", [None, "none"])
 def test_openai_responses_always_reasoning_models_drop_sampling_params(
     model_name, effort
 ):
-    # o-series and gpt-5.0 can't turn reasoning off either; they share the
-    # always_reasons() gate with Astra, GPT-6.1 Sol, and GPT-6.2
+    # o-series, gpt-5.0 and `-pro` models can't turn reasoning off either; they
+    # share the always_reasons() gate with Astra, GPT-6.1 Sol, and GPT-6.2
     params = _responses_params_for(
         model_name, _SAMPLING_CONFIG.merge(GenerateConfig(reasoning_effort=effort))
     )
