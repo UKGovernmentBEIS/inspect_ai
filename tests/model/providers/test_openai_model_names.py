@@ -251,6 +251,8 @@ def test_gpt_5_helpers_are_version_based() -> None:
         ("gpt-5.4-pro-2026-03-05", True),
         ("gpt-5.4-prod", False),  # a deployment label, not the Pro model
         ("my-gpt-5.4-production", False),
+        ("team-pro-gpt-5.4", False),
+        ("ft:gpt-5.4:acme-pro:x:1", False),
     ],
 )
 def test_always_reasons_model_helper(model_name: str, expected: bool) -> None:

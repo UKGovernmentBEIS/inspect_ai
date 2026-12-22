@@ -42,8 +42,9 @@ def is_gpt_6_model(model_name: str) -> bool:
     return version is not None and version >= (6, 0)
 
 
-# `-pro` as a whole part of the name, so a `-prod` deployment label is not one
-_PRO_RE = re.compile(r"-pro(?![a-z])")
+# `-pro` right after the version and as a whole part of the name, so a label
+# such as `-prod` or `team-pro-` is not one
+_PRO_RE = re.compile(_GPT_VERSION_RE.pattern + r"-pro(?![a-z])")
 
 
 def is_gpt_pro_model(model_name: str) -> bool:
@@ -126,9 +127,9 @@ def accepted_reasoning_effort_model(
     """The effort to send to an OpenAI model for `effort`, or None to send none.
 
     A model that always reasons does not take `none`, so nothing is sent and
-    its default applies. From gpt-5.1 no model takes `minimal`, and a `-pro`
+    its default applies. From gpt-5.1, no model takes `minimal` and a `-pro`
     model takes nothing below `medium`: those get the lowest effort the model
-    takes.
+    takes. Earlier models get `minimal` and `low` unchanged.
     """
     if effort == "none":
         return None if always_reasons_model(model_name) else effort

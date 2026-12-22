@@ -1036,6 +1036,19 @@ def test_openai_compatible_supports_max_reasoning_effort(model_name, expected):
     )
 
 
+@pytest.mark.parametrize(
+    "model_name,effort",
+    [("gpt-5.4", "minimal"), ("gpt-6-astra", "none"), ("gpt-5.4-pro", "low")],
+)
+def test_openai_compatible_sends_low_efforts_as_given(
+    model_name: str, effort: Literal["none", "minimal", "low"]
+) -> None:
+    # what a compatible service takes for a model is not known from its name
+    from inspect_ai.model._providers.openai_compatible import ModelInfo
+
+    assert ModelInfo(model_name).accepted_reasoning_effort(effort) == effort
+
+
 @pytest.mark.parametrize("supports_max", [True, False])
 def test_openai_compatible_model_info_max_override(supports_max):
     from inspect_ai.model._providers.openai_compatible import ModelInfo
