@@ -1685,6 +1685,23 @@ class GoogleGenAIAPI(ModelAPI):
             else:
                 return ThinkingConfig(include_thoughts=True)
         else:
+            if (
+                self.is_vertex()
+                and not self.is_gemini()
+                and (
+                    config.reasoning_effort is not None
+                    or config.reasoning_tokens is not None
+                )
+            ):
+                warn_once(
+                    logger,
+                    "Ignoring reasoning_effort and reasoning_tokens for "
+                    f"{self.service_model_name()}, which is not recognized as a "
+                    "Gemini model. If it is one, call "
+                    f'set_model_info("{self.canonical_name()}", '
+                    'ModelInfo(family="<gemini model name>")), and include any other '
+                    "model info it needs, such as context_length.",
+                )
             return None
 
     def _use_native_search(self, tool: ToolInfo) -> bool:
