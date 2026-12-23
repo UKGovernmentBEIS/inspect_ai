@@ -263,6 +263,15 @@ def is_gemini_thought(content: Content) -> bool:
     return isinstance(content.internal, dict) and _THOUGHT_KEY in content.internal
 
 
+def is_thought_media(content: Content | None) -> bool:
+    """Whether the content is media in a thought, which has the signature before it."""
+    return (
+        content is not None
+        and not isinstance(content, ContentReasoning)
+        and is_gemini_thought(content)
+    )
+
+
 _VIDEO_METADATA_KEY = "gemini_video_metadata"
 
 

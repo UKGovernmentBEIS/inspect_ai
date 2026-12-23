@@ -2216,16 +2216,22 @@ async def test_a_clip_a_hook_adds_is_not_sent_to_another_model(
         await get_model("mockllm/model").generate("Hi.")
 
 
-async def test_a_thoughts_own_signature_is_not_put_on_a_call_a_filter_adds() -> None:
-    google = _google_bridge(
-        _gemini_output(
-            [
-                types.Part(text="Hm.", thought=True, thought_signature=b"thought"),
-                types.Part(text="Done."),
-            ]
+@pytest.mark.parametrize(
+    "thought",
+    [
+        types.Part(text="Hm.", thought=True, thought_signature=b"thought"),
+        types.Part(
+            inline_data=types.Blob(data=b"draft", mime_type="image/png"),
+            thought=True,
+            thought_signature=b"thought",
         ),
-        _DONE,
-    )
+    ],
+    ids=["text", "image"],
+)
+async def test_a_thoughts_own_signature_is_not_put_on_a_call_a_filter_adds(
+    thought: types.Part,
+) -> None:
+    google = _google_bridge(_gemini_output([thought, types.Part(text="Done.")]), _DONE)
 
     async def add_call(model: object, output: ModelOutput, *_: object) -> ModelOutput:
         if len(google.inputs) == 1:

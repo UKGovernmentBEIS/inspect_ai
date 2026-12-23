@@ -78,7 +78,7 @@ from inspect_ai.model._generate_config import (
     ResponseSchema,
     active_generate_config,
 )
-from inspect_ai.model._google_parts import is_gemini_thought
+from inspect_ai.model._google_parts import is_gemini_thought, is_thought_media
 from inspect_ai.model._message_ids import (
     canonical_tool_arguments,
     content_hash,
@@ -689,17 +689,18 @@ def gemini_first_call_signature(
         else gemini_anchors_with_functions(message) or message.content
     )
     if not any(_anchor_call_id(part) is not None for part in content):
-        return next(
-            (
-                part
-                for part in reversed(content)
-                if isinstance(part, ContentReasoning)
-                and part.redacted
-                and part.reasoning
-                and not is_gemini_thought(part)
-            ),
-            None,
-        )
+        followed_by: Content | None = None
+        for part in reversed(content):
+            if isinstance(part, ContentReasoning):
+                if (
+                    part.redacted
+                    and part.reasoning
+                    and not is_gemini_thought(part)
+                    and not is_thought_media(followed_by)
+                ):
+                    return part
+            followed_by = part
+        return None
     # the first call takes the first anchor naming its ID, unless it is shared
     if calls[0].id in gemini_shared_call_ids(message):
         return None

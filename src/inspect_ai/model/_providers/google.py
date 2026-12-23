@@ -2139,7 +2139,9 @@ async def content(
                     # However, if there are unanchored tool calls in this message, the signature
                     # should go on the first tool call instead, not on text or server tool use
                     # parts (per Gemini API docs).
-                    if working_reasoning_block is not None and signatures_in_place:
+                    if working_reasoning_block is not None and (
+                        signatures_in_place or is_gemini_thought(content)
+                    ):
                         if (
                             working_reasoning_block.reasoning is not None
                             and working_reasoning_block.redacted

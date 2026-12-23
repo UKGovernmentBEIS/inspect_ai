@@ -66,6 +66,7 @@ from inspect_ai.model._providers.google import (
 from inspect_ai.model._providers.google import (
     content as google_content,
 )
+from inspect_ai.tool import ToolCall
 
 
 async def test_messages_from_google_basic() -> None:
@@ -1720,6 +1721,22 @@ async def test_a_removed_call_does_not_move_a_result_past_the_next_one() -> None
     message.tool_calls = [c for c in message.tool_calls or [] if c.id == "a-1"]
     kinds = ["tool_call", "tool_response", "function_call"]
     assert await _replayed_kinds(message) == [kinds, kinds]
+
+
+async def test_a_draft_images_signature_is_not_put_on_an_added_call() -> None:
+    draft = Part(
+        inline_data=Blob(mime_type="image/png", data=b"draft"),
+        thought=True,
+        thought_signature=b"draft",
+    )
+    [message] = await _read_turn("provider", [draft], False)
+    assert isinstance(message, ChatMessageAssistant)
+    message.tool_calls = [ToolCall(id="c", function="read_file", arguments={})]
+    sent = (await google_content(MagicMock(), message)).parts or []
+    assert [(bool(p.function_call), p.thought_signature) for p in sent] == [
+        (False, b"draft"),
+        (True, None),
+    ]
 
 
 async def test_joined_turns_keep_their_own_result_positions() -> None:
