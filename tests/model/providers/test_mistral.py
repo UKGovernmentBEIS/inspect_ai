@@ -1102,6 +1102,81 @@ async def test_mistral_chat_output_records_response_id() -> None:
     assert isinstance(output, ModelOutput)
     assert output.response_id == "mistral-response"
 
+@skip_if_no_mistral_package
+@pytest.mark.parametrize("cached_tokens", [None, 0, 900])
+async def test_mistral_chat_usage_reports_cached_tokens(
+    cached_tokens: int | None,
+) -> None:
+    """Cached prompt tokens move out of the full-rate input count.
+
+    `prompt_tokens` includes them, so a cache hit reports the remainder
+    as `input_tokens` and the cached share as `input_tokens_cache_read`;
+    without cache details the usage is unchanged. The usage payload is
+    built with `model_validate` so the test does not depend on the SDK
+    declaring the details type: newer SDKs coerce it to a typed object,
+    older ones leave a plain dict, and both shapes are read.
+    """
+    from unittest import mock
+    from unittest.mock import AsyncMock
+
+    from mistralai.client.models import (
+        AssistantMessage,
+        ChatCompletionChoice,
+        ChatCompletionResponse,
+        UsageInfo,
+    )
+
+    from inspect_ai.model._providers.mistral import MistralAPI
+
+    api = MistralAPI(
+        model_name="mistral/mistral-small-latest",
+        api_key="test-key",
+        conversation_api=False,
+    )
+    client = _mock_mistral_client()
+    client.chat.complete_async = AsyncMock(
+        return_value=ChatCompletionResponse(
+            id="mistral-response",
+            object="chat.completion",
+            model="mistral-small-latest",
+            created=0,
+            usage=UsageInfo.model_validate(
+                {
+                    "prompt_tokens": 1000,
+                    "completion_tokens": 10,
+                    "total_tokens": 1010,
+                    "prompt_tokens_details": (
+                        {"cached_tokens": cached_tokens}
+                        if cached_tokens is not None
+                        else None
+                    ),
+                }
+            ),
+            choices=[
+                ChatCompletionChoice(
+                    index=0,
+                    message=AssistantMessage(content="hi"),
+                    finish_reason="stop",
+                )
+            ],
+        )
+    )
+
+    with mock.patch("inspect_ai.model._providers.mistral.Mistral", return_value=client):
+        output, _ = await api.generate(
+            input=[ChatMessageUser(content="hi")],
+            tools=[],
+            tool_choice="none",
+            config=GenerateConfig(),
+        )
+
+    assert isinstance(output, ModelOutput)
+    assert output.usage is not None
+    assert output.usage.input_tokens == 1000 - (cached_tokens or 0)
+    assert output.usage.input_tokens_cache_read == cached_tokens
+    assert output.usage.output_tokens == 10
+    assert output.usage.total_tokens == 1010
+
 
 @skip_if_no_mistral_package
 async def test_mistral_conversation_output_records_conversation_id() -> None:
