@@ -2281,6 +2281,33 @@ async def test_a_clip_is_not_sent_to_another_model_to_compact() -> None:
         await get_model("mockllm/model").compact([message], [])
 
 
+async def test_compaction_does_not_reuse_a_message_whose_clip_changed() -> None:
+    from inspect_ai.agent import AgentState
+    from inspect_ai.model import CompactionTrim, get_model
+
+    received: list[list[ChatMessage]] = []
+
+    def respond(input: list[ChatMessage], *_: object) -> ModelOutput:
+        received.append(list(input))
+        return _DONE
+
+    model = get_model("mockllm/model", custom_outputs=respond, memoize=False)
+    bridge = AgentBridge(
+        AgentState(messages=[]),
+        compaction=CompactionTrim(threshold=1_000_000),
+        model_aliases={"inspect": model},
+    )
+    google = _GoogleBridge(bridge, received)
+    whole = {
+        "role": "user",
+        "parts": [{"inlineData": _CLIPPED["parts"][0]["inlineData"]}],
+    }
+    await _bridge_reply(google, [whole], False)
+    with pytest.raises(ValueError, match="only a Google model"):
+        await _bridge_reply(google, [_CLIPPED], False)
+    assert len(received) == 1
+
+
 @pytest.mark.parametrize("include_thoughts", [False, True])
 @pytest.mark.parametrize(
     "media",

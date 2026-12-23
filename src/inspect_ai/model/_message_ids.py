@@ -175,6 +175,7 @@ def content_hash(message: ChatMessage) -> str:
     `model` and `source`, metadata and the id are left out, and string content
     equals the same text as a content list. Empty text shows nothing, so an
     empty string, an empty list and a list with an empty text part are equal.
+    The one `internal` field kept is a video's clip, which selects what is shown.
     """
     return mm3_hash(json.dumps(_shown(message), default=str))
 
@@ -204,7 +205,7 @@ def _shown(message: ChatMessage) -> list[Any]:
             if isinstance(item, ContentText)
             else ["reasoning", item.reasoning, item.summary, item.redacted]
             if isinstance(item, ContentReasoning)
-            else item.model_dump(exclude_none=True, exclude={"internal"})
+            else _shown_item(item)
             for item in items
         ],
         [
@@ -225,6 +226,15 @@ def _shown(message: ChatMessage) -> list[Any]:
         if isinstance(message, ChatMessageTool)
         else None,
     ]
+
+
+def _shown_item(item: Content) -> dict[str, Any]:
+    # this module is imported by those that `_google_parts` imports
+    from ._google_parts import gemini_video_metadata
+
+    shown = item.model_dump(exclude_none=True, exclude={"internal"})
+    clip = gemini_video_metadata(item)
+    return {**shown, "clip": clip} if clip else shown
 
 
 _JSON_SCALARS = (int, float, bool, type(None))
