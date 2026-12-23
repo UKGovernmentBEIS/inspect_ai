@@ -52,7 +52,9 @@ JSON_VALUE_ADAPTER: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 
 OPERATOR_CANCEL_MESSAGE = "Command timed out before completing."
 _CANCELLED = ToolCallError(
-    "cancelled", "Host tool call was cancelled before completing."
+    "cancelled",
+    "Host tool call was cancelled before completing. Any sandbox command it "
+    "started may still be running.",
 )
 
 

@@ -391,6 +391,7 @@ async def test_unhandled_exception_in_parallel_cancels_siblings_and_raises():
     assert "operator" not in sibling_event.error.message
     assert "timeout" not in sibling_event.error.message.lower()
     assert "sibling" in sibling_event.error.message.lower()
+    assert "may still be running" in sibling_event.error.message
 
 
 def _raise_wrapped() -> NoReturn:
