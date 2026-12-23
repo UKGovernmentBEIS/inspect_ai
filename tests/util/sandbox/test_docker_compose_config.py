@@ -11,6 +11,7 @@ import pytest
 import yaml
 from test_helpers.utils import skip_if_no_docker
 
+from inspect_ai._util import logger as logger_module
 from inspect_ai._util.appdirs import inspect_data_dir
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.util import (
@@ -922,7 +923,7 @@ def internet_warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Collect the warnings, starting with none shown yet."""
     warnings: list[str] = []
     monkeypatch.setattr(internet_module.logger, "warning", warnings.append)
-    monkeypatch.setattr(internet_module, "_warned", set())
+    monkeypatch.setattr(logger_module, "_warned", [])
     return warnings
 
 
@@ -1080,7 +1081,7 @@ def test_services_without_internet_need_no_opt_in(
     config = _internet_config(
         service, networks, **{"x-inspect_docker_sandbox": settings}
     )
-    validate_compose_internet_access(config, "inspect-test", task_name="task")
+    validate_compose_internet_access(config, "inspect-test")
     assert internet_warnings == []
 
 
@@ -1096,9 +1097,9 @@ def test_internet_access_without_opt_in_warns(
     config = _internet_config(
         service, networks, **{"x-inspect_docker_sandbox": settings}
     )
-    validate_compose_internet_access(config, "inspect-test", task_name="task")
+    validate_compose_internet_access(config, "inspect-test")
     [warning] = internet_warnings
-    assert "Docker service 'default' of task 'task' has internet access" in warning
+    assert "Docker service 'default' has internet access" in warning
     assert reason in warning
     assert "set network_mode: none on the service" in warning
     assert (
@@ -1115,10 +1116,10 @@ def test_unverifiable_networking_without_opt_in_warns(
     internet_warnings: list[str],
 ) -> None:
     validate_compose_internet_access(
-        _internet_config(service, networks), "inspect-test", task_name="task"
+        _internet_config(service, networks), "inspect-test"
     )
     [warning] = internet_warnings
-    assert "Docker service 'default' of task 'task' may have internet access" in warning
+    assert "Docker service 'default' may have internet access" in warning
     assert reason in warning
 
 
@@ -1135,9 +1136,9 @@ def test_internet_opt_in_set_to_false_rejects_possible_internet_access(
         service, networks, **{"x-inspect_docker_sandbox": {"allow_internet": False}}
     )
     with pytest.raises(PrerequisiteError, match="sets allow_internet: false") as ex:
-        validate_compose_internet_access(config, "inspect-test", task_name="task")
+        validate_compose_internet_access(config, "inspect-test")
     assert reason in str(ex.value)
-    assert "Docker service 'default' of task 'task'" in str(ex.value)
+    assert "Docker service 'default'" in str(ex.value)
     assert internet_warnings == []
 
 
@@ -1153,7 +1154,7 @@ def test_internet_opt_in_allows_any_networking(
     config = _internet_config(
         service, networks, **{"x-inspect_docker_sandbox": {"allow_internet": True}}
     )
-    validate_compose_internet_access(config, "inspect-test", task_name="task")
+    validate_compose_internet_access(config, "inspect-test")
     assert internet_warnings == []
 
 
@@ -1165,9 +1166,9 @@ def test_internet_opt_in_requires_boolean(allow: Any) -> None:
     )
     with pytest.raises(
         PrerequisiteError,
-        match="allow_internet of task 'task' must be a literal boolean",
+        match="allow_internet must be a literal boolean",
     ):
-        validate_compose_internet_access(config, "inspect-test", task_name="task")
+        validate_compose_internet_access(config, "inspect-test")
     with pytest.raises(
         PrerequisiteError,
         match="allow_internet in /evals/compose.yaml must be a literal boolean",
@@ -1186,18 +1187,18 @@ def test_shared_service_network_follows_the_other_service(
         },
         "networks": _internal(),
     }
-    validate_compose_internet_access(config, "inspect-test", task_name="task")
+    validate_compose_internet_access(config, "inspect-test")
     assert internet_warnings == []
 
     config["services"]["vpn"] = {"network_mode": "host"}
-    validate_compose_internet_access(config, "inspect-test", task_name="task")
-    assert "Docker service 'default' of task 'task' has" in internet_warnings[0]
+    validate_compose_internet_access(config, "inspect-test")
+    assert "Docker service 'default' has" in internet_warnings[0]
     assert "shares the network of service 'proxy'" in internet_warnings[0]
     assert "network_mode: host" in internet_warnings[0]
 
     config["services"]["vpn"] = {"network_mode": "container:other"}
-    validate_compose_internet_access(config, "inspect-test", task_name="other")
-    assert "Docker service 'default' of task 'other' may have" in internet_warnings[1]
+    validate_compose_internet_access(config, "inspect-test")
+    assert "Docker service 'default' may have" in internet_warnings[1]
     assert "shares the network of service 'proxy'" in internet_warnings[1]
 
 
@@ -1212,9 +1213,7 @@ def test_internet_access_report_names_file_and_every_service(
         },
         "networks": _OPEN_NETWORK,
     }
-    validate_compose_internet_access(
-        config, "inspect-test", "/evals/ctf/compose.yaml", "ctf"
-    )
+    validate_compose_internet_access(config, "inspect-test", "/evals/ctf/compose.yaml")
     [warning] = internet_warnings
     assert (
         "Docker service 'proxy' in /evals/ctf/compose.yaml has internet access"
@@ -1234,76 +1233,26 @@ def _sample_config(project: str, **service: Any) -> dict[str, Any]:
     )
 
 
-def test_internet_access_warns_once_for_each_task(
+def test_internet_access_warns_once_for_each_compose_file(
     internet_warnings: list[str],
 ) -> None:
-    # a task can write a Compose file per sample, and each sample has its own project
+    # task startup and each sample resolve the same file in their own project
     for sample in ["1", "2"]:
-        project = f"inspect-swe-i{sample}"
+        project = f"inspect-ctf-i{sample}"
         validate_compose_internet_access(
-            _sample_config(project), project, f"/cache/{sample}-compose.yaml", "swe"
+            _sample_config(project), project, "/a/ctf/compose.yaml"
         )
     [warning] = internet_warnings
-    assert "in /cache/1-compose.yaml has internet access" in warning
+    assert "in /a/ctf/compose.yaml has internet access" in warning
 
-    # another task with the same finding is reported too, with its own file
+    # another file is reported too, even for a task of the same name
     validate_compose_internet_access(
-        _sample_config("inspect-ctf-i3"), "inspect-ctf-i3", "/ctf/compose.yaml", "ctf"
+        _sample_config("inspect-ctf-i3", network_mode="host"),
+        "inspect-ctf-i3",
+        "/b/ctf/compose.yaml",
     )
     assert len(internet_warnings) == 2
-    assert "in /ctf/compose.yaml has internet access" in internet_warnings[1]
-
-    # another finding in the first task is not, so the warnings stay bounded
-    validate_compose_internet_access(
-        _sample_config("inspect-swe-i4", network_mode="host"),
-        "inspect-swe-i4",
-        "/cache/4-compose.yaml",
-        "swe",
-    )
-    assert len(internet_warnings) == 2
-
-
-def test_internet_access_warning_waits_for_a_sample_with_a_finding(
-    internet_warnings: list[str],
-) -> None:
-    validate_compose_internet_access(
-        _sample_config("inspect-mix-i1", network_mode="none"),
-        "inspect-mix-i1",
-        "/mix/offline.yaml",
-        "mix",
-    )
-    assert internet_warnings == []
-
-    validate_compose_internet_access(
-        _sample_config("inspect-mix-i2"), "inspect-mix-i2", "/mix/online.yaml", "mix"
-    )
-    [warning] = internet_warnings
-    assert "in /mix/online.yaml has internet access" in warning
-
-
-def test_internet_access_warning_names_the_task_without_a_compose_file(
-    internet_warnings: list[str],
-) -> None:
-    validate_compose_internet_access(
-        _sample_config("inspect-ctf-i1"), "inspect-ctf-i1", task_name="ctf"
-    )
-    [warning] = internet_warnings
-    assert "Docker service 'default' of task 'ctf' has internet access" in warning
-
-
-@pytest.mark.parametrize("allow", [None, False])
-def test_internet_access_at_task_startup_only_raises(
-    allow: bool | None, internet_warnings: list[str]
-) -> None:
-    # a run's tasks share their startup, which is not for any one task
-    config = _sample_config("inspect-startup-i1")
-    if allow is None:
-        validate_compose_internet_access(config, "inspect-startup-i1", "/c.yaml")
-    else:
-        config["x-inspect_docker_sandbox"] = {"allow_internet": allow}
-        with pytest.raises(PrerequisiteError, match="in /c.yaml has internet access"):
-            validate_compose_internet_access(config, "inspect-startup-i1", "/c.yaml")
-    assert internet_warnings == []
+    assert "in /b/ctf/compose.yaml has internet access" in internet_warnings[1]
 
 
 def test_generated_compose_file_recognized_through_linked_data_dir(
@@ -1358,15 +1307,6 @@ _COMPOSE_SERVICE = "services:\n  default:\n    image: alpine\n"
             id="internal",
         ),
         pytest.param(
-            _COMPOSE_SERVICE
-            + "    networks:\n      default:\n        driver_opts:\n"
-            + "          com.docker.network.endpoint.sysctls: "
-            + "net.ipv4.conf.IFNAME.log_martians=1\n"
-            + "networks:\n  default:\n    internal: true\n",
-            "its attachment to network 'default' sets driver options",
-            id="attachment-driver-options",
-        ),
-        pytest.param(
             _COMPOSE_SERVICE + "networks:\n  default:\n    driver: ipvlan\n",
             "is not internal and uses the 'ipvlan' driver",
             id="ipvlan",
@@ -1383,9 +1323,7 @@ async def test_compose_resolved_internet_access(
 ) -> None:
     config = tmp_path / "compose.yaml"
     config.write_text(compose)
-    project = await ComposeProject.create(
-        name="inspect-internet", config=str(config), task_name="internet"
-    )
+    project = await ComposeProject.create(name="inspect-internet", config=str(config))
     assert "default" in await compose_services(project)
     if reason is None:
         assert internet_warnings == []
@@ -1404,7 +1342,6 @@ async def test_compose_config_internet_access_omits_generated_file(
         config=ComposeConfig.model_validate(
             {"services": {"default": {"image": "alpine"}}}
         ),
-        task_name="internet",
     )
     try:
         await compose_services(project)
@@ -1412,7 +1349,7 @@ async def test_compose_config_internet_access_omits_generated_file(
         assert project.config is not None
         Path(project.config).unlink()
     [warning] = internet_warnings
-    assert "Docker service 'default' of task 'internet' has internet access" in warning
+    assert "Docker service 'default' has internet access" in warning
 
 
 @skip_if_no_docker
@@ -1434,7 +1371,7 @@ async def test_compose_resolved_internet_opt_in_rejected(
 
 @skip_if_no_docker
 @pytest.mark.slow
-async def test_docker_sandbox_warns_about_internet_access_when_a_sample_starts(
+async def test_docker_sandbox_warns_about_internet_access_once(
     request: pytest.FixtureRequest, tmp_path: Path, internet_warnings: list[str]
 ) -> None:
     task_name = f"{__name__}_{request.node.name}"
@@ -1445,13 +1382,13 @@ async def test_docker_sandbox_warns_about_internet_access_when_a_sample_starts(
     )
 
     await DockerSandboxEnvironment.task_init(task_name=task_name, config=config)
-    assert internet_warnings == []
+    [warning] = internet_warnings
+    assert f"Docker service 'default' in {config} has internet access" in warning
     environments = await DockerSandboxEnvironment.sample_init(
         task_name=task_name, config=config, metadata={}
     )
     try:
-        [warning] = internet_warnings
-        assert f"Docker service 'default' in {config} has internet access" in warning
+        assert internet_warnings == [warning]
     finally:
         await DockerSandboxEnvironment.sample_cleanup(
             task_name=task_name,

@@ -381,9 +381,7 @@ async def compose_services(project: ComposeProject) -> dict[str, ComposeService]
         raise RuntimeError(f"Error reading docker config: {result.stderr}")
     config = yaml.safe_load(result.stdout)
     await validate_compose_mounts(config, project.name)
-    validate_compose_internet_access(
-        config, project.name, _user_compose_file(project), project.task_name
-    )
+    validate_compose_internet_access(config, project.name, _user_compose_file(project))
     check_project_prefix(config, project.name)
     return cast(dict[str, ComposeService], config["services"])
 

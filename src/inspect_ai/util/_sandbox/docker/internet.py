@@ -2,16 +2,13 @@ from logging import getLogger
 from typing import Any, NamedTuple
 
 from inspect_ai._util.error import PrerequisiteError
+from inspect_ai._util.logger import warn_once
 
 from .config import docker_sandbox_settings
 
 logger = getLogger(__name__)
 
 _SETTING = "allow_internet"
-
-# Tasks already warned. One warning covers a task, which can use a Compose
-# file per sample.
-_warned: set[str] = set()
 
 
 class _Finding(NamedTuple):
@@ -32,7 +29,6 @@ def validate_compose_internet_access(
     config: dict[str, Any],
     project_name: str,
     compose_file: str | None = None,
-    task_name: str | None = None,
 ) -> None:
     """Require an opt-in for services not shown to be without internet access.
 
@@ -42,8 +38,8 @@ def validate_compose_internet_access(
     ``x-inspect_docker_sandbox.allow_internet: true``. That includes networking
     defined outside the Compose file, which cannot be checked from the config.
 
-    Without the setting this warns once for each task, and a future release
-    will raise instead. An explicit ``false`` already raises,
+    Without the setting this warns, once for each distinct message, and a
+    future release will raise instead. An explicit ``false`` already raises,
     so that it never runs with internet access.
 
     This reads the Compose config only. Docker enforces the isolation, and
@@ -53,18 +49,12 @@ def validate_compose_internet_access(
         config: The config as resolved by ``docker compose config``.
         project_name: Compose project name, which prefixes its network names.
         compose_file: The user's Compose file, named in the warning or error.
-        task_name: The task whose sample is starting, named when there is no
-            Compose file. Without one nothing is logged: a run's tasks share
-            their startup, so each task warns when its own samples start.
 
     Raises:
         PrerequisiteError: ``allow_internet`` is not a literal boolean, or is
             false while a service is not shown to be without internet access.
     """
-    if compose_file:
-        location = f" in {compose_file}"
-    else:
-        location = f" of task '{task_name}'" if task_name else ""
+    location = f" in {compose_file}" if compose_file else ""
     allow = _allow_internet(config, location)
     if allow is True:
         return
@@ -84,16 +74,14 @@ def validate_compose_internet_access(
             "not start this sandbox"
             + _resolutions(findings, f"set {_SETTING} to true.")
         )
-    if task_name is None or task_name in _warned:
-        return
-    _warned.add(task_name)
-    logger.warning(
+    warn_once(
+        logger,
         f"{description} A future release of Inspect will not start this sandbox"
         + _resolutions(
             findings,
             f"add this at the top level of {source}:\n\n"
             f"    x-inspect_docker_sandbox:\n      {_SETTING}: true",
-        )
+        ),
     )
 
 
