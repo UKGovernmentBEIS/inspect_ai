@@ -11,6 +11,8 @@ from typing import Any
 
 import httpx2
 import pytest
+from openai.types.responses.tool import Mcp as ResponsesMcpTool
+from pydantic import BaseModel
 from pydantic_core import to_jsonable_python
 from test_helpers.utils import (
     skip_if_no_anthropic,
@@ -240,49 +242,66 @@ async def test_remote_mcp_sent_unchanged_without_approval_policy(
         assert server["url"] == "https://mcp.deepwiki.com/mcp"
 
 
-def raw_mcp_extra_body(
-    container: type[list[Any]] | type[tuple[Any, ...]],
-) -> dict[str, Any]:
-    return {
-        "custom_field": 1,
-        "tools": container(
-            [
-                {
-                    "type": "mcp",
-                    "server_label": "deepwiki",
-                    "server_url": "https://mcp.deepwiki.com/mcp",
-                    "headers": {"Authorization": f"Bearer {MCP_TOKEN}"},
-                    "require_approval": "never",
-                }
-            ]
-        ),
+class _ToolModel(BaseModel):
+    """A user's own Pydantic model of a tool, which the OpenAI SDK serializes."""
+
+    type: str
+    server_label: str
+    server_url: str
+    headers: dict[str, str]
+
+
+def raw_mcp_tools(form: str) -> Any:
+    """A remote MCP server with a credential, in a form the OpenAI SDK sends."""
+    fields: dict[str, Any] = {
+        "type": "mcp",
+        "server_label": "deepwiki",
+        "server_url": "https://mcp.deepwiki.com/mcp",
+        "headers": {"Authorization": f"Bearer {MCP_TOKEN}"},
     }
+    match form:
+        case "list":
+            return [fields]
+        case "tuple":
+            return (fields,)
+        case "sdk-object":
+            return [ResponsesMcpTool(**fields)]
+        case "pydantic-object":
+            return [_ToolModel(**fields)]
+        case _:
+            raise ValueError(form)
 
 
-@pytest.mark.parametrize("model_name", ["openai/gpt-5", "openai-api/example/gpt-5"])
-@pytest.mark.parametrize("policy", [True, False], ids=["approval", "no-approval"])
-@pytest.mark.parametrize("container", [list, tuple])
-async def test_raw_remote_mcp_in_extra_body_refused(
-    model_name: str,
-    policy: bool,
-    container: type[list[Any]] | type[tuple[Any, ...]],
-) -> None:
-    """A remote MCP server in `extra_body` would skip the approval and redaction."""
-    requests: list[dict[str, Any]] = []
+def responses_model(model_name: str, requests: list[dict[str, Any]]) -> Model:
+    """A Responses API model of `model_name` that records each request body."""
 
     async def handler(request: httpx2.Request) -> httpx2.Response:
         requests.append(json.loads(request.content))
         return httpx2.Response(200, json=OPENAI_RESPONSE, request=request)
 
-    init_transcript(Transcript())
-    async with get_model(
+    return get_model(
         model_name,
         api_key="test",
         base_url="http://test/v1",
         http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
         responses_api=True,
         memoize=False,
-    ) as model:
+    )
+
+
+RESPONSES_ADAPTERS = ["openai/gpt-5", "openai-api/example/gpt-5"]
+
+
+@pytest.mark.parametrize("model_name", RESPONSES_ADAPTERS)
+@pytest.mark.parametrize("policy", [True, False], ids=["approval", "no-approval"])
+@pytest.mark.parametrize("form", ["list", "tuple", "sdk-object", "pydantic-object"])
+async def test_raw_remote_mcp_in_extra_body_refused(
+    model_name: str, policy: bool, form: str
+) -> None:
+    """A remote MCP server in `extra_body` would skip the approval and redaction."""
+    requests: list[dict[str, Any]] = []
+    init_transcript(Transcript())
+    async with responses_model(model_name, requests) as model:
         # no approval context at all when there is no policy: approval([])
         # still installs an approver
         with (
@@ -295,28 +314,64 @@ async def test_raw_remote_mcp_in_extra_body_refused(
             ) as ex:
                 await model.generate(
                     "Search the MCP spec.",
-                    config=GenerateConfig(extra_body=raw_mcp_extra_body(container)),
+                    config=GenerateConfig(
+                        extra_body={"custom_field": 1, "tools": raw_mcp_tools(form)}
+                    ),
                 )
 
+    # (OpenAI also sends a reasoning probe, without extra_body)
     assert mcp_requests(requests) == []
+    assert_no_credentials(json.dumps(requests))
     assert_no_credentials(str(ex.value))
     for event in transcript().events:
         if isinstance(event, ModelEvent) and event.call is not None:
             assert_no_credentials(event.call.model_dump_json())
 
 
-async def test_other_extra_body_tools_sent_on_responses() -> None:
+class _WebSearchTool(BaseModel):
+    type: str
+    search_context_size: str | None = None
+
+
+@pytest.mark.parametrize("model_name", RESPONSES_ADAPTERS)
+async def test_other_extra_body_tools_sent_on_responses(model_name: str) -> None:
+    """Other tools and fields are sent, and logged, in the JSON form the SDK sends."""
     requests: list[dict[str, Any]] = []
-    tool = {"type": "web_search"}
-    async with remote_mcp_model("openai", requests) as model:
+    init_transcript(Transcript())
+    async with responses_model(model_name, requests) as model:
         await model.generate(
             "Search the MCP spec.",
-            config=GenerateConfig(extra_body={"custom_field": 1, "tools": [tool]}),
+            config=GenerateConfig(
+                extra_body={
+                    "custom_field": 1,
+                    "tools": (
+                        {"type": "web_search"},
+                        _WebSearchTool(type="web_search"),
+                    ),
+                }
+            ),
         )
 
-    assert requests
-    assert requests[-1]["tools"] == [tool]
-    assert requests[-1]["custom_field"] == 1
+    sent = [{"type": "web_search"}, {"type": "web_search"}]
+    request = requests[-1]
+    assert request["tools"] == sent
+    assert request["custom_field"] == 1
+    event = [e for e in transcript().events if isinstance(e, ModelEvent)][-1]
+    assert event.call is not None
+    call_request: dict[str, Any] = event.call.request
+    assert call_request["extra_body"]["tools"] == sent
+
+
+async def test_extra_body_that_is_not_json_refused() -> None:
+    requests: list[dict[str, Any]] = []
+    async with responses_model("openai/gpt-5", requests) as model:
+        with pytest.raises(ValueError, match="can't be serialized to JSON"):
+            await model.generate(
+                "hi",
+                config=GenerateConfig(extra_body={"tools": {"mcp"}}),
+            )
+
+    assert all("tools" not in r for r in requests)
 
 
 def test_remote_mcp_refused_under_react_approval_policy() -> None:
