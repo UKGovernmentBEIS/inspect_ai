@@ -65,7 +65,10 @@ from shortuuid import uuid
 from typing_extensions import override
 
 from inspect_ai._sentinel._sidecar._http import SidecarHttpClient
-from inspect_ai._sentinel._sidecar._received import current_receiving
+from inspect_ai._sentinel._sidecar._received import (
+    current_receiving,
+    report_earlier_usage,
+)
 from inspect_ai._util.constants import BASE_64_DATA_REMOVED, NO_CONTENT
 from inspect_ai._util.content import (
     Content as InspectContent,
@@ -302,6 +305,9 @@ class _ContinuationChain:
     each request is billed.
     """
 
+    answered_usage: ModelUsage | None = None
+    """Usage reported by the requests of this call that returned a response."""
+
     input_context_tokens: int | None = None
     """Input size of the first request, the one built from the generate input."""
 
@@ -376,8 +382,13 @@ class _ContinuationChain:
         self.responses.append(response)
         usage = usage_metadata_to_model_usage(response.usage_metadata)
         self.usage = sum_usage(self.usage, usage)
+        self.answered_usage = sum_usage(self.answered_usage, usage)
         if len(self.responses) == 1:
             self.input_context_tokens = usage_input_tokens(usage)
+        # A sentinel sidecar's refusal of a later request, such as a
+        # continuation, counts the requests before it too, whatever error the
+        # refusal reaches the provider's code as
+        report_earlier_usage(self.answered_usage, self.input_context_tokens)
         self.delivered = self.delivered or (
             _has_output(response) or usage_reported(usage)
             if delivered is None

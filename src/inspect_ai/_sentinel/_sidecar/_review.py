@@ -144,6 +144,24 @@ because the sidecar has nothing to say about them.
 
 _TOOL_CALL = TypeAdapter(ToolCall)
 
+
+class UnfinishedCallError(RuntimeError):
+    """A model call that a sentinel in a sidecar paused for a person, which Inspect can't finish after the person answered."""
+
+
+_LATER_REQUEST_PAUSED = (
+    "A sentinel in the sidecar asked a person about a later request of this "
+    "model call, such as a continuation of a reply that stopped short. "
+    "Inspect can fetch or resend only the call's first request, so the call "
+    "fails."
+)
+_LATER_REQUEST_AFTER_ANSWER = (
+    "A sentinel in the sidecar asked a person about this model call. After "
+    "the person answered, the provider's code sent a later request of the "
+    "call, such as a continuation of a reply that stopped short, which the "
+    "sidecar doesn't take under the call's id. So the call fails."
+)
+
 R = TypeVar("R")
 
 
@@ -230,6 +248,8 @@ async def finish_paused_call(
     # This function is not given the original request's error. It knows only
     # whether Inspect will retry it.
     latest = _LatestError(will_retry=will_retry)
+    # whether a fetch or a resend has been sent
+    sent_again = False
     while True:
         if received.error_is_final:
             # The fetch or resend just made stopped the call, as when the
@@ -237,6 +257,13 @@ async def finish_paused_call(
             # more is asked, fetched or resent here, and Inspect cleans up
             # after the call where it stops retrying.
             return PausedCallResult(raised=raised, returned_error=returned_error)
+        if sent_again and len(received.send_bodies) > 1:
+            # The fetch or resend just made sent a later request of the call,
+            # such as a continuation of the reply it got, which the sidecar
+            # refuses as another request under the call's `x-irid`. Whatever
+            # the sidecar says of the call now, it can't be finished.
+            received.stop(UnfinishedCallError(_LATER_REQUEST_AFTER_ANSWER))
+            return PausedCallResult(raised=received.stopped_by)
         looked = received.looked
         if looked is None:
             looked = await request_result(received, replied=False)
@@ -244,6 +271,14 @@ async def finish_paused_call(
         if step is None:
             received.error_is_final = True
             return PausedCallResult(raised=raised, returned_error=returned_error)
+        if step != "fetch_error" and len(received.send_bodies) > 1:
+            # The sidecar paused a later request of the send, such as a
+            # continuation of a reply that stopped short. A fetch or a resend
+            # sends the call's first request: a fetch would hand the provider's
+            # code the later request's reply as the whole reply, and the
+            # sidecar refuses a resend as another request. So the call fails.
+            received.stop(UnfinishedCallError(_LATER_REQUEST_PAUSED))
+            return PausedCallResult(raised=received.stopped_by)
         # the number of the failed try whose error this step fetches, if it
         # fetches one
         error_try = (
@@ -256,6 +291,9 @@ async def finish_paused_call(
         # reuses the call's `x-irid`.
         received.fetching = step != "resend"
         received.request_id = None
+        received.send_bodies = []
+        received.earlier_usage = None
+        received.earlier_input_context_tokens = None
         received.sent = False
         received.looked = None
         received.judgment = None
@@ -263,6 +301,7 @@ async def finish_paused_call(
         if response_headers is not None:
             # so that only this request's response headers are read
             response_headers.latest = None
+        sent_again = True
         try:
             result = await send_again()
         except _INSPECT_OWN_ERRORS:

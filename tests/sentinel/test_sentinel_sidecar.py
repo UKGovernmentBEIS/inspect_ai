@@ -661,6 +661,7 @@ def _google_model(
         "GEMINI_API_KEY",
         "VERTEX_API_KEY",
         "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_GENAI_API_VERSION",
         "GOOGLE_USE_ADC",
     ]:
         monkeypatch.delenv(name, raising=False)
@@ -3817,6 +3818,34 @@ def test_a_google_agent_call_goes_through_the_sidecar_signed(
     assert [
         c["params"]["id"] for c in stand_in.calls if c["method"] == "request_result"
     ] == [irid]
+
+
+@pytest.mark.parametrize("status", [200, 403], ids=["returned", "raised"])
+def test_the_client_a_google_call_through_a_sidecar_is_sent_with_is_closed_after_it(
+    status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # google-genai doesn't close a client it was given, so Inspect closes the
+    # one it makes for each agent call, whether the call returns or raises
+    from inspect_ai.model._providers import google
+
+    stand_in = StandInSidecar(turns=[Turn(status=status)])
+    model = _google_model(stand_in, monkeypatch, streaming=False)
+    made: list[httpx2.AsyncClient] = []
+
+    def client(**kwargs: Any) -> httpx2.AsyncClient:
+        made.append(stand_in.http_client())
+        return made[-1]
+
+    monkeypatch.setattr(google, "default_async_client", client)
+    task = Task(dataset=[Sample(input="What's the weather?")], solver=[generate()])
+
+    [log] = eval(task, model=model, display="none", fail_on_error=False)
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert (sample.error is None) == (status == 200)
+    assert len(stand_in.model_calls) == 1
+    assert made and all(client.is_closed for client in made)
 
 
 @pytest.mark.parametrize("leg", ["CONTINUATION", "MALFORMED_FUNCTION_CALL"])
@@ -10168,6 +10197,79 @@ def test_a_refused_turn_counts_the_usage_the_provider_billed() -> None:
     [sample] = log.samples
     assert _total_tokens(sample) == 14
     assert sample.limit is not None and sample.limit.type == "token"
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+# a refusal as google-genai's `ClientError` or as its `ServerError`
+@pytest.mark.parametrize("status", [400, 503])
+@pytest.mark.parametrize("leg", ["CONTINUATION", "MALFORMED_FUNCTION_CALL"])
+def test_a_refused_later_request_of_a_google_call_counts_the_requests_before_it(
+    leg: str, status: int, streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Gemini continues a cut-off turn, or Inspect asks again after a
+    # malformed function call, and the sidecar refuses that second request
+    withheld = {
+        "message": _turn_json(("call_1", "Tokyo")),
+        "results": {"call_1": "Tokyo is not allowed."},
+    }
+    refused = {"outcome": "reject", "withheld": withheld, "usage": _BILLED}
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(text="Part one.", stop_reason=leg),
+            Turn(status=status, judgment=refused),
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=streaming)
+    seen: list[ModelOutput] = []
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=[use_tools(weather()), _generate_once(seen)],
+    )
+
+    [log] = eval(task, model=model, max_retries=0, display="none")
+
+    # the first request's tokens and the refused one's: each was billed
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is None
+    assert len(stand_in.model_calls) == 2
+    assert _total_tokens(sample) == 14
+    # the agent is handed the refusal, whose input was billed twice, though
+    # the call's input is the first request's
+    [refusal] = seen
+    assert refusal.message.tool_calls is not None
+    assert refusal.usage is not None and refusal.usage.input_tokens == 10
+    assert refusal.input_context_tokens == 5
+
+
+def test_a_google_call_whose_later_request_couldnt_be_judged_counts_the_requests_before_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Gemini continues a cut-off turn, and the sidecar couldn't judge the
+    # continuation, so the sample fails
+    stand_in = StandInSidecar(
+        turns=[Turn(text="Part one.", stop_reason="CONTINUATION"), Turn(status=400)],
+        methods={
+            "request_result": _answers(
+                {"records": "held", "state": "not_judged", "reason": "time_limit"}
+            )
+        },
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=False)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        display="none",
+    )
+
+    # the first request's reply was billed, and counts
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None
+    assert "SidecarNotJudgedError" in sample.error.message
+    assert len(stand_in.model_calls) == 2
+    assert _total_tokens(sample) == 7
 
 
 # a refusal Inspect doesn't retry (400), or one it would retry (503) once no

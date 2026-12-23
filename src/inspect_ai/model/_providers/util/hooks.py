@@ -21,6 +21,7 @@ import httpx
 from shortuuid import uuid
 
 from inspect_ai._sentinel._sidecar._received import (
+    record_request_body,
     report_request_id,
     report_sent,
     request_id_to_reuse,
@@ -463,6 +464,7 @@ class HttpxHooks(HttpHooks):
             from inspect_ai._sentinel._sidecar._call import sign_context
 
             sign_context(request.headers, str(request.url))
+            record_request_body(request)
             route_fetch_to_sidecar(request)
 
     async def response_hook(self, response: HttpxResponseLike) -> None:

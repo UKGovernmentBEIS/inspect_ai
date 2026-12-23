@@ -1411,7 +1411,15 @@ class Model:
                             recovered = await refusal_after_error(
                                 receiving, str(self), ex, _bridged()
                             )
-                        except SAMPLE_FAILURES:
+                        except Exception as failed:
+                            if receiving.earlier_usage is not None:
+                                # the call fails, but the requests of it that
+                                # the provider answered were billed, and count
+                                record_and_check_model_usage(
+                                    self, receiving.earlier_usage, role=self.role
+                                )
+                            if not isinstance(failed, SAMPLE_FAILURES):
+                                raise
                             # the sample fails on a call the sidecar couldn't
                             # judge, and the log says which stages it didn't
                             if (
