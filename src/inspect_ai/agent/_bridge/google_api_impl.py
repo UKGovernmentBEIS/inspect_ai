@@ -1295,7 +1295,7 @@ def gemini_response_from_output(
     reasoning_pos = 0
     shared_ids = gemini_shared_call_ids(message)
     computer_calls = gemini_computer_calls(message)
-    tool_uses: list[tuple[ContentToolUse, list[dict[str, Any]]]] = []
+    sources: list[tuple[ContentReasoning | ContentToolUse, list[dict[str, Any]]]] = []
     # the signature of each call, in the order sent: a call goes at its anchor,
     # so the first sent isn't always the message's first (a filter reordered them)
     call_signatures: list[ContentReasoning | None] = []
@@ -1324,6 +1324,8 @@ def gemini_response_from_output(
             fc_part["thoughtSignature"] = _encode_thought_signature(signed.reasoning)
         call_signatures.append(signed)
         parts.append(fc_part)
+        if anchor is not None:
+            sources.append((anchor, [fc_part]))
 
     contents: Sequence[Content] = (
         [ContentText(text=message.content)]
@@ -1383,8 +1385,8 @@ def gemini_response_from_output(
                     media_part["thought"] = True
                 parts.append({**media_part, **signed})
             case ContentToolUse():
-                tool_uses.append((c, _server_tool_parts(c)))
-                parts.extend(tool_uses[-1][1])
+                sources.append((c, _server_tool_parts(c)))
+                parts.extend(sources[-1][1])
             case ContentData():
                 _warn_not_sent(c)
             case _:
@@ -1411,7 +1413,7 @@ def gemini_response_from_output(
             (i for i, p in enumerate(parts) if "functionCall" in p), reasoning_pos
         )
         parts[insert_pos:insert_pos] = embedded_parts
-    parts = server_tool_results_as_sent(parts, tool_uses)
+    parts = server_tool_results_as_sent(parts, sources)
 
     if not parts:
         parts.append({"text": ""})

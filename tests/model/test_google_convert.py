@@ -1681,6 +1681,57 @@ async def test_server_tool_results_replay_where_they_were(
         assert order(sent.parts or []) == order(parts)
 
 
+def _search_turn(name: str) -> list[Part]:
+    """A search whose response comes after a parallel call, then a signed call."""
+    calls = [
+        FunctionCall(id=f"{name}-{i}", name="read_file", args={}) for i in range(2)
+    ]
+    return [
+        _search(_WEB, name).model_copy(update={"thought_signature": b"s"}),
+        Part(function_call=calls[0]),
+        _found(name, _WEB, name),
+        Part(function_call=calls[1], thought_signature=b"f"),
+    ]
+
+
+async def _replayed_kinds(message: ChatMessageAssistant) -> list[list[str]]:
+    """The calls and results that the provider and the bridge send for a message."""
+    message = ChatMessageAssistant.model_validate_json(message.model_dump_json())
+    response = gemini_response_from_output(
+        ModelOutput.from_message(message), "model", from_gemini=True
+    )
+    return [
+        [
+            field
+            for part in content.parts or []
+            for field in ("tool_call", "tool_response", "function_call")
+            if getattr(part, field)
+        ]
+        for content in (
+            await google_content(MagicMock(), message),
+            Content.model_validate(response["candidates"][0]["content"]),
+        )
+    ]
+
+
+async def test_a_removed_call_does_not_move_a_result_past_the_next_one() -> None:
+    [message] = await _read_turn("provider", _search_turn("a"), False)
+    assert isinstance(message, ChatMessageAssistant)
+    message.tool_calls = [c for c in message.tool_calls or [] if c.id == "a-1"]
+    kinds = ["tool_call", "tool_response", "function_call"]
+    assert await _replayed_kinds(message) == [kinds, kinds]
+
+
+async def test_joined_turns_keep_their_own_result_positions() -> None:
+    turns = [
+        (await _read_turn("provider", _search_turn(name), False))[0] for name in "ab"
+    ]
+    [message] = collapse_consecutive_assistant_messages(turns)
+    assert isinstance(message, ChatMessageAssistant)
+    kinds = ["tool_call", "function_call", "tool_response", "function_call"] * 2
+    assert await _replayed_kinds(message) == [kinds, kinds]
+
+
 async def test_a_result_after_a_removed_call_replays_before_later_text() -> None:
     parts = [
         _code("0", "A"),

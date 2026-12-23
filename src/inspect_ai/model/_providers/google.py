@@ -2039,7 +2039,7 @@ async def content(
                 and _GEMINI_FUNCTION_CALL_ID_KEY in c.internal
                 for c in message.content
             )
-            tool_uses: list[tuple[ContentToolUse, list[Part]]] = []
+            sources: list[tuple[ContentReasoning | ContentToolUse, list[Part]]] = []
             for i, content in enumerate(message.content):
                 if isinstance(content, ContentReasoning):
                     if emulate_reasoning:
@@ -2097,6 +2097,7 @@ async def content(
                                 # "Tool type of function_call part does not
                                 # match with tool call context").
                                 content_parts.append(part)
+                                sources.append((content, [part]))
                                 emitted_tool_calls.add(id(tool_call))
                                 working_reasoning_block = None
                                 continue
@@ -2111,7 +2112,7 @@ async def content(
                     # server side tool use
                     if isinstance(content, ContentToolUse):
                         parts_to_append = parts_from_server_tool_use(content)
-                        tool_uses.append((content, parts_to_append))
+                        sources.append((content, parts_to_append))
 
                     # an empty text that carries a signature (as Gemini sends
                     # one) is replayed as it came, not as placeholder text
@@ -2155,7 +2156,7 @@ async def content(
                         # Now, reset the previous reasoning block.
                         working_reasoning_block = None
                     content_parts.extend(parts_to_append)
-            content_parts = server_tool_results_as_sent(content_parts, tool_uses)
+            content_parts = server_tool_results_as_sent(content_parts, sources)
 
         # Now handle tool calls
         if message.tool_calls is not None:
