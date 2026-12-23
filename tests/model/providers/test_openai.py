@@ -16,6 +16,7 @@ from inspect_ai._util.content import (
     ContentData,
     ContentDocument,
     ContentImage,
+    ContentReasoning,
     ContentText,
 )
 from inspect_ai.dataset._dataset import Sample
@@ -39,11 +40,20 @@ from inspect_ai.model._internal import (
     parse_content_with_internal_blocks,
 )
 from inspect_ai.model._openai import openai_completion_params
-from inspect_ai.model._openai_responses import openai_responses_inputs
+from inspect_ai.model._openai_responses import (
+    REASONING_ENCRYPTED_CONTENT,
+    openai_responses_inputs,
+)
 from inspect_ai.tool import ToolFunction, computer, tool
 
 
-def _openai_model_with_status_response(status_code: int, path: str) -> Model:
+def _openai_model_with_status_response(
+    status_code: int,
+    path: str,
+    model_name: str = "openai/test",
+    responses_api: bool = True,
+    **model_args: Any,
+) -> Model:
     async def handler(request: httpx2.Request) -> httpx2.Response:
         assert request.method == "POST"
         assert request.url.path == path
@@ -54,14 +64,16 @@ def _openai_model_with_status_response(status_code: int, path: str) -> Model:
             request=request,
         )
 
+    is_azure = model_name.startswith("openai/azure/")
     http_client = DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler))
     return get_model(
-        "openai/test",
+        model_name,
         api_key="test",
-        base_url="http://test/v1",
+        base_url="https://test.openai.azure.com" if is_azure else "http://test/v1",
         http_client=http_client,
-        responses_api=True,
+        responses_api=responses_api,
         memoize=False,
+        **model_args,
     )
 
 
@@ -75,12 +87,562 @@ async def test_openai_count_tokens_falls_back_for_unavailable_endpoint(
         assert await model.count_tokens([ChatMessageUser(content="hello")]) == 1
 
 
-async def test_openai_count_tokens_propagates_other_endpoint_errors() -> None:
+@pytest.mark.parametrize(
+    ("status_code", "error_type"),
+    [
+        (400, openai.BadRequestError),
+        (403, openai.PermissionDeniedError),
+        (500, openai.InternalServerError),
+    ],
+)
+async def test_openai_count_tokens_propagates_other_endpoint_errors(
+    status_code: int,
+    error_type: type[openai.APIStatusError],
+) -> None:
     async with _openai_model_with_status_response(
-        403, "/v1/responses/input_tokens"
+        status_code,
+        "/v1/responses/input_tokens",
+        config=GenerateConfig(max_retries=0),
+        max_retries=0,
     ) as model:
-        with pytest.raises(openai.PermissionDeniedError):
-            await model.count_tokens([ChatMessageUser(content="hello")])
+        with pytest.raises(error_type):
+            if status_code == 500:
+                # Model.count_tokens() wraps retryable 5xx errors in tenacity.
+                await model.api.count_tokens([ChatMessageUser(content="hello")])
+            else:
+                await model.count_tokens([ChatMessageUser(content="hello")])
+
+
+@pytest.mark.parametrize("status_code", [404, 405])
+@pytest.mark.parametrize(
+    ("reasoning_part", "baseline_part", "expected_extra"),
+    [
+        pytest.param(
+            ContentReasoning(
+                reasoning="A" * 50,
+                redacted=True,
+                internal={REASONING_ENCRYPTED_CONTENT: "Z" * 500},
+            ),
+            None,
+            10,
+            id="redacted-ignores-internal",
+        ),
+        pytest.param(
+            ContentReasoning(
+                reasoning="A" * 50,
+                redacted=True,
+                summary="secret reasoning summary that must not double count",
+            ),
+            None,
+            10,
+            id="redacted-summary-not-double-counted",
+        ),
+        pytest.param(
+            ContentReasoning(
+                reasoning="plain reasoning",
+                redacted=False,
+                summary="visible summary text",
+                internal={REASONING_ENCRYPTED_CONTENT: "B" * 25},
+            ),
+            ContentReasoning(
+                reasoning="plain reasoning",
+                redacted=False,
+                summary="visible summary text",
+            ),
+            5,
+            id="non-redacted-keeps-summary-and-adds-blob",
+        ),
+        pytest.param(
+            ContentReasoning(
+                reasoning="plain reasoning",
+                redacted=False,
+                summary="visible summary text",
+            ),
+            ContentReasoning(
+                reasoning="plain reasoning",
+                redacted=False,
+                summary="visible summary text",
+            ),
+            0,
+            id="non-redacted-without-internal",
+        ),
+        pytest.param(
+            ContentReasoning(
+                reasoning="plain reasoning",
+                redacted=False,
+                internal={REASONING_ENCRYPTED_CONTENT: ""},
+            ),
+            None,
+            0,
+            id="empty-internal-blob",
+        ),
+        pytest.param(
+            ContentReasoning(
+                reasoning="plain reasoning",
+                redacted=False,
+                internal={REASONING_ENCRYPTED_CONTENT: None},
+            ),
+            None,
+            0,
+            id="none-internal-blob",
+        ),
+        pytest.param(
+            ContentReasoning(
+                reasoning="plain reasoning",
+                redacted=False,
+                internal={REASONING_ENCRYPTED_CONTENT: 123},
+            ),
+            None,
+            0,
+            id="non-string-internal-blob",
+        ),
+        pytest.param(
+            ContentReasoning(reasoning="", redacted=True),
+            None,
+            0,
+            id="empty-redacted-blob",
+        ),
+        pytest.param(
+            ContentReasoning(
+                reasoning="plain reasoning",
+                redacted=False,
+                internal={REASONING_ENCRYPTED_CONTENT: "é" * 11},
+            ),
+            None,
+            5,
+            id="utf8-multibyte-blob",
+        ),
+        pytest.param(
+            ContentReasoning(reasoning="ENCRYPTED-1", redacted=True),
+            None,
+            3,
+            id="non-base64-blob",
+        ),
+    ],
+)
+async def test_openai_count_tokens_fallback_reasoning_blob_forms(
+    status_code: int,
+    reasoning_part: ContentReasoning,
+    baseline_part: ContentReasoning | None,
+    expected_extra: int,
+) -> None:
+    original_summary = reasoning_part.summary
+    user = ChatMessageUser(content="hello")
+    assistant_content: list[Any] = [reasoning_part, ContentText(text="answer")]
+    messages: list[ChatMessage] = [
+        user,
+        ChatMessageAssistant(content=assistant_content),
+    ]
+    baseline_content: list[Any] = (
+        [baseline_part, ContentText(text="answer")]
+        if baseline_part is not None
+        else [ContentText(text="answer")]
+    )
+    baseline_messages: list[ChatMessage] = [
+        user,
+        ChatMessageAssistant(content=baseline_content),
+    ]
+
+    async with _openai_model_with_status_response(
+        status_code, "/v1/responses/input_tokens", model_name="openai/gpt-5.5"
+    ) as model:
+        baseline = await model.count_tokens(baseline_messages)
+        actual = await model.count_tokens(messages)
+
+    assert actual == baseline + expected_extra
+    assert reasoning_part.summary == original_summary
+    if baseline_part is not None and baseline_part.summary:
+        async with _openai_model_with_status_response(
+            status_code, "/v1/responses/input_tokens", model_name="openai/gpt-5.5"
+        ) as model:
+            text_only = await model.count_tokens(
+                [user, ChatMessageAssistant(content=[ContentText(text="answer")])]
+            )
+        assert baseline > text_only
+
+
+@pytest.mark.parametrize(
+    ("model_name", "path", "expected_extra"),
+    [
+        ("openai/gpt-5", "/v1/responses/input_tokens", 5),
+        ("openai/gpt-5.5", "/v1/responses/input_tokens", 5),
+        ("openai/o3", "/v1/responses/input_tokens", 5),
+        (
+            "openai/azure/my-custom-deployment",
+            "/openai/responses/input_tokens",
+            5,
+        ),
+        ("openai/gpt-5.6-sol", "/v1/responses/input_tokens", 15),
+        ("openai/gpt-6-astra", "/v1/responses/input_tokens", 15),
+        (
+            "openai/azure/my-gpt-5.6-deployment",
+            "/openai/responses/input_tokens",
+            15,
+        ),
+        ("openai/codename-preview", "/v1/responses/input_tokens", 15),
+    ],
+)
+async def test_openai_count_tokens_fallback_turn_boundary_by_model(
+    model_name: str,
+    path: str,
+    expected_extra: int,
+) -> None:
+    user1 = ChatMessageUser(content="turn 1")
+    user2 = ChatMessageUser(content="turn 2")
+    messages: list[ChatMessage] = [
+        user1,
+        ChatMessageAssistant(
+            content=[
+                ContentReasoning(reasoning="X" * 50, redacted=True),
+                ContentText(text="answer 1"),
+            ]
+        ),
+        user2,
+        ChatMessageAssistant(
+            content=[
+                ContentReasoning(reasoning="Y" * 25, redacted=True),
+                ContentText(text="answer 2"),
+            ]
+        ),
+    ]
+    baseline_messages: list[ChatMessage] = [
+        user1,
+        ChatMessageAssistant(content=[ContentText(text="answer 1")]),
+        user2,
+        ChatMessageAssistant(content=[ContentText(text="answer 2")]),
+    ]
+
+    async with _openai_model_with_status_response(
+        404, path, model_name=model_name
+    ) as model:
+        baseline = await model.count_tokens(baseline_messages)
+        actual = await model.count_tokens(messages)
+
+    assert actual == baseline + expected_extra
+
+
+async def test_openai_count_tokens_fallback_azure_family_replays_earlier_turns() -> (
+    None
+):
+    from inspect_ai.model import ModelInfo, set_model_info
+    from inspect_ai.model._model_info import clear_model_info_cache
+
+    user1 = ChatMessageUser(content="turn 1")
+    user2 = ChatMessageUser(content="turn 2")
+    messages: list[ChatMessage] = [
+        user1,
+        ChatMessageAssistant(
+            content=[
+                ContentReasoning(reasoning="X" * 50, redacted=True),
+                ContentText(text="answer 1"),
+            ]
+        ),
+        user2,
+        ChatMessageAssistant(
+            content=[
+                ContentReasoning(reasoning="Y" * 25, redacted=True),
+                ContentText(text="answer 2"),
+            ]
+        ),
+    ]
+    baseline_messages: list[ChatMessage] = [
+        user1,
+        ChatMessageAssistant(content=[ContentText(text="answer 1")]),
+        user2,
+        ChatMessageAssistant(content=[ContentText(text="answer 2")]),
+    ]
+
+    # ModelAPI.model_family() checks (self.model_name, self.canonical_name()),
+    # i.e. ("azure/my-custom-deployment", "openai/my-custom-deployment"), not
+    # str(model); canonical_name() also satisfies get_model_info().
+    set_model_info("openai/my-custom-deployment", ModelInfo(family="gpt-5.6-sol"))
+    try:
+        async with _openai_model_with_status_response(
+            404,
+            "/openai/responses/input_tokens",
+            model_name="openai/azure/my-custom-deployment",
+        ) as model:
+            baseline = await model.count_tokens(baseline_messages)
+            actual = await model.count_tokens(messages)
+    finally:
+        clear_model_info_cache()
+
+    assert actual == baseline + 15
+
+
+async def test_openai_count_tokens_fallback_message_shapes() -> None:
+    async with _openai_model_with_status_response(
+        404, "/v1/responses/input_tokens", model_name="openai/gpt-5.5"
+    ) as gpt55:
+        # Multiple reasoning blocks round up once across total bytes (2 + 2 = 4 -> 1).
+        user = ChatMessageUser(content="hello")
+        base_multi = await gpt55.count_tokens(
+            [
+                user,
+                ChatMessageAssistant(content=[ContentText(text="a")]),
+                ChatMessageAssistant(content=[ContentText(text="b")]),
+            ]
+        )
+        multi = await gpt55.count_tokens(
+            [
+                user,
+                ChatMessageAssistant(
+                    content=[
+                        ContentReasoning(reasoning="aa", redacted=True),
+                        ContentText(text="a"),
+                    ]
+                ),
+                ChatMessageAssistant(
+                    content=[
+                        ContentReasoning(reasoning="bb", redacted=True),
+                        ContentText(text="b"),
+                    ]
+                ),
+            ]
+        )
+        assert multi == base_multi + 1
+
+        # Interleaved tool calls within the same turn keep all reasoning blocks.
+        tool_base = await gpt55.count_tokens(
+            [
+                user,
+                ChatMessageAssistant(content=[ContentText(text="call 1")]),
+                ChatMessageTool(content="res 1", tool_call_id="c1", function="f1"),
+                ChatMessageAssistant(content=[ContentText(text="call 2")]),
+                ChatMessageTool(content="res 2", tool_call_id="c2", function="f2"),
+            ]
+        )
+        tool_with_blobs = await gpt55.count_tokens(
+            [
+                user,
+                ChatMessageAssistant(
+                    content=[
+                        ContentReasoning(reasoning="A" * 25, redacted=True),
+                        ContentText(text="call 1"),
+                    ]
+                ),
+                ChatMessageTool(content="res 1", tool_call_id="c1", function="f1"),
+                ChatMessageAssistant(
+                    content=[
+                        ContentReasoning(reasoning="B" * 15, redacted=True),
+                        ContentText(text="call 2"),
+                    ]
+                ),
+                ChatMessageTool(content="res 2", tool_call_id="c2", function="f2"),
+            ]
+        )
+        assert tool_with_blobs == tool_base + 8
+
+        # No user message keeps all reasoning blocks.
+        no_user_base = await gpt55.count_tokens(
+            [
+                ChatMessageAssistant(content=[ContentText(text="call 1")]),
+                ChatMessageTool(content="res 1", tool_call_id="c1", function="f1"),
+            ]
+        )
+        no_user_with_blob = await gpt55.count_tokens(
+            [
+                ChatMessageAssistant(
+                    content=[
+                        ContentReasoning(reasoning="A" * 25, redacted=True),
+                        ContentText(text="call 1"),
+                    ]
+                ),
+                ChatMessageTool(content="res 1", tool_call_id="c1", function="f1"),
+            ]
+        )
+        assert no_user_with_blob == no_user_base + 5
+
+        # Trailing user message drops earlier reasoning on gpt-5.5.
+        trailing_base = await gpt55.count_tokens(
+            [
+                user,
+                ChatMessageAssistant(content=[ContentText(text="answer")]),
+                ChatMessageUser(content="follow up"),
+            ]
+        )
+        trailing_messages: list[ChatMessage] = [
+            user,
+            ChatMessageAssistant(
+                content=[
+                    ContentReasoning(reasoning="A" * 25, redacted=True),
+                    ContentText(text="answer"),
+                ]
+            ),
+            ChatMessageUser(content="follow up"),
+        ]
+        assert await gpt55.count_tokens(trailing_messages) == trailing_base
+
+        # Earlier-turn redacted summary is neither counted nor mutated.
+        earlier_summary = "earlier summary text that must not double count"
+        earlier_reasoning = ContentReasoning(
+            reasoning="A" * 50,
+            redacted=True,
+            summary=earlier_summary,
+        )
+        earlier_messages: list[ChatMessage] = [
+            user,
+            ChatMessageAssistant(
+                content=[earlier_reasoning, ContentText(text="answer")]
+            ),
+            ChatMessageUser(content="follow up"),
+        ]
+        assert await gpt55.count_tokens(earlier_messages) == trailing_base
+        assert earlier_reasoning.summary == earlier_summary
+
+        # Empty, system-only, and string-content assistant add zero blob tokens.
+        assert await gpt55.count_tokens([]) == 1
+        assert await gpt55.count_tokens([ChatMessageSystem(content="sys")]) == 1
+        assert await gpt55.count_tokens(
+            [user, ChatMessageAssistant(content="hi")]
+        ) == await gpt55.count_tokens(
+            [user, ChatMessageAssistant(content=[ContentText(text="hi")])]
+        )
+
+    # Trailing user message keeps earlier reasoning on gpt-5.6-sol.
+    async with _openai_model_with_status_response(
+        404, "/v1/responses/input_tokens", model_name="openai/gpt-5.6-sol"
+    ) as gpt56:
+        assert await gpt56.count_tokens(trailing_messages) == trailing_base + 5
+
+    # responses_store=True still estimates encrypted reasoning blobs on fallback.
+    async with _openai_model_with_status_response(
+        404,
+        "/v1/responses/input_tokens",
+        model_name="openai/gpt-5.5",
+        responses_store=True,
+    ) as stored:
+        base_stored = await stored.count_tokens(
+            [user, ChatMessageAssistant(content=[ContentText(text="answer")])]
+        )
+        with_blob = await stored.count_tokens(
+            [
+                user,
+                ChatMessageAssistant(
+                    content=[
+                        ContentReasoning(reasoning="A" * 25, redacted=True),
+                        ContentText(text="answer"),
+                    ]
+                ),
+            ]
+        )
+        assert with_blob == base_stored + 5
+
+
+async def test_openai_count_tokens_leaves_native_and_non_responses_untouched() -> None:
+    messages: list[ChatMessage] = [
+        ChatMessageUser(content="hello"),
+        ChatMessageAssistant(
+            content=[
+                ContentReasoning(reasoning="E" * 50_000, redacted=True),
+                ContentText(text="answer"),
+            ]
+        ),
+    ]
+    baseline_messages: list[ChatMessage] = [
+        ChatMessageUser(content="hello"),
+        ChatMessageAssistant(content=[ContentText(text="answer")]),
+    ]
+
+    async def native_handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.method == "POST"
+        assert request.url.path == "/v1/responses/input_tokens"
+        return httpx2.Response(
+            200,
+            json={"object": "response.input_tokens", "input_tokens": 42},
+            request=request,
+        )
+
+    http_client = DefaultAsyncHttpxClient(
+        transport=httpx2.MockTransport(native_handler)
+    )
+    async with get_model(
+        "openai/gpt-5.6-sol",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=http_client,
+        responses_api=True,
+        memoize=False,
+    ) as native_model:
+        assert await native_model.count_tokens(messages) == 42
+
+    async with _openai_model_with_status_response(
+        404,
+        "/v1/responses/input_tokens",
+        model_name="openai/gpt-4o",
+        responses_api=False,
+    ) as completions_model:
+        baseline = await completions_model.count_tokens(baseline_messages)
+        actual = await completions_model.count_tokens(messages)
+        assert actual == baseline
+
+
+async def test_openai_count_tokens_omits_reasoning_parameter(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("inspect_ai._util.logger._warned", [])
+    captured_bodies: list[dict[str, Any]] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.method == "POST"
+        assert request.url.path == "/v1/responses/input_tokens"
+        captured_bodies.append(json.loads(request.content))
+        return httpx2.Response(
+            200,
+            json={"object": "response.input_tokens", "input_tokens": 42},
+            request=request,
+        )
+
+    messages: list[ChatMessage] = [
+        ChatMessageUser(content="Solve 2 + 2."),
+        ChatMessageAssistant(
+            content=[
+                ContentReasoning(
+                    reasoning="enc_reasoning_blob",
+                    redacted=True,
+                    signature="rs_1",
+                ),
+                ContentText(text="4"),
+            ],
+            model="gpt-5.4-mini",
+            source="generate",
+        ),
+    ]
+    model_config = GenerateConfig(
+        reasoning_effort="minimal",
+        reasoning_summary="auto",
+        reasoning_mode="pro",
+    )
+    call_config = GenerateConfig(
+        reasoning_effort="max",
+        reasoning_summary="detailed",
+        reasoning_mode="pro",
+    )
+
+    for model_name in ("openai/gpt-5.4-mini", "openai/gpt-4.1"):
+        http_client = DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler))
+        async with get_model(
+            model_name,
+            api_key="test",
+            base_url="http://test/v1",
+            config=model_config,
+            http_client=http_client,
+            responses_api=True,
+            memoize=False,
+        ) as model:
+            assert await model.count_tokens(messages) == 42
+            assert await model.count_tokens(messages, config=call_config) == 42
+
+    assert len(captured_bodies) == 4
+    for body in captured_bodies:
+        assert "reasoning" not in body
+        assert any(
+            item.get("type") == "reasoning"
+            and item.get("encrypted_content") == "enc_reasoning_blob"
+            for item in body["input"]
+        )
+    assert "reasoning options ignored" not in caplog.text
 
 
 @pytest.mark.parametrize("status_code", [404, 405])
@@ -568,7 +1130,11 @@ async def test_openai_compaction_without_a_compaction_item_counts_its_usage(
     hooked: list[ModelUsage] = []
 
     async def emit_model_usage(
-        model_name: str, usage: ModelUsage, call_duration: float, retries: int
+        model_name: str,
+        usage: ModelUsage,
+        call_duration: float,
+        retries: int,
+        event_id: str | None = None,
     ) -> None:
         hooked.append(usage)
 
@@ -767,6 +1333,32 @@ def test_chat_completions_sampling_params_dropped_while_reasoning(
         assert (param in params) is sent
         warned = any(f"'{param}'" in call.args[1] for call in mock_warn.call_args_list)
         assert warned is not sent
+
+
+@pytest.mark.parametrize(
+    "model_name,effort,expected",
+    [
+        ("gpt-5.4", "minimal", "low"),
+        ("gpt-6-sol", "minimal", "low"),
+        ("gpt-6.3-astra", "minimal", "low"),
+        ("bedrock/gpt-5.6-sol", "minimal", "low"),
+        ("gpt-5.4", "none", "none"),
+        ("gpt-6-astra", "none", None),
+        ("gpt-5", "minimal", "minimal"),
+        ("azure/gpt-5.4", "minimal", "minimal"),
+    ],
+)
+def test_chat_completions_effort_the_model_does_not_take(
+    model_name: str, effort: str, expected: str | None
+) -> None:
+    """The API rejects an effort the model does not take, as on the Responses API."""
+    from unittest.mock import patch
+
+    with patch("inspect_ai.model._openai_responses.warn_once") as mock_warn:
+        params = _chat_completions_params(model_name, reasoning_effort=effort)
+
+    assert params.get("reasoning_effort") == expected
+    assert mock_warn.called is (expected is None)
 
 
 @pytest.mark.parametrize(

@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 # tagless shallow clone. Without it the project builds as 0.1.devN, below the
 # inspect-ai floor of dev dependencies like inspect-scout, and `uv lock` fails.
 # Release Please updates it with each release.
-fallback_version = "0.3.297"
+fallback_version = "0.3.298"
 git_describe_command = [
   'git',
   'describe',
@@ -45,6 +45,7 @@ inspect_ai = [
     "**/*.yml",
     "_view/dist/**/*",
     "**/*.jsonl",
+    "log/_formats/LICENSE-harbor",
     "py.typed",
 ]
 
@@ -236,7 +237,7 @@ dev = [
   "groq>=0.28.0",
   "huggingface_hub>=1.6.0",
   "inspect-scout>=0.5.5",
-  "inspect-sentinel>=0.3.2",
+  "inspect-sentinel>=0.5.1",
   "ipython",
   "jsonpath-ng",
   "latex2sympy2-extended==1.11.0",
@@ -247,6 +248,7 @@ dev = [
   "mypy>=2.3.0",  # older mypy emits a `misc` error at a site where the ignore was removed as unused
   "nbformat",
   "openai>=3.4.0",
+  "openapi-spec-validator",
   "pandas>=2.0.0",
   "pandas-stubs",
   "panflute",
@@ -318,6 +320,11 @@ Documentation = "https://inspect.aisi.org.uk/"
 
 [project.scripts]
 inspect = "inspect_ai._cli.main:main"
+
+[tool.typos.default]
+# Release Please links each changelog entry to its commit by short hash, and
+# typos reads the letters in some hashes as a misspelled word.
+extend-ignore-re = ["\\(\\[[0-9a-f]{7,40}\\]\\(https://github\\.com/[^)]+/commit/[0-9a-f]{40}\\)\\)"]
 
 [tool.typos.default.extend-words]
 ba = "ba"

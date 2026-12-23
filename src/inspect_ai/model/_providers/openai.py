@@ -1,3 +1,4 @@
+import math
 import os
 from logging import getLogger
 from typing import Any, Literal, cast
@@ -13,16 +14,20 @@ from openai import (
     NotGiven,
     RateLimitError,
 )
-from openai._types import NOT_GIVEN
+from openai._types import NOT_GIVEN  # noqa: PLC2701  # dec-17-2026 baseline
 from openai.types.chat import ChatCompletion
 from openai.types.responses import Response, ResponseCompactionItem
-from openai.types.shared_params.reasoning import Reasoning
 from typing_extensions import override
 
+from inspect_ai._util.content import Content, ContentReasoning
 from inspect_ai._util.http_defaults_httpx2 import default_client_kwargs
 from inspect_ai._util.logger import warn_once
 from inspect_ai.log._samples import set_active_model_event_call
 from inspect_ai.model._generate_config import has_image_output, normalized_batch_config
+from inspect_ai.model._providers._openai_timeout import (
+    openai_client_timeout,
+    openai_http_timeout,
+)
 from inspect_ai.model._providers.openai_completions import (
     generate_completions,
 )
@@ -31,7 +36,7 @@ from inspect_ai.model._providers.util.hooks import HttpxHooks
 from inspect_ai.model._retry import ModelRetryConfig, batch_admin_retry_config
 from inspect_ai.tool import ToolChoice, ToolInfo
 
-from .._chat_message import ChatMessage
+from .._chat_message import ChatMessage, ChatMessageAssistant
 from .._generate_config import GenerateConfig
 from .._model import CompactionResponseUnusable, ModelAPI, RetryDecision
 from .._model_call import ModelCall, as_error_response
@@ -44,12 +49,14 @@ from .._openai import (
     reasons_by_default_model,
 )
 from .._openai_models import (
+    ReasoningEffort,
     TopEffort,
+    accepted_reasoning_effort_model,
     always_reasons_model,
-    cap_reasoning_effort,
     is_gpt_5_model,
     is_gpt_5_plus_model,
     is_o_series_model,
+    openai_gpt_version,
     top_reasoning_effort_model,
 )
 from .._openai_responses import (
@@ -58,6 +65,7 @@ from .._openai_responses import (
     model_usage_from_compact_response,
     openai_responses_inputs,
     pad_tool_messages_for_token_counting,
+    responses_reasoning_from_reasoning,
 )
 from .._stream import model_stream_requested
 from ._first_party import FRONTIER_MODELS
@@ -103,6 +111,68 @@ BEDROCK_OPENAI_BASE_URL_VARS = [
 
 
 # NOTE: If you are creating a new provider that is OpenAI compatible you should inherit from OpenAICompatibleAPI rather than OpenAIAPI.
+
+
+# Responses API encrypted reasoning blobs average ~5 UTF-8 bytes per token
+# (see #5754).
+_ENCRYPTED_REASONING_BYTES_PER_TOKEN = 5
+
+
+def _prepare_responses_fallback_input(
+    messages: list[ChatMessage],
+    *,
+    include_earlier_turns: bool,
+) -> tuple[list[ChatMessage], int]:
+    """Prepare messages and estimate encrypted reasoning tokens for fallback counting.
+
+    Clears `summary` on redacted `ContentReasoning` items across all assistant
+    messages without mutating caller objects so `count_tokens()` matches
+    `responses_reasoning_from_reasoning()`, which drops summaries when
+    `redacted=True`. Sums UTF-8 byte lengths of encrypted blobs within the replay
+    window and rounds up once across the total.
+    """
+    start_index = (
+        0
+        if include_earlier_turns
+        else max((i for i, m in enumerate(messages) if m.role == "user"), default=-1)
+        + 1
+    )
+
+    prepared_messages: list[ChatMessage] = []
+    total_blob_bytes = 0
+
+    for index, message in enumerate(messages):
+        if isinstance(message, ChatMessageAssistant) and isinstance(
+            message.content, list
+        ):
+            new_content: list[Content] | None = None
+            in_replay_window = index >= start_index
+            for part_index, part in enumerate(message.content):
+                if isinstance(part, ContentReasoning):
+                    if in_replay_window:
+                        encrypted = responses_reasoning_from_reasoning(part).get(
+                            "encrypted_content"
+                        )
+                        if isinstance(encrypted, str) and encrypted:
+                            total_blob_bytes += len(
+                                encrypted.encode("utf-8", errors="replace")
+                            )
+                    if part.redacted and part.summary:
+                        if new_content is None:
+                            new_content = list(message.content)
+                        new_content[part_index] = part.model_copy(
+                            update={"summary": None}
+                        )
+            if new_content is not None:
+                message = message.model_copy(update={"content": new_content})
+        prepared_messages.append(message)
+
+    reasoning_tokens = (
+        math.ceil(total_blob_bytes / _ENCRYPTED_REASONING_BYTES_PER_TOKEN)
+        if total_blob_bytes
+        else 0
+    )
+    return prepared_messages, reasoning_tokens
 
 
 def _is_stream_rejected_error(
@@ -238,8 +308,13 @@ class OpenAIAPI(ModelAPI):
         self.service_tier = service_tier
 
         # bump up default client timeout to 15 minutes for service_tier=="flex"
-        self.client_timeout = client_timeout or (
-            900.0 if self.service_tier == "flex" else None
+        resolved_timeout = openai_client_timeout(
+            client_timeout or None, model_args.pop("timeout", None)
+        )
+        self.client_timeout = (
+            resolved_timeout
+            if resolved_timeout is not None
+            else (900.0 if self.service_tier == "flex" else None)
         )
 
         # resolve the AWS region for Bedrock (also pop the aws_region model arg
@@ -282,7 +357,11 @@ class OpenAIAPI(ModelAPI):
 
         # extract http_client and api_version before storing model_args
         self.http_client = model_args.pop("http_client", None) or (
-            DefaultAsyncHttpxClient(**default_client_kwargs())
+            DefaultAsyncHttpxClient(
+                **default_client_kwargs(
+                    timeout=openai_http_timeout(self.client_timeout)
+                )
+            )
         )
         if self.is_azure():
             # resolve version
@@ -358,7 +437,11 @@ class OpenAIAPI(ModelAPI):
         super().initialize()
 
         if self.http_client.is_closed:
-            self.http_client = DefaultAsyncHttpxClient(**default_client_kwargs())
+            self.http_client = DefaultAsyncHttpxClient(
+                **default_client_kwargs(
+                    timeout=openai_http_timeout(self.client_timeout)
+                )
+            )
 
         self.client = self._create_client()
 
@@ -402,8 +485,9 @@ class OpenAIAPI(ModelAPI):
         """Count tokens using native API for messages, tiktoken for text.
 
         For messages, uses OpenAI's input_tokens endpoint which can accurately
-        count encrypted reasoning blocks. Falls back to tiktoken if the native
-        endpoint is unavailable. All other failures propagate unchanged.
+        count encrypted reasoning blocks. If the native endpoint is unavailable,
+        falls back to tiktoken plus a byte-based estimate for encrypted
+        reasoning blocks. All other failures propagate unchanged.
         """
         if isinstance(input, str):
             return await self.count_text_tokens(input)
@@ -411,15 +495,27 @@ class OpenAIAPI(ModelAPI):
         # Use native counting for responses API (required for accurate counting)
         if self.responses_api:
             try:
-                return await self._count_tokens_native(input, config)
+                return await self._count_tokens_native(input)
             except APIStatusError as ex:
                 # 404 means the endpoint has no route. 405 can mean the real
                 # GET /responses/{response_id} route matched "input_tokens"
                 # when the POST /responses/input_tokens route is unavailable.
                 if ex.status_code not in (404, 405):
                     raise
-                # Endpoint unavailable (e.g. Azure); fall through to tiktoken.
-                pass
+                # Endpoint unavailable (e.g. Azure); fall back to tiktoken plus
+                # an estimate for replayed encrypted reasoning blocks.
+                from .._tokens import count_tokens
+
+                fallback_input, reasoning_tokens = _prepare_responses_fallback_input(
+                    input,
+                    include_earlier_turns=self._replays_earlier_reasoning(),
+                )
+                return (
+                    await count_tokens(
+                        fallback_input, self.count_text_tokens, self.count_media_tokens
+                    )
+                    + reasoning_tokens
+                )
 
         # For non-responses API, use tiktoken-based counting
         from .._tokens import count_tokens
@@ -431,7 +527,6 @@ class OpenAIAPI(ModelAPI):
     async def _count_tokens_native(
         self,
         messages: list[ChatMessage],
-        config: GenerateConfig | None = None,
     ) -> int:
         """Count tokens using OpenAI's input_tokens endpoint.
 
@@ -447,13 +542,11 @@ class OpenAIAPI(ModelAPI):
         # Apply padding to handle orphaned tool calls for per-message counting
         padded_items = pad_tool_messages_for_token_counting(input_items)
 
-        # Call the input_tokens endpoint with reasoning settings
         response = await self.client.responses.input_tokens.count(
             model=self.api_model_name(),
             # openai>=3.67 types `input` as a narrower item union that does
             # not exist in earlier versions.
             input=cast(Any, padded_items),
-            reasoning=self._get_reasoning_params_for_config(config),
         )
 
         return response.input_tokens
@@ -509,6 +602,13 @@ class OpenAIAPI(ModelAPI):
     def is_gpt_5_plus(self) -> bool:
         return is_gpt_5_plus_model(self.model_family()) or self.is_latest()
 
+    def _replays_earlier_reasoning(self) -> bool:
+        """Whether this model keeps encrypted reasoning across user turns."""
+        if self.is_latest():
+            return True
+        version = openai_gpt_version(self.model_family())
+        return version is not None and version >= (5, 6)
+
     def always_reasons(self) -> bool:
         return always_reasons_model(self.model_family())
 
@@ -523,6 +623,14 @@ class OpenAIAPI(ModelAPI):
         # an Azure deployment name need not say which model it serves, so
         # nothing is lowered below `xhigh` there
         return "xhigh" if top == "high" and self.is_azure() else top
+
+    def accepted_reasoning_effort(
+        self, effort: ReasoningEffort
+    ) -> ReasoningEffort | None:
+        # an Azure deployment name need not say which model it serves
+        if self.is_azure():
+            return effort
+        return accepted_reasoning_effort_model(effort, self.model_family())
 
     def reasons_by_default(self) -> bool:
         # strict version check, no codename fold-in: whether a codename reasons
@@ -942,31 +1050,3 @@ class OpenAIAPI(ModelAPI):
         )
 
         return compacted_messages, usage
-
-    def _get_reasoning_params_for_config(
-        self, config: GenerateConfig | None
-    ) -> Reasoning | None:
-        """Get reasoning parameters from the generation config."""
-        if config is None:
-            return None
-
-        reasoning: Reasoning = {}
-        if config.reasoning_effort is not None:
-            effort = cap_reasoning_effort(
-                config.reasoning_effort, self.top_reasoning_effort()
-            )
-            reasoning["effort"] = effort  # type: ignore
-        if config.reasoning_mode is not None:
-            # `mode` is not yet in the SDK's Reasoning TypedDict
-            reasoning["mode"] = config.reasoning_mode  # type: ignore[typeddict-unknown-key]
-        if config.reasoning_summary is not None and config.reasoning_summary != "none":
-            reasoning["summary"] = config.reasoning_summary
-
-        if reasoning and not self.has_reasoning_options():
-            warn_once(
-                logger,
-                f"reasoning options ignored for non-reasoning model {self.service_model_name()}",
-            )
-            return None
-
-        return reasoning if reasoning else None

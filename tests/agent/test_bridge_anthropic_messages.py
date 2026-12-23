@@ -24,7 +24,11 @@ from inspect_ai.model._chat_message import (
     ChatMessageUser,
 )
 from inspect_ai.model._message_ids import content_hash
-from inspect_ai.model._providers.anthropic import AnthropicAPI, message_block_params
+from inspect_ai.model._providers.anthropic import (
+    DEFER_LOADING_TOOL_OPTION,
+    AnthropicAPI,
+    message_block_params,
+)
 from inspect_ai.tool import WebSearchProviders
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.tool._tool_util import tool_to_tool_info
@@ -1184,3 +1188,37 @@ def test_bridged_tool_null_keywords_round_trip_through_eval_log(
     [df_tool] = json.loads(tools_json)
     assert df_tool["parameters"]["properties"]["pick"] == {"const": None}
     assert df_tool["parameters"]["$comment"] is None
+
+
+def test_bridge_keeps_client_defer_loading() -> None:
+    """A tool Claude Code defers for tool search reaches the API still deferred."""
+    from inspect_ai.model._generate_config import GenerateConfig
+
+    schema: dict[str, Any] = {"type": "object", "properties": {}}
+    loaded, deferred = tools_from_anthropic_tools(
+        [
+            {"name": "ToolSearch", "description": "d", "input_schema": schema},
+            cast(
+                Any,
+                {
+                    "name": "mcp__dummy__get_vpop",
+                    "description": "d",
+                    "input_schema": schema,
+                    "defer_loading": True,
+                },
+            ),
+        ],
+        None,
+        None,
+        None,
+        False,
+    )
+    assert isinstance(loaded, ToolInfo) and isinstance(deferred, ToolInfo)
+    assert loaded.options is None
+    assert deferred.options == {DEFER_LOADING_TOOL_OPTION: True}
+
+    api = AnthropicAPI(model_name="claude-sonnet-4-5", api_key="test-key")
+    [loaded_param] = api.tool_params_for_tool_info(loaded, GenerateConfig())
+    [deferred_param] = api.tool_params_for_tool_info(deferred, GenerateConfig())
+    assert "defer_loading" not in loaded_param
+    assert cast(Any, deferred_param)["defer_loading"] is True

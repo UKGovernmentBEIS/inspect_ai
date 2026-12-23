@@ -1391,7 +1391,9 @@ async def test_anthropic_continuation_preserves_server_tool_pairing() -> None:
     assert tool_uses[0].id == "toolu_1"
 
 
-def _pause_turn_chain_api(messages: list[Any]) -> tuple[AnthropicAPI, AsyncMock]:
+def _pause_turn_chain_api(
+    messages: list[Any], *, cache_diagnostics: bool = False
+) -> tuple[AnthropicAPI, AsyncMock]:
     """An API whose client returns `messages` in turn, for continuation tests."""
     from anthropic import AsyncAnthropic
 
@@ -1399,7 +1401,7 @@ def _pause_turn_chain_api(messages: list[Any]) -> tuple[AnthropicAPI, AsyncMock]
     api._batcher = None
     api.model_name = "claude-sonnet-4-6"
     api.service_model_name.return_value = "claude-sonnet-4-6"
-    api.cache_diagnostics_enabled.return_value = False
+    api.cache_diagnostics_enabled.return_value = cache_diagnostics
 
     client = create_autospec(AsyncAnthropic, instance=True)
     create = AsyncMock(side_effect=messages)
@@ -1568,6 +1570,301 @@ async def test_anthropic_initial_request_error_reports_no_usage(kind: str) -> No
     assert output._rejection
 
 
+def _diag_miss(reason: str, n: int) -> dict[str, Any]:
+    return {"cache_miss_reason": {"type": reason, "cache_missed_input_tokens": n}}
+
+
+def _thinking_drop(reason: str) -> dict[str, Any]:
+    return {"type": "thinking_dropped", "reason": reason}
+
+
+_DIAG_SYS = _diag_miss("system_changed", 42)
+_DIAG_TOOLS = _diag_miss("tools_changed", 99)
+_DROP_H = _thinking_drop("head")
+_DROP_T = _thinking_drop("tail")
+_DIAG_PRECEDENCE_CASES: list[
+    tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any]]
+] = [
+    (_DIAG_SYS, {"cache_miss_reason": None}, _DIAG_SYS),
+    (_DIAG_SYS, None, _DIAG_SYS),
+    ({"cache_miss_reason": None}, _DIAG_TOOLS, _DIAG_TOOLS),
+    (_DIAG_SYS | {"head_diag_extra": "should_not_leak"}, _DIAG_TOOLS, _DIAG_TOOLS),
+]
+
+
+def _pause_turn_metadata_message(
+    index: int, stop_reason: str, *, extra: dict[str, Any] | None = None
+) -> Any:
+    """Build a synthetic SDK Message with optional diagnostics and extra_body fields."""
+    from anthropic.types import Message
+
+    return Message.model_validate(
+        {
+            "id": f"msg_{index}",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-6",
+            "stop_reason": stop_reason,
+            "content": [{"type": "text", "text": f"part {index}"}],
+            "usage": {"input_tokens": 10 * index, "output_tokens": index},
+            **(extra or {}),
+        }
+    )
+
+
+async def _run_pause_turn_metadata(
+    messages: list[Any], *, cache_diagnostics: bool = False
+) -> tuple[ModelOutput, AsyncMock]:
+    api, create = _pause_turn_chain_api(messages, cache_diagnostics=cache_diagnostics)
+    _, output = await api._perform_request_and_continuations(
+        request={"messages": []}, streaming=False, tools=[], config=GenerateConfig()
+    )
+    return output, create
+
+
+@pytest.mark.parametrize("populated_turn", ["head", "tail"])
+async def test_anthropic_pause_turn_metadata_none_turns(
+    populated_turn: Literal["head", "tail"],
+) -> None:
+    """Pause-turn continuation preserves metadata when the other turn has None."""
+    diag = _DIAG_SYS if populated_turn == "head" else _DIAG_TOOLS
+    transforms = [_thinking_drop(f"{populated_turn}_drop")]
+    extra = {
+        "diagnostics": diag,
+        "input_transformations": transforms,
+        f"{populated_turn}_only": f"from_{populated_turn}",
+    }
+    output, _ = await _run_pause_turn_metadata(
+        [
+            _pause_turn_metadata_message(
+                1, "pause_turn", extra=extra if populated_turn == "head" else None
+            ),
+            _pause_turn_metadata_message(
+                2, "end_turn", extra=extra if populated_turn == "tail" else None
+            ),
+        ],
+        cache_diagnostics=True,
+    )
+
+    assert output.metadata == {
+        "extra_body": {
+            "input_transformations": transforms,
+            f"{populated_turn}_only": f"from_{populated_turn}",
+        },
+        "diagnostics": diag,
+    }
+
+
+@pytest.mark.parametrize(
+    ("head_t", "tail_t", "expected_t"),
+    [
+        ([_DROP_H], [_DROP_T], [_DROP_H, _DROP_T]),
+        ([_DROP_H], [], [_DROP_H]),
+        ([], [_DROP_T], [_DROP_T]),
+        ([_DROP_H], None, [_DROP_H]),
+        (None, [_DROP_T], [_DROP_T]),
+    ],
+)
+async def test_anthropic_pause_turn_metadata_disjoint_and_list_concat(
+    head_t: list[dict[str, Any]] | None,
+    tail_t: list[dict[str, Any]] | None,
+    expected_t: list[dict[str, Any]],
+) -> None:
+    """Disjoint extra_body fields survive and list fields concatenate across turns."""
+    output, _ = await _run_pause_turn_metadata(
+        [
+            _pause_turn_metadata_message(
+                1, "pause_turn", extra={"input_transformations": head_t, "h": "v1"}
+            ),
+            _pause_turn_metadata_message(
+                2, "end_turn", extra={"input_transformations": tail_t, "t": "v2"}
+            ),
+        ]
+    )
+
+    assert output.metadata == {
+        "extra_body": {
+            "input_transformations": expected_t,
+            "h": "v1",
+            "t": "v2",
+        }
+    }
+
+
+async def test_anthropic_pause_turn_three_turn_metadata_chain() -> None:
+    """A 3-turn pause_turn chain preserves chronological lists and disjoint fields."""
+    turns = [
+        (1, "pause_turn", _DIAG_SYS, "a", "first"),
+        (2, "pause_turn", {"cache_miss_reason": None}, "b", "second"),
+        (3, "end_turn", {"cache_miss_reason": None}, "c", "third"),
+    ]
+    output, create = await _run_pause_turn_metadata(
+        [
+            _pause_turn_metadata_message(
+                i,
+                stop,
+                extra={
+                    "diagnostics": diag,
+                    "input_transformations": [{"step": i}],
+                    f"turn_{i}_only": tag,
+                    "shared": shared,
+                },
+            )
+            for i, stop, diag, tag, shared in turns
+        ],
+        cache_diagnostics=True,
+    )
+
+    assert create.await_count == 3
+    assert output.metadata == {
+        "extra_body": {
+            "input_transformations": [{"step": 1}, {"step": 2}, {"step": 3}],
+            "turn_1_only": "a",
+            "shared": "third",
+            "turn_2_only": "b",
+            "turn_3_only": "c",
+        },
+        "diagnostics": _DIAG_SYS,
+    }
+
+
+@pytest.mark.parametrize(
+    ("head_diag", "tail_diag", "expected_diag"), _DIAG_PRECEDENCE_CASES
+)
+async def test_anthropic_pause_turn_diagnostics_precedence(
+    head_diag: dict[str, Any],
+    tail_diag: dict[str, Any] | None,
+    expected_diag: dict[str, Any],
+) -> None:
+    """Continuation preserves non-null diagnostics and replaces without leaking keys."""
+    output, _ = await _run_pause_turn_metadata(
+        [
+            _pause_turn_metadata_message(
+                1, "pause_turn", extra={"diagnostics": head_diag, "scalar": "old"}
+            ),
+            _pause_turn_metadata_message(
+                2, "end_turn", extra={"diagnostics": tail_diag, "scalar": "new"}
+            ),
+        ],
+        cache_diagnostics=True,
+    )
+
+    assert output.metadata == {
+        "extra_body": {"scalar": "new"},
+        "diagnostics": expected_diag,
+    }
+
+
+@pytest.mark.parametrize("in_extra_body", [False, True])
+@pytest.mark.parametrize(
+    ("head_diag", "tail_diag", "expected_diag"), _DIAG_PRECEDENCE_CASES
+)
+def test_merge_output_metadata_diagnostics_precedence(
+    in_extra_body: bool,
+    head_diag: dict[str, Any],
+    tail_diag: dict[str, Any] | None,
+    expected_diag: dict[str, Any],
+) -> None:
+    """Diagnostics precedence and no-key-leakage hold at top level and inside extra_body."""
+    from inspect_ai.model._providers.anthropic import _merge_output_metadata
+
+    head_extra = {"scalar": "old", "nested": {"only_head": 1, "shared": "a"}}
+    tail_extra = {"scalar": "new", "nested": {"shared": "b"}}
+    if in_extra_body:
+        head: dict[str, Any] = {"extra_body": head_extra | {"diagnostics": head_diag}}
+        tail: dict[str, Any] = {"extra_body": tail_extra | {"diagnostics": tail_diag}}
+        expected: dict[str, Any] = {
+            "extra_body": tail_extra | {"diagnostics": expected_diag}
+        }
+    else:
+        head = {"diagnostics": head_diag, "extra_body": head_extra}
+        tail = {"diagnostics": tail_diag, "extra_body": tail_extra}
+        expected = {"diagnostics": expected_diag, "extra_body": tail_extra}
+
+    assert _merge_output_metadata(head, tail) == expected
+
+
+def test_merge_output_metadata_edge_cases() -> None:
+    """Edge cases for empty dicts, mismatched containers, falsy values, and copy isolation."""
+    from inspect_ai.model._providers.anthropic import _merge_output_metadata
+
+    assert _merge_output_metadata(None, None) is None
+    assert _merge_output_metadata({}, None) is None
+    assert _merge_output_metadata(None, {}) is None
+    assert _merge_output_metadata({}, {}) is None
+    assert _merge_output_metadata({}, {"a": 1}) == {"a": 1}
+    assert _merge_output_metadata({"a": 1}, {}) == {"a": 1}
+
+    # Type mismatches replace rather than attempting cross-type merge.
+    assert _merge_output_metadata({"k": [1, 2]}, {"k": {"a": 1}}) == {"k": {"a": 1}}
+    assert _merge_output_metadata({"k": {"a": 1}}, {"k": [1, 2]}) == {"k": [1, 2]}
+    assert _merge_output_metadata(
+        {"extra_body": {"k": [1, 2]}}, {"extra_body": {"k": {"a": 1}}}
+    ) == {"extra_body": {"k": {"a": 1}}}
+    assert _merge_output_metadata({"extra_body": {"a": 1}}, {"extra_body": {}}) == {
+        "extra_body": {"a": 1}
+    }
+    assert _merge_output_metadata({"extra_body": {"a": 1}}, {"extra_body": None}) == {
+        "extra_body": {"a": 1}
+    }
+
+    # Only top-level extra_body merges 1 level deep; nested extra_body does not recurse.
+    assert _merge_output_metadata(
+        {"extra_body": {"extra_body": {"h": 1, "s": "a"}, "nested": {"h": 1}, "hb": 1}},
+        {"extra_body": {"extra_body": {"s": "b"}, "nested": {"t": 1}, "tb": 2}},
+    ) == {
+        "extra_body": {
+            "extra_body": {"s": "b"},
+            "nested": {"t": 1},
+            "hb": 1,
+            "tb": 2,
+        }
+    }
+
+    # None on tail preserves head, whereas explicit falsy values overwrite head.
+    falsy = _merge_output_metadata(
+        types.MappingProxyType(
+            {"k": "h", "flag": True, "n": 5, "s": "x", "m": {"a": 1}}
+        ),
+        types.MappingProxyType(
+            {"k": None, "flag": False, "n": 0, "s": "", "m": {}, "z": 1}
+        ),
+    )
+    assert falsy == {"k": "h", "flag": False, "n": 0, "s": "", "m": {}, "z": 1}
+    assert list(falsy.keys()) == ["k", "flag", "n", "s", "m", "z"]
+
+    # Nested MappingProxyType inside dicts and lists must not raise TypeError.
+    p = types.MappingProxyType
+    proxy = p({"extra_body": p({"items": [p({"k": 1})], "n": p({"x": 2})})})
+    unproxied = {"extra_body": {"items": [{"k": 1}], "n": {"x": 2}}}
+    assert _merge_output_metadata(None, proxy) == unproxied
+    assert _merge_output_metadata(proxy, None) == unproxied
+    assert _merge_output_metadata(
+        {"items": [p({"k": 1})]}, {"items": [p({"k": 2})]}
+    ) == {"items": [{"k": 1}, {"k": 2}]}
+
+    # Deepcopy isolation on inputs and outputs.
+    head_in: dict[str, Any] = {
+        "extra_body": {"input_transformations": [_thinking_drop("head")], "n": {"x": 1}}
+    }
+    tail_in: dict[str, Any] = {
+        "extra_body": {"input_transformations": [_thinking_drop("tail")], "o": [1]}
+    }
+    merged = _merge_output_metadata(head_in, tail_in)
+    assert merged is not None
+    head_in["extra_body"]["input_transformations"][0]["reason"] = "mutated"
+    head_in["extra_body"]["n"]["x"] = 999
+    tail_in["extra_body"]["input_transformations"].append({"extra": True})
+    tail_in["extra_body"]["o"].append(2)
+    merged["extra_body"]["input_transformations"].append({"mutated": True})
+    merged["extra_body"]["n"]["x"] = -1
+
+    assert merged["extra_body"]["input_transformations"][:2] == [_DROP_H, _DROP_T]
+    assert merged["extra_body"]["o"] == [1]
+    assert head_in["extra_body"]["n"]["x"] == 999
+    assert len(tail_in["extra_body"]["input_transformations"]) == 2
+
+
 def _sse_stream(events: list[dict[str, Any]]) -> bytes:
     return "".join(
         f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
@@ -1606,6 +1903,85 @@ _STREAMED_OK_EVENTS: list[dict[str, Any]] = [
     },
     {"type": "message_stop"},
 ]
+
+
+async def test_anthropic_streaming_pause_turn_preserves_metadata_and_tool_choice_degraded() -> (
+    None
+):
+    """Streaming pause_turn through api.generate preserves extra_body, diagnostics, and tool_choice_degraded."""
+    import httpx2
+
+    def turn_sse(i: int, stop: str, extra: dict[str, Any]) -> bytes:
+        msg = _STREAMED_OK_EVENTS[0]["message"] | {
+            "id": f"msg_stream_{i}",
+            "model": "claude-sonnet-5-5",
+            **extra,
+        }
+        delta = {
+            **_STREAMED_OK_EVENTS[4],
+            "delta": {"stop_reason": stop, "stop_sequence": None},
+        }
+        return _sse_stream(
+            [
+                {**_STREAMED_OK_EVENTS[0], "message": msg},
+                *_STREAMED_OK_EVENTS[1:4],
+                delta,
+                _STREAMED_OK_EVENTS[5],
+            ]
+        )
+
+    t1 = {"diagnostics": _DIAG_SYS, "input_transformations": [_DROP_H], "head": "h"}
+    t2 = {
+        "diagnostics": {"cache_miss_reason": None},
+        "input_transformations": [_DROP_T],
+        "tail": "t",
+    }
+    bodies = [turn_sse(1, "pause_turn", t1), turn_sse(2, "end_turn", t2)]
+    requests: list[httpx2.Request] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=bodies[len(requests) - 1],
+        )
+
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(respond)
+    ) as http_client:
+        api = AnthropicAPI(
+            model_name="claude-sonnet-5-5",
+            api_key="test-key",
+            base_url="https://example.com",
+            http_client=http_client,
+            streaming=True,
+            betas=["cache-diagnosis-2026-04-07"],
+        )
+        output, _ = await api.generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[
+                ToolInfo(name="addition", description="Add", parameters=ToolParams())
+            ],
+            tool_choice=ToolFunction(name="addition"),
+            config=GenerateConfig(max_tokens=64),
+        )
+
+    assert len(requests) == 2
+    assert isinstance(output, ModelOutput)
+    assert output.message.text == "ok\nok"
+    assert output.metadata == {
+        "extra_body": {
+            "input_transformations": [_DROP_H, _DROP_T],
+            "head": "h",
+            "tail": "t",
+        },
+        "diagnostics": _DIAG_SYS,
+        "tool_choice_degraded": {
+            "requested": {"type": "tool", "name": "addition"},
+            "used": {"type": "auto"},
+        },
+    }
 
 
 @pytest.mark.anyio
@@ -5697,3 +6073,632 @@ def test_anthropic_version_first_name_keeps_its_line() -> None:
     assert api.max_tokens_for_config(GenerateConfig(reasoning_effort="high")) == 32_000
     api = AnthropicAPI(model_name="claude-4-sonnet-20250514", api_key="test-key")
     assert api.max_tokens_for_config(GenerateConfig(reasoning_effort="high")) == 48_000
+
+
+def _sdk_assistant_block_types() -> list[str]:
+    """The `type` of every block in the SDK's assistant content unions.
+
+    The provider calls the non-beta client, which also receives beta-only block
+    types (under the beta headers it sends), so both unions count.
+    """
+    from typing import get_args
+
+    from anthropic.types import ContentBlock
+    from anthropic.types.beta import BetaContentBlock
+
+    types: set[str] = set()
+    for union in (ContentBlock, BetaContentBlock):
+        for block_cls in get_args(get_args(union)[0]):
+            types.update(get_args(block_cls.model_fields["type"].annotation))
+    return sorted(types)
+
+
+# Block types the conversion skips with a warning. Inspect's own requests don't
+# produce them (it declares no tool search tool and uploads no container
+# files, and its MCP beta doesn't list tools); the public converters can meet
+# them in replies to requests Inspect didn't build.
+_UNSUPPORTED_ASSISTANT_BLOCK_TYPES = {
+    "container_upload",
+    "mcp_tool_listing",
+    "tool_search_tool_result",
+}
+
+_UNKNOWN_BLOCK_TYPE = "a_block_type_from_the_future"
+
+
+@pytest.mark.parametrize(
+    "block_type", [*_sdk_assistant_block_types(), _UNKNOWN_BLOCK_TYPE]
+)
+def test_anthropic_assistant_block_types_are_read_or_warned(
+    block_type: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every assistant block type reaches a handler or the default warning arm.
+
+    The block is built as the non-beta client builds a response, which parses a
+    type it doesn't know as a loose `TextBlock`. A new SDK block type fails here
+    until it is handled or listed in `_UNSUPPORTED_ASSISTANT_BLOCK_TYPES`. A
+    skipped block leaves the rest of the reply. This checks dispatch only; each
+    handler's conversion has its own tests.
+    """
+    from anthropic.types import Message
+
+    from inspect_ai._util import logger as util_logger
+    from inspect_ai.model._providers.anthropic import (
+        content_and_tool_calls_from_assistant_content_blocks,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    monkeypatch.setattr(util_logger, "_warned", [])
+    message = Message.model_construct(
+        id="msg",
+        type="message",
+        role="assistant",
+        model="claude",
+        content=[{"type": "text", "text": "kept"}, {"type": block_type}],
+        stop_reason="end_turn",
+        usage={"input_tokens": 1, "output_tokens": 1},
+    )
+    init_sample_anthropic_assistant_internal()
+    skipped = f"'{block_type}' is not supported and was skipped"
+
+    if block_type in {*_UNSUPPORTED_ASSISTANT_BLOCK_TYPES, _UNKNOWN_BLOCK_TYPE}:
+        content, _ = content_and_tool_calls_from_assistant_content_blocks(
+            message.content, []
+        )
+        assert content == [ContentText(text="kept")]
+        assert skipped in caplog.text
+    else:
+        try:
+            content_and_tool_calls_from_assistant_content_blocks(message.content, [])
+        except Exception:
+            # a handler may fail on the empty block; only the default arm matters
+            pass
+        assert skipped not in caplog.text
+
+
+def _sdk_server_tool_names() -> list[str]:
+    from typing import get_args
+
+    from anthropic.types import ServerToolUseBlock
+    from anthropic.types.beta import BetaServerToolUseBlock
+
+    names: set[str] = set()
+    for block_cls in (ServerToolUseBlock, BetaServerToolUseBlock):
+        names.update(get_args(block_cls.model_fields["name"].annotation))
+    return sorted(names)
+
+
+_UNSUPPORTED_SERVER_TOOL_NAMES = {
+    "tool_search_tool_bm25",
+    "tool_search_tool_regex",
+}
+
+_UNKNOWN_SERVER_TOOL_NAME = "a_server_tool_from_the_future"
+
+
+@pytest.mark.parametrize(
+    "tool_name", [*_sdk_server_tool_names(), _UNKNOWN_SERVER_TOOL_NAME]
+)
+def test_anthropic_server_tool_names_are_read_or_warned(
+    tool_name: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every SDK server_tool_use name is either handled or warned and skipped."""
+    from anthropic.types import Message, ServerToolUseBlock
+    from anthropic.types.beta import BetaServerToolUseBlock
+
+    from inspect_ai._util import logger as util_logger
+    from inspect_ai.model._providers.anthropic import (
+        _ServerToolSpanRecorder,
+        content_and_tool_calls_from_assistant_content_blocks,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    monkeypatch.setattr(util_logger, "_warned", [])
+    message = Message.model_construct(
+        id="msg",
+        type="message",
+        role="assistant",
+        model="claude",
+        content=[
+            {
+                "type": "server_tool_use",
+                "id": "srvtoolu_1",
+                "name": tool_name,
+                "input": {},
+            },
+            {"type": "text", "text": "kept"},
+        ],
+        stop_reason="end_turn",
+        usage={"input_tokens": 1, "output_tokens": 1},
+    )
+    init_sample_anthropic_assistant_internal()
+    pending_tool_uses: dict[str, ServerToolUseBlock | BetaServerToolUseBlock] = {}
+    span_recorder = _ServerToolSpanRecorder()
+
+    content, _ = content_and_tool_calls_from_assistant_content_blocks(
+        message.content,
+        [],
+        pending_tool_uses=pending_tool_uses,
+        span_recorder=span_recorder,
+    )
+    skipped = f"'{tool_name}' is not supported and was skipped"
+
+    if tool_name in {*_UNSUPPORTED_SERVER_TOOL_NAMES, _UNKNOWN_SERVER_TOOL_NAME}:
+        assert content == [ContentText(text="kept")]
+        assert pending_tool_uses == {}
+        assert span_recorder.take_spans(include_open=True) == []
+        assert skipped in caplog.text
+    elif tool_name == "advisor":
+        assert len(content) == 2
+        assert content[1] == ContentText(text="kept")
+        assert skipped not in caplog.text
+    else:
+        assert "srvtoolu_1" in pending_tool_uses
+        assert len(span_recorder.take_spans(include_open=True)) == 1
+        assert skipped not in caplog.text
+
+
+@pytest.mark.parametrize("tool_name", sorted(_UNSUPPORTED_SERVER_TOOL_NAMES))
+@pytest.mark.parametrize("beta", [False, True])
+async def test_anthropic_skipped_tool_search_replays_cleanly(
+    tool_name: str,
+    beta: bool,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skipping tool_search_tool_result drops its server_tool_use so replay stays valid."""
+    from anthropic.types import Message
+    from anthropic.types.beta import BetaMessage
+
+    from inspect_ai._util import logger as util_logger
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_block_params,
+        has_pending_server_work,
+        init_sample_anthropic_assistant_internal,
+        model_output_from_message,
+    )
+
+    monkeypatch.setattr(util_logger, "_warned", [])
+    init_sample_anthropic_assistant_internal()
+    msg_cls = BetaMessage if beta else Message
+    message: Any = msg_cls.model_validate(
+        {
+            "id": "msg_ts",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-4-8",
+            "content": [
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_ts",
+                    "name": tool_name,
+                    "input": {"query": "weather"},
+                    **({"caller": {"type": "direct"}} if beta else {}),
+                },
+                {
+                    "type": "tool_search_tool_result",
+                    "tool_use_id": "srvtoolu_ts",
+                    "content": {
+                        "type": "tool_search_tool_search_result",
+                        "tool_references": [],
+                    },
+                },
+                {"type": "text", "text": "Here is the answer."},
+            ],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+    )
+
+    output, _ = await model_output_from_message(None, "claude-opus-4-8", message, [])
+    assistant_msg = output.choices[0].message
+
+    assert assistant_msg.content == [ContentText(text="Here is the answer.")]
+    assert assistant_msg.id is not None
+    assert not has_pending_server_work(assistant_msg.id)
+    assert "'tool_search_tool_result' is not supported and was skipped" in caplog.text
+
+    replayed = await assistant_message_block_params(assistant_msg)
+    assert len(replayed) == 1
+    assert replayed[0]["type"] == "text"
+    assert replayed[0]["text"] == "Here is the answer."
+
+
+async def test_anthropic_skipped_tool_search_preserves_supported_server_tool_span(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A skipped tool search in the same turn does not corrupt a supported span."""
+    from anthropic.types import Message
+
+    from inspect_ai._util import logger as util_logger
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_block_params,
+        has_pending_server_work,
+        init_sample_anthropic_assistant_internal,
+        model_output_from_message,
+    )
+
+    monkeypatch.setattr(util_logger, "_warned", [])
+    init_sample_anthropic_assistant_internal()
+    message = Message.model_validate(
+        {
+            "id": "msg_mixed",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-4-8",
+            "content": [
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_ts",
+                    "name": "tool_search_tool_bm25",
+                    "input": {"query": "weather"},
+                },
+                {
+                    "type": "tool_search_tool_result",
+                    "tool_use_id": "srvtoolu_ts",
+                    "content": {
+                        "type": "tool_search_tool_search_result",
+                        "tool_references": [],
+                    },
+                },
+                {
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_ws",
+                    "name": "web_search",
+                    "input": {"query": "iceland"},
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srvtoolu_ws",
+                    "content": [
+                        {
+                            "type": "web_search_result",
+                            "encrypted_content": "enc",
+                            "title": "Iceland",
+                            "url": "https://example.com/iceland",
+                        }
+                    ],
+                },
+                {"type": "text", "text": "Done."},
+            ],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+    )
+
+    output, _ = await model_output_from_message(None, "claude-opus-4-8", message, [])
+    assistant_msg = output.choices[0].message
+
+    assert assistant_msg.id is not None
+    assert not has_pending_server_work(assistant_msg.id)
+    replayed = await assistant_message_block_params(assistant_msg)
+    assert [b["type"] for b in replayed] == [
+        "server_tool_use",
+        "web_search_tool_result",
+        "text",
+    ]
+    assert replayed[0]["type"] == "server_tool_use"
+    assert replayed[0]["id"] == "srvtoolu_ws"
+
+
+@pytest.mark.parametrize("beta", [False, True])
+async def test_assistant_message_blocks_matches_sdk_types_without_warnings(
+    beta: bool,
+) -> None:
+    """`assistant_message_blocks` returns the matching beta or non-beta SDK block classes."""
+    import warnings
+
+    from anthropic.types import (
+        BashCodeExecutionToolResultBlock,
+        CodeExecutionToolResultBlock,
+        Message,
+        RedactedThinkingBlock,
+        ServerToolUseBlock,
+        TextBlock,
+        TextEditorCodeExecutionToolResultBlock,
+        ThinkingBlock,
+        ToolUseBlock,
+        WebFetchToolResultBlock,
+        WebSearchToolResultBlock,
+    )
+    from anthropic.types.beta import (
+        BetaBashCodeExecutionToolResultBlock,
+        BetaCodeExecutionToolResultBlock,
+        BetaMessage,
+        BetaRedactedThinkingBlock,
+        BetaServerToolUseBlock,
+        BetaTextBlock,
+        BetaTextEditorCodeExecutionToolResultBlock,
+        BetaThinkingBlock,
+        BetaToolUseBlock,
+        BetaWebFetchToolResultBlock,
+        BetaWebSearchToolResultBlock,
+    )
+
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_blocks,
+        init_sample_anthropic_assistant_internal,
+        model_output_from_message,
+    )
+
+    init_sample_anthropic_assistant_internal()
+    msg_cls = BetaMessage if beta else Message
+    caller = {"caller": {"type": "direct"}} if beta else {}
+    wire_message: Any = msg_cls.model_validate(
+        {
+            "id": "msg_all",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-4-8",
+            "content": [
+                {"type": "thinking", "thinking": "plan", "signature": "sig"},
+                {"type": "redacted_thinking", "data": "opaque"},
+                {
+                    "type": "server_tool_use",
+                    "id": "srv_ws",
+                    "name": "web_search",
+                    "input": {"query": "iceland"},
+                    **caller,
+                },
+                {
+                    "type": "web_search_tool_result",
+                    "tool_use_id": "srv_ws",
+                    "content": [
+                        {
+                            "type": "web_search_result",
+                            "encrypted_content": "enc",
+                            "title": "Iceland",
+                            "url": "https://example.com/iceland",
+                        }
+                    ],
+                    **caller,
+                },
+                {
+                    "type": "server_tool_use",
+                    "id": "srv_wf",
+                    "name": "web_fetch",
+                    "input": {"url": "https://example.com/iceland"},
+                    **caller,
+                },
+                {
+                    "type": "web_fetch_tool_result",
+                    "tool_use_id": "srv_wf",
+                    "content": {
+                        "type": "web_fetch_tool_result_error",
+                        "error_code": "unavailable",
+                    },
+                    **caller,
+                },
+                {
+                    "type": "server_tool_use",
+                    "id": "srv_ce",
+                    "name": "code_execution",
+                    "input": {"code": "print(1)"},
+                    **caller,
+                },
+                {
+                    "type": "code_execution_tool_result",
+                    "tool_use_id": "srv_ce",
+                    "content": {
+                        "type": "code_execution_result",
+                        "stdout": "1\n",
+                        "stderr": "",
+                        "return_code": 0,
+                        "content": [],
+                    },
+                },
+                {
+                    "type": "server_tool_use",
+                    "id": "srv_bash",
+                    "name": "bash_code_execution",
+                    "input": {"command": "echo 1"},
+                    **caller,
+                },
+                {
+                    "type": "bash_code_execution_tool_result",
+                    "tool_use_id": "srv_bash",
+                    "content": {
+                        "type": "bash_code_execution_result",
+                        "stdout": "1\n",
+                        "stderr": "",
+                        "return_code": 0,
+                        "content": [],
+                    },
+                },
+                {
+                    "type": "server_tool_use",
+                    "id": "srv_edit",
+                    "name": "text_editor_code_execution",
+                    "input": {"command": "view", "path": "a.py"},
+                    **caller,
+                },
+                {
+                    "type": "text_editor_code_execution_tool_result",
+                    "tool_use_id": "srv_edit",
+                    "content": {
+                        "type": "text_editor_code_execution_tool_result_error",
+                        "error_code": "unavailable",
+                    },
+                },
+                {"type": "text", "text": "Done."},
+                {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "lookup",
+                    "input": {"q": "x"},
+                },
+            ],
+            "stop_reason": "tool_use",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+    )
+
+    output, _ = await model_output_from_message(
+        None, "claude-opus-4-8", wire_message, []
+    )
+    blocks = await assistant_message_blocks(output.choices[0].message, beta=beta)
+
+    expected_types = (
+        [
+            BetaThinkingBlock,
+            BetaRedactedThinkingBlock,
+            BetaServerToolUseBlock,
+            BetaWebSearchToolResultBlock,
+            BetaServerToolUseBlock,
+            BetaWebFetchToolResultBlock,
+            BetaServerToolUseBlock,
+            BetaCodeExecutionToolResultBlock,
+            BetaServerToolUseBlock,
+            BetaBashCodeExecutionToolResultBlock,
+            BetaServerToolUseBlock,
+            BetaTextEditorCodeExecutionToolResultBlock,
+            BetaTextBlock,
+            BetaToolUseBlock,
+        ]
+        if beta
+        else [
+            ThinkingBlock,
+            RedactedThinkingBlock,
+            ServerToolUseBlock,
+            WebSearchToolResultBlock,
+            ServerToolUseBlock,
+            WebFetchToolResultBlock,
+            ServerToolUseBlock,
+            CodeExecutionToolResultBlock,
+            ServerToolUseBlock,
+            BashCodeExecutionToolResultBlock,
+            ServerToolUseBlock,
+            TextEditorCodeExecutionToolResultBlock,
+            TextBlock,
+            ToolUseBlock,
+        ]
+    )
+    assert [type(b) for b in blocks] == expected_types
+
+    rebuilt = msg_cls.model_construct(
+        id="msg_rebuilt",
+        type="message",
+        role="assistant",
+        model="claude-opus-4-8",
+        content=blocks,
+        stop_reason="tool_use",
+        stop_sequence=None,
+        usage={"input_tokens": 1, "output_tokens": 1},
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        rebuilt.model_dump()
+    assert [str(w.message) for w in caught] == []
+
+
+@pytest.mark.parametrize("beta", [False, True])
+async def test_assistant_message_blocks_handles_advisor_on_both_paths(
+    beta: bool,
+) -> None:
+    """Beta-only `advisor` server_tool_use still validates when `beta=False`."""
+    from anthropic.types.beta import BetaAdvisorToolResultBlock, BetaServerToolUseBlock
+
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_blocks,
+        content_and_tool_calls_from_assistant_content_blocks,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    init_sample_anthropic_assistant_internal()
+    raw_blocks: list[Any] = [
+        {
+            "type": "server_tool_use",
+            "id": "srvtoolu_adv",
+            "name": "advisor",
+            "input": {},
+            "caller": {"type": "direct"},
+        },
+        {
+            "type": "advisor_tool_result",
+            "tool_use_id": "srvtoolu_adv",
+            "content": {
+                "type": "advisor_redacted_result",
+                "encrypted_content": "enc",
+            },
+        },
+    ]
+    content, tool_calls = content_and_tool_calls_from_assistant_content_blocks(
+        raw_blocks, []
+    )
+    blocks = await assistant_message_blocks(
+        ChatMessageAssistant(content=content, tool_calls=tool_calls), beta=beta
+    )
+    assert [type(b) for b in blocks] == [
+        BetaServerToolUseBlock,
+        BetaAdvisorToolResultBlock,
+    ]
+
+
+async def test_assistant_message_blocks_warns_on_unexpected_block_type(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Unsupported assistant block params warn cleanly and keep remaining blocks."""
+    from anthropic.types import TextBlock
+
+    from inspect_ai._util.content import ContentImage
+    from inspect_ai.model._providers.anthropic import (
+        assistant_message_blocks,
+        init_sample_anthropic_assistant_internal,
+    )
+
+    init_sample_anthropic_assistant_internal()
+    assistant = ChatMessageAssistant(
+        content=[
+            ContentText(text="kept"),
+            ContentImage(image="data:image/png;base64,AAAA"),
+        ]
+    )
+
+    blocks = await assistant_message_blocks(assistant, beta=False)
+
+    assert blocks == [TextBlock(type="text", text="kept")]
+    assert "Unexpected assistant message block type: image" in caplog.text
+
+
+def test_anthropic_assistant_block_table_matches_sdk_unions() -> None:
+    """Every supported SDK assistant block type maps to its non-beta and beta classes."""
+    from typing import get_args
+
+    from anthropic.types import ContentBlock, ServerToolUseBlock
+    from anthropic.types.beta import BetaContentBlock, BetaServerToolUseBlock
+
+    from inspect_ai.model._providers.anthropic import _ASSISTANT_BLOCK_CLASSES
+
+    def by_type(union: Any) -> dict[str, type[Any]]:
+        mapping: dict[str, type[Any]] = {}
+        for cls in get_args(get_args(union)[0]):
+            for block_type in get_args(cls.model_fields["type"].annotation):
+                mapping[block_type] = cls
+        return mapping
+
+    non_beta_by_type = by_type(ContentBlock)
+    beta_by_type = by_type(BetaContentBlock)
+
+    assert set(_ASSISTANT_BLOCK_CLASSES).isdisjoint(_UNSUPPORTED_ASSISTANT_BLOCK_TYPES)
+    assert set(_ASSISTANT_BLOCK_CLASSES) | _UNSUPPORTED_ASSISTANT_BLOCK_TYPES == set(
+        _sdk_assistant_block_types()
+    )
+
+    for block_type, classes in _ASSISTANT_BLOCK_CLASSES.items():
+        assert classes.beta is beta_by_type[block_type]
+        expected_non_beta = non_beta_by_type.get(block_type, beta_by_type[block_type])
+        assert classes.non_beta is expected_non_beta
+
+    # `_assistant_block_from_param` routes beta-only server tool names to
+    # BetaServerToolUseBlock; fail here if an SDK bump adds another one.
+    beta_only_server_tools = set(
+        get_args(BetaServerToolUseBlock.model_fields["name"].annotation)
+    ) - set(get_args(ServerToolUseBlock.model_fields["name"].annotation))
+    assert beta_only_server_tools == {"advisor"}

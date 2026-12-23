@@ -149,3 +149,64 @@ def test_the_sidecar_refuses_a_call_changed_after_inspect_signed_it(
     assert "x-inspect-context mac" in error
     assert "The request was not judged" in error
     assert found["seen"] == []
+
+
+def test_a_request_handed_on_once_the_sample_was_scored_isnt_counted(
+    ran: dict[str, Any],
+) -> None:
+    [case] = [case for case in CASES if case.late]
+    found = _came_of(ran, case)
+    assert found["status"] == "success", _why(ran, found)
+
+    # The sidecar closed the attempt at the copy, and refuses the request.
+    # So the counts the log calls complete are still the sidecar's.
+    assert found["late"]["status"] == 400
+    [stats] = found["sentinel_stats"]
+    assert stats["complete"], stats["incomplete_reason"]
+    assert stats["steps"] == found["late"]["steps"]
+
+
+def test_a_retry_after_a_closed_attempt_is_counted_by_the_sidecar(
+    ran: dict[str, Any],
+) -> None:
+    [case] = [case for case in CASES if case.scorer_fails]
+    found = _came_of(ran, case)
+    assert found["status"] == "success", _why(ran, found)
+    assert found["sample_error"] is None, _why(ran, found)
+
+    # Each attempt's copy closed the attempt its own call named, and the
+    # sidecar said its counts were final. So it took the retry's call though
+    # it had closed the attempt before it.
+    first, retry = found["attempts"]
+    assert first != retry
+    assert found["closes"] == [
+        {"close_attempt": attempt, "attempt": attempt, "final": True}
+        for attempt in (first, retry)
+    ]
+    # the counts are the retry's
+    [stats] = found["sentinel_stats"]
+    assert stats["complete"], stats["incomplete_reason"]
+    assert stats["remote"]["model_calls"] == 1
+
+
+def test_a_fetch_in_the_sidecar_is_recorded_on_the_evals_event(
+    ran: dict[str, Any],
+) -> None:
+    [case] = [case for case in CASES if case.fetch]
+    found = _came_of(ran, case)
+    assert found["status"] == "success", _why(ran, found)
+
+    # The protocol, the sidecar's root, made one call at each step it
+    # decided, and the call is on the event of that step's record.
+    events = found["fetches"]
+    assert events, "the eval recorded no sentinel event"
+    for event in events:
+        assert event["path"] == ""
+        [fetched] = event["fetches"]
+        assert fetched["endpoint"] == "classifier"
+        assert fetched["status"] == 200
+        assert fetched["attempts"] == 1
+    assert len(found["fetch_seen"]) == len(events)
+    for request in found["fetch_seen"]:
+        assert request["method"] == "POST"
+        assert json.loads(request["body"]) == {"t": 1}

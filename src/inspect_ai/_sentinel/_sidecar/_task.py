@@ -135,7 +135,12 @@ class TaskSidecars:
         return found if isinstance(found, Sidecar) else None
 
     def attempt_registration(
-        self, sidecar: Sidecar, sample: SampleFacts, sample_uuid: str, attempt: int
+        self,
+        sidecar: Sidecar,
+        sample: SampleFacts,
+        sample_uuid: str,
+        attempt: int,
+        attempt_id: str,
     ) -> "AttemptRegistration":
         """An attempt's registration of its sample at a sidecar, which each request of the attempt makes sure of as it is sent.
 
@@ -160,7 +165,7 @@ class TaskSidecars:
                         ),
                         "metadata": to_jsonable_python(sample.metadata),
                     },
-                    first_attempt=attempt == 1,
+                    attempt_id=attempt_id,
                 )
             )
         return registration
@@ -223,13 +228,17 @@ class TaskSidecars:
                     )
 
     async def copy_monitor_state(
-        self, sample_uuid: str, attempt_number: int, store: Store
+        self, sample_uuid: str, attempt_number: int, store: Store, final: bool = False
     ) -> None:
         """Copy the monitor state each sidecar a request of the attempt was sent through keeps into the sample store, before Inspect's scorers read it.
 
         Inside Inspect, a monitor's state is in the sample store, where a scorer can read it; through a sidecar, it is kept by the sidecar. After the copy, a marker in the sample store says whether it succeeded, so a scorer never reads a failed copy as a sample in which nothing was flagged.
 
         A sidecar only an earlier attempt sent through is left out: it still keeps that attempt's monitor state, and a retry starts with an empty sample store, as in Inspect's own process. So is one no request of the attempt was sent through, as when a solver cancels a call that waits for a connection, or for its sample's registration: the sidecar judged nothing of the attempt, and there is nothing to copy.
+
+        A sidecar keeps the state of the latest attempt it took a request of, and its answer names that attempt. An answer of another attempt fails the copy, as when the sidecar couldn't read any request of this one, or none reached it: the state it holds is an earlier attempt's.
+
+        With `final`, the attempt sends no more requests, and each sidecar is asked to close it: a request of the attempt that reaches the sidecar later, as one a proxy held or a client's retry does, is refused and not counted. The state copied is the sidecar's at the moment of the copy: what a judgment still under way then writes afterwards isn't in it, so it isn't in the state that is scored. The sidecar says whether anything of the attempt was still in progress, and the counts are logged as complete only where nothing was.
 
         An attempt whose sample a sidecar lost partway through, as on a restart, isn't copied: the marker says its monitor state was lost, since what the sidecar holds began afresh.
 
@@ -264,33 +273,54 @@ class TaskSidecars:
             id(registration): registration.tally.copy_began()
             for registration in through
         }
-        answered: list[tuple[AttemptRegistration, SampleTotals | str]] = []
+        answered: list[tuple[AttemptRegistration, SampleTotals | str, bool | None]] = []
 
         def settle_answered() -> None:
             lost = self._lost_registrations(sample_uuid, attempt_number)
-            for registration, totals in answered:
+            for registration, totals, last in answered:
                 if registration not in lost:
-                    registration.tally.copy_answered(began[id(registration)], totals)
+                    registration.tally.copy_answered(
+                        began[id(registration)], totals, closing=final, final=last
+                    )
 
         try:
             for registration in through:
                 assert registration.latest_request is not None
                 sidecar = registration.latest_request.through
+                if final:
+                    # As it is sent: the sidecar closes the attempt as the
+                    # call reaches it, and refuses a late call of it from
+                    # then, before its answer arrives here.
+                    registration.tally.close_asked = True
                 with anyio.move_on_after(CALL_TIMEOUT) as scope:
                     try:
                         result = await _call_through_any(
                             self._clients(sample_uuid, sidecar.origin, first=sidecar),
                             "sample_result",
-                            {"sample_uuid": sample_uuid},
+                            {"sample_uuid": sample_uuid}
+                            | (
+                                {"close_attempt": registration.attempt_id}
+                                if final
+                                else {}
+                            ),
                             CALL_TIMEOUT,
                         )
                     except SidecarCallError as ex:
                         failed = _copy_failure(sidecar, ex)
                         withheld = withheld and ex.code == METHOD_NOT_FOUND
+                        # A call sent once the sidecar held the sample can't
+                        # find nothing unless the sidecar lost it. One sent
+                        # before may have reached the sidecar ahead of the
+                        # attempt's first request.
+                        held_at = registration.tally.held_at
                         registration.tally.copy_failed(
                             began[id(registration)],
                             failed,
                             withheld=ex.code == METHOD_NOT_FOUND,
+                            lost=ex.code == UNKNOWN_SAMPLE
+                            and ex.asked_at is not None
+                            and held_at is not None
+                            and ex.asked_at >= held_at,
                         )
                         continue
 
@@ -303,6 +333,19 @@ class TaskSidecars:
                         registration.tally.copy_failed(began[id(registration)], failed)
                         continue
 
+                    # the sidecar keeps the state of the latest attempt it took
+                    # a request of: an answer of another is that attempt's
+                    named_attempt = result.get("attempt")
+                    if named_attempt != registration.attempt_id:
+                        failed = (
+                            f"the sentinel sidecar at {sidecar.proxy_url} answered without naming the attempt its monitor state is of"
+                            if named_attempt is None
+                            else f"the sentinel sidecar at {sidecar.proxy_url} holds another attempt's monitor state, as it took no request of this one"
+                        )
+                        withheld = False
+                        registration.tally.copy_failed(began[id(registration)], failed)
+                        continue
+
                     # the answer always holds the store, if only an empty one: an
                     # answer without one is a failed copy, never an empty store
                     kept = result.get("store")
@@ -311,7 +354,16 @@ class TaskSidecars:
                         withheld = False
                         registration.tally.copy_failed(began[id(registration)], failed)
                         continue
-                    answered.append((registration, parse_sample_totals(result)))
+                    if registration.tally.held_at is None:
+                        registration.tally.held_at = anyio.current_time()
+                    last = result.get("final")
+                    answered.append(
+                        (
+                            registration,
+                            parse_sample_totals(result),
+                            last if isinstance(last, bool) else None,
+                        )
+                    )
 
                     for key, value in kept.items():
                         # which sentinel a scorer reads can't be told, and a
@@ -341,9 +393,7 @@ class TaskSidecars:
                     failed = f"the sentinel sidecar at {sidecar.proxy_url} didn't answer in time"
                     withheld = False
                     answered = [
-                        (answering, totals)
-                        for answering, totals in answered
-                        if answering is not registration
+                        answer for answer in answered if answer[0] is not registration
                     ]
                     registration.tally.copy_failed(began[id(registration)], failed)
         finally:
@@ -448,6 +498,7 @@ class TaskSidecars:
             resumed: Whether the attempt resumed the sample from a checkpoint.
         """
         stats: list[tuple[Sidecar, SentinelStats]] = []
+        lost = self._lost_registrations(sample_uuid, attempt_number)
         for registration in self._attempt_registrations(sample_uuid, attempt_number):
             assert registration.latest_request is not None
             sidecar = registration.latest_request.through
@@ -456,7 +507,12 @@ class TaskSidecars:
                 sentinel=self._sentinels.get(sidecar.origin, sidecar.sentinel),
             )
             stats.append(
-                (sidecar, registration.tally.stats(sidecar, cancelled, resumed))
+                (
+                    sidecar,
+                    registration.tally.stats(
+                        sidecar, cancelled, resumed, restarted=registration in lost
+                    ),
+                )
             )
         return stats
 
@@ -646,6 +702,11 @@ class TaskSidecars:
         """The eval's id and token for the sidecar at an origin, or None if no model of the task found one there."""
         return self._access.get(origin)
 
+    @property
+    def found_any(self) -> bool:
+        """Whether a model of the task found a sidecar."""
+        return bool(self._access)
+
     def _registration_failed(self, sidecar: Sidecar, ex: SidecarCallError) -> NoReturn:
         facts = self.facts
         if ex.code == UNAUTHORIZED:
@@ -694,11 +755,13 @@ class AttemptRegistration:
         access: EvalAccess | None,
         sample_id: str | int,
         params: dict[str, Any],
-        first_attempt: bool,
+        attempt_id: str,
     ) -> None:
         self.origin = origin
         self.params = params
         """The sample's facts as the attempt's first call took them, which every send of the registration repeats."""
+        self.attempt_id = attempt_id
+        """The attempt's id, as its requests' `x-inspect-context` names it: a sidecar's `sample_result` answer names the attempt it is of, and only this one's is copied."""
         self._sidecars = sidecars
         self._access = access
         self._sample_id = sample_id
@@ -715,7 +778,7 @@ class AttemptRegistration:
 
         The sidecar judges the attempt from then. If the eval has found a restart of the sidecar since, the sidecar lost what it had judged.
         """
-        self.tally = AttemptTally(first_attempt)
+        self.tally = AttemptTally()
         """Inspect's count of the attempt's calls through the sidecar, and the sidecar's totals at the latest copy of monitor state."""
         self.latest_request: Sent | None = None
         """The latest request of the attempt to be sent through the sidecar, or None before any was.

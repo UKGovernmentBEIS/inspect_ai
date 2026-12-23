@@ -284,11 +284,11 @@ inspect eval arc.py --model anthropic/claude-sonnet-5-5 -M streaming=true
 
 ### Computer Use {#anthropic-computer-use}
 
-When the [`computer()`](tools-standard.qmd#sec-computer) tool is used with a Claude model, Inspect binds it to Anthropic's native computer use support. On the Claude API and Vertex, Claude Opus 5.5, Sonnet 5.5, and Haiku 5.5 (which reject the earlier tool there), and Fable/Mythos 5.x use Anthropic's [computer toolset](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) (`computer_toolset_20260801`). Other models, including Opus 5, Sonnet 5, and Opus 4.8, keep the legacy `computer_20251124` tool. Anthropic offers the toolset only on the Claude API and Vertex, with one exception: Fable 5.2 rejects the earlier tool everywhere except Bedrock, so it uses the toolset on Foundry too. Otherwise, on Bedrock and Foundry every model (Opus 5.5, Sonnet 5.5, Haiku 5.5, and Fable/Mythos included) uses the legacy tool.
+When the [`computer()`](tools-standard.qmd#sec-computer) tool is used with a Claude model, Inspect binds it to Anthropic's native computer use support. On the Claude API and Vertex, Claude Opus 5.5, Sonnet 5.5, Haiku 5.5, Opus 5.6, and Sonnet 5.6 (which reject the earlier tool there), and Fable/Mythos 5.x use Anthropic's [computer toolset](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) (`computer_toolset_20260801`). Other models, including Opus 5, Sonnet 5, and Opus 4.8, keep the legacy `computer_20251124` tool. Anthropic offers the toolset on the Claude API and Vertex, and on Bedrock and Foundry only for models that reject the earlier tool there: Fable 5.2 uses the toolset on Foundry, and Opus 5.6 and Sonnet 5.6, which reject the earlier tool everywhere, use it on Bedrock and Foundry too. Otherwise, on Bedrock and Foundry every model (Opus 5.5, Sonnet 5.5, Haiku 5.5, and Fable/Mythos included) uses the legacy tool.
 
 With the toolset, each computer action arrives as its own tool call. Inspect executes the actions in one assistant turn in order and stops at the first failure, reporting the remaining actions to the model as not executed. Logs record each action as a `computer` tool call with an `action` argument, exactly as with the legacy tool.
 
-Use the `computer_toolset` model arg (`-M`) to force either mode where the platform supports it (`false` is rejected for Opus 5.5, Sonnet 5.5, and Haiku 5.5 on the Claude API or Vertex, and for Fable 5.2 everywhere except Bedrock, where the legacy tool returns an error). The toolset requires Claude Opus 4.8, Sonnet 5, Opus 5 or later on the Claude API or Vertex; for example, to use it with Opus 5:
+Use the `computer_toolset` model arg (`-M`) to force either mode where the platform supports it (`false` is rejected for Opus 5.5, Sonnet 5.5, and Haiku 5.5 on the Claude API or Vertex, for Fable 5.2 everywhere except Bedrock, and for Opus 5.6 and Sonnet 5.6 everywhere, where the legacy tool returns an error). The toolset requires Claude Opus 4.8, Sonnet 5, Opus 5 or later on the Claude API or Vertex; for example, to use it with Opus 5:
 
 ``` bash
 inspect eval computer.py --model anthropic/claude-opus-5 -M computer_toolset=true
@@ -560,7 +560,7 @@ export MOONSHOT_API_KEY=your-moonshot-api-key
 inspect eval arc.py --model moonshot/kimi-k3
 ```
 
-Note that Kimi K3 uses fixed sampling (Moonshot recommends omitting sampling parameters), so the `moonshot` provider does not pass `temperature`, `top_p`, or penalty options to K3 models. K3's thinking effort accepts `low`, `high`, and `max` (the default): `none` and `minimal` are submitted as `low`, `medium` as `high`, and `xhigh` as `max`. K3 always reasons, so `none` uses the lowest effort rather than the default.
+Note that Kimi K3 uses fixed sampling (Moonshot recommends omitting sampling parameters), so the `moonshot` provider does not pass `temperature`, `top_p`, or penalty options to K3 models. Thinking effort defaults to `max`. `low` through `max` are submitted unchanged, and `none` and `minimal` are submitted as `low`. Moonshot documents all five levels for Kimi K3.2 Flash. On K3 and K3.1 Pro, its API runs `medium` as `high` and `xhigh` as `max`. Moonshot documents K3 models as always reasoning, so `none` uses the lowest effort rather than the default.
 
 The `moonshot` provider streams only when the caller passes an `on_stream` callback to `generate()` or sets [`stream_idle_timeout`](models.qmd#stream-idle-timeout). Pass `-M stream=false` to never stream.
 
@@ -583,7 +583,7 @@ inspect eval arc.py --model meta/muse-spark-1.3
 
 The provider uses the [Responses API](https://dev.meta.ai/docs/protocols/responses), which is the only Meta endpoint that preserves the model's reasoning across turns (as encrypted reasoning items that are replayed automatically). Pass `-M responses_api=false` to use Chat Completions instead. Requests always stream, since the model reasons before it writes any visible output. Pass `-M stream=false` to turn streaming off.
 
-Muse models always reason. Use `--reasoning-effort` (`minimal` through `max`) to control how much. `none` is not supported and is ignored with a warning. `max` is available on `muse-wonder-1.0`, `muse-ember-1.0`, and standard-tier `muse-spark-1.3`; for the `-contributor` tier and older Muse Spark versions it is submitted as `xhigh`. Muse Wonder and Muse Ember default to `max` and Muse Spark to `high`. The API only accepts `tool_choice="auto"`, so forced tool choices are submitted as `"auto"`. Log probabilities, stop sequences, and logit bias are not supported and are dropped with a warning.
+Muse models always reason. Use `--reasoning-effort` (`minimal` through `max`) to control how much. `none` is not supported and is ignored with a warning. `max` is available on `muse-wonder-1.0`, `muse-ember-1.1`, `muse-ember-1.0`, and standard-tier `muse-spark-1.3`; for the `-contributor` tier and older Muse Spark versions it is submitted as `xhigh`. Muse Wonder and Muse Ember default to `max` and Muse Spark to `high`. The API only accepts `tool_choice="auto"`, so forced tool choices are submitted as `"auto"`. Log probabilities, stop sequences, and logit bias are not supported and are dropped with a warning.
 
 Prompts blocked by Meta's content policy are reported as `stop_reason="content_filter"` with `stop_details`. The API signals such a block three different ways depending on protocol and streaming (an HTTP 400 with a `content_policy_violation` code, a `content_filter` finish reason, or a `refusal` content part), and the provider normalizes all of them. Note that a refusal the model writes itself, rather than one the policy layer blocks, carries no signal at all and arrives as an ordinary completion. Score those from the completion text. Meta also restricts API keys after repeated policy violations (HTTP 403 with code `user_blocked`); while a key is restricted, streamed requests return a refusal for every prompt, so an eval where every sample stops with `content_filter` is more likely hitting that restriction than the content policy.
 
@@ -683,8 +683,10 @@ For other model families, the default `max_tokens` on the `bedrock` provider is:
 | OpenAI GPT-OSS | 64,000 |
 | Amazon Nova 2 | 32,000 (no limit with `reasoning_effort="high"`, which Nova requires) |
 | Other Amazon Nova models | 10,000 |
-| Llama 3 | 4,096 (2,048 for the 8B and 70B models) |
-| Llama 4, Mistral Large, Mistral 7B | 8,192 |
+| Mistral Large 3 | 32,768 |
+| Llama 3.1 8B and 70B, Llama 3.3 70B | 8,192 |
+| Other Llama 3 models | 4,096 (2,048 for Llama 3 8B and 70B) |
+| Llama 4, other Mistral Large models, Mistral 7B | 8,192 |
 | Mixtral | 4,096 |
 | Writer Palmyra X4, X5 | 8,192 |
 | Any other family | no limit sent |
@@ -1238,8 +1240,12 @@ The following environment variables are supported by the vLLM provider:
 | Variable | Description |
 |----------------------------|--------------------------------------------|
 | `VLLM_BASE_URL` | Base URL for requests (optional, defaults to the server started by Inspect) |
-| `VLLM_API_KEY` | API key for the vLLM server (optional, defaults to "local") |
+| `VLLM_API_KEY` | API key for the vLLM server (optional; a server started by Inspect gets a randomly generated key if this is unset) |
 | `VLLM_DEFAULT_SERVER_ARGS` | JSON string of default server args (e.g., '{"tensor_parallel_size": 4, "max_model_len": 8192}') |
+
+By default, Inspect binds the HTTP API of a vLLM or SGLang server it starts to `127.0.0.1`. The server's worker processes can still listen on other interfaces, so restrict network access to the host. To reach the API from another machine, pass `-M host=0.0.0.0` and a key of your own (`VLLM_API_KEY`, or `-M api_key=...` for either provider); note that [some vLLM routes do not require the key](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/entrypoints/common/cli_args.py#L350-L360).
+
+Inspect passes the generated key to the server on its command line, which may be visible to other users on the same machine. Other Inspect processes, such as the workers of a multi-process Inspect Scout scan, do not inherit the generated key. If another process needs to use that server, set `VLLM_API_KEY` before creating the model so that every process uses the same key, or run the scan with `max_processes=1`.
 
 You can also access models from ModelScope rather than Hugging Face, see the [vLLM documentation](https://docs.vllm.ai/en/stable/getting_started/quickstart.html) for details on this.
 
@@ -1502,7 +1508,7 @@ The following environment variables are supported by the SGLang provider:
 | Variable | Description |
 |----------------------------|--------------------------------------------|
 | `SGLANG_BASE_URL` | Base URL for requests (optional, defaults to the server started by Inspect) |
-| `SGLANG_API_KEY` | API key for the SGLang server (optional, defaults to "local") |
+| `SGLANG_API_KEY` | API key for an existing SGLang server. For evaluation, Inspect uses `-M api_key=...` or generates a key. A model-info lookup can start a separate server with a fixed key. |
 | `SGLANG_DEFAULT_SERVER_ARGS` | JSON string of default server args (e.g., '{"tp": 4, "context_length": 8192}') |
 
 SGLang is a fast and efficient language model server that supports a variety of model architectures and configurations. Its usage in Inspect is almost identical to the [vLLM provider](#vllm). You can either let Inspect start and stop the server for you, or start the server manually and then connect to it:
@@ -1541,7 +1547,7 @@ The `nnterp` provider works with Hugging Face models. For example:
 inspect eval arc.py --model nnterp/openai-community/gpt2
 ```
 
-The `nnterp` provider supports the following custom model args (other model args are forwarded to the constructor of the `StandardizedTransformer` class):
+The `nnterp` provider supports the following custom model args (other model args are forwarded to the constructor of the `StandardizedTransformer` class; `do_sample` is used for generation):
 
 | Model Arg | Description | Default |
 |--------------------|--------------------------|--------------------------|
@@ -1549,6 +1555,7 @@ The `nnterp` provider supports the following custom model args (other model args
 | `device_map` | Model device map. | "auto" |
 | `dtype` | Torch data type | float16 |
 | `hidden_states` | Provide hidden states in `ModelOutput.metadata` | False |
+| `do_sample` | Sample from the model distribution. Set to `False` for greedy decoding. | True |
 
 : {tbl-colwidths="\[30,45,25\]"}
 
@@ -1569,6 +1576,12 @@ eval(
     model="nnterp/openai-community/gpt2", 
     model_args={"device_map": 0, "hidden_states": True}
 )
+```
+
+To run greedily (for example with `temperature=0`), set `do_sample=false`:
+
+``` bash
+inspect eval arc.py --model nnterp/openai-community/gpt2 -M do_sample=false
 ```
 
 ## TransformerLens {#transformer-lens}
@@ -1801,6 +1814,8 @@ In addition, [Tool Emulation](#tool-emulation-openai) is available for models th
 
 The `openrouter` provider streams only when the caller passes an `on_stream` callback to `generate()` or sets [`stream_idle_timeout`](models.qmd#stream-idle-timeout). Pass `-M stream=false` to never stream.
 
+OpenRouter reports what it charged for each response in its usage, and Inspect records that value in the output metadata as `openrouter_cost`. An output served from Inspect's model cache keeps the cost of the original response. The value is not added to `ModelUsage.total_cost`, which is priced from Inspect's model cost data, so it does not count toward `cost_limit`.
+
 For `openrouter/anthropic/*` models, Anthropic [prompt caching](https://docs.claude.com/en/docs/build-with-claude/prompt-caching) is enabled by default: per-block `cache_control` markers are inserted on the last system block, the last tool definition, and the last two non-system text blocks of the conversation (a rolling pair of history breakpoints, so later turns can read the history cached by earlier ones). The markers are accepted by OpenRouter across Anthropic-direct, Bedrock, and Vertex routing. Cache writes returned upstream are surfaced as `ModelUsage.input_tokens_cache_write`. Pass `--cache-prompt=false` (or set `cache_prompt=False` in `GenerateConfig`) to disable. Single-turn evaluations that never re-issue the same prefix pay a premium on the whole prompt (Anthropic charges ~1.25× for cache writes) with no offsetting cache reads — disable caching for those workloads.
 
 Note that OpenRouter may distribute consecutive requests for the same model across multiple backends (for Anthropic models: Anthropic-direct, Bedrock, Vertex), and each backend maintains its own prompt cache. To keep a sample on one backend, Inspect sends OpenRouter's [`x-session-id`](https://openrouter.ai/docs/guides/best-practices/prompt-caching) header set to the running sample's unique id: OpenRouter uses it as the sticky routing key, so every turn of a sample returns to the backend holding its warm cache, from the first request rather than only after a cache hit is observed. Override it by setting your own value in `GenerateConfig(extra_headers={"x-session-id": ...})`. For stricter control you can still pin routing to a single backend via the `provider` model-arg, for example `-M provider='{"order":["anthropic"],"allow_fallbacks":false}'`.
@@ -1911,7 +1926,7 @@ Requests stream by default, so long generations don't hit client or proxy timeou
 
 ### Web Search {#litellm-proxy-web-search}
 
-The `web_search()` tool uses OpenAI's built-in search (its `openai` provider) for OpenAI models that use the Responses API. Otherwise it needs an external search provider (`tavily`, `exa` or `google`), for example `web_search(["anthropic", "tavily"])`; other built-in search providers are not supported through the proxy.
+The `web_search()` tool uses OpenAI's built-in search (its `openai` provider) for OpenAI models that use the Responses API. Otherwise it needs an external search provider (`tavily` or `exa`), for example `web_search(["anthropic", "tavily"])`; other built-in search providers are not supported through the proxy.
 
 ### Model Args {#litellm-proxy-model-args}
 
