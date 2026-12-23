@@ -1127,7 +1127,7 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         return self._gemini_effort(requested, config)
 
     def _gemini_effort(self, requested: str, config: GenerateConfig) -> str | None:
-        """The effort to send to a Gemini model, as the native provider maps it.
+        """The effort for a Gemini model, mapped as natively but capped at `high`.
 
         Gemini 1.5 and 2.0 take none, and thinking-only (Pro) models cannot
         turn thinking off. Gemini 3 and later (including codenames) take

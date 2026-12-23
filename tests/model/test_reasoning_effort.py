@@ -265,7 +265,7 @@ def test_google_gemini_3_minimal_effort(
 )
 def test_google_gemini_3_xhigh_effort(
     model_name: str,
-    effort: str,
+    effort: Literal["xhigh", "max"],
     expected_level: ThinkingLevel,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
@@ -278,8 +278,31 @@ def test_google_gemini_3_xhigh_effort(
         )
     assert thinking_config is not None
     assert thinking_config.thinking_level == expected_level
-    lowered = expected_level is ThinkingLevel.HIGH
-    assert ("does not support xhigh thinking" in caplog.text) is lowered
+    warned = [r.getMessage() for r in caplog.records]
+    assert warned == (
+        [f"Inspect maps xhigh and max to high for model {model_name}."]
+        if expected_level is ThinkingLevel.HIGH
+        else []
+    )
+
+
+@pytest.mark.parametrize("efforts", [("xhigh", "max"), ("max", "xhigh")])
+def test_google_xhigh_lowered_warns_once_per_model(
+    efforts: tuple[Literal["xhigh", "max"], ...],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("inspect_ai._util.logger._warned", [])
+    with caplog.at_level(logging.WARNING):
+        for model_name in ("gemini-4-carbon", "gemini-4-argon", "gemini-4-carbon"):
+            for effort in efforts:
+                _google_api(model_name).chat_thinking_config(
+                    GenerateConfig(reasoning_effort=effort)
+                )
+    assert [r.getMessage() for r in caplog.records] == [
+        "Inspect maps xhigh and max to high for model gemini-4-carbon.",
+        "Inspect maps xhigh and max to high for model gemini-4-argon.",
+    ]
 
 
 def test_google_gemini_3_uses_thinking_level_not_bridge():

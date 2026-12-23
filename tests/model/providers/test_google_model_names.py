@@ -9,8 +9,9 @@ frontier so the context window (compaction) resolves correctly.
 """
 
 import pytest
+from google.genai.types import ThinkingLevel
 
-from inspect_ai.model import get_model
+from inspect_ai.model import GenerateConfig, get_model
 from inspect_ai.model._model_info import get_model_input_tokens
 from inspect_ai.model._providers._google_reasoning import (
     gemini_3_plus,
@@ -298,10 +299,18 @@ def test_codename_context_window_resolves() -> None:
         ("gemini-example-preview", "xhigh", "xhigh"),
         ("gemini-3.8-flash", "xhigh", "high"),
         ("gemini-flash-latest", "xhigh", "high"),
+        ("gemini-flash-lite-latest", "xhigh", "high"),
         ("gemini-pro-latest", "max", "high"),
+        ("gemini-4-neon-latest", "xhigh", "xhigh"),
+        ("gemini-4-carbon-001", "xhigh", "high"),
+        ("gemini-4-argon-preview", "max", "high"),
+        ("gemini-4-carbonate", "xhigh", "xhigh"),
+        ("gemini-4-watts", "max", "xhigh"),
+        ("gemini-4-example-tts", "max", "high"),
         ("gemini-nano-banana-2.1", "xhigh", "high"),
         ("gemini-nano-banana-3", "xhigh", "high"),
         ("gemini-robotics-er-2-preview", "max", "high"),
+        ("gemini-robotics-er-1.5-preview", "xhigh", "high"),
         (
             "projects/my-project/locations/us-central1/publishers/google/models/gemini-4-example",
             "xhigh",
@@ -430,4 +439,23 @@ def test_gemini_thinking_budget(
 def test_gemini_in_vertex_project_id_is_not_a_gemini_model() -> None:
     endpoint = "projects/gemini-lab/locations/us-central1/endpoints/1234567890"
     assert is_gemini(endpoint, latest=False) is False
-    assert is_gemini(f"{endpoint[:-10]}gemini-4-neon", latest=False) is True
+
+
+@pytest.mark.parametrize(
+    "project",
+    [
+        "my-project",
+        "gemini-1.5-lab",
+        "gemini-2.0-lab",
+        "gemini-2.5-lab",
+        "gemini-3-lab",
+    ],
+)
+def test_vertex_project_id_does_not_set_the_generation(project: str) -> None:
+    path = f"projects/{project}/locations/us-central1/publishers/google/models"
+    api = _api(f"vertex/{path}/gemini-4-example")
+    assert api.is_gemini_3() is False
+    config = api.chat_thinking_config(GenerateConfig(reasoning_effort="xhigh"))
+    assert config is not None
+    assert config.thinking_level == ThinkingLevel.XHIGH
+    assert config.thinking_budget is None

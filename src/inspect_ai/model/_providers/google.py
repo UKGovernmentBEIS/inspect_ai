@@ -1655,8 +1655,8 @@ class GoogleGenAIAPI(ModelAPI):
                 elif config.reasoning_effort in ("xhigh", "max") and tier == "high":
                     warn_once(
                         logger,
-                        f"Model {self.service_model_name()} does not "
-                        "support xhigh thinking; using high instead.",
+                        "Inspect maps xhigh and max to high for model "
+                        f"{self.service_model_name()}.",
                     )
                 return ThinkingConfig(
                     include_thoughts=True,
