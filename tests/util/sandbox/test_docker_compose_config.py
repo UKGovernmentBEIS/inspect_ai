@@ -760,6 +760,8 @@ DOCKER_SOCKET_MOUNTS = [
     ("/var/run", INSIDE_RUN),
     ("/var/lib/../run/docker.sock", INSIDE_RUN),
     ("/var/run/docker.sock", INSIDE_RUN),
+    ("/var/run/docker.sock.raw", INSIDE_RUN),
+    ("/run/docker.raw.sock", INSIDE_RUN),
     ("/run/containerd/containerd.sock", INSIDE_RUN),
     ("/run/user/1000", INSIDE_RUN),
     # in /run the name does not matter, and nor does whether it holds a socket
@@ -784,7 +786,7 @@ OTHER_MOUNTS = [
     ("/srv/engine.sock", "/var/run/docker.sock"),
     ("/srv/data", "/run"),
     (".", "/input"),
-    # these can hold a socket, but the path does not show it
+    # directories above a socket outside /run: see _docker_socket_access
     ("/home/me", "/input"),
     ("/home/me/.docker", "/input"),
     ("/home/me/.docker/run", "/input"),
