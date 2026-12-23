@@ -1138,6 +1138,11 @@ _REPLY_SHAPES: dict[str, list[types.Part]] = {
         _read_part(signed=True),
         _read_part("b.txt"),
     ],
+    "thought, empty signed text, signed call": [
+        types.Part(text="I should read a.txt", thought=True),
+        types.Part(text="", thought_signature=b"text-signature"),
+        _read_part(signed=True),
+    ],
 }
 """Gemini replies whose parts Gemini CLI merges in its history, or (two) leaves as they are."""
 
@@ -1145,8 +1150,8 @@ _REPLY_SHAPES: dict[str, list[types.Part]] = {
 def _gemini_cli_history(content: dict[str, Any]) -> dict[str, Any]:
     """A reply as Gemini CLI records it (`geminiChat.ts`, `processStreamResponse`, v0.68.0).
 
-    Thought parts are dropped; a non-thought text part is appended to a
-    non-empty non-thought text part before it; a call's id is prefixed with
+    Thought parts and empty text parts are dropped; a non-thought text part is
+    appended to the non-thought text part before it; a call's id is prefixed with
     its name.
     """
 
@@ -1155,7 +1160,7 @@ def _gemini_cli_history(content: dict[str, Any]) -> dict[str, Any]:
 
     parts: list[dict[str, Any]] = []
     for part in content["parts"]:
-        if part.get("thought"):
+        if part.get("thought") or part.get("text") == "":
             continue
         if "functionCall" in part:
             call = part["functionCall"]
@@ -1163,7 +1168,7 @@ def _gemini_cli_history(content: dict[str, Any]) -> dict[str, Any]:
                 **part,
                 "functionCall": {**call, "id": f"{call['name']}__{call['id']}"},
             }
-        if parts and parts[-1].get("text") and is_text(parts[-1]) and is_text(part):
+        if parts and is_text(parts[-1]) and is_text(part):
             parts[-1] = {**parts[-1], "text": parts[-1]["text"] + part["text"]}
         else:
             parts.append(part)

@@ -322,17 +322,17 @@ def _without_call_ids(content: dict[str, Any]) -> dict[str, Any]:
 def _gemini_cli_merged(content: dict[str, Any]) -> dict[str, Any]:
     """`content` as Gemini CLI sends a reply back in its history.
 
-    Gemini CLI drops thought parts and appends each non-thought text part to
-    the part before it when that is non-empty non-thought text
+    Gemini CLI drops thought parts and empty text parts, and appends each other
+    text part to the part before it when that is text
     (`geminiChat.ts`, `processStreamResponse`). So the embedded reasoning
     part (`gemini_response_from_output`) comes back joined to the text
     before it, which can change the text the reply is read back with.
     """
     parts: list[dict[str, Any]] = []
     for part in content.get("parts", []):
-        if part.get("thought"):
+        if part.get("thought") or (_is_text(part) and not part["text"]):
             continue
-        if parts and parts[-1].get("text") and _is_text(parts[-1]) and _is_text(part):
+        if parts and _is_text(parts[-1]) and _is_text(part):
             parts[-1] = {**parts[-1], "text": parts[-1]["text"] + part["text"]}
         else:
             parts.append(part)
