@@ -118,8 +118,9 @@ def _docker_socket_access(source: Any) -> str | None:
     - The mount includes `/run` or `/var/run`, or is anywhere inside them. This is
       deliberately blunt, and also blocks paths with no Docker socket, such as
       `/run/udev`, and `/var` where `/var/run` is only a symlink to `/run`.
-      Tests found working sockets at many paths in `/run`, some undocumented and
-      varying by Docker product, so a list of known paths would miss some.
+      Manual tests found working sockets at many paths in `/run`, some
+      undocumented and varying by Docker product, so a list of known paths would
+      miss some.
     - The mount is a file named like a Docker or containerd socket, for a socket
       kept elsewhere, such as `~/.docker/run/docker.sock`.
 
@@ -127,7 +128,7 @@ def _docker_socket_access(source: Any) -> str | None:
     or behind a symlink, can be missed.
 
     The directories above a socket outside `/run`, such as `~/.docker` or `~`,
-    are not blocked. With Docker Desktop on macOS they do not need to be: in
+    are not blocked. With Docker Desktop on macOS they do not need to be: in manual
     tests, only a mount of the socket file itself gave a usable socket. With
     rootless Docker on Linux without systemd, a mount of the directory can give
     one, and is missed: the path does not show which case applies, and blocking
