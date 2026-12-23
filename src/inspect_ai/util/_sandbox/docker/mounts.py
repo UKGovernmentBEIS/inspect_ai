@@ -98,14 +98,14 @@ def _reject_docker_socket_mounts(config: dict[str, Any]) -> None:
                 )
                 raise PrerequisiteError(
                     f"Docker service '{service_name}' mount '{source} -> {target}' "
-                    f"is not permitted: {reason}. A container that can connect to "
-                    "either socket controls containers on the host, even when the "
-                    "mount is read-only. Remove the mount or, if the container "
-                    "needs other files from it, mount only those. To accept this "
-                    "access for the whole Compose project, set top-level "
+                    "is not permitted, because it could give the container access "
+                    f"to a Docker or containerd socket: {reason}. Inspect checks "
+                    "only the path, so there may be no socket there. If there is, "
+                    "the container could use it to control the host, even when the "
+                    "mount is read-only. Use a different host path or, to allow "
+                    "this for the whole Compose project, set top-level "
                     "x-inspect_docker_sandbox.unsafe_allow_docker_socket_mounts "
-                    f"to literal true{make_read_only}. "
-                    "This can compromise the host.\n\n"
+                    f"to literal true{make_read_only}.\n\n"
                     "See https://inspect.aisi.org.uk/sandboxing.html#mounting-host-directories"
                 )
 
@@ -115,8 +115,9 @@ def _docker_socket_access(source: Any) -> str | None:
 
     Two rules, both on the path text:
 
-    - The mount includes `/run` or is anywhere inside it. This is deliberately
-      blunt, and also blocks paths with no Docker socket, such as `/run/udev`.
+    - The mount includes `/run` or `/var/run`, or is anywhere inside them. This is
+      deliberately blunt, and also blocks paths with no Docker socket, such as
+      `/run/udev`, and `/var` where `/var/run` is only a symlink to `/run`.
       Tests found working sockets at many paths in `/run`, some undocumented and
       varying by Docker product, so a list of known paths would miss some.
     - The mount is a file named like a Docker or containerd socket, for a socket
@@ -136,16 +137,14 @@ def _docker_socket_access(source: Any) -> str | None:
         return None
     # Docker cleans the path as text; normpath keeps a leading "//"
     path = PurePosixPath("/" + posixpath.normpath(source).lstrip("/"))
-    if path == PurePosixPath("/"):
-        return "it includes /run, where Docker and containerd keep their sockets"
-    # /var/run is a symlink to /run on Linux
-    if path.is_relative_to("/run") or path.is_relative_to("/var/run"):
-        return (
-            "Docker and containerd keep their sockets in /run, so Inspect blocks "
-            "every mount from it"
-        )
+    for run in (PurePosixPath("/run"), PurePosixPath("/var/run")):
+        if path.is_relative_to(run) or run.is_relative_to(path):
+            return (
+                "the host path includes or is inside /run or /var/run, where those "
+                "sockets are usually kept"
+            )
     if any(fnmatchcase(path.name, name) for name in _DOCKER_SOCKET_NAMES):
-        return "the host path is named like a Docker or containerd socket"
+        return "the host path is named like one of those sockets"
     return None
 
 

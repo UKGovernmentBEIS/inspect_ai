@@ -750,27 +750,28 @@ async def test_read_only_host_binds_reject_remount_privileges(
     await validate_compose_mounts(read_only_bind, "inspect-test")
 
 
-INCLUDES_RUN = "it includes /run"
-INSIDE_RUN = "blocks every mount from it"
-SOCKET_NAME = "is named like a Docker or containerd socket"
+OVERLAPS_RUN = "includes or is inside /run or /var/run"
+SOCKET_NAME = "is named like one of those sockets"
 
 DOCKER_SOCKET_MOUNTS = [
-    ("/", INCLUDES_RUN),
-    ("//", INCLUDES_RUN),
-    ("/srv/..", INCLUDES_RUN),
-    ("/run", INSIDE_RUN),
-    ("/run/", INSIDE_RUN),
-    ("//run", INSIDE_RUN),
-    ("/var/run", INSIDE_RUN),
-    ("/var/lib/../run/docker.sock", INSIDE_RUN),
-    ("/var/run/docker.sock", INSIDE_RUN),
-    ("/var/run/docker.sock.raw", INSIDE_RUN),
-    ("/run/docker.raw.sock", INSIDE_RUN),
-    ("/run/containerd/containerd.sock", INSIDE_RUN),
-    ("/run/user/1000", INSIDE_RUN),
+    ("/", OVERLAPS_RUN),
+    ("//", OVERLAPS_RUN),
+    ("/srv/..", OVERLAPS_RUN),
+    ("/var", OVERLAPS_RUN),
+    ("/var/lib/..", OVERLAPS_RUN),
+    ("/run", OVERLAPS_RUN),
+    ("/run/", OVERLAPS_RUN),
+    ("//run", OVERLAPS_RUN),
+    ("/var/run", OVERLAPS_RUN),
+    ("/var/lib/../run/docker.sock", OVERLAPS_RUN),
+    ("/var/run/docker.sock", OVERLAPS_RUN),
+    ("/var/run/docker.sock.raw", OVERLAPS_RUN),
+    ("/run/docker.raw.sock", OVERLAPS_RUN),
+    ("/run/containerd/containerd.sock", OVERLAPS_RUN),
+    ("/run/user/1000", OVERLAPS_RUN),
     # in /run the name does not matter, and nor does whether it holds a socket
-    ("/run/host-services", INSIDE_RUN),
-    ("/run/udev", INSIDE_RUN),
+    ("/run/host-services", OVERLAPS_RUN),
+    ("/run/udev", OVERLAPS_RUN),
     ("/Users/me/.docker/run/docker.sock", SOCKET_NAME),
     ("/Users/me/.docker/run/docker-proxy.sock", SOCKET_NAME),
     ("/home/me/.docker/desktop/docker.sock", SOCKET_NAME),
@@ -780,8 +781,8 @@ DOCKER_SOCKET_MOUNTS = [
 
 # (host path, container path)
 OTHER_MOUNTS = [
-    ("/var", "/host/var"),
     ("/var/lib", "/input"),
+    ("/var/log", "/input"),
     ("/var/running", "/input"),
     ("/running", "/input"),
     ("/srv/run", "/input"),
@@ -902,7 +903,7 @@ async def test_docker_socket_opt_in_keeps_writable_mounts_rejected(
     # Compose leaves read_only out of a writable mount
     del mount["read_only"]
     # the first error names both requirements, so the user can fix both at once
-    with pytest.raises(PrerequisiteError, match=INSIDE_RUN) as ex:
+    with pytest.raises(PrerequisiteError, match=OVERLAPS_RUN) as ex:
         await validate_compose_mounts(read_only_bind, "inspect-test")
     assert "unsafe_allow_docker_socket_mounts" in str(ex.value)
     assert "and make the mount read-only (add :ro)" in str(ex.value)
@@ -923,7 +924,7 @@ async def test_compose_resolved_docker_socket_mount_rejected(tmp_path: Path) -> 
     project = await ComposeProject.create(
         name="inspect-socket-mount", config=str(config)
     )
-    with pytest.raises(PrerequisiteError, match=INSIDE_RUN):
+    with pytest.raises(PrerequisiteError, match=OVERLAPS_RUN):
         await compose_services(project)
 
 
