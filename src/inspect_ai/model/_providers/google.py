@@ -1652,6 +1652,12 @@ class GoogleGenAIAPI(ModelAPI):
                         f"Model {self.service_model_name()} does not "
                         "support minimal thinking; using low instead.",
                     )
+                elif config.reasoning_effort in ("xhigh", "max") and tier == "high":
+                    warn_once(
+                        logger,
+                        f"Model {self.service_model_name()} does not "
+                        "support xhigh thinking; using high instead.",
+                    )
                 return ThinkingConfig(
                     include_thoughts=True,
                     thinking_level=ThinkingLevel(tier.upper()) if tier else None,

@@ -68,7 +68,7 @@ def gemini_version(family: str) -> tuple[int, ...] | None:
 
 
 def is_gemini(family: str, latest: bool) -> bool:
-    return "gemini-" in family or latest
+    return "gemini-" in _model_segment(family) or latest
 
 
 def is_gemini_1_5(family: str) -> bool:
@@ -113,7 +113,7 @@ def gemini_thinking_only(family: str, latest: bool) -> bool:
     """
     name = _model_segment(family)
     return gemini_has_thinking_config(family, latest) and (
-        "-pro" in name or _is_xhigh_model(family)
+        "-pro" in name or _keeps_thinking_at_zero_budget(family)
     )
 
 
@@ -141,11 +141,8 @@ def _is_gemini_helium(family: str) -> bool:
     return "gemini-helium" in _model_segment(family)
 
 
-def _is_xhigh_model(family: str) -> bool:
-    """Gemini 4 Hydrogen, Gemini 4 Neon or Gemini Helium.
-
-    These accept XHIGH and keep thinking at budget 0.
-    """
+def _keeps_thinking_at_zero_budget(family: str) -> bool:
+    """Gemini 4 Hydrogen, Gemini 4 Neon or Gemini Helium."""
     name = _model_segment(family)
     return (
         "gemini-4-hydrogen" in name
@@ -154,15 +151,34 @@ def _is_xhigh_model(family: str) -> bool:
     )
 
 
-def gemini_supports_xhigh_thinking(family: str) -> bool:
-    """Whether the model accepts thinking_level=XHIGH.
+GEMINI_WITHOUT_XHIGH = (
+    "gemini-4-argon",
+    "gemini-4-carbon",
+    "gemini-nano-banana-2.1",
+    "gemini-nano-banana-3",
+    "gemini-robotics-er-2-preview",
+)
+"""Gemini 4 models that reject XHIGH, and unversioned models documented without it."""
 
-    True only for Gemini 4 Hydrogen, Gemini 4 Neon and Gemini Helium, the
-    models documented to accept it. Argon and Carbon reject it with a 400,
-    and unverified names get `high` rather than risk one.
+
+def gemini_supports_xhigh_thinking(family: str) -> bool:
+    """Whether to send thinking_level=XHIGH for `xhigh` and `max`.
+
+    Gemini 4 and later, unversioned `gemini-*` names and codenames get it,
+    as every general release since Gemini 4 Hydrogen accepts it. Gemini 3,
+    Argon, Carbon, the unversioned models documented without it and rolling
+    `-latest` aliases get `high`.
     https://aistudio.google.com/docs/thinking
     """
-    return _is_xhigh_model(family)
+    name = _model_segment(family).lower()
+    if any(model in name for model in GEMINI_WITHOUT_XHIGH) or name.endswith("-latest"):
+        return False
+    if "gemini" not in name:
+        return gemini_is_latest(name)
+    if any(token in name for token in NON_GENERATIVE_TOKENS):
+        return False
+    version = gemini_version(family)
+    return version is None or version >= (4,)
 
 
 def gemini_thinking_level(

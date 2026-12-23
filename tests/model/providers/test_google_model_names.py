@@ -19,6 +19,7 @@ from inspect_ai.model._providers._google_reasoning import (
     gemini_thinking_budget,
     gemini_thinking_level,
     gemini_thinking_only,
+    is_gemini,
 )
 from inspect_ai.model._providers.google import GoogleGenAIAPI
 
@@ -289,7 +290,28 @@ def test_codename_context_window_resolves() -> None:
         ("gemini-3-pro", "medium", "medium"),
         ("gemini-3-pro", "high", "high"),
         ("gemini-3-pro", "xhigh", "high"),
-        ("nimbus-preview", "max", "high"),
+        ("nimbus-preview", "xhigh", "xhigh"),
+        ("nimbus-preview", "max", "xhigh"),
+        ("gemini-4-helium", "xhigh", "xhigh"),
+        ("gemini-4-example", "max", "xhigh"),
+        ("gemini-5-example", "xhigh", "xhigh"),
+        ("gemini-example-preview", "xhigh", "xhigh"),
+        ("gemini-3.8-flash", "xhigh", "high"),
+        ("gemini-flash-latest", "xhigh", "high"),
+        ("gemini-pro-latest", "max", "high"),
+        ("gemini-nano-banana-2.1", "xhigh", "high"),
+        ("gemini-nano-banana-3", "xhigh", "high"),
+        ("gemini-robotics-er-2-preview", "max", "high"),
+        (
+            "projects/my-project/locations/us-central1/publishers/google/models/gemini-4-example",
+            "xhigh",
+            "xhigh",
+        ),
+        (
+            "projects/my-project/locations/us-central1/publishers/google/models/gemini-4-carbon",
+            "xhigh",
+            "high",
+        ),
         ("gemini-3-pro", "none", None),
         ("gemini-3-pro", None, None),
     ],
@@ -403,3 +425,9 @@ def test_gemini_thinking_budget(
     family: str, effort: str | None, expected: int | None
 ) -> None:
     assert gemini_thinking_budget(effort, family) == expected
+
+
+def test_gemini_in_vertex_project_id_is_not_a_gemini_model() -> None:
+    endpoint = "projects/gemini-lab/locations/us-central1/endpoints/1234567890"
+    assert is_gemini(endpoint, latest=False) is False
+    assert is_gemini(f"{endpoint[:-10]}gemini-4-neon", latest=False) is True

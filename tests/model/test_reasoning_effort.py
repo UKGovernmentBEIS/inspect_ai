@@ -244,6 +244,44 @@ def test_google_gemini_3_minimal_effort(
     assert ("does not support minimal thinking" in caplog.text) is downgraded
 
 
+@pytest.mark.parametrize("effort", ["xhigh", "max"])
+@pytest.mark.parametrize(
+    "model_name,expected_level",
+    [
+        ("gemini-4-hydrogen", ThinkingLevel.XHIGH),
+        ("gemini-helium", ThinkingLevel.XHIGH),
+        ("gemini-4-helium", ThinkingLevel.XHIGH),
+        ("gemini-4-example", ThinkingLevel.XHIGH),
+        ("gemini-5-example", ThinkingLevel.XHIGH),
+        ("gemini-example-preview", ThinkingLevel.XHIGH),
+        ("nimbus-preview", ThinkingLevel.XHIGH),
+        ("gemini-3-pro", ThinkingLevel.HIGH),
+        ("gemini-3.8-flash", ThinkingLevel.HIGH),
+        ("gemini-4-argon", ThinkingLevel.HIGH),
+        ("gemini-4-carbon", ThinkingLevel.HIGH),
+        ("gemini-flash-latest", ThinkingLevel.HIGH),
+        ("gemini-nano-banana-3", ThinkingLevel.HIGH),
+    ],
+)
+def test_google_gemini_3_xhigh_effort(
+    model_name: str,
+    effort: str,
+    expected_level: ThinkingLevel,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("inspect_ai._util.logger._warned", [])
+    api = _google_api(model_name)
+    with caplog.at_level(logging.WARNING):
+        thinking_config = api.chat_thinking_config(
+            GenerateConfig(reasoning_effort=effort)
+        )
+    assert thinking_config is not None
+    assert thinking_config.thinking_level == expected_level
+    lowered = expected_level is ThinkingLevel.HIGH
+    assert ("does not support xhigh thinking" in caplog.text) is lowered
+
+
 def test_google_gemini_3_uses_thinking_level_not_bridge():
     """Gemini 3+ uses thinking_level directly, not the token bridge."""
     api = _google_api("gemini-3.1-pro-preview")
