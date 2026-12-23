@@ -153,7 +153,7 @@ def _keeps_thinking_at_zero_budget(family: str) -> bool:
 
 GEMINI_WITHOUT_XHIGH = re.compile(
     r"gemini-(4-argon|4-carbon|nano-banana|robotics-er)(?![a-z0-9])"
-    r"|^gemini-(flash|flash-lite|pro)-latest$"
+    r"|gemini-(flash|flash-lite|pro)-latest$"
 )
 """Gemini 4 and unversioned models that get `high` for `xhigh`.
 
@@ -174,7 +174,8 @@ def gemini_supports_xhigh_thinking(family: str) -> bool:
     name = _model_segment(family).lower()
     if "gemini" not in name:
         return gemini_is_latest(name)
-    if GEMINI_WITHOUT_XHIGH.search(name) or not set(name.split("-")).isdisjoint(
+    name = name[name.index("gemini") :]
+    if GEMINI_WITHOUT_XHIGH.match(name) or not set(name.split("-")).isdisjoint(
         NON_GENERATIVE_TOKENS
     ):
         return False
