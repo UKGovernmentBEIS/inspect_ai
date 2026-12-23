@@ -576,7 +576,13 @@ class ModelAPI(abc.ABC):
         """
         from inspect_ai.model._model_info import _get_model_info_direct
 
-        for name in (self.model_name, self.canonical_name()):
+        # the qualified name first: set_model_info() is keyed by the full
+        # provider/model string the user passes, which neither model_name
+        # (provider-stripped) nor canonical_name() (route prefix dropped,
+        # e.g. openai/azure/<deployment> -> openai/<deployment>) reproduces
+        for name in (self.qualified_model_name, self.model_name, self.canonical_name()):
+            if name is None:
+                continue
             info = _get_model_info_direct(name)
             if info is not None and info.family:
                 return info.family
