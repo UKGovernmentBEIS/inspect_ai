@@ -122,12 +122,15 @@ def _docker_socket_access(source: Any) -> str | None:
     - The mount is a file named like a Docker or containerd socket, for a socket
       kept elsewhere, such as `~/.docker/run/docker.sock`.
 
+    This is best-effort: a socket can be at any path, so one in an unusual place,
+    or behind a symlink, can be missed.
+
     The directories above a socket outside `/run`, such as `~/.docker` or `~`,
     are not blocked. With Docker Desktop on macOS they do not need to be: in
     tests, only a mount of the socket file itself gave a usable socket. With
     rootless Docker on Linux without systemd, a mount of the directory can give
-    one. That is a known gap: the path does not show which case applies, and
-    blocking it would reject every mount of a home directory.
+    one, and is missed: the path does not show which case applies, and blocking
+    it would reject every mount of a home directory.
     """
     if not isinstance(source, str) or not source.startswith("/"):
         return None
