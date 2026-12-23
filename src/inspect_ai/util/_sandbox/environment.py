@@ -278,6 +278,10 @@ class SandboxEnvironment(abc.ABC):
         such as JSON. For large output, write to a file and use `read_file()`,
         which always raises `OutputLimitExceededError` when the limit is exceeded.
 
+        Cancelling the call does not guarantee that the command is stopped: this
+        depends on the sandbox provider. If command termination is essential,
+        consider using `exec_remote()`.
+
         Provider requirement: `cmd[0]` is resolved through the sandbox's own
         `PATH` (with `env` applied first, when the provider can), which is what
         the agent's commands expect. Any command the provider itself inserts

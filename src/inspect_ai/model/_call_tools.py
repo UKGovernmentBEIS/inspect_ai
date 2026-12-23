@@ -800,7 +800,11 @@ async def _execute_tools_impl(
                     event._set_result(
                         result="",
                         truncated=None,
-                        error=ToolCallError("cancelled", "Tool call was cancelled."),
+                        error=ToolCallError(
+                            "cancelled",
+                            "Tool call was cancelled. Any sandbox command it "
+                            "started may still be running.",
+                        ),
                         working_time=working_time,
                         agent=None,
                         failed=True,
