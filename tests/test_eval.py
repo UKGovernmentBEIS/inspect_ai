@@ -4235,3 +4235,169 @@ async def test_cancel_between_epochs_writes_log(
     assert log.status == "cancelled"
     assert log.results is None
     assert log.reductions is None
+
+
+async def test_cancelled_eval_returns_cancelled_log(tmp_path: Path) -> None:
+    """A run cancelled from outside returns the cancelled log it wrote.
+
+    Regression test for #4859: on asyncio the written log was dropped and
+    eval() returned an empty list.
+    """
+    from inspect_ai.log import list_eval_logs_async, read_eval_log_async
+
+    scopes: list[anyio.CancelScope] = []
+
+    @solver
+    def cancel_scope_solver() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            scopes[0].cancel()
+            await anyio.sleep_forever()
+            return state
+
+        return solve
+
+    with anyio.CancelScope() as scope:
+        scopes.append(scope)
+        logs = await eval_async(
+            Task(dataset=[Sample(input="x")], solver=cancel_scope_solver()),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+            ctl_server=False,
+        )
+
+    assert [log.status for log in logs] == ["cancelled"]
+    (log_info,) = await list_eval_logs_async(str(tmp_path))
+    on_disk = await read_eval_log_async(log_info)
+    assert on_disk.status == "cancelled"
+    assert logs[0].eval.eval_id == on_disk.eval.eval_id
+
+
+async def test_cancelled_eval_keeps_completed_and_cancelled_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run cancelled mid-task returns both the completed and cancelled logs.
+
+    Regression test for #4859: a task that finished before the cancellation
+    and the running task whose log was written on cancellation must both be
+    returned, in result order.
+    """
+    from inspect_ai.hooks import _hooks
+
+    scopes: list[anyio.CancelScope] = []
+    second_started = anyio.Event()
+    cancelled_from: list[str] = []
+
+    class CancelOnTaskEnd(Hooks):
+        async def on_task_end(self, data: Any) -> None:
+            if data.log.eval.task == "completed_task" and not cancelled_from:
+                cancelled_from.append(data.log.eval.task)
+                scopes[0].cancel()
+
+    @solver
+    def wait_for_sibling() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            second_started.set()
+            await anyio.sleep_forever()
+            return state
+
+        return solve
+
+    @solver
+    def quick_after_sibling() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await second_started.wait()
+            return state
+
+        return solve
+
+    with (
+        _registered_hook(
+            CancelOnTaskEnd,
+            "cancel_on_task_end",
+            "Cancels the run when the completed task ends.",
+        ) as registered,
+        monkeypatch.context() as patch,
+    ):
+        patch.setattr(_hooks, "get_all_hooks", lambda: registered)
+        with anyio.CancelScope() as scope:
+            scopes.append(scope)
+            logs = await eval_async(
+                [
+                    Task(
+                        dataset=[Sample(input="x", id="a")],
+                        solver=quick_after_sibling(),
+                        name="completed_task",
+                    ),
+                    Task(
+                        dataset=[Sample(input="x", id="b")],
+                        solver=wait_for_sibling(),
+                        name="cancelled_task",
+                    ),
+                    Task(
+                        dataset=[Sample(input="x", id="c")],
+                        solver=quick_after_sibling(),
+                        name="queued_task",
+                    ),
+                ],
+                model="mockllm/model",
+                log_dir=str(tmp_path),
+                max_tasks=2,
+                ctl_server=False,
+            )
+
+    assert cancelled_from == ["completed_task"]
+    assert [log.eval.task for log in logs] == ["completed_task", "cancelled_task"]
+    assert [log.status for log in logs] == ["success", "cancelled"]
+
+
+async def test_cancelled_eval_retry_returns_cancelled_log(tmp_path: Path) -> None:
+    """A retry interrupted by a run cancellation returns its cancelled log.
+
+    Regression test for #4859: the retry raised IndexError because eval()
+    returned no logs for the cancelled attempt.
+    """
+    from inspect_ai import eval_retry_async
+    from inspect_ai.scorer import includes
+
+    scopes: list[anyio.CancelScope] = []
+    attempts: list[int] = []
+
+    @solver
+    def fail_then_cancel() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise RuntimeError("first attempt fails")
+            scopes[0].cancel()
+            await anyio.sleep_forever()
+            return state
+
+        return solve
+
+    @task
+    def retry_cancelled_task() -> Task:
+        return Task(
+            dataset=[Sample(input="x", target="x", id="s1")],
+            solver=fail_then_cancel(),
+            scorer=includes(),
+            name="retry_cancelled_task",
+        )
+
+    failed = await eval_async(
+        retry_cancelled_task(),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        ctl_server=False,
+    )
+    assert [log.status for log in failed] == ["error"]
+
+    with anyio.CancelScope() as scope:
+        scopes.append(scope)
+        retried = await eval_retry_async(
+            failed,
+            log_dir=str(tmp_path),
+            ctl_server=False,
+        )
+
+    assert attempts == [1, 1]
+    assert [log.status for log in retried] == ["cancelled"]

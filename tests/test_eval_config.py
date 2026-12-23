@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import anyio
 import pytest
 from click.testing import CliRunner, Result
 from pydantic import ValidationError
@@ -17,12 +18,14 @@ from inspect_ai._cli.eval import (
     eval_set_command,
     merge_run_config_params,
 )
+from inspect_ai._util.background import background_task_group
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.approval._policy import ApprovalPolicyConfig
 from inspect_ai.dataset import Sample
 from inspect_ai.log import EvalLog
 from inspect_ai.log._file import list_eval_logs, read_eval_log
 from inspect_ai.model import CachePolicy, GenerateConfig, get_model
+from inspect_ai.scorer import includes
 from inspect_ai.solver import (
     Solver,
     SolverSpec,
@@ -1204,6 +1207,87 @@ def eval_config_always_error_solver():
         raise RuntimeError("intentional failure for eval-retry test")
 
     return solve
+
+
+@solver
+def cancel_cli_solver():
+    async def solve(state, generate):
+        tg = background_task_group()
+        assert tg is not None
+        tg.cancel_scope.cancel()
+        await anyio.sleep_forever()
+        return state
+
+    return solve
+
+
+@task
+def cancel_cli_task() -> Task:
+    return Task(
+        dataset=[Sample(input="x", target="x", id="s1")],
+        solver=cancel_cli_solver(),
+        scorer=includes(),
+        name="cancel_cli_task",
+    )
+
+
+def test_eval_cli_cancelled_run_exits_nonzero(tmp_path: Path) -> None:
+    """A cancelled run exits non-zero instead of reporting success.
+
+    Regression test for #4859: the cancelled log was dropped, so the CLI
+    returned exit code 0.
+    """
+    log_dir = tmp_path / "logs"
+    result = run_eval_cli(
+        [
+            "tests/test_eval_config.py@cancel_cli_task",
+            "--model",
+            "mockllm/model",
+            "--log-dir",
+            log_dir.as_posix(),
+            "--display",
+            "none",
+        ]
+    )
+
+    assert result.exit_code != 0
+    assert isinstance(result.exception, SystemExit)
+    (log_info,) = list_eval_logs(log_dir.as_posix())
+    assert read_eval_log(log_info).status == "cancelled"
+
+
+def test_eval_retry_cli_cancelled_run_exits_nonzero(tmp_path: Path) -> None:
+    """A retry that returns a cancelled log exits non-zero."""
+    log_dir = tmp_path / "logs"
+    first = run_eval_cli(
+        [
+            "tests/test_eval_config.py@cancel_cli_task",
+            "--model",
+            "mockllm/model",
+            "--log-dir",
+            log_dir.as_posix(),
+            "--display",
+            "none",
+        ]
+    )
+    assert first.exit_code != 0
+    (log_info,) = list_eval_logs(log_dir.as_posix())
+    log = read_eval_log(log_info)
+    assert log.status == "cancelled"
+
+    with patch.object(cli_eval, "eval_retry", return_value=[log]):
+        result = run_eval_retry_cli(
+            [
+                log_info.name,
+                "--log-dir",
+                log_dir.as_posix(),
+                "--display",
+                "none",
+            ]
+        )
+
+    assert result.exit_code != 0
+    assert isinstance(result.exception, SystemExit)
 
 
 @task
