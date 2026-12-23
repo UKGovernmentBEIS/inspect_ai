@@ -643,7 +643,7 @@ def server_tool_results_as_sent(
             if isinstance(read[i], _RESULT_PARTS):
                 after.setdefault(last, []).append(parts[i])
             else:
-                last = max(last, i)
+                last = i
         turn.clear()
 
     last_position = -1
