@@ -446,7 +446,7 @@ These checks only cover mounts. Compose options that grant host access directly,
 
 Read-only stops an agent from writing, not from reading: it can read everything in the directory, and what it reads can leave through the model's context, the log or the network. Don't mount your home directory, credential directories (such as `~/.ssh`, `~/.aws` or `~/.config/gcloud`), or a project directory with secrets in it (such as a `.env` file).
 
-A read-only mount does not stop a container connecting to a Unix socket in the mounted directory. Inspect checks only for the paths listed above. Any other socket gives the sandbox whatever the program behind it offers. With an SSH agent's socket, for example, it can authenticate to other machines as you without reading your keys.
+A read-only mount does not stop a container connecting to a Unix socket in the mounted directory. Inspect checks only for the paths listed above. A socket at any other path gives the sandbox whatever the program behind it offers. With an SSH agent's socket, for example, it can authenticate to other machines as you without reading your keys.
 
 [`Sample.files`](#files) copies only the paths you list (directories recursively); keep secrets out of those too. Inspect reads all of a sample's files into memory before copying them, so use it for small inputs. For large inputs, build them into the image or use a read-only mount. For writable data, use `Sample.files` or a [Docker-managed volume](#infrastructure).
 
