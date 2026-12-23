@@ -1612,3 +1612,16 @@ class TestServedModelPricing:
             with pytest.raises(LimitExceededError) as exc_info:
                 self._record([("served/pricier", self._usage(3, 4))])
         assert exc_info.value.value == pytest.approx(0.014)
+
+
+class TestModelFamilyQualifiedName:
+    def test_family_registered_under_full_model_name(self):
+        # set_model_info() is keyed by the full provider/model string, but
+        # model_name is provider-stripped and canonical_name() drops route
+        # prefixes (openai/azure/<deployment>), so model_family() must also
+        # look up the qualified name.
+        set_model_info(
+            "noload/azure/my-deploy", ModelInfo(family="gpt-5.4-mini")
+        )
+        model = get_model("noload/azure/my-deploy")
+        assert model.api.model_family() == "gpt-5.4-mini"
