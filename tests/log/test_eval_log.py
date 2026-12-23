@@ -3065,6 +3065,11 @@ def _spy_s3(
     return calls, failures
 
 
+async def _s3_etag(location: str) -> str | None:
+    async with AsyncFilesystem() as fs:
+        return (await fs.info(location)).etag
+
+
 def _uploaded_bytes(calls: list[tuple[str, dict[str, Any]]]) -> int:
     return sum(
         len(kwargs["Body"])
@@ -3167,7 +3172,7 @@ async def test_seeded_start_flush_composes_from_s3_prior(
         assert len(copies) > 1
         # only the new tail is uploaded, however large the prior
         assert _uploaded_bytes(calls) < 1024 * 1024 < prior_size
-        assert zip_log._etag == (await AsyncFilesystem().info(location)).etag
+        assert zip_log._etag == await _s3_etag(location)
     else:
         assert copies == []
     header = await read_eval_log_async(location, header_only=True)
@@ -3642,7 +3647,7 @@ async def test_s3_flushes_compose_onto_the_log_own_object(
                 location, cast(str, zip_log._etag), zip_log._zip.start_dir
             )
             assert prefix.length >= S3_COMPOSE_MIN_PREFIX
-            assert zip_log._etag == (await AsyncFilesystem().info(location)).etag
+            assert zip_log._etag == await _s3_etag(location)
         else:
             # trio keeps whole-file uploads
             assert prefix is None
@@ -3674,7 +3679,7 @@ async def test_s3_finish_composes_unless_the_log_is_compacted(
     assert {s.id: s.input for s in log.samples}[1] == "one again"
     assert {s.id for s in log.samples} == {1, 2}
     assert final.etag is not None
-    assert final.etag == (await AsyncFilesystem().info(location)).etag
+    assert final.etag == await _s3_etag(location)
 
     # the conditional header write accepts the ETag the finish returned
     log.eval.metadata = {"edited": True}
