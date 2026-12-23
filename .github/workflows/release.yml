@@ -58,7 +58,7 @@ jobs:
     steps:
       - id: release
         if: ${{ !inputs.tag }}
-        uses: googleapis/release-please-action@21a2b05a5faf3c5fea4996318c611f7d506ce848 # v5.0.1
+        uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
         with:
           # No release-type input: with a manifest it would override the
           # config file's package options.
@@ -279,7 +279,7 @@ jobs:
     timeout-minutes: 5
     permissions: {}
     steps:
-      - uses: meridianlabs-ai/actions/slack-approval-ping@f9ab97ea6a6d989197243d99f1526d01ff90ce09 # main, 2026-11-02
+      - uses: meridianlabs-ai/actions/slack-approval-ping@3600437e862510966101566e3d02213d6f7e7fc7 # main, 2026-11-02
         with:
           webhook: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
           approvers: "jjallaire dragonstyle epatey"
@@ -328,7 +328,7 @@ jobs:
             echo "$delimiter"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: meridianlabs-ai/actions/slack-release-announce@f9ab97ea6a6d989197243d99f1526d01ff90ce09 # main, 2026-11-02
+      - uses: meridianlabs-ai/actions/slack-release-announce@3600437e862510966101566e3d02213d6f7e7fc7 # main, 2026-11-02
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
           title: ":rocket: inspect-ai ${{ needs.release-please.outputs.tag }} released"
@@ -372,7 +372,7 @@ jobs:
       contents: read
       pages: write
       id-token: write
-    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@f9ab97ea6a6d989197243d99f1526d01ff90ce09 # main, 2026-11-18
+    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@3600437e862510966101566e3d02213d6f7e7fc7 # main, 2026-11-18
     with:
       tag: ${{ needs.release-please.outputs.tag }}
       python-version: "3.11"
