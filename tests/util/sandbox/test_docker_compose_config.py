@@ -613,6 +613,10 @@ async def test_managed_volumes_supported_without_daemon() -> None:
     )
 
 
+# for tests of write access that mount a temporary directory: it can be in /run
+ALLOW_SOCKET = {"unsafe_allow_docker_socket_mounts": True}
+
+
 @pytest.fixture
 def read_only_bind() -> dict[str, Any]:
     return {
@@ -838,6 +842,8 @@ async def test_docker_socket_check_reads_only_compose_paths(
 ) -> None:
     # the Docker host resolves the path, so the local filesystem and
     # environment must not change the answer
+    if tmp_path.is_relative_to("/run"):
+        pytest.skip("the temporary directory is in /run, which is blocked by path")
     link = tmp_path / "link"
     try:
         link.symlink_to("/var/run/docker.sock")
@@ -953,6 +959,7 @@ async def test_mount_policy_uses_resolved_sample_metadata(
     config = tmp_path / "compose.yaml"
     config.write_text(
         "services:\n  default:\n    image: alpine\n    volumes:\n      - ./data:/data:${SAMPLE_METADATA_MOUNT_MODE:-ro}\n"
+        "x-inspect_docker_sandbox:\n  unsafe_allow_docker_socket_mounts: true\n"
     )
     for mode in ["ro", "rw"]:
         project = await ComposeProject.create(
@@ -1028,7 +1035,8 @@ async def test_host_mount_attacks_require_opt_in(attack: str, tmp_path: Path) ->
                 "network_mode": "none",
                 "volumes": [f"{exposed}:/host", f"{exposed / 'data'}:/data:ro"],
             }
-        }
+        },
+        "x-inspect_docker_sandbox": ALLOW_SOCKET,
     }
     config_file.write_text(yaml.safe_dump(config))
     rejected = await ComposeProject.create(
@@ -1105,6 +1113,7 @@ async def test_read_only_host_and_managed_volume_runtime(tmp_path: Path) -> None
                 }
             },
             "volumes": {"output": {}},
+            "x-inspect_docker_sandbox": ALLOW_SOCKET,
         }
     )
     project = await ComposeProject.create(

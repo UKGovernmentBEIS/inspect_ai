@@ -438,7 +438,7 @@ Inspect also rejects read-only host mounts if the service's privileges or mount 
 Inspect blocks host mounts, even read-only ones, that could put the Docker or containerd socket inside a container. A container that can connect to either socket controls containers on the host, and `:ro` does not prevent connecting. Inspect blocks a mount in a service's `volumes` when its host path is:
 
 - `/`, `/run` or `/var/run`, or anything inside `/run` or `/var/run`. Docker and containerd keep their sockets there. This is deliberately strict: it also blocks paths with no Docker socket, such as `/run/udev`. The socket paths vary between Docker products, so a list of known paths would miss some.
-- A file named `docker*.sock` or `containerd*.sock` anywhere else, such as `~/.docker/run/docker.sock`.
+- A file named `docker*.sock` or `containerd*.sock` at any other Linux or macOS path, such as `~/.docker/run/docker.sock`.
 
 This check is best-effort. Inspect compares only the text of the host path, without looking at the files or following symlinks, so it can miss a socket kept in an unusual place outside `/run`. For example, rootless Docker on a Linux machine without systemd can keep its socket in `~/.docker/run`, and Inspect does not block a mount of `~` or `~/.docker`. Inspect also does not check other ways to give a container the socket, for example `use_api_socket: true` or a `secrets` entry whose file is the socket.
 
