@@ -110,6 +110,7 @@ addopts = "-ra --doctest-modules --color=yes --dist worksteal"
 testpaths = ["tests"]
 doctest_optionflags = ["NORMALIZE_WHITESPACE", "IGNORE_EXCEPTION_DETAIL"]
 norecursedirs = [
+  ".hypothesis",
   "tests/test_helpers",
   "tests/test_package",
   "tests/test_task_list",
@@ -236,6 +237,7 @@ dev = [
   "griffe>=2",
   "groq>=0.28.0",
   "huggingface_hub>=1.6.0",
+  "hypothesis",
   "inspect-scout>=0.5.5",
   "inspect-sentinel>=0.5.1",
   "ipython",
