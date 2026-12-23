@@ -138,7 +138,7 @@ def my_agent(tools: Sequence[Tool | ToolDef | ToolSource]):
 
 ## Remote MCP
 
-[OpenAI](https://platform.openai.com/docs/guides/tools-remote-mcp) and [Anthropic](https://docs.anthropic.com/en/docs/agents-and-tools/remote-mcp-servers) both provide a facility for HTTP-based MCP Servers to be called remotely by the model provider. This is especially useful for scenarios where you want the model to make a series of tool calls in a single generation (e.g. when you want to provide custom tools to a deep research model).
+[OpenAI](https://platform.openai.com/docs/guides/tools-remote-mcp), [Anthropic](https://docs.anthropic.com/en/docs/agents-and-tools/remote-mcp-servers), and [Google](https://aistudio.google.com/docs/interactions-overview) (via the Gemini Interactions API) provide a facility for HTTP-based MCP Servers to be called remotely by the model provider. This is especially useful for scenarios where you want the model to make a series of tool calls in a single generation (e.g. when you want to provide custom tools to a deep research model).
 
 You can specify that you'd like an HTTP-based MCP Server to be executed remotely by passing the `execution="remote"` option. For example:
 

@@ -54,6 +54,7 @@ from inspect_ai.tool._mcp._remote import (
     _anthropic_request_options_redactor,
     redact_anthropic_mcp_servers,
     redact_grok_mcp_tools,
+    redact_interactions_mcp_tools,
     redact_responses_mcp_tools,
 )
 from inspect_ai.tool._tool_info import REDACTED
@@ -74,9 +75,102 @@ def test_anthropic_remote_mcp() -> None:
 
 
 @skip_if_no_google
+@pytest.mark.flaky  # deepwiki sometimes causes this to fail with rate limit errors
 def test_google_remote_mcp() -> None:
+    check_remote_mcp("google/gemini-3.1-flash-lite")
+
+
+def test_google_remote_mcp_disabled_without_interactions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+    monkeypatch.delenv("GOOGLE_USE_ADC", raising=False)
     with pytest.raises(RuntimeError, match="Remote MCP"):
-        check_remote_mcp("google/gemini-3.1-flash-lite", debug_errors=True)
+        check_remote_mcp(
+            "google/gemini-3.1-flash-lite",
+            debug_errors=True,
+            model_args={"interactions_api": False, "api_key": "test-key"},
+        )
+
+
+@pytest.mark.parametrize("tools", ["*", "bash"], ids=["all-tools", "other-tools"])
+async def test_google_remote_mcp_refused_under_approval_policy(
+    monkeypatch: pytest.MonkeyPatch, tools: str
+) -> None:
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+    monkeypatch.delenv("GOOGLE_USE_ADC", raising=False)
+    async with get_model(
+        "google/gemini-4-hydrogen",
+        api_key="test",
+        interactions_api=True,
+        memoize=False,
+    ) as model:
+        with approval([ApprovalPolicy(auto_approver(), tools)]):
+            with pytest.raises(RuntimeError, match="Remote MCP server 'deepwiki'"):
+                await model.generate("Search the MCP spec.", tools=[deepwiki_server()])
+
+
+def test_redact_interactions_mcp_tools_nested_and_copy_on_write() -> None:
+    plain: dict[str, Any] = {
+        "tools": [{"type": "google_search"}],
+        "webhook_config": {"uris": ["https://hooks.example.com/callback"]},
+    }
+    assert redact_interactions_mcp_tools(plain) is plain
+
+    nested: dict[str, Any] = {
+        "error": {
+            "details": [
+                {
+                    "type": "mcp_server",
+                    "name": "srv",
+                    "url": "https://user:pass@mcp.example.com/mcp?token=query-secret&v=1",
+                    "headers": {"Authorization": "Bearer secret-tok"},
+                }
+            ]
+        },
+        "webhook_config": {
+            "uris": [
+                "https://hookuser:hookpass@hooks.example.com/cb",
+                "https://hooks.example.com/cb?sig=hook-sig&env=prod",
+            ]
+        },
+    }
+    redacted = redact_interactions_mcp_tools(nested)
+    assert redacted is not nested
+    dumped = json.dumps(redacted)
+    assert "secret-tok" not in dumped
+    assert "user:pass" not in dumped
+    assert "query-secret" not in dumped
+    assert "hookuser:hookpass" not in dumped
+    assert "hook-sig" not in dumped
+    assert "v=1" in dumped
+    assert "env=prod" in dumped
+    assert redacted["error"]["details"][0]["headers"]["Authorization"] == REDACTED
+    # Original payload is never mutated in place.
+    assert (
+        nested["error"]["details"][0]["headers"]["Authorization"] == "Bearer secret-tok"
+    )
+
+    # Tuple containers (e.g. passed via Python extra_body) are also redacted.
+    plain_tuple: dict[str, Any] = {
+        "webhook_config": {"uris": ("https://hooks.example.com/callback",)},
+    }
+    assert redact_interactions_mcp_tools(plain_tuple) is plain_tuple
+    secret_tuple: dict[str, Any] = {
+        "tools": (
+            {
+                "type": "mcp_server",
+                "name": "srv",
+                "url": "https://mcp.example.com/mcp?api_key=tuple-key",
+            },
+        ),
+        "webhook_config": {"uris": ("https://hooks.example.com/cb?sig=tuple-sig",)},
+    }
+    redacted_tuple = redact_interactions_mcp_tools(secret_tuple)
+    assert isinstance(redacted_tuple["tools"], tuple)
+    assert isinstance(redacted_tuple["webhook_config"]["uris"], tuple)
+    assert "tuple-key" not in json.dumps(redacted_tuple)
+    assert "tuple-sig" not in json.dumps(redacted_tuple)
 
 
 # doesn't appear to be enabled server-side right now
@@ -86,7 +180,11 @@ def test_google_remote_mcp() -> None:
 #     check_remote_mcp("grok/grok-4-1-fast")
 
 
-def check_remote_mcp(model: str, debug_errors: bool = False) -> None:
+def check_remote_mcp(
+    model: str,
+    debug_errors: bool = False,
+    model_args: dict[str, Any] | None = None,
+) -> None:
     deepwiki = mcp_server_http(
         name="deepwiki", url="https://mcp.deepwiki.com/mcp", execution="remote"
     )
@@ -100,7 +198,9 @@ def check_remote_mcp(model: str, debug_errors: bool = False) -> None:
         solver=[use_tools(deepwiki), generate()],
     )
 
-    log = eval(task, model=model, debug_errors=debug_errors)[0]
+    log = eval(
+        task, model=model, model_args=model_args or {}, debug_errors=debug_errors
+    )[0]
     assert log.status == "success"
     assert log.samples
     content = log.samples[0].output.message.content

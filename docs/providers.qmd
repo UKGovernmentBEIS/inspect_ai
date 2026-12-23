@@ -419,6 +419,35 @@ If you have authorised the CLI then no additional auth is needed for the model A
 
 You can optionally specify a custom `GOOGLE_VERTEX_BASE_URL` to override the default base URL for Vertex.
 
+### Interactions API {#google-interactions-api}
+
+You can route Gemini Developer API (`google/<model>`) and Vertex AI (`google/vertex/<model>`) requests through Google's [Interactions API](https://aistudio.google.com/docs/interactions-overview) with `-M interactions_api=true`:
+
+``` bash
+# Gemini Developer API
+inspect eval task.py --model google/gemini-4-hydrogen -M interactions_api=true
+
+# Vertex AI (requires Application Default Credentials and a supported location such as global, us, or eu)
+inspect eval task.py --model google/vertex/gemini-4-hydrogen \
+   -M interactions_api=true -M project=project-12345 -M location=global
+```
+
+Vertex Express Mode API keys are not supported by Vertex AI's Interactions endpoint; authenticate with ADC (`gcloud auth application-default login` or attached service-account credentials).
+
+The Google provider requires `google-genai>=3.6.0`. The following custom model args (`-M`) configure Interactions behavior:
+
+| Option | Description |
+|-----------------------|---------------------------------------------------|
+| `interactions_api` | `true` forces Interactions, `false` forces GenerateContent, and unset (`null`) stays on GenerateContent unless an Interactions-only feature is active: `interactions_store=true`, `background=true`, `service_tier`, Interactions-only `safety_settings` (`jailbreak`, `image_hate`, `image_dangerous_content`, `image_harassment`, `image_sexually_explicit`), `extra_body` keys (`previous_interaction_id`, `agent`, `agent_config`, `environment`, `service_tier`, `store=true`, `background=true`), or (when `internal_tools` is not `false`) active `execution="remote"` MCP servers (`mcp_server_http()` / `mcp_server_sse()`), `file_search`, `url_context`, or `google_maps` tools. |
+| `interactions_store` | Store interactions server-side (`true` or `false`). Defaults to `false`, except when `background=true` or `previous_interaction_id` is set (which require `store=true`) or on `agent` requests (where `store` is omitted if unset). When `true`, multi-turn conversations pass `previous_interaction_id` when prior message history (including system messages), model, endpoint, and credentials match, and fall back to full replay if history is edited or compacted. |
+| `background` | Run the interaction asynchronously (`true` or `false`, requires `interactions_store` not `false`) and poll `interactions.get` until completion, cancelling only on caller cancellation or timeout expiry. |
+| `service_tier` | Optional serving tier (trimmed and lowercased, for example `standard`, `flex`, `priority`, or `deferred` on Vertex AI). |
+| `streaming` | Enable or disable SSE streaming (`true`, `false`, or `auto`). Under `auto`, streaming stays off for `background=true`, `agent`, and `service_tier="deferred"` requests. |
+
+: {tbl-colwidths="\[35,65\]"}
+
+When `safety_settings` is not specified, Interactions requests disable the four shared harm categories (`dangerous_content`, `harassment`, `hate_speech`, and `sexually_explicit`) with threshold `off`. Model-arg `-M safety_settings` entries merge onto those defaults and expand Inspect shorthands (passing unrecognized categories or thresholds through directly), while `extra_body.safety_settings` replaces the list and non-Inspect-owned `extra_body` fields pass through verbatim. Inspect materializes media inputs (image, document, audio, and video) to inline data URIs and sends them inline up to the API's 20 MB request limit, and server-side and native tools (`web_search`, `code_execution`, `computer_use`, remote MCP servers, `url_context`, `file_search`, and `google_maps`) round-trip automatically. Batch mode is not supported (raises `NotImplementedError`), and GenerateContent-only fields (`top_k`, `frequency_penalty`, `presence_penalty`, `logprobs`, `top_logprobs`, `logit_bias`, `num_choices > 1`, `reasoning_tokens`, and `video_metadata`) emit a one-time warning and are omitted. Document tool results and model-level tool requirement declarations enable automatically when Interactions is configured on the model instance (for example `-M interactions_api=true`, `interactions_store=true`, `background=true`, `service_tier`, or Interactions-only `safety_settings`); pass `-M interactions_api=true` if you need document tool results during per-request auto-routing.
+
 ### Safety Settings {#safety-settings}
 
 Google models make available [safety settings](https://ai.google.dev/gemini-api/docs/safety-settings) that you can adjust to determine what sorts of requests will be handled (or refused) by the model. The five categories of safety settings are as follows:
