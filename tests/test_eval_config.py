@@ -1290,6 +1290,67 @@ def test_eval_retry_cli_cancelled_run_exits_nonzero(tmp_path: Path) -> None:
     assert isinstance(result.exception, SystemExit)
 
 
+def test_eval_cli_cancelled_run_json_exits_nonzero_without_done(
+    tmp_path: Path,
+) -> None:
+    """`inspect eval --json` emits no `done` record and exits non-zero on cancel."""
+    log_dir = tmp_path / "logs"
+    result = run_eval_cli(
+        [
+            "tests/test_eval_config.py@cancel_cli_task",
+            "--model",
+            "mockllm/model",
+            "--log-dir",
+            log_dir.as_posix(),
+            "--json",
+        ]
+    )
+
+    assert result.exit_code != 0
+    assert isinstance(result.exception, SystemExit)
+    assert '"event": "done"' not in result.output
+    assert '"event": "done"' not in result.stdout
+    (log_info,) = list_eval_logs(log_dir.as_posix())
+    assert read_eval_log(log_info).status == "cancelled"
+
+
+def test_eval_retry_cli_cancelled_run_json_exits_nonzero_without_done(
+    tmp_path: Path,
+) -> None:
+    """`inspect eval-retry --json` emits no `done` record and exits non-zero on cancel."""
+    log_dir = tmp_path / "logs"
+    first = run_eval_cli(
+        [
+            "tests/test_eval_config.py@cancel_cli_task",
+            "--model",
+            "mockllm/model",
+            "--log-dir",
+            log_dir.as_posix(),
+            "--display",
+            "none",
+        ]
+    )
+    assert first.exit_code != 0
+    (log_info,) = list_eval_logs(log_dir.as_posix())
+    log = read_eval_log(log_info)
+    assert log.status == "cancelled"
+
+    with patch.object(cli_eval, "eval_retry", return_value=[log]):
+        result = run_eval_retry_cli(
+            [
+                log_info.name,
+                "--log-dir",
+                log_dir.as_posix(),
+                "--json",
+            ]
+        )
+
+    assert result.exit_code != 0
+    assert isinstance(result.exception, SystemExit)
+    assert '"event": "done"' not in result.output
+    assert '"event": "done"' not in result.stdout
+
+
 @task
 def eval_config_failing_error_flags_task() -> Task:
     """Always errors, with the positive error flags set in its own definition.

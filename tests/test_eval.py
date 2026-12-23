@@ -4401,3 +4401,72 @@ async def test_cancelled_eval_retry_returns_cancelled_log(tmp_path: Path) -> Non
 
     assert attempts == [1, 1]
     assert [log.status for log in retried] == ["cancelled"]
+
+
+async def test_cancelled_eval_retry_does_not_start_next_log(tmp_path: Path) -> None:
+    """A retry cancelled while processing one log does not start the next.
+
+    eval_retry([log1, log2]) must stop after the log whose retry returned a
+    cancelled log instead of starting another eval under the cancelled run.
+    """
+    from inspect_ai import eval_retry_async
+    from inspect_ai.scorer import includes
+
+    scopes: list[anyio.CancelScope] = []
+    started: list[str] = []
+    failed_once: set[str] = set()
+
+    def make_solver(label: str) -> Solver:
+        @solver(name=f"retry_stop_solver_{label}")
+        def stop_solver() -> Solver:
+            async def solve(state: TaskState, generate: Generate) -> TaskState:
+                started.append(label)
+                if label not in failed_once:
+                    failed_once.add(label)
+                    raise RuntimeError(f"{label} first attempt fails")
+                if label == "a":
+                    scopes[0].cancel()
+                    await anyio.sleep_forever()
+                return state
+
+            return solve
+
+        return stop_solver()
+
+    @task
+    def retry_stop_task_a() -> Task:
+        return Task(
+            dataset=[Sample(input="x", target="x", id="s1")],
+            solver=make_solver("a"),
+            scorer=includes(),
+            name="retry_stop_task_a",
+        )
+
+    @task
+    def retry_stop_task_b() -> Task:
+        return Task(
+            dataset=[Sample(input="x", target="x", id="s1")],
+            solver=make_solver("b"),
+            scorer=includes(),
+            name="retry_stop_task_b",
+        )
+
+    failed = await eval_async(
+        [retry_stop_task_a(), retry_stop_task_b()],
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        ctl_server=False,
+    )
+    assert [log.status for log in failed] == ["error", "error"]
+
+    started.clear()
+    with anyio.CancelScope() as scope:
+        scopes.append(scope)
+        retried = await eval_retry_async(
+            failed,
+            log_dir=str(tmp_path),
+            ctl_server=False,
+        )
+
+    assert started == ["a"]
+    assert [log.status for log in retried] == ["cancelled"]
