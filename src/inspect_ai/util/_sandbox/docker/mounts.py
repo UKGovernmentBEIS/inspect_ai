@@ -2,6 +2,7 @@ import json
 import os
 import posixpath
 import re
+from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -56,30 +57,9 @@ def _unsafe_opt_in(config: dict[str, Any], name: str) -> bool:
     return allow
 
 
-# The default path of every socket that serves the Docker Engine API or the
-# containerd API, for Docker Engine and Docker Desktop. Each socket is listed in
-# its own right: do not leave one out, or remove one, because another entry
-# covers its directory.
-
-# Sockets on the Docker host. A mount of the path, or of a directory above it,
-# gives access. "<uid>" stands for any one path segment.
-_DOCKER_HOST_SOCKETS = (
-    "/run/docker.sock",
-    "/run/docker.sock.raw",  # Docker Desktop
-    "/run/docker.raw.sock",  # Docker Desktop
-    "/run/containerd/containerd.sock",
-    "/run/docker/containerd/containerd.sock",  # containerd started by Docker
-    "/run/user/<uid>/docker.sock",  # rootless Docker
-    "/run/user/<uid>/docker/containerd/containerd.sock",
-)
-
-# Docker Desktop's sockets in the user's home directory, wherever that is. Only
-# a mount of the socket file is matched: in tests on macOS, a mount of a
-# directory above it did not give a usable socket.
-_DOCKER_DESKTOP_HOME_SOCKETS = (
-    ".docker/run/docker.sock",  # macOS
-    ".docker/desktop/docker.sock",  # Linux
-)
+# Socket file names, wherever the file is. Docker Desktop, rootless Docker and
+# other Docker products can keep the socket in the user's home directory.
+_DOCKER_SOCKET_NAMES = ("docker*.sock", "containerd*.sock")
 
 
 def _reject_docker_socket_mounts(config: dict[str, Any]) -> None:
@@ -119,11 +99,10 @@ def _reject_docker_socket_mounts(config: dict[str, Any]) -> None:
                 raise PrerequisiteError(
                     f"Docker service '{service_name}' mount '{source} -> {target}' "
                     f"is not permitted: {reason}. A container that can connect to "
-                    "the Docker or containerd socket controls containers on the "
-                    "host, even when the mount is read-only. If the container does "
-                    "not need the socket, remove the mount or mount a directory "
-                    "that does not contain it. To accept this access for the whole "
-                    "Compose project, set top-level "
+                    "either socket controls containers on the host, even when the "
+                    "mount is read-only. Remove the mount or, if the container "
+                    "needs other files from it, mount only those. To accept this "
+                    "access for the whole Compose project, set top-level "
                     "x-inspect_docker_sandbox.unsafe_allow_docker_socket_mounts "
                     f"to literal true{make_read_only}. "
                     "This can compromise the host.\n\n"
@@ -132,36 +111,35 @@ def _reject_docker_socket_mounts(config: dict[str, Any]) -> None:
 
 
 def _docker_socket_access(source: Any) -> str | None:
-    """Say why a bind mount's host path gives access to a socket, or None.
+    """Say why a bind mount's host path may give access to a socket, or None.
 
-    It does when the path is a listed socket path or, for a socket on the
-    Docker host, a directory above one. Only the path string is compared. The
-    Docker host resolves the path, and it may be a VM or another machine, so
-    files and symlinks seen from here say nothing reliable about it.
+    Two rules, both on the path text:
 
-    A socket at any other path is not detected. Sockets are not matched by file
-    name: that would catch a mount of a socket file at an unlisted path, but
-    not a mount of the directory above it.
+    - The mount includes `/run` or is anywhere inside it. Linux keeps the sockets
+      of running services there. The whole directory is blocked, not a list of
+      sockets in it, because which sockets exist varies by Docker product and
+      version. A path in `/run` with no socket is blocked too.
+    - The mount is a file named like a Docker or containerd socket, for a socket
+      kept elsewhere.
+
+    A directory outside `/run` that holds a socket is not detected: its path says
+    nothing about its contents. The Docker host resolves the path, and it may be
+    a VM or another machine, so looking on this machine would not settle it.
     """
     if not isinstance(source, str) or not source.startswith("/"):
         return None
-    # Docker cleans the path as text; /var/run is a symlink to /run on Linux
-    parts = [part for part in posixpath.normpath(source).split("/") if part]
-    if parts[:2] == ["var", "run"]:
-        del parts[0]
-    for socket in _DOCKER_DESKTOP_HOME_SOCKETS:
-        socket_parts = socket.split("/")
-        if parts[-len(socket_parts) :] == socket_parts:
-            return "the host path is a Docker or containerd socket"
-    for socket in _DOCKER_HOST_SOCKETS:
-        socket_parts = socket.split("/")[1:]
-        if len(parts) <= len(socket_parts) and all(
-            expected in (part, "<uid>")
-            for part, expected in zip(parts, socket_parts, strict=False)
-        ):
-            if len(parts) == len(socket_parts):
-                return "the host path is a Docker or containerd socket"
-            return f"the host path contains '{socket}' on a Linux Docker host"
+    # Docker cleans the path as text; normpath keeps a leading "//"
+    path = PurePosixPath("/" + posixpath.normpath(source).lstrip("/"))
+    if path == PurePosixPath("/"):
+        return "it includes /run, where Docker and containerd keep their sockets"
+    # /var/run is a symlink to /run on Linux
+    if path.is_relative_to("/run") or path.is_relative_to("/var/run"):
+        return (
+            "Docker and containerd keep their sockets in /run, so Inspect blocks "
+            "every mount from it"
+        )
+    if any(fnmatchcase(path.name, name) for name in _DOCKER_SOCKET_NAMES):
+        return "the host path is named like a Docker or containerd socket"
     return None
 
 
