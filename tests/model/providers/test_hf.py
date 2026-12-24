@@ -1,7 +1,6 @@
 import contextlib
 import importlib
 import sys
-from collections.abc import Callable
 from concurrent.futures import Future
 from importlib.metadata import version
 from threading import Thread
@@ -56,23 +55,6 @@ def greedy_model():
         # greedy decoding, so that two calls generate the same tokens
         do_sample=False,
     )
-
-
-@pytest.fixture
-def mock_transformers_version(
-    monkeypatch: pytest.MonkeyPatch,
-) -> Callable[[str], None]:
-    """Mock the installed Transformers version for validation and error reporting."""
-
-    def set_version(reported: str) -> None:
-        def fake_version(package: str) -> str:
-            return reported if package == "transformers" else version(package)
-
-        # Version validation and error reporting each import their own metadata lookup.
-        monkeypatch.setattr("inspect_ai._util.version.version", fake_version)
-        monkeypatch.setattr("inspect_ai._util.error.version", fake_version)
-
-    return set_version
 
 
 @pytest.mark.anyio
@@ -537,12 +519,17 @@ def test_hf_chat_continues_prefilled_assistant_message(
 )
 def test_hf_chat_prefill_transformers_version(
     monkeypatch: pytest.MonkeyPatch,
-    mock_transformers_version: Callable[[str], None],
     transformers_version: str,
     expect_error: bool,
 ) -> None:
     """Templated prefills raise an upgrade error only for unsupported versions."""
-    mock_transformers_version(transformers_version)
+
+    def fake_version(package: str) -> str:
+        return transformers_version if package == "transformers" else version(package)
+
+    # Version validation and error reporting each import their own metadata lookup.
+    monkeypatch.setattr("inspect_ai._util.version.version", fake_version)
+    monkeypatch.setattr("inspect_ai._util.error.version", fake_version)
 
     with _hf_provider_with_fake_deps(monkeypatch) as provider:
         api = _fake_hf_api_with_tokenizer(
@@ -557,7 +544,7 @@ def test_hf_chat_prefill_transformers_version(
             with pytest.raises(PrerequisiteError, match="transformers") as exc_info:
                 api.hf_chat(messages, [])
 
-            error_message = exc_info.value.message
+            error_message = str(exc_info.value.message)
             assert transformers_version in error_message
             assert "4.45.0" in error_message
         else:
