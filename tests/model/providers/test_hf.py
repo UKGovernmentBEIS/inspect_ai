@@ -1,7 +1,9 @@
 import contextlib
 import importlib
 import sys
+from collections.abc import Callable
 from concurrent.futures import Future
+from importlib.metadata import version
 from threading import Thread
 from types import ModuleType, SimpleNamespace
 from typing import Any, Iterator, cast
@@ -17,6 +19,7 @@ from test_helpers.utils import (
 )
 
 from inspect_ai._util._async import tg_collect
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
@@ -53,6 +56,23 @@ def greedy_model():
         # greedy decoding, so that two calls generate the same tokens
         do_sample=False,
     )
+
+
+@pytest.fixture
+def mock_transformers_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Callable[[str], None]:
+    """Mock the installed Transformers version for validation and error reporting."""
+
+    def set_version(reported: str) -> None:
+        def fake_version(package: str) -> str:
+            return reported if package == "transformers" else version(package)
+
+        # Version validation and error reporting each import their own metadata lookup.
+        monkeypatch.setattr("inspect_ai._util.version.version", fake_version)
+        monkeypatch.setattr("inspect_ai._util.error.version", fake_version)
+
+    return set_version
 
 
 @pytest.mark.anyio
@@ -504,6 +524,44 @@ def test_hf_chat_continues_prefilled_assistant_message(
         chat = api.hf_chat(messages, [])
 
     assert chat == expected_chat
+
+
+@pytest.mark.parametrize(
+    ("transformers_version", "expect_error"),
+    [
+        ("4.43.4", True),
+        ("4.44.2", True),
+        ("4.45.0", False),
+    ],
+    ids=["4.43.4", "4.44.2", "4.45.0"],
+)
+def test_hf_chat_prefill_transformers_version(
+    monkeypatch: pytest.MonkeyPatch,
+    mock_transformers_version: Callable[[str], None],
+    transformers_version: str,
+    expect_error: bool,
+) -> None:
+    """Templated prefills raise an upgrade error only for unsupported versions."""
+    mock_transformers_version(transformers_version)
+
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        api = _fake_hf_api_with_tokenizer(
+            provider, "fake-chat", _FakeModel(101), _FakeChatTokenizer()
+        )
+        messages = [
+            ChatMessageUser(content="What is 1+1?"),
+            ChatMessageAssistant(content="1+1="),
+        ]
+
+        if expect_error:
+            with pytest.raises(PrerequisiteError, match="transformers") as exc_info:
+                api.hf_chat(messages, [])
+
+            error_message = exc_info.value.message
+            assert transformers_version in error_message
+            assert "4.45.0" in error_message
+        else:
+            api.hf_chat(messages, [])
 
 
 class _FakeStopStringCriteria:

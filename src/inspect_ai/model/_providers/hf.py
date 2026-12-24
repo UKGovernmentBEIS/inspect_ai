@@ -41,6 +41,7 @@ from inspect_ai._util.content import (
     ContentVideo,
 )
 from inspect_ai._util.trace import trace_action
+from inspect_ai._util.version import verify_required_version
 from inspect_ai.model._reasoning import emulate_reasoning_history
 from inspect_ai.tool import ToolChoice, ToolInfo
 from inspect_ai.util._json import JSON_SCHEMA_EXTENDED_FIELDS, json_schema_dump
@@ -537,6 +538,13 @@ class HuggingFaceAPI(ModelAPI):
         messages = [message.model_dump(exclude_none=True) for message in hf_messages]
 
         prefilled = hf_messages and hf_messages[-1].role == "assistant"
+
+        # note: prefilled templates doesn't work properly for legacy transformers versions
+        if prefilled:
+            verify_required_version(
+                "Prefilled messages for Hugging Face models", "transformers", "4.45.0"
+            )
+
         template_args: dict[str, Any] = dict(
             add_generation_prompt=not prefilled,
             continue_final_message=prefilled,
