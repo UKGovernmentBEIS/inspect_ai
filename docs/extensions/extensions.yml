@@ -469,6 +469,6 @@
 
 - name: "[CacheCheck](https://github.com/aditi-p31/cache-divergence-study/blob/main/cachecheck/INSPECT.md)"
   description: |
-    Compare two Inspect logs, one with prompt caching and one without, and see which samples changed grade even when the total score stayed the same. Reads the cached token counts to confirm that the cache was really off.
+    Compare two Inspect logs of the same task, one run with prompt caching and one without, and find samples whose grades changed, even when the overall score stayed the same. Uses the reported token counts to check that one run reused cached tokens and the other reused none.
   author: "[Aditi Patodiya](https://github.com/aditi-p31)"
   categories: ["Analysis"]
