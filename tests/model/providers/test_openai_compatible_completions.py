@@ -130,6 +130,47 @@ async def test_request_and_response_ids_recorded() -> None:
     ]
 
 
+async def test_raw_completions_forwards_config_extra_headers() -> None:
+    """config.extra_headers must reach the request, next to Inspect's own header."""
+    import httpx2
+    from openai import DefaultAsyncHttpxClient
+
+    from inspect_ai.model._providers.util.hooks import HttpxHooks
+
+    requests: list[httpx2.Request] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(
+            200,
+            json={
+                "id": "cmpl-response",
+                "object": "text_completion",
+                "created": 0,
+                "model": "some-model",
+                "choices": [{"index": 0, "text": "hi", "finish_reason": "stop"}],
+            },
+            request=request,
+        )
+
+    model = get_model(
+        "openai-api-completions/mysvc/some-model",
+        api_key="test-key",
+        base_url="http://test/v1",
+        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
+        memoize=False,
+    )
+
+    await model.generate(
+        "hello",
+        config=GenerateConfig(extra_headers={"x-custom-header": "custom-value"}),
+    )
+
+    assert len(requests) == 1
+    assert requests[0].headers["x-custom-header"] == "custom-value"
+    assert HttpxHooks.REQUEST_ID_HEADER in requests[0].headers
+
+
 def test_missing_service_prefix_raises() -> None:
     """Model names must include a service prefix."""
     with pytest.raises(ValueError, match="service prefix"):
