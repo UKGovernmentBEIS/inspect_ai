@@ -1630,6 +1630,8 @@ class Model:
            config: Optional generation config for provider-specific counting
                (e.g., reasoning parameters that affect token allocation).
         """
+        from inspect_ai.hooks._hooks import emit_before_model_count_tokens
+
         if not isinstance(input, str):
             _validate_model_input_media(input)
 
@@ -1668,14 +1670,16 @@ class Model:
             )
         )
         async def _count_tokens_retried(
-            input: str | list[ChatMessage], config: GenerateConfig | None
+            input: str | list[ChatMessage], config: GenerateConfig
         ) -> int:
+            await emit_before_model_count_tokens(str(self), config)
+            # after the hook: a client rebuild can start while the hook waits
             await retry_refresh.refresh()
             with self.api._client_requests.request(), attempts.attempt():
                 return await self.api.count_tokens(input, config)
 
         async def _count_tokens(
-            input: str | list[ChatMessage], config: GenerateConfig | None
+            input: str | list[ChatMessage], config: GenerateConfig
         ) -> int:
             try:
                 return await _count_tokens_retried(input, config)
@@ -1820,7 +1824,10 @@ class Model:
         from inspect_ai._control.pause import wait_generate_dispatch
         from inspect_ai._sentinel._scope import sentinel_scope
         from inspect_ai.event._model import ModelEvent
-        from inspect_ai.hooks._hooks import emit_model_usage
+        from inspect_ai.hooks._hooks import (
+            emit_before_model_generate,
+            emit_model_usage,
+        )
         from inspect_ai.hooks._legacy import send_telemetry_legacy
         from inspect_ai.log._samples import (
             cleared_retry_wait,
@@ -1878,6 +1885,18 @@ class Model:
                 messages: list[ChatMessage],
             ) -> tuple[list[ChatMessage], ModelOutput, float, ModelEvent]:
                 await wait_generate_dispatch(self, slot)
+                # a hook can add to these lists: the caller's must not change
+                messages, call_tools = list(messages), copy_tools_info(tools)
+                await emit_before_model_generate(
+                    model_name=str(self),
+                    input=messages,
+                    tools=call_tools,
+                    tool_choice="none",
+                    config=config,
+                    cache=None,
+                )
+                _validate_model_input_media(messages)
+                # after the hook: a client rebuild can start while the hook waits
                 await retry_refresh.refresh()
                 # a concurrent call can reach a limit while this one waits for
                 # its slot, the pause gate, a retry or a caller's lock
@@ -1885,7 +1904,7 @@ class Model:
 
                 complete, event = self._record_model_interaction(
                     input=messages,
-                    tools=tools,
+                    tools=call_tools,
                     tool_choice="none",
                     config=config,
                     cache=None,
@@ -1905,7 +1924,7 @@ class Model:
                         track_active_model_event(event) as calls,
                     ):
                         compacted, usage = await self.api.compact(
-                            messages, tools, config, instructions
+                            messages, call_tools, config, instructions
                         )
                         # a reply without usage under a cost limit fails the
                         # attempt, as in generate()

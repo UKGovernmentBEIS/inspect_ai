@@ -82,12 +82,13 @@ These events surround calls to model providers, and are useful for tracking usag
 
 | Method | Data | Called |
 |------------------|------------------|-----------------------------------|
-| `on_before_model_generate` | `BeforeModelGenerate` | Before a model's `generate()` is invoked. Mutating `data.input`, `data.tools`, or `data.config` affects both the cache key and the actual API call. Fires once per retry attempt. |
+| `on_before_model_generate` | `BeforeModelGenerate` | Before a model's `generate()` is invoked. Mutating `data.input`, `data.tools`, or `data.config` affects both the cache key and the actual API call. Also called before a provider's native [compaction](compaction.qmd) request, which may not use every setting. Fires once per retry attempt. |
+| `on_before_model_count_tokens` | `BeforeModelCountTokens` | Before a model's `count_tokens()` is invoked. Mutating `data.config` (for example its `extra_headers`) affects the request, where the provider sends one and uses that setting. Fires once per retry attempt. |
 | `on_model_usage` | `ModelUsageData` | When a model call completes *without* hitting Inspect's local cache (`data.usage`, `data.call_duration`, `data.retries`). `data.event_id` is the `uuid` of the `ModelEvent` for the attempt that reported the usage. |
 | `on_model_cache_usage` | `ModelCacheUsageData` | When a model call is satisfied by Inspect's local cache (`data.usage`). |
 
 ::: {.callout-warning appearance="simple"}
-Event data is owned by the framework. In particular, objects reachable from `SampleEvent.event` and `SampleEnd.sample` **must not be mutated in place** — read what you need (and deep-copy if you need a mutable working copy). Mutating inputs in `on_before_model_generate` is the exception: it is explicitly supported and intended.
+Event data is owned by the framework. In particular, objects reachable from `SampleEvent.event` and `SampleEnd.sample` **must not be mutated in place** — read what you need (and deep-copy if you need a mutable working copy). Mutating inputs in `on_before_model_generate`, and `data.config` in `on_before_model_count_tokens`, is the exception: it is explicitly supported and intended.
 :::
 
 Hooks run within the evaluation, so keep them fast and resilient. Events from different samples and tasks may fire concurrently, and any exception raised by a hook is caught and logged as a warning (it does not fail the run) — with the exception of `LimitExceededError`, which is allowed to propagate so that hooks can enforce limits.

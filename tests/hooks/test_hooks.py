@@ -1,13 +1,14 @@
 import threading
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any, ClassVar, Generator, Type, TypeVar
+from typing import Any, Awaitable, Callable, ClassVar, Generator, Type, TypeVar
 from unittest.mock import patch
 
 import anyio
 import anyio.lowlevel
 import pytest
 from pydantic import JsonValue
+from tenacity import wait_none
 from typing_extensions import override
 
 import inspect_ai.hooks._startup as hooks_startup_module
@@ -22,11 +23,13 @@ from inspect_ai._util.entrypoints import (
 )
 from inspect_ai._util.environ import environ_var
 from inspect_ai._util.error import PrerequisiteError
+from inspect_ai._util.images import UnresolvedMediaError
 from inspect_ai._util.registry import _registry, registry_info, registry_lookup
 from inspect_ai.dataset._dataset import Sample
 from inspect_ai.event import InfoEvent, ModelEvent, TimelineEvent, timeline_build
 from inspect_ai.hooks._hooks import (
     ApiKeyOverride,
+    BeforeModelCountTokens,
     BeforeModelGenerate,
     Hooks,
     ModelRetry,
@@ -51,11 +54,22 @@ from inspect_ai.log._file import read_eval_log
 from inspect_ai.log._log import EvalSample, EvalSpec
 from inspect_ai.log._recorders.buffer.database import SampleBufferDatabase
 from inspect_ai.log._recorders.eval import EvalRecorder, ZipLogFile
-from inspect_ai.log._transcript import transcript
-from inspect_ai.model import ModelOutput, get_model
+from inspect_ai.log._samples import sample_active
+from inspect_ai.log._transcript import Transcript, init_transcript, transcript
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageUser,
+    ContentImage,
+    GenerateConfig,
+    ModelOutput,
+    ModelUsage,
+    get_model,
+)
+from inspect_ai.model._providers.mockllm import MockLLM
 from inspect_ai.scorer import Metric, SampleScore, match, metric
 from inspect_ai.solver._solver import Generate, Solver, generate, solver
 from inspect_ai.solver._task_state import TaskState
+from inspect_ai.tool import ToolInfo
 from inspect_ai.util import (
     EarlyStop,
     LimitExceededError,
@@ -461,6 +475,252 @@ def test_model_usage_hook_reports_compaction_http_retries(
     assert [event.event_id for event in mock_hooks.model_usage_events] == [
         event.uuid for event in log.samples[0].events if isinstance(event, ModelEvent)
     ]
+
+
+class RequestHeaderHooks(Hooks):
+    """Names the sample in a header on each request, as a gateway client would."""
+
+    def __init__(self) -> None:
+        self.generates: list[BeforeModelGenerate] = []
+        self.counts: list[BeforeModelCountTokens] = []
+        self.edit_input = False
+        self.over_limit = False
+        self.wait: Callable[[], Awaitable[None]] | None = None
+
+    def _add_header(self, config: GenerateConfig) -> None:
+        active = sample_active()
+        sample = str(active.sample.id) if active is not None else "none"
+        config.extra_headers = (config.extra_headers or {}) | {"x-sample": sample}
+
+    async def on_before_model_generate(self, data: BeforeModelGenerate) -> None:
+        self.generates.append(data)
+        self._add_header(data.config)
+        if self.edit_input:
+            data.input.append(ChatMessageUser(content="from the hook"))
+            data.tools[0].description += " Edited."
+        if self.over_limit:
+            raise LimitExceededError("custom", value=1, limit=0)
+        if self.wait is not None:
+            await self.wait()
+
+    async def on_before_model_count_tokens(self, data: BeforeModelCountTokens) -> None:
+        self.counts.append(data)
+        self._add_header(data.config)
+        if self.over_limit:
+            raise LimitExceededError("custom", value=1, limit=0)
+        if self.wait is not None:
+            await self.wait()
+
+
+@pytest.fixture
+def header_hooks() -> Generator[RequestHeaderHooks, None, None]:
+    yield from _create_mock_hooks("test_header_hooks", RequestHeaderHooks)
+
+
+class ProviderCalls:
+    """Records what `Model` passes to a provider's `compact()` and `count_tokens()`."""
+
+    def __init__(self) -> None:
+        self.headers: list[tuple[str, dict[str, str] | None]] = []
+        self.compacted: list[tuple[list[ChatMessage], list[ToolInfo]]] = []
+        self.failures = 0
+
+    def record(self, kind: str, config: GenerateConfig | None) -> None:
+        assert config is not None
+        self.headers.append((kind, config.extra_headers))
+        if self.failures > 0:
+            self.failures -= 1
+            raise ConnectionError("try again")
+
+
+@pytest.fixture
+def provider_calls(monkeypatch: pytest.MonkeyPatch) -> ProviderCalls:
+    calls = ProviderCalls()
+
+    async def compact(
+        self: MockLLM,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        config: GenerateConfig,
+        instructions: str | None = None,
+    ) -> tuple[list[ChatMessage], ModelUsage | None]:
+        calls.compacted.append((input, tools))
+        calls.record("compact", config)
+        return input, ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)
+
+    async def count_tokens(
+        self: MockLLM,
+        input: str | list[ChatMessage],
+        config: GenerateConfig | None = None,
+    ) -> int:
+        calls.record("count", config)
+        return 5
+
+    monkeypatch.setattr(MockLLM, "compact", compact)
+    monkeypatch.setattr(MockLLM, "count_tokens", count_tokens)
+    monkeypatch.setattr(
+        MockLLM, "should_retry", lambda self, ex: isinstance(ex, ConnectionError)
+    )
+    monkeypatch.setattr(MockLLM, "retry_wait", lambda self: wait_none())
+    return calls
+
+
+async def test_hook_headers_reach_compaction_and_token_counts(
+    header_hooks: RequestHeaderHooks, provider_calls: ProviderCalls
+) -> None:
+    """Each sample's requests carry the header the hook set for that sample."""
+    model = get_model(
+        "mockllm/model", config=GenerateConfig(extra_headers={"x-user": "kept"})
+    )
+
+    @solver
+    def count_and_compact() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            await get_model().count_tokens(state.messages)
+            await get_model().compact(state.messages, [])
+            return state
+
+        return solve
+
+    ids = ["a", "b", "c"]
+    log = (
+        await eval_async(
+            Task([Sample("hi", id=id) for id in ids], solver=count_and_compact()),
+            model=model,
+            ctl_server=False,
+        )
+    )[0]
+
+    assert log.status == "success", log.error
+    assert sorted(provider_calls.headers, key=str) == sorted(
+        (
+            (kind, {"x-user": "kept", "x-sample": id})
+            for kind in ("count", "compact")
+            for id in ids
+        ),
+        key=str,
+    )
+    # one call for each request, and a count is not reported as a generate
+    assert len(header_hooks.generates) == len(header_hooks.counts) == 3
+    assert {data.eval_id for data in header_hooks.counts} == {log.eval.eval_id}
+
+    # the hooks see the same names and ids for a sample's counts and generates
+    def names(data: BeforeModelCountTokens | BeforeModelGenerate) -> tuple[Any, ...]:
+        return (data.model_name, data.run_id, data.sample_id, data.task_name)
+
+    assert {names(data) for data in header_hooks.counts} == {
+        names(data) for data in header_hooks.generates
+    }
+    # the model's own config is not the one the hook changed
+    assert model.config.extra_headers == {"x-user": "kept"}
+
+
+async def test_hook_runs_for_each_compaction_and_count_attempt(
+    header_hooks: RequestHeaderHooks, provider_calls: ProviderCalls
+) -> None:
+    model = get_model("mockllm/model")
+    messages: list[ChatMessage] = [ChatMessageUser(content="hi")]
+
+    provider_calls.failures = 1
+    await model.count_tokens(messages)
+    provider_calls.failures = 1
+    await model.compact(messages, [])
+
+    header = {"x-sample": "none"}
+    assert provider_calls.headers == [("count", header)] * 2 + [("compact", header)] * 2
+    assert len(header_hooks.generates) == len(header_hooks.counts) == 2
+
+
+async def test_hook_edits_reach_compaction_not_the_callers_lists(
+    header_hooks: RequestHeaderHooks, provider_calls: ProviderCalls
+) -> None:
+    header_hooks.edit_input = True
+    # a second attempt starts from the caller's lists, not the first one's edits
+    provider_calls.failures = 1
+    init_transcript(Transcript())
+    messages: list[ChatMessage] = [ChatMessageUser(content="hi")]
+    tools = [ToolInfo(name="tool", description="A tool.")]
+
+    await get_model("mockllm/model").compact(messages, tools)
+
+    events = [e for e in transcript().events if isinstance(e, ModelEvent)]
+    assert len(provider_calls.compacted) == len(events) == 2
+    for (sent, sent_tools), event in zip(provider_calls.compacted, events):
+        assert [m.text for m in sent] == ["hi", "from the hook"]
+        assert [tool.description for tool in sent_tools] == ["A tool. Edited."]
+        # the transcript shows what was sent
+        assert (event.input, event.tools) == (sent, sent_tools)
+        assert event.config.extra_headers == {"x-sample": "none"}
+    assert [m.text for m in messages] == ["hi"]
+    assert [tool.description for tool in tools] == ["A tool."]
+
+
+@pytest.mark.parametrize("operation", ["count", "compact"])
+async def test_request_waits_for_a_client_rebuild_that_starts_during_the_hook(
+    header_hooks: RequestHeaderHooks, provider_calls: ProviderCalls, operation: str
+) -> None:
+    model = get_model("mockllm/model")
+    messages: list[ChatMessage] = [ChatMessageUser(content="hi")]
+    rebuilding, finish_rebuild = anyio.Event(), anyio.Event()
+
+    async def rebuild() -> None:
+        async with model.api._client_requests.rebuild():
+            rebuilding.set()
+            await finish_rebuild.wait()
+
+    async def request() -> None:
+        if operation == "count":
+            await model.count_tokens(messages)
+        else:
+            await model.compact(messages, [])
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tasks:
+
+            async def start_rebuild() -> None:
+                tasks.start_soon(rebuild)
+                await rebuilding.wait()
+
+            header_hooks.wait = start_rebuild
+            tasks.start_soon(request)
+            await rebuilding.wait()
+            await anyio.wait_all_tasks_blocked()
+            assert provider_calls.headers == []
+            finish_rebuild.set()
+
+    assert [kind for kind, _ in provider_calls.headers] == [operation]
+
+
+async def test_media_a_hook_adds_is_checked_before_compaction(
+    header_hooks: RequestHeaderHooks, provider_calls: ProviderCalls
+) -> None:
+    async def add_local_image() -> None:
+        image = ContentImage(image="/tmp/hook-selected.png")
+        header_hooks.generates[-1].input.append(ChatMessageUser(content=[image]))
+
+    header_hooks.wait = add_local_image
+
+    with pytest.raises(UnresolvedMediaError, match="message index 1"):
+        await get_model("mockllm/model").compact([ChatMessageUser(content="hi")], [])
+
+    assert provider_calls.headers == []
+
+
+@pytest.mark.parametrize("operation", ["count", "compact"])
+async def test_hook_limit_stops_the_request(
+    header_hooks: RequestHeaderHooks, provider_calls: ProviderCalls, operation: str
+) -> None:
+    header_hooks.over_limit = True
+    model = get_model("mockllm/model")
+    messages: list[ChatMessage] = [ChatMessageUser(content="hi")]
+
+    with pytest.raises(LimitExceededError):
+        if operation == "count":
+            await model.count_tokens(messages)
+        else:
+            await model.compact(messages, [])
+
+    assert provider_calls.headers == []
 
 
 def test_model_retry_hook(mock_hooks: MockHooks) -> None:

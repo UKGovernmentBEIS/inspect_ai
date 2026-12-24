@@ -291,7 +291,7 @@ class ModelCacheUsageData:
 
 @dataclass(frozen=True)
 class BeforeModelGenerate:
-    """Data provided before a model generate() call."""
+    """Data provided before a model generate() call or native compaction request."""
 
     model_name: str
     """The name of the model about to be called."""
@@ -315,6 +315,26 @@ class BeforeModelGenerate:
     """The globally unique identifier for the sample execution (if any)."""
     task_name: str | None = None
     """The name of the task that triggered this generate call (if any)."""
+
+
+@dataclass(frozen=True)
+class BeforeModelCountTokens:
+    """Data provided before a model token counting request."""
+
+    model_name: str
+    """The name of the model whose tokens are about to be counted."""
+    config: GenerateConfig
+    """The generation configuration."""
+    eval_set_id: str | None = None
+    """The globally unique identifier for the eval set (if any)."""
+    run_id: str | None = None
+    """The globally unique identifier for the run (if any)."""
+    eval_id: str | None = None
+    """The globally unique identifier for the task execution (if any)."""
+    sample_id: str | None = None
+    """The globally unique identifier for the sample execution (if any)."""
+    task_name: str | None = None
+    """The name of the task that triggered this token count (if any)."""
 
 
 @dataclass(frozen=True)
@@ -559,11 +579,32 @@ class Hooks:
         verification, so hook mutations to inputs/tools/config are reflected in
         cache keys and in the actual API call.
 
+        Also called before a provider's native compaction request (see
+        `Model.compact()`), with `tool_choice="none"`. That request is never
+        cached, and a provider may not use every setting in `data.config`.
+        Token counting has its own hook, `on_before_model_count_tokens()`.
+
         Note that this fires inside the retry wrapper, so it will be called
         on each retry attempt, not just the first.
 
         Args:
            data: Pre-generation data including input messages, tools, and config.
+        """
+        pass
+
+    async def on_before_model_count_tokens(self, data: BeforeModelCountTokens) -> None:
+        """Called before a model's tokens are counted (see `Model.count_tokens()`).
+
+        The provider gets the changed `data.config`, so a hook that adds
+        `extra_headers` to generate calls can add them here too. Not every
+        provider sends them with a count. An agent that compacts its context
+        counts tokens on most turns, so keep this fast.
+
+        Called on each retry attempt, not just the first, and also when the
+        provider counts locally and sends no request.
+
+        Args:
+           data: The model and config for the count.
         """
         pass
 
@@ -1000,6 +1041,25 @@ async def emit_before_model_generate(
         task_name=active.task if active else None,
     )
     await _emit_to_all(lambda hook: hook.on_before_model_generate(data))
+
+
+async def emit_before_model_count_tokens(
+    model_name: str, config: GenerateConfig
+) -> None:
+    from inspect_ai.log._samples import sample_active
+
+    active = sample_active()
+
+    data = BeforeModelCountTokens(
+        model_name=model_name,
+        config=config,
+        eval_set_id=active.eval_set_id if active else None,
+        run_id=active.run_id if active else None,
+        eval_id=active.eval_id if active else None,
+        sample_id=active.id if active else None,
+        task_name=active.task if active else None,
+    )
+    await _emit_to_all(lambda hook: hook.on_before_model_count_tokens(data))
 
 
 async def emit_sample_attempt_start(
