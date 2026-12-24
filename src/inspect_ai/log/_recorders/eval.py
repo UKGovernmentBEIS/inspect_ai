@@ -10,7 +10,7 @@ import sys
 import tempfile
 import warnings
 from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from io import BytesIO
 from logging import getLogger
@@ -61,7 +61,16 @@ from inspect_ai._util.constants import (
     get_deserializing_context,
 )
 from inspect_ai._util.error import EvalError, WriteConflictError
-from inspect_ai._util.file import FileSystem, dirname, file, filesystem, local_path
+from inspect_ai._util.file import (
+    FileSystem,
+    dirname,
+    file,
+    filesystem,
+    local_file_name,
+    local_files_confined,
+    local_path,
+    open_local_file,
+)
 from inspect_ai._util.json import (
     ExcludingObjectBuilder,
     is_ijson_float_overflow_error,
@@ -637,7 +646,12 @@ def _replace_eval_header_in_place(zip_path: str, log: EvalLog) -> None:
     need atomicity should rewrite the whole file.
     """
     eval_header = _eval_log_header(log)
-    with ZipFile(zip_path, "a", **zipfile_compress_kwargs) as zf:
+    with (
+        open_local_file(zip_path, update=True)
+        if local_files_confined()
+        else nullcontext(zip_path) as target,
+        ZipFile(target, "a", **zipfile_compress_kwargs) as zf,
+    ):
         zf.filelist = [i for i in zf.filelist if i.filename != HEADER_JSON]
         zf.NameToInfo.pop(HEADER_JSON, None)
         zf.writestr(HEADER_JSON, to_json_safe(eval_header, indent=None))
@@ -768,7 +782,7 @@ async def _write_eval_log_with_recorder(
     """Helper function to write EvalLog using EvalRecorder pattern."""
     if header_only:
         if filesystem(output_file).is_local():
-            _replace_eval_header_in_place(local_path(output_file), log)
+            _replace_eval_header_in_place(local_file_name(output_file), log)
         else:
             _rewrite_eval_zip_via_filesystem(output_file, log)
         return None

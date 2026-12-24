@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 import sys
@@ -315,3 +316,78 @@ def test_junction_is_refused(junction: Path, outside: Path, tmp_path: Path) -> N
         with pytest.raises(UnsafePathError, match="link"):
             directory.open_file(f"{junction.name}/target")
     assert (outside / "target").read_bytes() == b"outside"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="directories cannot be synced")
+def test_replace_file_syncs_directory_and_keeps_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "sub").mkdir()
+    target = tmp_path / "sub" / "log.json"
+    target.write_bytes(b"old")
+    target.chmod(0o1640)
+    synced: list[bool] = []
+    fsync = os.fsync
+
+    def track(fd: int) -> None:
+        synced.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", track)
+    with Directory(tmp_path) as directory:
+        directory.replace_file("sub/log.json", b"new", fsync=True)
+
+    assert target.read_bytes() == b"new"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o1640
+    assert synced == [False, True]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_replace_file_never_widens_the_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "log.json"
+    target.write_bytes(b"old")
+    target.chmod(0o600)
+    created: list[int] = []
+    fchmod = os.fchmod
+
+    def track(fd: int, mode: int) -> None:
+        created.append(stat.S_IMODE(os.fstat(fd).st_mode))
+        fchmod(fd, mode)
+
+    monkeypatch.setattr(os, "fchmod", track)
+    umask = os.umask(0)
+    try:
+        with Directory(tmp_path) as directory:
+            directory.replace_file("log.json", b"new")
+    finally:
+        os.umask(umask)
+
+    assert created == [0o600]
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name == "nt", reason="directories cannot be synced")
+@pytest.mark.parametrize("code", [errno.EIO, errno.EINVAL])
+def test_replace_file_reports_a_failed_directory_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    target = tmp_path / "log.json"
+    target.write_bytes(b"old")
+    fsync = os.fsync
+
+    def fail(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(code, "directory sync")
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail)
+    with Directory(tmp_path) as directory:
+        if code == errno.EIO:
+            with pytest.raises(OSError, match="directory sync"):
+                directory.replace_file("log.json", b"new", fsync=True)
+        else:
+            directory.replace_file("log.json", b"new", fsync=True)
+
+    assert target.read_bytes() == b"new"

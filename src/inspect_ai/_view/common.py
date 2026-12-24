@@ -28,6 +28,10 @@ from inspect_ai._util.file import (
     dirname,
     filesystem,
     http_redirects_refused,
+    local_file_name,
+    local_files_confined,
+    open_local_file,
+    remove_local_file,
     size_in_mb,
 )
 from inspect_ai._view.azure import normalize_azure_listing_name
@@ -406,6 +410,9 @@ async def _stat_log(log_file: str) -> tuple[int, str | None]:
     fs = filesystem(log_file)
     if fs.is_async():
         info = fs._file_info(await async_connection(log_file)._info(log_file))
+    elif fs.is_local() and local_files_confined():
+        with open_local_file(local_file_name(log_file)) as f:
+            return os.fstat(f.fileno()).st_size, None
     else:
         info = fs.info(log_file)
     return info.size, info.etag
@@ -519,7 +526,10 @@ async def get_log_info(
 
 async def delete_log(log_file: str) -> None:
     fs = filesystem(log_file)
-    fs.rm(log_file)
+    if fs.is_local() and local_files_confined():
+        remove_local_file(local_file_name(log_file))
+    else:
+        fs.rm(log_file)
 
 
 async def get_log_bytes(

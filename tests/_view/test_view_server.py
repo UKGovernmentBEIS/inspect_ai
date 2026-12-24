@@ -13,7 +13,16 @@ import urllib.parse
 import zipfile
 from io import BytesIO
 from pathlib import Path
-from typing import IO, Any, AsyncIterator, ContextManager, Generator, TextIO, cast
+from typing import (
+    IO,
+    Any,
+    AsyncIterator,
+    ContextManager,
+    Generator,
+    Literal,
+    TextIO,
+    cast,
+)
 
 import anyio
 import fastapi.testclient
@@ -137,7 +146,12 @@ class ViewTestClient:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-def write_eval_log(base_dir: Path, filename: str, status: str = "success") -> str:
+def write_eval_log(
+    base_dir: Path,
+    filename: str,
+    status: str = "success",
+    format: Literal["eval", "json"] = "eval",
+) -> str:
     """Write a minimal eval log to ``base_dir/filename``. Return full path.
 
     Defaults to a finished log (``status="success"``); tests exercising
@@ -155,7 +169,7 @@ def write_eval_log(base_dir: Path, filename: str, status: str = "success") -> st
             config=inspect_ai.log.EvalConfig(),
         ),
     )
-    inspect_ai.log.write_eval_log(eval_log, full_path, "eval")
+    inspect_ai.log.write_eval_log(eval_log, full_path, format)
     return full_path
 
 
@@ -2352,6 +2366,450 @@ def test_standalone_viewer_does_not_follow_symlinks_out_of_log_dir(
     assert download.status_code == 403
     assert delete.status_code == 403
     assert secret.read_bytes() == b"outside-secret"
+
+
+def _confined_viewer(
+    tmp_path: Path,
+) -> tuple[Path, Path, fastapi.testclient.TestClient]:
+    from inspect_ai._view.network import resolve_viewer_network_policy
+
+    logs = tmp_path / "logs"
+    outside = tmp_path / "outside"
+    (logs / "sub").mkdir(parents=True)
+    outside.mkdir()
+    (logs / "sub" / "run.eval").write_bytes(b"inside-content")
+    (outside / "run.eval").write_bytes(b"outside-secret")
+    app = fastapi_server.standalone_view_app(
+        log_dir=str(logs),
+        network_policy=resolve_viewer_network_policy(bind_host="127.0.0.1", port=7575),
+    )
+    client = fastapi.testclient.TestClient(app, base_url="http://127.0.0.1:7575")
+    return logs, outside, client
+
+
+def _quoted(path: Path) -> str:
+    return urllib.parse.quote(path.as_uri(), safe="")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+@pytest.mark.parametrize("swap", ["file", "dir"])
+@pytest.mark.parametrize("op", ["download", "bytes", "size", "delete"])
+def test_standalone_viewer_refuses_link_swapped_in_after_the_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, op: str, swap: str
+) -> None:
+    logs, outside, client = _confined_viewer(tmp_path)
+    log = logs / "sub" / "run.eval"
+    check = fastapi_server.OnlyDirAccessPolicy._validate_log_dir
+    swapped: list[bool] = []
+
+    def check_then_swap(self: fastapi_server.OnlyDirAccessPolicy, file: str) -> bool:
+        allowed = check(self, file)
+        if allowed and not swapped:
+            swapped.append(True)
+            if swap == "file":
+                log.unlink()
+                log.symlink_to(outside / "run.eval")
+            else:
+                (logs / "sub").rename(logs / "old")
+                (logs / "sub").symlink_to(outside, target_is_directory=True)
+        return allowed
+
+    monkeypatch.setattr(
+        fastapi_server.OnlyDirAccessPolicy, "_validate_log_dir", check_then_swap
+    )
+    name = _quoted(log)
+    with client:
+        if op == "delete":
+            response = client.delete(
+                f"/api/log-delete/{name}", headers={"X-Inspect-View-Request": "true"}
+            )
+        elif op == "bytes":
+            response = client.get(f"/api/log-bytes/{name}?start=0&end=13")
+        else:
+            response = client.get(f"/api/log-{op}/{name}")
+
+    assert swapped
+    assert (outside / "run.eval").read_bytes() == b"outside-secret"
+    if op == "delete" and swap == "file":
+        # the link is removed, not the file it points to
+        assert response.status_code == 200
+        assert not log.is_symlink()
+    else:
+        assert response.status_code == 403
+
+
+@pytest.mark.parametrize("op", ["log-download", "log-bytes"])
+def test_standalone_viewer_checks_the_path_it_opens(tmp_path: Path, op: str) -> None:
+    # The check sees a directory literally named "%2e%2e". Decoding the name
+    # once more before the open would give "../outside/run.eval".
+    logs, _, client = _confined_viewer(tmp_path)
+    decoy = logs / "%2e%2e" / "outside"
+    decoy.mkdir(parents=True)
+    (decoy / "run.eval").write_bytes(b"inside-content")
+    name = f"file://{logs.as_posix()}/%2e%2e/outside/run.eval"
+    for _ in range(3):
+        name = urllib.parse.quote(name, safe="")
+
+    with client:
+        response = client.get(f"/api/{op}/{name}?start=0&end=13")
+
+    assert response.status_code in (200, 206)
+    assert response.content == b"inside-content"
+
+
+_TAG_EDIT = {
+    "edits": [{"type": "tags", "tags_add": ["edited"], "tags_remove": []}],
+    "provenance": {"author": "alice"},
+}
+
+
+@pytest.mark.parametrize("format", ["eval", "json"])
+def test_standalone_viewer_edits_only_the_log_it_checked(
+    tmp_path: Path, format: Literal["eval", "json"]
+) -> None:
+    logs, outside, client = _confined_viewer(tmp_path)
+    decoy = logs / "%2e%2e" / "outside"
+    decoy.mkdir(parents=True)
+    write_eval_log(decoy, f"log.{format}", format=format)
+    victim = Path(write_eval_log(outside, f"log.{format}", format=format))
+    before = victim.read_bytes()
+    name = f"file://{logs.as_posix()}/%2e%2e/outside/log.{format}"
+    for _ in range(3):
+        name = urllib.parse.quote(name, safe="")
+
+    with client:
+        response = client.post(
+            f"/api/log-edit/{name}",
+            headers={"X-Inspect-View-Request": "true"},
+            json=_TAG_EDIT,
+        )
+
+    assert victim.read_bytes() == before
+    # the read and the write both use the literal name, inside the log dir
+    assert response.status_code == 200
+    edited = inspect_ai.log.read_eval_log(str(decoy / f"log.{format}"))
+    assert edited.tags == ["edited"]
+
+
+def _encoded(path: Path) -> str:
+    name = f"file://{path.as_posix()}"
+    for _ in range(3):
+        name = urllib.parse.quote(name, safe="")
+    return name
+
+
+def test_standalone_viewer_reads_and_deletes_the_same_percent_name(
+    tmp_path: Path,
+) -> None:
+    logs, _, client = _confined_viewer(tmp_path)
+    literal, decoded = logs / "a%20b.eval", logs / "a b.eval"
+    literal.write_bytes(b"literal")
+    decoded.write_bytes(b"decoded-longer")
+    name = _encoded(literal)
+
+    with client:
+        download = client.get(f"/api/log-download/{name}")
+        byte_range = client.get(f"/api/log-bytes/{name}?start=0&end=3")
+        size = client.get(f"/api/log-size/{name}")
+        deleted = client.delete(
+            f"/api/log-delete/{name}", headers={"X-Inspect-View-Request": "true"}
+        )
+
+    assert download.content == b"literal"
+    assert byte_range.content == b"lite"
+    assert size.json() == len(b"literal")
+    assert deleted.status_code == 200
+    assert not literal.exists()
+    assert decoded.read_bytes() == b"decoded-longer"
+
+
+def test_standalone_viewer_eval_edit_keeps_percent_in_name(tmp_path: Path) -> None:
+    logs, _, client = _confined_viewer(tmp_path)
+    literal = Path(write_eval_log(logs, "a%20b.eval"))
+    decoded = Path(write_eval_log(logs, "a b.eval"))
+    before = decoded.read_bytes()
+
+    with client:
+        response = client.post(
+            f"/api/log-edit/{_encoded(literal)}",
+            headers={"X-Inspect-View-Request": "true"},
+            json=_TAG_EDIT,
+        )
+
+    assert response.status_code == 200, response.text
+    assert decoded.read_bytes() == before
+    assert inspect_ai.log.read_eval_log(str(literal)).tags == ["edited"]
+
+
+def _single_file_viewer(log: Path) -> fastapi.testclient.TestClient:
+    from inspect_ai._view.network import resolve_viewer_network_policy
+
+    app = fastapi_server.standalone_view_app(
+        log_dir=str(log),
+        network_policy=resolve_viewer_network_policy(bind_host="127.0.0.1", port=7575),
+    )
+    return fastapi.testclient.TestClient(app, base_url="http://127.0.0.1:7575")
+
+
+def test_standalone_viewer_serves_a_single_json_log(tmp_path: Path) -> None:
+    log = Path(write_eval_log(tmp_path, "run.json", format="json"))
+    other = Path(write_eval_log(tmp_path, "other.json", format="json"))
+    before = log.read_bytes()
+
+    with _single_file_viewer(log) as client:
+        download = client.get(f"/api/log-download/{_encoded(log)}")
+        read = client.get(f"/api/logs/{_encoded(log)}")
+        edit = client.post(
+            f"/api/log-edit/{_encoded(log)}",
+            headers={"X-Inspect-View-Request": "true"},
+            json=_TAG_EDIT,
+        )
+        refused = client.get(f"/api/log-download/{_encoded(other)}")
+
+    assert download.content == before
+    assert read.status_code == 200
+    assert edit.status_code == 200, edit.text
+    assert inspect_ai.log.read_eval_log(str(log)).tags == ["edited"]
+    assert refused.status_code == 403
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs symlinks")
+def test_standalone_viewer_refuses_a_link_put_at_a_single_json_log(
+    tmp_path: Path,
+) -> None:
+    logs, outside = tmp_path / "logs", tmp_path / "outside"
+    log = Path(write_eval_log(logs, "run.json", format="json"))
+    victim = Path(write_eval_log(outside, "run.json", format="json"))
+
+    with _single_file_viewer(log) as client:
+        log.unlink()
+        log.symlink_to(victim)
+        response = client.get(f"/api/log-download/{_encoded(log)}")
+
+    assert response.status_code == 403
+
+
+def test_confined_single_file_allows_only_it_and_its_buffer(tmp_path: Path) -> None:
+    from inspect_ai._util.file import confine_local_files, open_local_file
+    from inspect_ai._util.nofollow import UnsafePathError
+
+    allowed = [tmp_path / "run.json", tmp_path / ".buffer" / "run" / "manifest.json"]
+    refused = [tmp_path / "other.json", tmp_path / ".buffer" / "run2" / "manifest.json"]
+    for path in allowed + refused:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+
+    with confine_local_files(str(tmp_path), "run.json"):
+        for path in allowed:
+            open_local_file(str(path)).close()
+        for path in refused:
+            with pytest.raises(UnsafePathError):
+                open_local_file(str(path))
+
+
+_PENDING_ROUTES = [
+    "pending-samples",
+    "pending-sample-data",
+    "pending-sample-data-urls",
+]
+
+
+def _get_pending(
+    client: fastapi.testclient.TestClient, route: str, log: str | Path
+) -> Any:
+    params: dict[str, str | int] = {"log": str(log)}
+    if route != "pending-samples":
+        params |= {"id": "sample1", "epoch": 0}
+    return client.get(f"/api/{route}", params=params)
+
+
+@pytest.mark.parametrize("route", _PENDING_ROUTES)
+def test_standalone_viewer_serves_pending_samples_in_the_log_dir(
+    tmp_path: Path, route: str
+) -> None:
+    logs, _, client = _confined_viewer(tmp_path)
+    log = write_eval_log(logs, "live.eval")
+    _create_sample_buffer(str(log))
+
+    with client:
+        response = _get_pending(client, route, log)
+
+    assert response.status_code == 200
+    body = response.json()
+    if route == "pending-samples":
+        assert body["samples"][0]["input"] == "test input"
+    elif route == "pending-sample-data":
+        assert body["events"][0]["event"] == {"message": "hello"}
+    else:
+        assert [segment["id"] for segment in body["segments"]] == [0]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs symlinks")
+@pytest.mark.parametrize("route", _PENDING_ROUTES)
+def test_standalone_viewer_pending_samples_stay_in_the_log_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+) -> None:
+    logs, outside, client = _confined_viewer(tmp_path)
+    log = Path(write_eval_log(logs / "pending", "live.eval"))
+    outside_log = Path(write_eval_log(outside, "live.eval"))
+    _create_sample_buffer(str(outside_log))
+
+    check = fastapi_server.OnlyDirAccessPolicy._validate_log_dir
+    swapped = False
+
+    def check_then_swap(self: fastapi_server.OnlyDirAccessPolicy, file: str) -> bool:
+        nonlocal swapped
+        allowed = check(self, file)
+        if allowed and not swapped:
+            swapped = True
+            (logs / "pending").rename(logs / "old")
+            (logs / "pending").symlink_to(outside, target_is_directory=True)
+        return allowed
+
+    monkeypatch.setattr(
+        fastapi_server.OnlyDirAccessPolicy, "_validate_log_dir", check_then_swap
+    )
+    with client:
+        response = _get_pending(client, route, log)
+
+    assert swapped
+    assert response.status_code == 403
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs symlinks")
+def test_standalone_viewer_pending_segment_stays_in_the_log_dir(
+    tmp_path: Path,
+) -> None:
+    logs, outside, client = _confined_viewer(tmp_path)
+    log = write_eval_log(logs, "live.eval")
+    _create_sample_buffer(str(log))
+    (segment,) = (logs / ".buffer" / "live").glob("*.zip")
+    segment.rename(outside / segment.name)
+    segment.symlink_to(outside / segment.name)
+
+    with client:
+        response = _get_pending(client, "pending-sample-data", log)
+
+    assert response.status_code == 403
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs symlinks")
+def test_standalone_viewer_pending_samples_etag_stays_in_the_log_dir(
+    tmp_path: Path,
+) -> None:
+    from inspect_ai._util.file import filesystem
+
+    logs, outside, client = _confined_viewer(tmp_path)
+    log = Path(write_eval_log(logs, "live.eval"))
+    manifest = logs / ".buffer" / "live" / "manifest.json"
+    manifest.parent.mkdir(parents=True)
+    manifest.symlink_to(outside / "run.eval")
+    info = filesystem(str(manifest)).info(str(manifest))
+
+    with client:
+        response = client.get(
+            "/api/pending-samples",
+            params={"log": str(log)},
+            headers={"If-None-Match": f"{info.mtime}{info.size}"},
+        )
+
+    assert response.status_code == 403
+
+
+def test_standalone_viewer_pending_samples_not_modified(tmp_path: Path) -> None:
+    logs, _, client = _confined_viewer(tmp_path)
+    log = write_eval_log(logs, "live.eval")
+    _create_sample_buffer(str(log))
+
+    with client:
+        first = client.get("/api/pending-samples", params={"log": str(log)})
+        again = client.get(
+            "/api/pending-samples",
+            params={"log": str(log)},
+            headers={"If-None-Match": first.headers["ETag"]},
+        )
+
+    assert first.status_code == 200
+    assert again.status_code == 304
+
+
+def test_standalone_viewer_json_edit_keeps_percent_in_name(tmp_path: Path) -> None:
+    logs, _, client = _confined_viewer(tmp_path)
+    log = Path(write_eval_log(logs, "log%20a.json", format="json"))
+    other = Path(write_eval_log(logs, "log a.json", format="json"))
+    before = other.read_bytes()
+
+    name = f"file://{logs.as_posix()}/log%20a.json"
+    for _ in range(3):
+        name = urllib.parse.quote(name, safe="")
+
+    with client:
+        response = client.post(
+            f"/api/log-edit/{name}",
+            headers={"X-Inspect-View-Request": "true"},
+            json=_TAG_EDIT,
+        )
+
+    assert other.read_bytes() == before
+    assert response.status_code == 200
+    assert inspect_ai.log.read_eval_log(str(log)).tags == ["edited"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+@pytest.mark.parametrize("swap", ["file", "dir", None])
+@pytest.mark.parametrize("format", ["eval", "json"])
+def test_standalone_viewer_edit_refuses_link_swapped_in_before_the_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    format: Literal["eval", "json"],
+    swap: str | None,
+) -> None:
+    from inspect_ai._view import common
+
+    logs, outside, client = _confined_viewer(tmp_path)
+    log = Path(write_eval_log(logs / "sub", f"log.{format}", format=format))
+    log.chmod(0o640)
+    victim = Path(write_eval_log(outside, f"log.{format}", format=format))
+    before = victim.read_bytes()
+    from inspect_ai.log._file import write_eval_log_async
+
+    async def swap_then_write(*args: Any, **kwargs: Any) -> Any:
+        if swap == "file":
+            log.unlink()
+            log.symlink_to(victim)
+        elif swap == "dir":
+            (logs / "sub").rename(logs / "old")
+            (logs / "sub").symlink_to(outside, target_is_directory=True)
+        return await write_eval_log_async(*args, **kwargs)
+
+    monkeypatch.setattr(common, "write_eval_log_async", swap_then_write)
+    with client:
+        response = client.post(
+            f"/api/log-edit/{_quoted(log)}",
+            headers={"X-Inspect-View-Request": "true"},
+            json=_TAG_EDIT,
+        )
+
+    assert victim.read_bytes() == before
+    if swap is None:
+        assert response.status_code == 200
+        assert inspect_ai.log.read_eval_log(str(log)).tags == ["edited"]
+        assert log.stat().st_mode & 0o777 == 0o640
+    else:
+        assert response.status_code == 403
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_standalone_viewer_keeps_following_links_inside_log_dir(tmp_path: Path) -> None:
+    logs, _, client = _confined_viewer(tmp_path)
+    (logs / "alias").symlink_to(logs / "sub", target_is_directory=True)
+    (logs / "link.eval").symlink_to(logs / "sub" / "run.eval")
+
+    with client:
+        for path in (logs / "alias" / "run.eval", logs / "link.eval"):
+            response = client.get(f"/api/log-download/{_quoted(path)}")
+            assert response.status_code == 200
+            assert response.content == b"inside-content"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")

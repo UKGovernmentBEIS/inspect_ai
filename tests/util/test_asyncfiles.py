@@ -586,9 +586,8 @@ async def test_local_read_file_bytes_fully_cancellation_closes_file(
 
     monkeypatch.setattr(
         asyncfiles,
-        "open",
-        lambda file, mode: BlockingFile(cast(io.BufferedReader, open(file, mode))),
-        raising=False,
+        "open_local_file",
+        lambda file: BlockingFile(open(file, "rb")),
     )
 
     async with AsyncFilesystem() as fs:
