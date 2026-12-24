@@ -195,7 +195,7 @@ class GenerateConfigArgs(TypedDict, total=False):
     """Extra headers to be sent with requests. Not supported for AzureAI, Bedrock, and Grok."""
 
     extra_body: dict[str, Any] | None
-    """Extra body to be sent with requests to OpenAI compatible servers. OpenAI, vLLM, and SGLang only."""
+    """Extra body to be sent with requests. Supported by Google, OpenAI, vLLM, SGLang, and compatible servers."""
 
     modalities: list[OutputModality] | None
     """Additional output modalities to enable beyond text (e.g. ["image"]). OpenAI and Google only."""
@@ -337,7 +337,7 @@ class GenerateConfig(BaseModel):
     """Extra headers to be sent with requests. Not supported for AzureAI, Bedrock, and Grok."""
 
     extra_body: dict[str, Any] | None = Field(default=None)
-    """Extra body to be sent with requests to OpenAI compatible servers. OpenAI, vLLM, and SGLang only."""
+    """Extra body to be sent with requests. Supported by Google, OpenAI, vLLM, SGLang, and compatible servers."""
 
     modalities: list[OutputModality] | None = Field(default=None)
     """Additional output modalities to enable beyond text (e.g. ["image"]). OpenAI and Google only."""
