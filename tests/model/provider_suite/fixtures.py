@@ -713,6 +713,10 @@ class Fixture(_Strict):
     mode: FixtureMode
     source: Source = Field(discriminator="kind")
     response: Response
+    extra_ok: bool = False
+    """A second normal response for its wire and modes, with a shape the
+    wire's main `ok` lacks. Only the rows that run extra `ok` fixtures
+    serve it; the other rows keep the main `ok`."""
 
     # set by the loader: the file name without `.json`
     name: str = ""
@@ -722,6 +726,8 @@ class Fixture(_Strict):
         wire = WIRES.get(self.wire)
         if wire is None:
             raise ValueError(f"unknown wire {self.wire!r}")
+        if self.extra_ok and self.case != "ok":
+            raise ValueError("only an ok fixture can be an extra ok")
         grpc_payload = self.response.grpc
         if (grpc_payload is not None) != wire.grpc:
             raise ValueError(
@@ -866,7 +872,11 @@ def load_fixture(path: Path) -> Fixture:
 
 
 def load_fixtures(directory: Path = FIXTURES_DIR) -> list[Fixture]:
-    """Load every fixture, refusing a second `ok` for a wire and mode."""
+    """Load every fixture.
+
+    A wire has one main `ok` per mode. An extra `ok` needs the main `ok` of
+    each of its modes, which the rows that do not run extras serve.
+    """
     fixtures = [load_fixture(path) for path in sorted(directory.glob("*/*.json"))]
     others = [path for path in directory.rglob("*") if path.is_file()]
     stray = [p for p in others if p.suffix != ".json" or p.parent.parent != directory]
@@ -874,7 +884,7 @@ def load_fixtures(directory: Path = FIXTURES_DIR) -> list[Fixture]:
         raise FixtureError(f"unexpected files in {directory}: {stray}")
     ok_seen: dict[tuple[str, str], str] = {}
     for fixture in fixtures:
-        if fixture.case != "ok":
+        if fixture.case != "ok" or fixture.extra_ok:
             continue
         for mode in fixture.modes:
             other = ok_seen.get((fixture.wire, mode))
@@ -884,4 +894,13 @@ def load_fixtures(directory: Path = FIXTURES_DIR) -> list[Fixture]:
                     f"({other}, {fixture.name})"
                 )
             ok_seen[(fixture.wire, mode)] = fixture.name
+    for fixture in fixtures:
+        if not fixture.extra_ok:
+            continue
+        for mode in fixture.modes:
+            if (fixture.wire, mode) not in ok_seen:
+                raise FixtureError(
+                    f"{fixture.name}: an extra ok needs the {fixture.wire} "
+                    f"main ok for mode {mode!r}"
+                )
     return fixtures

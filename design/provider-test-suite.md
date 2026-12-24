@@ -161,7 +161,9 @@ the matrix: a mode the adapter leaves out has no cells, so it needs no
 entry and `test_matrix_is_complete` does not check it. "Does not apply" is
 for a cell that exists. A cell runs one test per
 eligible fixture of the case its row names, once per delivery variant; rows
-4 and 5 serve the wire's `ok` and run once per variant. A fixture is
+4 and 5 serve the wire's `ok` and run once per variant for each eligible
+`ok` (the main one and any extra `ok`), and row 10 pairs each eligible
+`max_tokens` fixture with each eligible `ok`. A fixture is
 eligible for a cell when it is on the adapter's wire and its mode covers the
 cell's mode. A row that serves an `ok` response (rows 1 to 5 and row 10)
 also needs the wire's `ok` fixture in the cell's mode; without
@@ -254,12 +256,15 @@ README documents the format field by field; the design choices are these.
   generate endpoints (on Bedrock, Google and Grok the streaming and
   non-streaming modes call different ones), and the player fails a request
   to any other endpoint.
-- **One normal response per wire and mode.** Every row that serves an `ok`
-  uses the wire's single `ok` for that mode, and collection refuses a
-  second one.
+- **One main normal response per wire and mode.** Every row that serves an
+  `ok` uses the wire's main `ok` for that mode, and collection refuses a
+  second main one. A normal response with a shape the main `ok` lacks is an
+  extra `ok` (`"extra_ok": true`, with its own label): rows 4, 5 and 10 run
+  it as a test of its own, in addition to their test of the main `ok`, and
+  collection refuses it when the main `ok` for its mode is missing.
 
 How a response is delivered (held, cut, emptied, followed by another
-response) belongs to the scenario, so one `ok` fixture serves rows 1 to 5
+response) belongs to the scenario, so the main `ok` fixture serves rows 1 to 5
 and 10.
 
 ### The player
@@ -359,7 +364,10 @@ The README gives each procedure step by step. The guarantees:
   protocol headers the named error code implies on that wire, replace any
   message content in the error body with neutral text, and record the
   evidence. An incident fixture is a reconstruction, but of wire data the
-  log shows a server sent, which does not change when the SDK does.
+  log shows a server sent, which does not change when the SDK does. A
+  normal response a real failure shows the server sending (the Vertex
+  stream captured in issue 6512, say) is an incident fixture too, copied
+  from the report that captured it, with neutral content.
 - **Documented fixtures** are written from a provider's published error
   format or response examples, with its URL, where no incident or capture
   exists yet.
@@ -504,12 +512,15 @@ change.
   reaches a fixture, and it runs only by hand. Only allowlisted response
   headers are kept, so cookies and account or organization headers never
   reach a fixture, and the schema refuses a fixture that carries one.
-- **Incident fixtures** start from eval logs, which can hold users' prompts
-  and outputs. The procedure copies only statuses, error bodies, error text,
-  tracebacks, identifiers and the derived streaming mode, never the request's body,
-  headers or message content, and replaces any content in the error body
-  with neutral text. Provider request ids identify a request to the
-  provider and carry no credential.
+- **Incident fixtures** start from eval logs or failure reports, which can
+  hold users' prompts and outputs. For an error, the procedure copies only
+  statuses, error bodies, error text, tracebacks, identifiers and the
+  derived streaming mode, never the request's body, headers or message
+  content, and replaces any content in the error body with neutral text. A
+  normal response from a failure report follows the README's rule: its
+  payload is copied as reported only when its content is neutral, and
+  otherwise the content is replaced with neutral text. Provider request ids
+  identify a request to the provider and carry no credential.
 - The suite covers existing security fixes only where they are
   scenario-shaped (per-request isolation, row 10); media and bridge
   hardening stay with their own tests.
@@ -524,10 +535,6 @@ change.
   one. Today only Bedrock's `throttlingException` frame is known, and
   `tests/model/providers/test_bedrock_streaming.py` classifies it from real
   wire bytes.
-- **A second normal response per wire and mode**, for an adapter whose
-  normal response has a shape the main `ok` lacks (citations, say). The
-  README notes the likely route: a labelled extra `ok` fixture that runs
-  only in rows 4, 5 and 10.
 - **A credential-refresh row.** Among the adapters only the OpenAI,
   OpenAI-compatible and Anthropic providers share a client and can fail
   it, and `test_refresh_preserves_concurrent_requests` already checks them;
