@@ -190,6 +190,8 @@ def test_fallback_ignored_on_models_that_reject_it(
         "claude-fable-5-2",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         # a name Inspect doesn't recognise is assumed to accept it
         "claude-saga-6",
     ],
@@ -545,8 +547,10 @@ def test_refusal_hint_emitted(hint_warnings: list[str]) -> None:
         ("claude-fable-5", "claude-opus-4-8"),
         ("claude-opus-5", "claude-opus-4-8"),
         ("claude-opus-5-5", "claude-opus-4-8"),
-        # Sonnet 5.5 rejects `claude-opus-4-8` as a target
+        ("claude-opus-5-6", "claude-opus-4-8"),
+        # Sonnet 5.5 and 5.6 reject `claude-opus-4-8` as a target
         ("claude-sonnet-5-5", "claude-sonnet-5"),
+        ("claude-sonnet-5-6", "claude-sonnet-5"),
         # no target is known for Mythos or a release this provider doesn't list
         ("claude-mythos-5", None),
         ("claude-mythos-5-1", None),

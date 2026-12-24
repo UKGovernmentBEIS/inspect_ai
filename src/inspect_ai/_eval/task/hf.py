@@ -169,10 +169,11 @@ MAX_EVAL_YAML_BYTES = 1024 * 1024
 class _NoAliasLoader(yaml.SafeLoader):
     """Safe YAML loader that refuses aliases (`*name`)."""
 
-    def compose_node(self, parent: yaml.Node | None, index: int) -> yaml.Node | None:
-        if self.check_event(yaml.AliasEvent):
+    def check_event(self, *choices: Any) -> bool:
+        """Refuse an alias where `Composer.compose_node` checks for one."""
+        if yaml.AliasEvent in choices and super().check_event(yaml.AliasEvent):
             raise PrerequisiteError("YAML aliases are not supported in eval.yaml.")
-        return super().compose_node(parent, index)
+        return super().check_event(*choices)
 
 
 def _load_eval_yaml(path: Path) -> dict[str, Any]:

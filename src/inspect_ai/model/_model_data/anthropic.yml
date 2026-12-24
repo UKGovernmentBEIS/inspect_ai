@@ -95,6 +95,22 @@ anthropic:
           snapshot: "20260922"
           aliases:
             - anthropic.claude-opus-5-5
+    claude-opus-5-6:
+      display_name: Claude Opus 5.6
+      release_date: 2026-12-21
+      knowledge_cutoff_date: 2026-10-01
+      context_length: 1000000
+      output_tokens: 128000
+      reasoning: True
+      # Adaptive thinking is always on, and `disabled` and `between_tools` are
+      # rejected.
+      # https://platform.claude.com/docs/en/models/opus-5-6/migration-guide
+      reasoning_effort_default: medium
+      versions:
+        claude-opus-5-6:
+          snapshot: "20261221"
+          aliases:
+            - anthropic.claude-opus-5-6
     claude-fable-5:
       display_name: Claude Fable 5
       release_date: 2026-06-09
@@ -233,6 +249,22 @@ anthropic:
           snapshot: "20260928"
           aliases:
             - anthropic.claude-sonnet-5-5
+    claude-sonnet-5-6:
+      display_name: Claude Sonnet 5.6
+      release_date: 2026-12-21
+      knowledge_cutoff_date: 2026-10-01
+      context_length: 1000000
+      output_tokens: 128000
+      reasoning: True
+      # Adaptive thinking is always on, and `disabled` and `between_tools` are
+      # rejected.
+      # https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide
+      reasoning_effort_default: medium
+      versions:
+        claude-sonnet-5-6:
+          snapshot: "20261221"
+          aliases:
+            - anthropic.claude-sonnet-5-6
     claude-haiku-5-5:
       display_name: Claude Haiku 5.5
       release_date: 2026-10-07

@@ -25,12 +25,19 @@ from typing import TYPE_CHECKING, Any, TextIO
 
 import boto3
 import pytest
+from hypothesis import settings
 from moto.server import ThreadedMotoServer
 
 if TYPE_CHECKING:
     from test_helpers.chunked_corpus import ChunkedCorpus
 
 sys.path.append(os.path.join(os.path.dirname(__file__), "helpers"))
+
+# Property tests run few, fixed examples by default, so the suite stays fast
+# and a run's result doesn't vary; set HYPOTHESIS_PROFILE=long to search harder.
+settings.register_profile("ci", max_examples=25, deadline=None, derandomize=True)
+settings.register_profile("long", max_examples=2000, deadline=None)
+settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "ci"))
 
 
 # ---------------------------------------------------------------------------

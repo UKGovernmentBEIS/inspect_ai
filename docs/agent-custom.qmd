@@ -84,14 +84,16 @@ def my_agent(tools: Sequence[Tool | ToolDef | ToolSource]):        # <1>
                     input=state.messages,                          
                     tools=tools,                                   
                 )                                                  
-                state.messages.append(output.message)              
+                state.messages.append(state.output.message)
 
                 # make tool calls or terminate if there are none   
-                if output.message.tool_calls:                      
-                    messages, state.output = await execute_tools(  # <4>
-                        message, tools     
+                if state.output.message.tool_calls:
+                    messages, output = await execute_tools(        # <4>
+                        state.messages, tools
                     )
                     state.messages.extend(messages)
+                    if output is not None:
+                        state.output = output
                 else:
                     break
 
@@ -176,10 +178,12 @@ def my_agent(tools: Sequence[Tool | ToolDef | ToolSource]):
 
                 # make tool calls or terminate if there are none
                 if state.output.message.tool_calls:
-                    messages, state.output = await execute_tools(
-                        state.output.message, tools
+                    messages, output = await execute_tools(
+                        state.messages, tools
                     )
                     state.messages.extend(messages)
+                    if output is not None:
+                        state.output = output
                 else:
                     break
 
