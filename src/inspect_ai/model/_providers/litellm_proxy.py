@@ -1376,13 +1376,16 @@ class PrefillNotSupportedError(RuntimeError):
 
 
 def _has_provider_specific_fields(ex: APIError) -> bool:
-    """Whether the SDK error body carries LiteLLM's `provider_specific_fields`."""
+    """Whether the SDK error body carries non-empty `provider_specific_fields`."""
     if not isinstance(ex.body, dict):
         return False
-    if "provider_specific_fields" in ex.body:
+    if ex.body.get("provider_specific_fields"):
         return True
-    error = ex.body.get("error")
-    return isinstance(error, dict) and "provider_specific_fields" in error
+    for key in ("error", "detail"):
+        nested = ex.body.get(key)
+        if isinstance(nested, dict) and nested.get("provider_specific_fields"):
+            return True
+    return False
 
 
 def _error_message(ex: APIError) -> str:
