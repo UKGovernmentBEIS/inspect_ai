@@ -442,6 +442,12 @@
   author: "[Idemcore](https://github.com/idemcore)"
   categories: ["Tooling"]
 
+- name: "[Inspect Receipts](https://github.com/CSOAI-ORG/inspect-receipts)"
+  description: |
+    Ed25519-signed and RFC 8785 JCS content-addressed measurement receipts (`inspect-signed-receipt`) for offline verification of Inspect evaluation runs against a `did:web` key via lifecycle hooks.
+  author: "[Council of AI](https://github.com/CSOAI-ORG/inspect-receipts)"
+  categories: ["Tooling"]
+
 - name: "[Inspect Tinker](https://github.com/jammastergirish/inspect-tinker)"
   description: |
     Evaluate fine-tuned Tinker checkpoints with the `tinker/<checkpoint-path>` model provider. Install from the GitHub repository.
