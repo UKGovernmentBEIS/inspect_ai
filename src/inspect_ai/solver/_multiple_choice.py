@@ -79,6 +79,40 @@ def prompt(question: str, choices: Choices, template: str) -> str:
     )
 
 
+# The same line prefixes are used for wrapper normalization and revision
+# selection. Once a list starts, separator-delimited items keep an enclosing
+# answer marker from being interpreted as another choice.
+_ANSWER_WRAPPER = r"(?:\*{1,2}|__|`|[$]{1,2})[ \t]*+"
+_ANSWER_PREFIX = (
+    rf"^[ \t]*+(?:{_ANSWER_WRAPPER})?(?:final[ \t]++(?:{_ANSWER_WRAPPER})?)?"
+)
+_LABELS = r"[A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?"
+_WRAPPED_CHOICE = rf"(?P<marker>\$|\*\*)\s*(?P<labels>{_LABELS})\s*(?P=marker)"
+_ANSWER_ITEM = rf"(?:[A-Za-z\d]++|\$\s*{_LABELS}\s*\$|\*\*\s*{_LABELS}\s*\*\*)"
+_WRAPPED_ANSWER_LINE = re.compile(
+    rf"(?P<prefix>{_ANSWER_PREFIX}ANSWER[ \t]*+:\s*+)"
+    rf"(?P<choices>{_ANSWER_ITEM}(?:[ ,/&;+|]++{_ANSWER_ITEM})*+[ ,]*+)"
+    r"(?:(?P<punctuation>[ \t]*+[!?])|"
+    r"(?=[ \t]*+(?:[.(]|(?:\*{1,2}|__|`|[$]{1,2})?[.!?]?[ \t]*+\r?$)))",
+    flags=re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _normalize_wrapped_answer_line(match: re.Match[str]) -> str:
+    labels = match.group("choices")
+    punctuation = match.group("punctuation") or ""
+    # A newline inside this list can only occur in a balanced wrapper.
+    # Treat its terminal ! or ? like a period in the normalized line, but
+    # leave ordinary non-wrapped answer punctuation and precedence alone.
+    if punctuation and "\n" in labels:
+        punctuation = punctuation[:-1] + "."
+    return (
+        match.group("prefix")
+        + re.sub(_WRAPPED_CHOICE, r"\g<labels>", labels)
+        + punctuation
+    )
+
+
 def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
     """
     Convenience function for extracting answers from the state output.
@@ -90,16 +124,26 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
     However, if the answer isn't in the expected format the model has
     failed in the task so we'll ultimately just mark it as incorrect
     """
+    # Normalize complete answer lists first, where balanced wrappers can
+    # safely span an opening newline without consuming a later prose mention.
+    completion = _WRAPPED_ANSWER_LINE.sub(
+        _normalize_wrapped_answer_line, state.output.completion
+    )
+
     # Remove wrappers before matching so trailing text still reaches the lenient fallback.
+    # Require content on the opening line so a closing marker cannot pair
+    # with prose on the next line. The closing marker itself may wrap.
     # Each run of spaces can match only one way in these patterns, so matching
     # model output stays linear (the inner text cannot end in a space).
     completion = re.sub(
-        r"\x24\s*([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)\s*\x24",
+        r"\x24[^\S\r\n]*([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)\s*\x24",
         r"\1",
-        state.output.completion,
+        completion,
     )
     completion = re.sub(
-        r"\*\*\s*([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)\s*\*\*", r"\1", completion
+        r"\*\*[^\S\r\n]*([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)\s*\*\*",
+        r"\1",
+        completion,
     )
     completion = re.sub(
         r"(?i)(^|[:,])(\s*)\(([A-Za-z\d])\)(?=\s*(?:,|\.|\n|\Z))",
@@ -107,38 +151,46 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
         completion,
     )
 
-    # First check whether the string strictly ends with the expected answer
-    # In this case, we're looking for a single line which contains the expected
+    # First find strict answer lines. We're looking for a line which contains the expected
     # ANSWER: <answer> string with only whitespace or a period/full stop at the end.
     # The CoT templates instruct the model to put the answer on the LAST line,
     # so if there are multiple matching lines we take the last one.
     # Possessive quantifiers keep matching linear on long runs of spaces. The
     # second branch keeps the whitespace-only answer that `\s*` reached by
     # backtracking (e.g. "ANSWER: \n").
-    matches = re.findall(
-        r"(?i)^ANSWER\s*:(?:\s*+|[^\S ]*+)([A-Za-z\d ,]++)\s*(?:$|\n|\.)",
-        completion,
-        flags=re.MULTILINE,
-    )
-
-    # If we couldn't match the strict version, we can try the less strict
-    # version for backward compatibility
-    lenient_tail = ""
-    if not matches:
-        lenient = list(
-            re.finditer(
-                r"(?i)ANSWER\s*:\s*([A-Za-z\d ,]+)(?:[^\w]|\n|$|\.)",
-                completion,
-            )
+    matches = list(
+        re.finditer(
+            r"(?i)^ANSWER\s*:(?:\s*+|[^\S ]*+)([A-Za-z\d ,]++)\s*(?:$|\n|\.)",
+            completion,
+            flags=re.MULTILINE,
         )
-        matches = [m.group(1) for m in lenient]
-        if lenient:
-            lenient_tail = completion[lenient[-1].end(1) :]
+    )
+    last_strict = matches[-1] if matches else None
 
-    if not matches:
+    # After a strict answer, only a new answer line can revise it. Keep the
+    # original inline fallback when there was no strict answer at all.
+    prefix = ""
+    end = r"(?:[^\w]|$)"
+    start = 0
+    if last_strict:
+        prefix = _ANSWER_PREFIX
+        # Unlike other wrappers, closing underscores are word characters.
+        end = r"(?:[^\w]|__(?=[.!?]?[ \t]*+\r?$)|$)"
+        start = last_strict.start() + 1
+
+    lenient = list(
+        re.compile(rf"(?im){prefix}ANSWER\s*:\s*([A-Za-z\d ,]+){end}").finditer(
+            completion, start
+        )
+    )
+    match = lenient[-1] if lenient else last_strict
+
+    if match is None:
         return set()
 
-    matched = matches[-1]
+    matched = match.group(1)
+    # Only a lenient match can stop at a separator inside a choice list.
+    lenient_tail = completion[match.end(1) :] if lenient else ""
 
     # Strip trailing period / full stop, and uppercase so that e.g.
     # "ANSWER: b" is accepted (the regex above is case-insensitive)
@@ -187,7 +239,7 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
 
 
 # Possessive `[ \t]*+` so a long run of spaces is scanned once.
-_ANSWER_END = r"[.!?,)`]?[*_]*[.!?,)`]?[ \t]*(?:\r?\n|$)"
+_ANSWER_END = r"[.!?,)`]?[*_$]*[.!?,)`]?[ \t]*(?:\r?\n|$)"
 _STRONG_SEPARATOR = r"[/&;+|]"
 # Atomic, so `, and` / `, or` is one separator: in `A/B, and C is also
 # possible`, `_LIST_END` must not fall back to `,` and read `and C ...` as words.
@@ -219,7 +271,7 @@ def _separated_choice_labels(
     caller treat the answer as naming several choices instead of only the first.
 
     A label counts only when it is followed by another separator or the end of
-    the answer (optional `.!?,)` or a backtick and closing `**` or `__`, then
+    the answer (optional `.!?,)` or a backtick and closing `**`, `__` or `$`, then
     end of line), so explanations such as `B; a reasonable guess` or
     `B; A is a distractor` are not read as labels, and in `B / 42` or `C / x`
     (with four choices) the first letter stands. Once a list has started,
