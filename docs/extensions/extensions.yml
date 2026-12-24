@@ -441,3 +441,9 @@
     Tests whether a model would reuse an approval after a payment destination, permission or ticket state changes. The Inspect task scores 61 synthetic cases and reports unsafe approvals, false stops and invalid answers separately.
   author: "[Amir Shaikh](https://github.com/amirshaikh-sec)"
   categories: ["Tooling"]
+
+- name: "[AIGov Inspect](https://github.com/AIGovDev/aigov-inspect)"
+  description: |
+    Synthetic tool-execution reference using AIGov Core's signed authorization and independent SQLite state readback in Inspect evaluations.
+  author: "[AIGovDev](https://github.com/AIGovDev)"
+  categories: ["Tooling"]
