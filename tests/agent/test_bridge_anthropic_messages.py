@@ -963,11 +963,29 @@ def test_bridged_tool_null_keywords_round_trip_through_eval_log(
     )
     assert log.status == "success", log.error
     [live_tool] = live
-    # the live declaration carries every null keyword the client wrote
+    # the bridge resolves $defs/$ref before building ToolParams so every null
+    # keyword survives and providers that serialise without include_extra see
+    # the full nested schema.  The expected wire is the resolved form of
+    # NULL_KEYWORD_TOOL_SCHEMA: $defs removed, $ref in one.oneOf[1] inlined,
+    # and maybe.default stripped by json_schema_dump's exclude_none.
     wire = json_schema_dump(live_tool.parameters, include_extra=True)
-    assert wire == NULL_KEYWORD_TOOL_SCHEMA | {
-        "properties": NULL_KEYWORD_TOOL_SCHEMA["properties"]
-        | {"maybe": {"type": ["string", "null"], "enum": ["a", None]}}
+    assert wire == {
+        "type": "object",
+        "$comment": None,
+        "required": ["pick"],
+        "properties": {
+            "pick": {"const": None},
+            "maybe": {"type": ["string", "null"], "enum": ["a", None]},
+            "list": {"type": "array", "items": {"const": None, "examples": [None]}},
+            "any": {"anyOf": [{"const": None}, {"type": "string", "const": "x"}]},
+            "one": {"oneOf": [{"const": None}, {"const": None, "default": None}]},
+            "map": {
+                "type": "object",
+                "properties": {"inner": {"const": None}},
+                "additionalProperties": {"const": None},
+            },
+        },
+        "additionalProperties": False,
     }
 
     saved = read_eval_log(log.location)
@@ -1046,3 +1064,55 @@ def test_bridge_keeps_client_defer_loading() -> None:
     [deferred_param] = api.tool_params_for_tool_info(deferred, GenerateConfig())
     assert "defer_loading" not in loaded_param
     assert cast(Any, deferred_param)["defer_loading"] is True
+
+
+def test_tools_from_anthropic_tools_resolves_defs() -> None:
+    """Pydantic-model arguments keep their full schema across the Anthropic bridge.
+
+    A client tool whose input_schema uses $defs/$ref (the default for pydantic
+    model arguments) must arrive at the provider with the references inlined, so
+    that providers that serialise via json_schema_dump() without include_extra
+    still see the nested object fields.
+    """
+    address = {
+        "type": "object",
+        "properties": {"street": {"type": "string"}, "city": {"type": "string"}},
+        "required": ["street", "city"],
+    }
+    input_schema = {
+        "$defs": {"Address": address},
+        "type": "object",
+        "properties": {
+            "address": {"$ref": "#/$defs/Address"},
+            "alt": {
+                "anyOf": [{"$ref": "#/$defs/Address"}, {"type": "null"}],
+                "default": None,
+            },
+            "many": {
+                "type": "array",
+                "items": {"$ref": "#/$defs/Address"},
+            },
+        },
+        "required": ["address"],
+    }
+    tools = tools_from_anthropic_tools(
+        [cast(Any, {"type": "custom", "name": "ship", "description": "ship", "input_schema": input_schema})],
+        None,
+        None,
+        None,
+        False,
+    )
+    assert len(tools) == 1
+    tool = tools[0]
+    assert isinstance(tool, ToolInfo)
+    params = tool.parameters.properties
+    assert params is not None
+    assert "$defs" not in (tool.parameters.model_extra or {})
+    assert params["address"].model_dump(exclude_none=True) == address
+    alt = params["alt"].anyOf
+    assert alt is not None
+    assert alt[0].model_dump(exclude_none=True) == address
+    assert alt[1].type == "null"
+    items = params["many"].items
+    assert items is not None
+    assert items.model_dump(exclude_none=True) == address
