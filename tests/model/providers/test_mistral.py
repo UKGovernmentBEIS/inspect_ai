@@ -1102,6 +1102,7 @@ async def test_mistral_chat_output_records_response_id() -> None:
     assert isinstance(output, ModelOutput)
     assert output.response_id == "mistral-response"
 
+
 @skip_if_no_mistral_package
 @pytest.mark.parametrize("cached_tokens", [None, 0, 900])
 async def test_mistral_chat_usage_reports_cached_tokens(
