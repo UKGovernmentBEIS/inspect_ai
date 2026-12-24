@@ -358,10 +358,12 @@ class JsonChange(BaseModel):
     from_: str | None = Field(default=None, alias="from")
     """Location from which data was moved or copied."""
 
-    value: JsonValue = Field(default=None, exclude=False)
+    # Keep `| None` so `_CustomJsonSchemaGenerator` marks these fields optional
+    # in the log schema (bare `JsonValue` is not wrapped in a `nullable` node).
+    value: JsonValue | None = Field(default=None, exclude=False)
     """Changed value."""
 
-    replaced: JsonValue = Field(default=None, exclude=False)
+    replaced: JsonValue | None = Field(default=None, exclude=False)
     """Replaced value."""
 
     model_config = {"populate_by_name": True}
