@@ -5,10 +5,21 @@ See README.md in this directory, and design/provider-test-suite.md.
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from dataclasses import replace
+from typing import Any
 
 import pytest
 from test_helpers.utils import skip_if_trio
+
+import inspect_ai.log._samples as samples_module
+import inspect_ai.model._model as model_module
+from inspect_ai.event._model import ModelEvent
+from inspect_ai.model._model_call import ModelRequestId
+from inspect_ai.model._response_headers import (
+    ResponseHeaders,
+    track_response_headers,
+)
 
 from .adapters import ADAPTERS
 from .fixtures import WIRES, load_fixtures
@@ -98,3 +109,88 @@ async def test_bedrock_stream_without_usage_is_retried(
     assert outcome(outputs[0]) == expected
     assert retries == ["transient"]
     assert player.requests == 2
+
+
+@skip_if_trio
+async def test_google_mid_stream_error_records_status_and_request_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Google mid-stream error on aiohttp records HTTP 200 and x-request-id once."""
+    adapter = ADAPTERS["google"]
+    mid_stream_error = next(
+        f
+        for f in FIXTURES
+        if f.wire == adapter.wire
+        and f.case == "mid_stream_error"
+        and f.mode == "streamed"
+    )
+    ok = next(
+        f
+        for f in FIXTURES
+        if f.wire == adapter.wire and f.case == "ok" and f.mode == "streamed"
+    )
+    mid_stream_error_with_id = mid_stream_error.model_copy(
+        update={
+            "response": mid_stream_error.response.model_copy(
+                update={
+                    "headers": {
+                        **mid_stream_error.response.headers,
+                        "x-request-id": "req-google-mid-stream-1",
+                    }
+                }
+            )
+        }
+    )
+    ok_with_id = ok.model_copy(
+        update={
+            "response": ok.response.model_copy(
+                update={
+                    "headers": {
+                        **ok.response.headers,
+                        "x-request-id": "req-google-ok-2",
+                    }
+                }
+            )
+        }
+    )
+
+    prepare(adapter, monkeypatch)
+    expected = await baseline(adapter, "streamed", ok_with_id)
+
+    kept_headers: list[ResponseHeaders] = []
+    kept_events: list[ModelEvent] = []
+    real_track_event = samples_module.track_active_model_event
+
+    def record_headers(headers: ResponseHeaders) -> AbstractContextManager[None]:
+        kept_headers.append(headers)
+        return track_response_headers(headers)
+
+    def record_event(event: ModelEvent) -> AbstractContextManager[Any]:
+        kept_events.append(event)
+        return real_track_event(event)
+
+    monkeypatch.setattr(model_module, "track_response_headers", record_headers)
+    monkeypatch.setattr(samples_module, "track_active_model_event", record_event)
+
+    with recorded_retries(monkeypatch) as retries:
+        outputs, player = await generate(
+            adapter,
+            "streamed",
+            [Delivery(mid_stream_error_with_id), Delivery(ok_with_id)],
+        )
+
+    assert outcome(outputs[0]) == expected
+    assert retries == ["transient"]
+    assert player.requests == 2
+    assert [(h.latest or {}).get("x-request-id") for h in kept_headers] == [
+        "req-google-mid-stream-1",
+        "req-google-ok-2",
+    ]
+    assert [e.request_ids for e in kept_events] == [
+        [
+            ModelRequestId(
+                id="req-google-mid-stream-1", header="x-request-id", status=200
+            )
+        ],
+        [ModelRequestId(id="req-google-ok-2", header="x-request-id", status=200)],
+    ]

@@ -1,6 +1,7 @@
 import functools
 import logging
 import os
+import secrets
 import socket
 from subprocess import Popen
 from typing import Any, cast
@@ -110,7 +111,8 @@ class VLLMAPI(OpenAICompatibleAPI):
         port (int | None): Port of an existing vLLM server on localhost.
             If not provided, a free port is chosen automatically.
         api_key (str | None): API key for the vLLM server. Defaults to
-            the ``VLLM_API_KEY`` env var, or ``"inspectai"`` if unset.
+            the ``VLLM_API_KEY`` env var. If neither is set, a server
+            Inspect starts gets a randomly generated key.
         config (GenerateConfig): Configuration for generation. Defaults
             to ``GenerateConfig()``.
         is_mistral (bool): Whether the model is a Mistral model. If
@@ -131,7 +133,7 @@ class VLLMAPI(OpenAICompatibleAPI):
             - ``timeout`` (int): Server startup timeout in seconds
               (default: 10 minutes).
             - ``host`` (str): Host to bind the server to (default:
-              ``"0.0.0.0"``).
+              ``"127.0.0.1"``).
             - ``configure_logging`` (bool): Enable fine-grained vLLM
               logging (default: ``False``).
             - ``device`` / ``devices`` (str): GPU device(s) to run the
@@ -169,6 +171,9 @@ class VLLMAPI(OpenAICompatibleAPI):
         if base_url and port:
             raise ValueError("base_url and port cannot both be provided.")
 
+        # whether a key was configured: only an unconfigured key is replaced
+        # with a random one when this process starts the server
+        self._api_key_configured = bool(api_key or os.environ.get("VLLM_API_KEY"))
         self.api_key = api_key or os.environ.get("VLLM_API_KEY", "inspectai")
         self.api_key_vars = ["VLLM_API_KEY"]
         self.model_name = model_name
@@ -242,6 +247,10 @@ class VLLMAPI(OpenAICompatibleAPI):
             external_url = self._init_base_url
             if not external_url:
                 self._apply_api_key_overrides()
+                # no key was configured or supplied by a hook: a server this
+                # process starts gets a random one, not a known default
+                if not self._api_key_configured and self.api_key == "inspectai":
+                    self.api_key = secrets.token_hex(32)
             server.api_key = self.api_key
             if external_url:
                 server.base_url = external_url
@@ -460,7 +469,7 @@ class VLLMAPI(OpenAICompatibleAPI):
         )
 
         timeout = server_args.pop("timeout", None)
-        host: str = server_args.pop("host", "0.0.0.0")
+        host: str = server_args.pop("host", "127.0.0.1")
 
         # the key is a str here: __init__ and the override paths set only strs
         api_key = cast(str, self.api_key)

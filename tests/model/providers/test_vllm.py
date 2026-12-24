@@ -601,6 +601,97 @@ def test_redacted_base_url_is_kept_for_the_log(
     assert model_to_model_config(model).base_url == base_url
 
 
+def _capture_vllm_launch(
+    monkeypatch: pytest.MonkeyPatch, **kwargs: Any
+) -> tuple[VLLMAPI, list[str], dict[str, Any]]:
+    """Construct a VLLMAPI that starts a server; capture the launch."""
+    import sys
+    from subprocess import Popen
+    from unittest.mock import Mock
+
+    from inspect_ai.model._providers import vllm as _vllm
+
+    monkeypatch.delenv("VLLM_BASE_URL", raising=False)
+    monkeypatch.delenv("INSPECT_EVAL_MODEL_BASE_URL", raising=False)
+    monkeypatch.setitem(sys.modules, "vllm", Mock())
+    monkeypatch.setattr(_vllm, "_vllm_servers", {})
+    captured: dict[str, Any] = {}
+
+    def fake_start_local_server(
+        cmd: list[str], **start_kwargs: Any
+    ) -> tuple[str, Any, int]:
+        captured["cmd"] = cmd
+        captured.update(start_kwargs)
+        return "http://localhost:1234/v1", Mock(spec=Popen), 1234
+
+    monkeypatch.setattr(_vllm, "start_local_server", fake_start_local_server)
+    api = VLLMAPI("org/model", lazy_init=False, **kwargs)
+    return api, captured["cmd"], captured
+
+
+def _flag(cmd: list[str], flag: str) -> str:
+    return cmd[cmd.index(flag) + 1]
+
+
+def test_vllm_started_server_binds_loopback_with_generated_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    api, cmd, captured = _capture_vllm_launch(monkeypatch)
+    key = _flag(cmd, "--api-key")
+    assert _flag(cmd, "--host") == "127.0.0.1"
+    assert captured["host"] == "127.0.0.1"
+    assert key != "inspectai" and len(key) >= 32
+    assert api.api_key == key
+    assert captured["api_key"] == key
+
+
+def test_vllm_started_server_keeps_configured_host_and_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_API_KEY", "env-key")
+    api, cmd, _ = _capture_vllm_launch(monkeypatch, host="0.0.0.0")
+    assert _flag(cmd, "--host") == "0.0.0.0"
+    assert _flag(cmd, "--api-key") == "env-key"
+    assert api.api_key == "env-key"
+
+    api, cmd, _ = _capture_vllm_launch(monkeypatch, api_key="arg-key")
+    assert _flag(cmd, "--api-key") == "arg-key"
+    assert api.api_key == "arg-key"
+
+
+@pytest.mark.parametrize("source", ["arg", "env"])
+def test_vllm_started_server_keeps_an_explicit_old_default_key(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    kwargs: dict[str, Any] = {}
+    if source == "arg":
+        kwargs["api_key"] = "inspectai"
+    else:
+        monkeypatch.setenv("VLLM_API_KEY", "inspectai")
+    api, cmd, _ = _capture_vllm_launch(monkeypatch, **kwargs)
+    assert _flag(cmd, "--api-key") == "inspectai"
+    assert api.api_key == "inspectai"
+
+
+def test_vllm_generated_key_is_never_parsed_as_a_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    for _ in range(200):
+        _, cmd, _ = _capture_vllm_launch(monkeypatch)
+        assert _flag(cmd, "--api-key").isalnum()
+
+
+def test_vllm_named_server_keeps_default_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    api = VLLMAPI("org/model", base_url="http://localhost:8000/v1", lazy_init=False)
+    assert api.api_key == "inspectai"
+
+
 async def test_lazy_vllm_keeps_endpoint_from_construction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

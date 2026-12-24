@@ -591,6 +591,87 @@ async def test_sglang_empty_base_url_returns_without_latching(
     assert api._context_window_attempts == 0
 
 
+def _capture_sglang_launch(
+    monkeypatch: pytest.MonkeyPatch, **kwargs: Any
+) -> tuple[SGLangAPI, list[str], dict[str, Any]]:
+    """Construct an SGLangAPI that starts a server; capture the launch."""
+    monkeypatch.delenv("SGLANG_BASE_URL", raising=False)
+    monkeypatch.delenv("INSPECT_EVAL_MODEL_BASE_URL", raising=False)
+    import sys
+
+    from inspect_ai.model._providers import sglang as _sglang
+
+    monkeypatch.setitem(sys.modules, "sglang", Mock())
+    captured: dict[str, Any] = {}
+
+    def fake_start_local_server(
+        cmd: list[str], **start_kwargs: Any
+    ) -> tuple[str, Any, int]:
+        captured["cmd"] = cmd
+        captured.update(start_kwargs)
+        return "http://localhost:1234/v1", Mock(spec=Popen), 1234
+
+    monkeypatch.setattr(_sglang, "start_local_server", fake_start_local_server)
+    monkeypatch.setattr("atexit.register", lambda fn: None)
+    api = SGLangAPI("org/model", **kwargs)
+    return api, captured["cmd"], captured
+
+
+def _flag(cmd: list[str], flag: str) -> str:
+    return cmd[cmd.index(flag) + 1]
+
+
+def test_sglang_started_server_binds_loopback_with_generated_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SGLANG_API_KEY", raising=False)
+    api, cmd, captured = _capture_sglang_launch(monkeypatch)
+    key = _flag(cmd, "--api-key")
+    assert _flag(cmd, "--host") == "127.0.0.1"
+    assert captured["host"] == "127.0.0.1"
+    assert key != "inspectai" and len(key) >= 32
+    assert api.api_key == key
+
+
+def test_sglang_started_server_keeps_configured_host_and_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SGLANG_API_KEY", raising=False)
+    api, cmd, _ = _capture_sglang_launch(monkeypatch, host="0.0.0.0", api_key="k")
+    assert _flag(cmd, "--host") == "0.0.0.0"
+    assert _flag(cmd, "--api-key") == "k"
+    assert api.api_key == "k"
+
+    # an explicit key equal to the old default is kept
+    api, cmd, _ = _capture_sglang_launch(monkeypatch, api_key="inspectai")
+    assert _flag(cmd, "--api-key") == "inspectai"
+
+
+def test_sglang_generated_key_is_never_parsed_as_a_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SGLANG_API_KEY", raising=False)
+    for _ in range(200):
+        _, cmd, _ = _capture_sglang_launch(monkeypatch)
+        assert _flag(cmd, "--api-key").isalnum()
+
+
+def test_sglang_started_server_key_survives_an_api_key_hook(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.hooks import _hooks
+
+    monkeypatch.delenv("SGLANG_API_KEY", raising=False)
+    monkeypatch.setattr(_hooks, "has_api_key_override", lambda: True)
+    monkeypatch.setattr(_hooks, "override_api_key", lambda var, value: "hook-key")
+    api, cmd, _ = _capture_sglang_launch(monkeypatch)
+    key = _flag(cmd, "--api-key")
+    assert key != "hook-key"
+    assert api.api_key == key
+    api._apply_api_key_overrides()
+    assert api.api_key == key
+
+
 @pytest.mark.parametrize("provider", ["vllm", "sglang"])
 async def test_served_windows_are_local_to_each_server(
     isolated_model_registry: None, provider: str, monkeypatch: pytest.MonkeyPatch

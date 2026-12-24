@@ -27,21 +27,27 @@ from openai.types.responses.response_usage import (
 )
 from test_helpers.utils import skip_if_no_openai, skip_if_no_openai_model
 
-from inspect_ai._util.content import Content, ContentText
+from inspect_ai._util.content import Content, ContentImage, ContentText
 from inspect_ai.model import get_model
 from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageSystem,
+    ChatMessageTool,
     ChatMessageUser,
 )
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_output import ModelOutput
-from inspect_ai.model._openai_responses import ResponsesModelInfo
+from inspect_ai.model._openai import resolve_explicit_prompt_cache
+from inspect_ai.model._openai_responses import (
+    ResponsesModelInfo,
+    openai_responses_inputs,
+)
 from inspect_ai.model._providers.openai import OpenAIAPI
 from inspect_ai.model._providers.openai_completions import generate_completions
 from inspect_ai.model._providers.openai_responses import generate_responses
 from inspect_ai.model._providers.util.hooks import HttpxHooks
+from inspect_ai.tool import ToolCall, ToolCallError
 
 # an internal gpt-5.6 codename (analogous to gpt-6-astra); not all accounts
 # have access, hence skip_if_no_openai_model rather than assuming a fixed name
@@ -731,6 +737,504 @@ async def test_responses_callers_own_initial_system_mark_wins() -> None:
     assert [b["text"] for b in developer_content] == ["stable", "varying"]
     assert developer_content[0]["prompt_cache_breakpoint"] == {"mode": "explicit"}
     assert "prompt_cache_breakpoint" not in developer_content[1]
+
+
+_TEST_PNG_DATA_URI = (
+    "data:image/png;base64,"
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8A"
+    "AAAASUVORK5CYII="
+)
+
+
+def _tagged_tool_output_texts(
+    input_items: list[dict[str, Any]],
+) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    for mi, item in enumerate(input_items):
+        output = item.get("output")
+        if isinstance(output, list):
+            for bi, b in enumerate(output):
+                if isinstance(b, dict) and "prompt_cache_breakpoint" in b:
+                    out.append((mi, bi))
+    return out
+
+
+def _tool_loop_with_image_messages(*, breakpoint: bool) -> list[ChatMessage]:
+    return [
+        ChatMessageUser(content="inspect the screenshot"),
+        ChatMessageAssistant(
+            content="",
+            tool_calls=[
+                ToolCall(id="call_1", function="read_file", arguments={"path": "a.txt"})
+            ],
+        ),
+        ChatMessageTool(
+            content=[ContentText(text="file contents", cache_breakpoint=breakpoint)],
+            tool_call_id="call_1",
+            function="read_file",
+        ),
+        ChatMessageAssistant(
+            content="",
+            tool_calls=[ToolCall(id="call_2", function="screenshot", arguments={})],
+        ),
+        ChatMessageTool(
+            content=[
+                ContentText(text="captured"),
+                ContentImage(image=_TEST_PNG_DATA_URI),
+            ],
+            tool_call_id="call_2",
+            function="screenshot",
+        ),
+    ]
+
+
+@pytest.mark.anyio
+async def test_responses_tool_result_cache_breakpoint_preserved() -> None:
+    # #7371: a tool loop placing cache_breakpoint=True on a tool result before
+    # a subsequent tool call (including image output) must keep the breakpoint
+    # on function_call_output in the Responses API.
+    messages = _tool_loop_with_image_messages(breakpoint=True)
+
+    assert (
+        resolve_explicit_prompt_cache(
+            messages, "gpt-5.6", cache_prompt=None, responses_api=True
+        )
+        is True
+    )
+
+    items = await openai_responses_inputs(messages, cache_breakpoints=True)
+    tool_out_1 = items[2]
+    assert tool_out_1["type"] == "function_call_output"
+    assert tool_out_1["output"] == [
+        {
+            "type": "input_text",
+            "text": "file contents",
+            "prompt_cache_breakpoint": {"mode": "explicit"},
+        }
+    ]
+    tool_out_2 = items[4]
+    assert tool_out_2["type"] == "function_call_output"
+    assert isinstance(tool_out_2["output"], list)
+    assert [part["type"] for part in tool_out_2["output"]] == [
+        "input_text",
+        "input_image",
+    ]
+    assert "prompt_cache_breakpoint" not in tool_out_2["output"][0]
+
+    request = await _responses_request("gpt-5.6", messages)
+    assert request["prompt_cache_options"] == {"mode": "explicit"}
+    assert _tagged_tool_output_texts(request["input"]) == [(2, 0)]
+
+
+@pytest.mark.anyio
+async def test_completions_tool_result_cache_breakpoint_falls_back_to_implicit() -> (
+    None
+):
+    # Chat Completions sends tool content as a plain string and cannot carry
+    # per-part prompt_cache_breakpoint; it must continue to treat tool
+    # breakpoints as unsupported and fall back to implicit caching.
+    messages: list[ChatMessage] = [
+        ChatMessageUser(
+            content=[
+                ContentText(text="user rubric", cache_breakpoint=True),
+                ContentText(text="item"),
+            ]
+        ),
+        *_tool_loop_with_image_messages(breakpoint=True)[1:],
+    ]
+
+    assert (
+        resolve_explicit_prompt_cache(messages, "gpt-5.6", cache_prompt=None) is False
+    )
+
+    request = await _completions_request("gpt-5.6", messages)
+    assert "prompt_cache_options" not in request
+    assert _tagged_text_parts(request["messages"]) == []
+
+
+@pytest.mark.anyio
+async def test_responses_failed_tool_call_with_cache_breakpoint_falls_back_to_implicit() -> (
+    None
+):
+    # When message.error is set, the Responses API sends the error string
+    # instead of message.content, so a cache_breakpoint on that content cannot
+    # be emitted and the request must fall back to implicit caching.
+    messages: list[ChatMessage] = [
+        ChatMessageUser(
+            content=[ContentText(text="user rubric", cache_breakpoint=True)]
+        ),
+        ChatMessageAssistant(
+            content="",
+            tool_calls=[ToolCall(id="call_err", function="bash", arguments={})],
+        ),
+        ChatMessageTool(
+            content=[ContentText(text="partial output", cache_breakpoint=True)],
+            tool_call_id="call_err",
+            function="bash",
+            error=ToolCallError(type="unknown", message="command failed"),
+        ),
+    ]
+
+    assert (
+        resolve_explicit_prompt_cache(
+            messages, "gpt-5.6", cache_prompt=None, responses_api=True
+        )
+        is False
+    )
+
+    request = await _responses_request("gpt-5.6", messages)
+    assert "prompt_cache_options" not in request
+    assert _tagged_input_texts(request["input"]) == []
+    assert _tagged_tool_output_texts(request["input"]) == []
+    assert request["input"][2]["output"] == "command failed"
+
+
+@pytest.mark.anyio
+async def test_responses_unmarked_failed_tool_call_keeps_explicit_cache() -> None:
+    # An unmarked failed tool call still sends its error string while
+    # preserving explicit caching for earlier marked tool results.
+    messages: list[ChatMessage] = [
+        ChatMessageUser(content="run tools"),
+        ChatMessageAssistant(
+            content="",
+            tool_calls=[ToolCall(id="call_ok", function="read_file", arguments={})],
+        ),
+        ChatMessageTool(
+            content=[ContentText(text="stable output", cache_breakpoint=True)],
+            tool_call_id="call_ok",
+            function="read_file",
+        ),
+        ChatMessageAssistant(
+            content="",
+            tool_calls=[ToolCall(id="call_err", function="bash", arguments={})],
+        ),
+        ChatMessageTool(
+            content="ignored on error",
+            tool_call_id="call_err",
+            function="bash",
+            error=ToolCallError(type="unknown", message="command failed"),
+        ),
+    ]
+
+    assert (
+        resolve_explicit_prompt_cache(
+            messages, "gpt-5.6", cache_prompt=None, responses_api=True
+        )
+        is True
+    )
+
+    request = await _responses_request("gpt-5.6", messages)
+    assert request["prompt_cache_options"] == {"mode": "explicit"}
+    assert _tagged_tool_output_texts(request["input"]) == [(2, 0)]
+    assert request["input"][4]["output"] == "command failed"
+
+
+@pytest.mark.anyio
+async def test_responses_unmarked_tool_result_stays_implicit() -> None:
+    messages = _tool_loop_with_image_messages(breakpoint=False)
+
+    assert (
+        resolve_explicit_prompt_cache(
+            messages, "gpt-5.6", cache_prompt=None, responses_api=True
+        )
+        is False
+    )
+
+    items = await openai_responses_inputs(messages, cache_breakpoints=True)
+    tool_out = items[2]
+    assert tool_out["type"] == "function_call_output"
+    assert tool_out["output"] == [{"type": "input_text", "text": "file contents"}]
+
+    request = await _responses_request("gpt-5.6", messages)
+    assert "prompt_cache_options" not in request
+    assert _tagged_input_texts(request["input"]) == []
+    assert _tagged_tool_output_texts(request["input"]) == []
+
+
+@pytest.mark.anyio
+async def test_responses_empty_marked_tool_result_falls_back_to_implicit() -> None:
+    messages: list[ChatMessage] = [
+        ChatMessageUser(content="go"),
+        ChatMessageAssistant(
+            content="",
+            tool_calls=[ToolCall(id="call_1", function="read_file", arguments={})],
+        ),
+        ChatMessageTool(
+            content=[ContentText(text="", cache_breakpoint=True)],
+            tool_call_id="call_1",
+            function="read_file",
+        ),
+    ]
+
+    assert (
+        resolve_explicit_prompt_cache(
+            messages, "gpt-5.6", cache_prompt=None, responses_api=True
+        )
+        is False
+    )
+
+    request = await _responses_request("gpt-5.6", messages)
+    assert "prompt_cache_options" not in request
+    assert _tagged_tool_output_texts(request["input"]) == []
+
+
+@pytest.mark.anyio
+async def test_responses_tool_result_marked_pre_5_6_and_cache_prompt_false_stay_implicit() -> (
+    None
+):
+    messages = _tool_loop_with_image_messages(breakpoint=True)
+
+    assert (
+        resolve_explicit_prompt_cache(
+            messages, "gpt-5.5", cache_prompt=None, responses_api=True
+        )
+        is False
+    )
+    assert (
+        resolve_explicit_prompt_cache(
+            messages, "gpt-5.6", cache_prompt=False, responses_api=True
+        )
+        is False
+    )
+
+    req_pre_5_6 = await _responses_request("gpt-5.5", messages)
+    assert "prompt_cache_options" not in req_pre_5_6
+    assert _tagged_tool_output_texts(req_pre_5_6["input"]) == []
+
+    req_disabled = await _responses_request(
+        "gpt-5.6", messages, GenerateConfig(cache_prompt=False)
+    )
+    assert "prompt_cache_options" not in req_disabled
+    assert _tagged_tool_output_texts(req_disabled["input"]) == []
+
+
+@pytest.mark.anyio
+async def test_responses_custom_tool_call_output_cache_breakpoint_preserved() -> None:
+    from inspect_ai.model._assistant_internal import init_sample_assistant_internal
+    from inspect_ai.model._openai_responses import assistant_internal
+
+    init_sample_assistant_internal()
+    assistant_internal().tool_calls["call_custom"] = {
+        "type": "custom_tool_call",
+        "id": "ct_1",
+        "call_id": "call_custom",
+        "name": "apply_patch",
+        "input": "patch",
+    }
+
+    messages: list[ChatMessage] = [
+        ChatMessageUser(content="patch file"),
+        ChatMessageAssistant(
+            content="",
+            tool_calls=[
+                ToolCall(
+                    id="call_custom",
+                    function="apply_patch",
+                    arguments={"input": "patch"},
+                    type="custom",
+                )
+            ],
+        ),
+        ChatMessageTool(
+            content=[ContentText(text="patched ok", cache_breakpoint=True)],
+            tool_call_id="call_custom",
+            function="apply_patch",
+        ),
+    ]
+
+    request = await _responses_request("gpt-5.6", messages)
+    assert request["prompt_cache_options"] == {"mode": "explicit"}
+    assert request["input"][2]["type"] == "custom_tool_call_output"
+    assert request["input"][2]["output"] == [
+        {
+            "type": "input_text",
+            "text": "patched ok",
+            "prompt_cache_breakpoint": {"mode": "explicit"},
+        }
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("call_type", ["computer_call", "tool_search_call"])
+async def test_responses_non_content_tool_result_cache_breakpoint_falls_back(
+    call_type: str,
+) -> None:
+    from inspect_ai.model._assistant_internal import init_sample_assistant_internal
+    from inspect_ai.model._openai_responses import assistant_internal
+
+    init_sample_assistant_internal()
+    if call_type == "computer_call":
+        assistant_internal().tool_calls["call_native"] = {
+            "type": "computer_call",
+            "id": "cu_1",
+            "call_id": "call_native",
+            "actions": [{"type": "screenshot"}],
+            "pending_safety_checks": [],
+            "status": "completed",
+        }
+        tool_name = "computer"
+        tool_args: dict[str, Any] = {"actions": [{"action": "screenshot"}]}
+        tool_text = "screenshot done"
+        expected_output_type = "computer_call_output"
+    else:
+        assistant_internal().tool_calls["call_native"] = {
+            "type": "tool_search_call",
+            "id": "ts_1",
+            "call_id": "call_native",
+            "execution": "client",
+            "status": "completed",
+            "arguments": {"paths": ["a"]},
+        }
+        tool_name = "tool_search"
+        tool_args = {"paths": ["a"]}
+        tool_text = "[]"
+        expected_output_type = "tool_search_output"
+
+    messages: list[ChatMessage] = [
+        ChatMessageUser(
+            content=[ContentText(text="user rubric", cache_breakpoint=True)]
+        ),
+        ChatMessageAssistant(
+            content="",
+            tool_calls=[
+                ToolCall(id="call_native", function=tool_name, arguments=tool_args)
+            ],
+        ),
+        ChatMessageTool(
+            content=[ContentText(text=tool_text, cache_breakpoint=True)],
+            tool_call_id="call_native",
+            function=tool_name,
+        ),
+    ]
+
+    request = await _responses_request("gpt-5.6", messages)
+    assert request["input"][2]["type"] == expected_output_type
+    assert "prompt_cache_options" not in request
+    assert _tagged_input_texts(request["input"]) == []
+    assert _tagged_tool_output_texts(request["input"]) == []
+
+
+@pytest.mark.anyio
+async def test_responses_user_and_tool_cache_breakpoints_stay_explicit() -> None:
+    messages: list[ChatMessage] = [
+        ChatMessageUser(
+            content=[ContentText(text="user rubric", cache_breakpoint=True)]
+        ),
+        *_tool_loop_with_image_messages(breakpoint=True)[1:],
+    ]
+
+    request = await _responses_request("gpt-5.6", messages)
+    assert request["prompt_cache_options"] == {"mode": "explicit"}
+    assert _tagged_input_texts(request["input"]) == [(0, 0)]
+    assert _tagged_tool_output_texts(request["input"]) == [(2, 0)]
+
+
+@pytest.mark.anyio
+async def test_responses_unmarked_computer_call_alongside_marked_tool_keeps_explicit() -> (
+    None
+):
+    from inspect_ai.model._assistant_internal import init_sample_assistant_internal
+    from inspect_ai.model._openai_responses import assistant_internal
+
+    init_sample_assistant_internal()
+    assistant_internal().tool_calls["call_computer"] = {
+        "type": "computer_call",
+        "id": "cu_1",
+        "call_id": "call_computer",
+        "actions": [{"type": "screenshot"}],
+        "pending_safety_checks": [],
+        "status": "completed",
+    }
+
+    messages: list[ChatMessage] = [
+        ChatMessageUser(content="run step"),
+        ChatMessageAssistant(
+            content="",
+            tool_calls=[
+                ToolCall(
+                    id="call_computer",
+                    function="computer",
+                    arguments={"actions": [{"action": "screenshot"}]},
+                )
+            ],
+        ),
+        ChatMessageTool(
+            content="screenshot captured",
+            tool_call_id="call_computer",
+            function="computer",
+        ),
+        ChatMessageAssistant(
+            content="",
+            tool_calls=[ToolCall(id="call_read", function="read_file", arguments={})],
+        ),
+        ChatMessageTool(
+            content=[ContentText(text="file contents", cache_breakpoint=True)],
+            tool_call_id="call_read",
+            function="read_file",
+        ),
+    ]
+
+    request = await _responses_request("gpt-5.6", messages)
+    assert request["prompt_cache_options"] == {"mode": "explicit"}
+    assert request["input"][2]["type"] == "computer_call_output"
+    assert _tagged_tool_output_texts(request["input"]) == [(4, 0)]
+
+
+@pytest.mark.anyio
+async def test_responses_errored_custom_tool_call_with_breakpoint_falls_back() -> None:
+    from inspect_ai.model._assistant_internal import init_sample_assistant_internal
+    from inspect_ai.model._openai_responses import assistant_internal
+
+    init_sample_assistant_internal()
+    assistant_internal().tool_calls["call_custom"] = {
+        "type": "custom_tool_call",
+        "id": "ct_1",
+        "call_id": "call_custom",
+        "name": "apply_patch",
+        "input": "patch",
+    }
+
+    messages: list[ChatMessage] = [
+        ChatMessageUser(content="patch file"),
+        ChatMessageAssistant(
+            content="",
+            tool_calls=[
+                ToolCall(
+                    id="call_custom",
+                    function="apply_patch",
+                    arguments={"input": "patch"},
+                    type="custom",
+                )
+            ],
+        ),
+        ChatMessageTool(
+            content=[ContentText(text="partial diff", cache_breakpoint=True)],
+            tool_call_id="call_custom",
+            function="apply_patch",
+            error=ToolCallError(type="unknown", message="patch rejected"),
+        ),
+    ]
+
+    request = await _responses_request("gpt-5.6", messages)
+    assert "prompt_cache_options" not in request
+    assert request["input"][2]["type"] == "custom_tool_call_output"
+    assert request["input"][2]["output"] == "patch rejected"
+    assert _tagged_tool_output_texts(request["input"]) == []
+
+
+@pytest.mark.anyio
+async def test_responses_initial_system_checkpoint_added_when_only_tool_marked() -> (
+    None
+):
+    messages: list[ChatMessage] = [
+        ChatMessageSystem(content="You are an agent."),
+        *_tool_loop_with_image_messages(breakpoint=True),
+    ]
+
+    request = await _responses_request("gpt-5.6", messages)
+    assert request["prompt_cache_options"] == {"mode": "explicit"}
+    assert _tagged_input_texts(request["input"]) == [(0, 0)]
+    assert _tagged_tool_output_texts(request["input"]) == [(3, 0)]
 
 
 def _openai_api(model_name: str, **model_args: Any) -> OpenAIAPI:

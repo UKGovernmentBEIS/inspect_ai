@@ -44,8 +44,7 @@ MISSING: list[Missing] = [
     *_missing("anthropic", "content_filter", "streamed"),
     # openai-responses: a safety block
     *_missing("openai-responses", "content_filter", "streamed", "non_streamed"),
-    # google-genai: a mid-stream error and a safety block
-    *_missing("google", "mid_stream_error", "streamed"),
+    # google-genai: a safety block
     *_missing("google", "content_filter", "streamed", "non_streamed"),
     # bedrock-converse: a safety block
     *_missing("bedrock", "content_filter", "streamed", "non_streamed"),

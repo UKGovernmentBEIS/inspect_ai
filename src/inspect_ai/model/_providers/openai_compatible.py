@@ -65,6 +65,7 @@ from .._openai import (
     reasons_by_default_model,
 )
 from .._openai_models import (
+    ReasoningEffort,
     TopEffort,
     always_reasons_model,
     is_gpt_5_model,
@@ -691,6 +692,11 @@ class ModelInfo(ResponsesModelInfo):
 
     def top_reasoning_effort(self) -> TopEffort:
         return "max" if self.supports_max_reasoning_effort() else "xhigh"
+
+    def accepted_reasoning_effort(
+        self, effort: ReasoningEffort
+    ) -> ReasoningEffort | None:
+        return effort
 
     def reasons_by_default(self) -> bool:
         return reasons_by_default_model(self.model_family) and not self.is_gpt_5_chat()
