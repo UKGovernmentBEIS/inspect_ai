@@ -1,5 +1,6 @@
 import atexit
 import os
+import secrets
 from logging import getLogger
 from subprocess import Popen
 from typing import Any
@@ -67,7 +68,7 @@ class SGLangAPI(OpenAICompatibleAPI):
 
     Additional server_args:
         timeout (int): Timeout for the server (default: 10 minutes)
-        host (str): Host to bind the server to (default: "0.0.0.0")
+        host (str): Host to bind the server to (default: "127.0.0.1")
         device (str): Devices to run the server on. Can be a single device or a list of devices as used in CUDA_VISIBLE_DEVICES. If tp is not provided, the server will use the number of devices as the tensor parallel size.
 
     Environment variables:
@@ -178,8 +179,8 @@ class SGLangAPI(OpenAICompatibleAPI):
         except ImportError:
             raise pip_dependency_error("SGLang Server", ["sglang"])
 
-        if not api_key:
-            api_key = "inspectai"  # Create a default API key if not provided
+        # no key was configured: use a random one, not a publicly known default
+        api_key = api_key or secrets.token_hex(32)
 
         # Handle device configuration
         self.server_args, env_vars = configure_devices(
@@ -187,7 +188,7 @@ class SGLangAPI(OpenAICompatibleAPI):
         )
 
         timeout = self.server_args.pop("timeout", None)
-        host = self.server_args.pop("host", "0.0.0.0")
+        host = self.server_args.pop("host", "127.0.0.1")
 
         # Create server command as a list instead of a string
         cmd = [
@@ -365,6 +366,13 @@ class SGLangAPI(OpenAICompatibleAPI):
                 f"Registered context window {max_model_len} for {name} "
                 f"from SGLang /v1/models."
             )
+
+    @override
+    def _apply_api_key_overrides(self) -> None:
+        # a server this process started accepts only the key it was launched
+        # with, so that key is kept for the server's lifetime
+        if self.server_process is None:
+            super()._apply_api_key_overrides()
 
     @override
     async def refresh_credentials(self) -> None:

@@ -474,13 +474,10 @@ async def test_delete_sample_checkpoints_dir(tmp_path: Path) -> None:
         ),
     )
 
-    log_location = str(tmp_path / "a.eval")
-    await delete_sample_checkpoints_dir(eval_dir, "s", 0, log_location=log_location)
+    await delete_sample_checkpoints_dir(eval_dir, "s", 0)
 
     assert not Path(sample_dir).exists()
-    await delete_sample_checkpoints_dir(  # idempotent
-        eval_dir, "s", 0, log_location=log_location
-    )
+    await delete_sample_checkpoints_dir(eval_dir, "s", 0)  # idempotent
 
 
 async def test_delete_eval_checkpoints_dir(

@@ -1,3 +1,4 @@
+import math
 import os
 from logging import getLogger
 from typing import Any, Literal, cast
@@ -18,6 +19,7 @@ from openai.types.chat import ChatCompletion
 from openai.types.responses import Response, ResponseCompactionItem
 from typing_extensions import override
 
+from inspect_ai._util.content import Content, ContentReasoning
 from inspect_ai._util.http_defaults_httpx2 import default_client_kwargs
 from inspect_ai._util.logger import warn_once
 from inspect_ai.log._samples import set_active_model_event_call
@@ -34,7 +36,7 @@ from inspect_ai.model._providers.util.hooks import HttpxHooks
 from inspect_ai.model._retry import ModelRetryConfig, batch_admin_retry_config
 from inspect_ai.tool import ToolChoice, ToolInfo
 
-from .._chat_message import ChatMessage
+from .._chat_message import ChatMessage, ChatMessageAssistant
 from .._generate_config import GenerateConfig
 from .._model import CompactionResponseUnusable, ModelAPI, RetryDecision
 from .._model_call import ModelCall, as_error_response
@@ -47,11 +49,14 @@ from .._openai import (
     reasons_by_default_model,
 )
 from .._openai_models import (
+    ReasoningEffort,
     TopEffort,
+    accepted_reasoning_effort_model,
     always_reasons_model,
     is_gpt_5_model,
     is_gpt_5_plus_model,
     is_o_series_model,
+    openai_gpt_version,
     top_reasoning_effort_model,
 )
 from .._openai_responses import (
@@ -60,6 +65,7 @@ from .._openai_responses import (
     model_usage_from_compact_response,
     openai_responses_inputs,
     pad_tool_messages_for_token_counting,
+    responses_reasoning_from_reasoning,
 )
 from .._stream import model_stream_requested
 from ._first_party import FRONTIER_MODELS
@@ -105,6 +111,68 @@ BEDROCK_OPENAI_BASE_URL_VARS = [
 
 
 # NOTE: If you are creating a new provider that is OpenAI compatible you should inherit from OpenAICompatibleAPI rather than OpenAIAPI.
+
+
+# Responses API encrypted reasoning blobs average ~5 UTF-8 bytes per token
+# (see #5754).
+_ENCRYPTED_REASONING_BYTES_PER_TOKEN = 5
+
+
+def _prepare_responses_fallback_input(
+    messages: list[ChatMessage],
+    *,
+    include_earlier_turns: bool,
+) -> tuple[list[ChatMessage], int]:
+    """Prepare messages and estimate encrypted reasoning tokens for fallback counting.
+
+    Clears `summary` on redacted `ContentReasoning` items across all assistant
+    messages without mutating caller objects so `count_tokens()` matches
+    `responses_reasoning_from_reasoning()`, which drops summaries when
+    `redacted=True`. Sums UTF-8 byte lengths of encrypted blobs within the replay
+    window and rounds up once across the total.
+    """
+    start_index = (
+        0
+        if include_earlier_turns
+        else max((i for i, m in enumerate(messages) if m.role == "user"), default=-1)
+        + 1
+    )
+
+    prepared_messages: list[ChatMessage] = []
+    total_blob_bytes = 0
+
+    for index, message in enumerate(messages):
+        if isinstance(message, ChatMessageAssistant) and isinstance(
+            message.content, list
+        ):
+            new_content: list[Content] | None = None
+            in_replay_window = index >= start_index
+            for part_index, part in enumerate(message.content):
+                if isinstance(part, ContentReasoning):
+                    if in_replay_window:
+                        encrypted = responses_reasoning_from_reasoning(part).get(
+                            "encrypted_content"
+                        )
+                        if isinstance(encrypted, str) and encrypted:
+                            total_blob_bytes += len(
+                                encrypted.encode("utf-8", errors="replace")
+                            )
+                    if part.redacted and part.summary:
+                        if new_content is None:
+                            new_content = list(message.content)
+                        new_content[part_index] = part.model_copy(
+                            update={"summary": None}
+                        )
+            if new_content is not None:
+                message = message.model_copy(update={"content": new_content})
+        prepared_messages.append(message)
+
+    reasoning_tokens = (
+        math.ceil(total_blob_bytes / _ENCRYPTED_REASONING_BYTES_PER_TOKEN)
+        if total_blob_bytes
+        else 0
+    )
+    return prepared_messages, reasoning_tokens
 
 
 def _is_stream_rejected_error(
@@ -417,8 +485,9 @@ class OpenAIAPI(ModelAPI):
         """Count tokens using native API for messages, tiktoken for text.
 
         For messages, uses OpenAI's input_tokens endpoint which can accurately
-        count encrypted reasoning blocks. Falls back to tiktoken if the native
-        endpoint is unavailable. All other failures propagate unchanged.
+        count encrypted reasoning blocks. If the native endpoint is unavailable,
+        falls back to tiktoken plus a byte-based estimate for encrypted
+        reasoning blocks. All other failures propagate unchanged.
         """
         if isinstance(input, str):
             return await self.count_text_tokens(input)
@@ -433,8 +502,20 @@ class OpenAIAPI(ModelAPI):
                 # when the POST /responses/input_tokens route is unavailable.
                 if ex.status_code not in (404, 405):
                     raise
-                # Endpoint unavailable (e.g. Azure); fall through to tiktoken.
-                pass
+                # Endpoint unavailable (e.g. Azure); fall back to tiktoken plus
+                # an estimate for replayed encrypted reasoning blocks.
+                from .._tokens import count_tokens
+
+                fallback_input, reasoning_tokens = _prepare_responses_fallback_input(
+                    input,
+                    include_earlier_turns=self._replays_earlier_reasoning(),
+                )
+                return (
+                    await count_tokens(
+                        fallback_input, self.count_text_tokens, self.count_media_tokens
+                    )
+                    + reasoning_tokens
+                )
 
         # For non-responses API, use tiktoken-based counting
         from .._tokens import count_tokens
@@ -521,6 +602,13 @@ class OpenAIAPI(ModelAPI):
     def is_gpt_5_plus(self) -> bool:
         return is_gpt_5_plus_model(self.model_family()) or self.is_latest()
 
+    def _replays_earlier_reasoning(self) -> bool:
+        """Whether this model keeps encrypted reasoning across user turns."""
+        if self.is_latest():
+            return True
+        version = openai_gpt_version(self.model_family())
+        return version is not None and version >= (5, 6)
+
     def always_reasons(self) -> bool:
         return always_reasons_model(self.model_family())
 
@@ -535,6 +623,14 @@ class OpenAIAPI(ModelAPI):
         # an Azure deployment name need not say which model it serves, so
         # nothing is lowered below `xhigh` there
         return "xhigh" if top == "high" and self.is_azure() else top
+
+    def accepted_reasoning_effort(
+        self, effort: ReasoningEffort
+    ) -> ReasoningEffort | None:
+        # an Azure deployment name need not say which model it serves
+        if self.is_azure():
+            return effort
+        return accepted_reasoning_effort_model(effort, self.model_family())
 
     def reasons_by_default(self) -> bool:
         # strict version check, no codename fold-in: whether a codename reasons
