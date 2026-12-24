@@ -956,13 +956,17 @@ class GoogleGenAIAPI(ModelAPI):
         # hooks that sign its requests and make sure of the sample's
         # registration at the sidecar (`HttpxHooks`) run on httpx only, and
         # google-genai sends with aiohttp under asyncio unless it is given an
-        # httpx client. google-genai doesn't close a client it was given.
+        # httpx client. google-genai doesn't close a client it was given. An
+        # httpx client the options already carry is kept, as `model_client`
+        # keeps one under trio.
         sidecar_transport = (
             default_async_client(verify=self._ssl_context())
             if current_receiving() is not None
+            and http_options.httpx_async_client is None
             else None
         )
-        http_options.httpx_async_client = sidecar_transport
+        if sidecar_transport is not None:
+            http_options.httpx_async_client = sidecar_transport
 
         # create client and manage its lifetime to this call
         client = self.model_client(http_options)

@@ -783,15 +783,35 @@ async def test_only_a_google_call_through_a_sidecar_is_sent_with_httpx(
         given.append(http_options.httpx_async_client)
         raise _Built()
 
+    async def generate() -> None:
+        for through_sidecar in (False, True):
+            with receiving_call() if through_sidecar else contextlib.nullcontext():
+                with pytest.raises(_Built):
+                    await model.api.generate(
+                        [ChatMessageUser(content="Hi.")], [], "auto", GenerateConfig()
+                    )
+
     monkeypatch.setattr(model.api, "model_client", model_client)
-    for through_sidecar in (False, True):
-        with receiving_call() if through_sidecar else contextlib.nullcontext():
-            with pytest.raises(_Built):
-                await model.api.generate(
-                    [ChatMessageUser(content="Hi.")], [], "auto", GenerateConfig()
-                )
+    await generate()
     assert given[0] is None
     assert given[1] is not None
+
+    # an httpx client the HTTP options already carry is the one used
+    from inspect_ai.model._providers.google import GoogleGenAIAPI
+
+    assert isinstance(model.api, GoogleGenAIAPI)
+    http_options = model.api._http_options
+    async with httpx2.AsyncClient() as carried:
+        monkeypatch.setattr(
+            model.api,
+            "_http_options",
+            lambda config=None: http_options(config).model_copy(
+                update={"httpx_async_client": carried}
+            ),
+        )
+        given.clear()
+        await generate()
+    assert given == [carried, carried]
 
 
 async def _sent_by_google_genai(
