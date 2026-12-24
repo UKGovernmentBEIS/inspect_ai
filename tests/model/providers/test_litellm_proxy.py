@@ -3174,6 +3174,8 @@ def _budget(tokens: int) -> dict[str, Any]:
         ("gemini/gemini-helium", "none", None, None),
         # codenames are the current frontier
         ("gemini/nimbus-preview", "xhigh", "high", None),
+        ("gemini/gemini-4-example", "xhigh", "high", None),
+        ("gemini/gemini-4-example", "max", "high", None),
         ("gemini/nimbus-preview", "minimal", "low", None),
         ("gemini/orion-pro-preview", "none", None, None),
         # Gemini 2.5: Inspect's thinking budgets

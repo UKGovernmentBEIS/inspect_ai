@@ -83,7 +83,7 @@ Note that you can also pass `reasoning_tokens` explicitly for these models.
 
 #### Google Gemini 3 and later
 
-Gemini 3 Flash 3.0–3.6 and Flash-Lite 3.1–3.5 expose four thinking levels (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`). Gemini Helium exposes those four and `XHIGH`. Gemini 3 Pro / Pro 3.1, Gemini 3.7 Flash and later, and Gemini 4 Argon, Carbon, Hydrogen and Neon omit `MINIMAL` (the API rejects it), so Inspect maps `minimal` to `LOW` there and logs a warning. The same fail-safe applies to names without a version (rolling aliases such as `gemini-flash-latest`, predeployment codenames) and to versions newer than those listed, until Inspect has confirmed they accept `MINIMAL`. Gemini 4 Hydrogen, Gemini 4 Neon and Gemini Helium add an `XHIGH` level, which Inspect sends for `xhigh` and `max`. Argon and Carbon reject `XHIGH`, and Inspect sends `HIGH` to every model it has not confirmed accepts it.
+Gemini 3 Flash 3.0–3.6 and Flash-Lite 3.1–3.5 expose four thinking levels (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`). Gemini Helium exposes those four and `XHIGH`. Gemini 3 Pro / Pro 3.1, Gemini 3.7 Flash and later, and Gemini 4 Argon, Carbon, Hydrogen and Neon omit `MINIMAL` (the API rejects it), so Inspect maps `minimal` to `LOW` there and logs a warning. The same fail-safe applies to names without a version (rolling aliases such as `gemini-flash-latest`, predeployment codenames) and to versions newer than those listed, until Inspect has confirmed they accept `MINIMAL`. Gemini 4 Hydrogen, Gemini 4 Neon and Gemini Helium add an `XHIGH` level, which Inspect sends for `xhigh` and `max`. Inspect also sends `XHIGH` to other Gemini 4 and later versions, unversioned `gemini-*` names and predeployment codenames, so new releases get the effort you asked for. If such a model rejects `XHIGH`, use `high`. Gemini 3, Argon and Carbon, the Nano Banana and Robotics-ER models, names with a `tts` or `embedding` part, and the rolling aliases (`gemini-flash-latest`, `gemini-flash-lite-latest`, `gemini-pro-latest`) get `HIGH`, and Inspect logs a warning.
 
 | Inspect input            | API value (Flash ≤ 3.6, Flash-Lite ≤ 3.5, Helium) | API value (other Gemini 3+)        |
 |--------------------------|-------------------------------------------|--------------------------------------------|
@@ -92,7 +92,7 @@ Gemini 3 Flash 3.0–3.6 and Flash-Lite 3.1–3.5 expose four thinking levels (`
 | `low`                    | `LOW`                                     | `LOW`                                      |
 | `medium`                 | `MEDIUM`                                  | `MEDIUM`                                   |
 | `high`                   | `HIGH`                                    | `HIGH`                                     |
-| `xhigh` / `max`          | `HIGH` (Helium: `XHIGH`)                  | `HIGH` (Hydrogen, Neon: `XHIGH`)           |
+| `xhigh` / `max`          | `HIGH` (Helium: `XHIGH`)                  | `HIGH` or `XHIGH` (see above)              |
 
 Pro models, Gemini 4 Hydrogen, Gemini 4 Neon and Gemini Helium cannot disable thinking, so for them `none` leaves thinking on and logs a warning. Inspect also treats Pro names it has not verified (such as a future Gemini 4 Pro) this way.
 

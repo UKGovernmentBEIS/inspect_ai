@@ -68,23 +68,23 @@ def gemini_version(family: str) -> tuple[int, ...] | None:
 
 
 def is_gemini(family: str, latest: bool) -> bool:
-    return "gemini-" in family or latest
+    return "gemini-" in _model_segment(family) or latest
 
 
 def is_gemini_1_5(family: str) -> bool:
-    return "gemini-1.5" in family
+    return "gemini-1.5" in _model_segment(family)
 
 
 def is_gemini_2_0(family: str) -> bool:
-    return "gemini-2.0" in family
+    return "gemini-2.0" in _model_segment(family)
 
 
 def is_gemini_2_5(family: str) -> bool:
-    return "gemini-2.5" in family
+    return "gemini-2.5" in _model_segment(family)
 
 
 def is_gemini_3(family: str) -> bool:
-    return "gemini-3" in family
+    return "gemini-3" in _model_segment(family)
 
 
 def gemini_has_thinking_config(family: str, latest: bool) -> bool:
@@ -113,7 +113,7 @@ def gemini_thinking_only(family: str, latest: bool) -> bool:
     """
     name = _model_segment(family)
     return gemini_has_thinking_config(family, latest) and (
-        "-pro" in name or _is_xhigh_model(family)
+        "-pro" in name or _keeps_thinking_at_zero_budget(family)
     )
 
 
@@ -141,11 +141,8 @@ def _is_gemini_helium(family: str) -> bool:
     return "gemini-helium" in _model_segment(family)
 
 
-def _is_xhigh_model(family: str) -> bool:
-    """Gemini 4 Hydrogen, Gemini 4 Neon or Gemini Helium.
-
-    These accept XHIGH and keep thinking at budget 0.
-    """
+def _keeps_thinking_at_zero_budget(family: str) -> bool:
+    """Gemini 4 Hydrogen, Gemini 4 Neon or Gemini Helium."""
     name = _model_segment(family)
     return (
         "gemini-4-hydrogen" in name
@@ -154,15 +151,36 @@ def _is_xhigh_model(family: str) -> bool:
     )
 
 
-def gemini_supports_xhigh_thinking(family: str) -> bool:
-    """Whether the model accepts thinking_level=XHIGH.
+GEMINI_WITHOUT_XHIGH = re.compile(
+    r"gemini-(4-argon|4-carbon|nano-banana|robotics-er)(?![a-z0-9])"
+    r"|gemini-(flash|flash-lite|pro)-latest$"
+)
+"""Gemini 4 and unversioned models that get `high` for `xhigh`.
 
-    True only for Gemini 4 Hydrogen, Gemini 4 Neon and Gemini Helium, the
-    models documented to accept it. Argon and Carbon reject it with a 400,
-    and unverified names get `high` rather than risk one.
+Argon and Carbon reject XHIGH. Google documents no XHIGH for the current Nano
+Banana and Robotics-ER models, so the rest of those families get `high` too,
+as do the rolling aliases.
+"""
+
+
+def gemini_supports_xhigh_thinking(family: str) -> bool:
+    """Whether to send thinking_level=XHIGH for `xhigh` and `max`.
+
+    Hydrogen, Neon and Helium are documented to accept it. Other Gemini 4 and
+    later names, unversioned `gemini-*` names and codenames are assumed to, as
+    current releases do. Gemini 3 and `GEMINI_WITHOUT_XHIGH` get `high`.
     https://aistudio.google.com/docs/thinking
     """
-    return _is_xhigh_model(family)
+    name = _model_segment(family).lower()
+    if "gemini" not in name:
+        return gemini_is_latest(name)
+    name = name[name.index("gemini") :]
+    if GEMINI_WITHOUT_XHIGH.match(name) or not set(name.split("-")).isdisjoint(
+        NON_GENERATIVE_TOKENS
+    ):
+        return False
+    version = gemini_version(name)
+    return version is None or version >= (4,)
 
 
 def gemini_thinking_level(
@@ -170,9 +188,9 @@ def gemini_thinking_level(
 ) -> Literal["minimal", "low", "medium", "high", "xhigh"] | None:
     """The Gemini 3+ thinking level for a `reasoning_effort`.
 
-    `xhigh`/`max` become `xhigh` for models that accept it and `high`
-    otherwise, and `minimal` becomes `low` for models that reject it. None
-    for no effort or `none`.
+    `xhigh`/`max` become `xhigh` or `high` (see
+    `gemini_supports_xhigh_thinking`), and `minimal` becomes `low` for models
+    not known to accept it. None for no effort or `none`.
     """
     if effort in ("xhigh", "max") and gemini_supports_xhigh_thinking(family):
         return "xhigh"
