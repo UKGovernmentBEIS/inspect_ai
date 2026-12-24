@@ -1508,6 +1508,62 @@ def test_openai_completion_params_extra_body_not_mutated() -> None:
         }
 
 
+@pytest.mark.parametrize("model_name", ["openai/gpt-4o", "openai-api/example/gpt-4o"])
+async def test_responses_api_sends_config_extra_body(model_name: str) -> None:
+    requests: list[dict[str, Any]] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path == "/v1/responses"
+        body = json.loads(request.content)
+        requests.append(body)
+        return httpx2.Response(
+            200,
+            json={
+                "id": "resp_1",
+                "object": "response",
+                "created_at": 0,
+                "status": "completed",
+                "model": body["model"],
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_1",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [
+                            {"type": "output_text", "text": "hi", "annotations": []}
+                        ],
+                    }
+                ],
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+            },
+            request=request,
+        )
+
+    http_client = DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler))
+    async with get_model(
+        model_name,
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=http_client,
+        responses_api=True,
+        memoize=False,
+    ) as model:
+        await model.generate(
+            "hi",
+            config=GenerateConfig(
+                extra_body={"custom_field": {"a": 1}, "input": "overridden"}
+            ),
+        )
+
+    assert len(requests) == 1
+    assert requests[0]["custom_field"] == {"a": 1}
+    # fields Inspect builds itself are not replaced by extra_body
+    assert requests[0]["input"] != "overridden"
+
+
 @skip_if_no_openai
 async def test_openai_reasoning_developer_messages() -> None:
     async def check_developer_messages(model_name: str):

@@ -1,6 +1,7 @@
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from logging import getLogger
 from typing import Any
 
@@ -33,6 +34,7 @@ from openai.types.responses import (
     ResponseTextDeltaEvent,
     ToolParam,
 )
+from pydantic import BaseModel
 from tenacity import (
     retry,
     retry_if_exception_type,
@@ -600,6 +602,55 @@ def _raw_extra_body(
             f"extra_body fields {ignored} are set by Inspect and are not sent as given.",
         )
     return {k: v for k, v in extra_body.items() if k not in read and k not in built}
+
+
+def responses_config_extra_body(config: GenerateConfig) -> dict[str, Any] | None:
+    """`config.extra_body` for a Responses request, in the JSON form it is sent in.
+
+    The fields are serialized as the OpenAI SDK serializes `extra_body`
+    (Pydantic models by alias without unset fields, datetimes in ISO format), so
+    that the tools checked here are the tools sent, and the logged model call
+    records them as sent.
+
+    A remote MCP server in `extra_body["tools"]` would bypass the approval
+    policy check and the redaction of its headers from the logged model call,
+    which Inspect applies only to servers passed as tools.
+
+    Raises:
+        ValueError: If `extra_body` can't be serialized to JSON, or
+            `extra_body["tools"]` has a remote MCP server.
+    """
+    if not config.extra_body:
+        return config.extra_body
+    try:
+        extra_body: dict[str, Any] = json.loads(
+            json.dumps(config.extra_body, default=_sdk_json_default, allow_nan=False)
+        )
+    except (TypeError, ValueError) as ex:
+        raise ValueError(f"extra_body can't be serialized to JSON: {ex}") from ex
+    tools = extra_body.get("tools")
+    if isinstance(tools, list) and any(
+        isinstance(tool, dict) and tool.get("type") == "mcp" for tool in tools
+    ):
+        raise ValueError(
+            "Inspect blocks remote MCP servers in extra_body['tools'] because they "
+            "bypass approval policies and auth header redaction in logs. Pass the "
+            "server as a tool using mcp_server_http() instead. By default, Inspect "
+            "calls the MCP server itself, so any approval policy applies to those "
+            "calls. To have the model provider call the server instead, set "
+            'execution="remote". This works only if the provider\'s API can call '
+            "MCP servers itself and no approval policy is active."
+        )
+    return extra_body
+
+
+def _sdk_json_default(value: Any) -> Any:
+    """JSON for the non-JSON values the OpenAI SDK serializes in a request body."""
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, BaseModel):
+        return value.model_dump(exclude_unset=True, mode="json", by_alias=True)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
 def completion_params_responses(
