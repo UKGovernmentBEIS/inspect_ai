@@ -31,10 +31,12 @@ def _awk_path_operand(file_path: str) -> str:
     (`\year=2026\a.txt`) and a device (`\\?\C:\year=2026\a.txt`) path start with a
     separator, so the rule does not apply at the first character. A drive path
     (`C:\year=2026\a.txt`) and a drive-relative one (`C:year=2026\a.txt`) start with a
-    letter but the next character is a colon, not an equals sign. Prefixing any of them
-    would resolve it against the working directory instead of keeping it absolute, which
-    is why the test pins the decision rather than the effect; a POSIX box cannot show
-    the effect.
+    letter but the next character is a colon, not an equals sign. Adding `./` can change
+    how Windows resolves any of them: the first three would resolve against the working
+    directory instead of staying absolute, and `C:year=2026\a.txt` is already relative
+    to the current directory on drive C, so `./` would move it to the current directory
+    on whichever drive is current instead. That is why the test pins the decision rather
+    than the effect; a POSIX box cannot show the effect.
 
     A leading `-` keeps the prefix this tool has always applied. A lone `-` is the case
     that needs it: awk reads it as standard input, which is empty in a sandbox.

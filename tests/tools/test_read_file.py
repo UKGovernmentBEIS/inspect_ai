@@ -237,8 +237,10 @@ def test_read_file_missing_name_starting_with_a_dash() -> None:
         ("/tmp/a=b.txt", "/tmp/a=b.txt"),
         # Windows shapes: share, rooted and device paths start with a separator; drive
         # and drive-relative paths start with a letter but then a colon, not an equals
-        # sign. So awk never reads them as assignments, and the prefix would make an
-        # absolute path relative
+        # sign. So awk never reads them as assignments, and adding `./` can change how
+        # Windows resolves them: the prefix would make an absolute path relative, and
+        # `C:year=2026\a.txt` is already relative to the current directory on drive C,
+        # so `./` would move it to the current directory on whichever drive is current
         ("C:\\year=2026\\a.txt", "C:\\year=2026\\a.txt"),
         (
             "\\\\server\\share\\year=2026\\report.txt",
