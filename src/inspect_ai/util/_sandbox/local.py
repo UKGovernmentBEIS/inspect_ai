@@ -124,6 +124,17 @@ class LocalSandboxEnvironment(SandboxEnvironment):
                 truncated_output=getattr(ex, "truncated_output", None),
                 reason="command",
             ) from ex
+        except FileNotFoundError as ex:
+            # a missing cwd still raises; a missing executable is a failed
+            # result (exit 127, as from a shell), per the exec() contract
+            if not final_cwd.is_dir():
+                raise
+            return ExecResult[str](
+                success=False,
+                returncode=127,
+                stdout="",
+                stderr=f"{cmd[0]}: {ex.strerror or 'No such file or directory'}\n",
+            )
         return result
 
     async def _stop_sandbox_tools(self, *, timeout: int) -> None:
