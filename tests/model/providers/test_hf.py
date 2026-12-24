@@ -493,6 +493,7 @@ async def test_hf_no_chat_template_keeps_default_special_tokens(
     ],
     ids=["prefilled", "not_prefilled"],
 )
+@skip_if_no_transformers
 def test_hf_chat_continues_prefilled_assistant_message(
     monkeypatch: pytest.MonkeyPatch,
     messages: list[ChatMessage],
@@ -513,9 +514,12 @@ def test_hf_chat_continues_prefilled_assistant_message(
     [
         ("4.43.4", True),
         ("4.44.2", True),
-        ("4.45.0", False),
+        ("4.45.0", True),
+        ("4.45.1", True),
+        ("4.46.0", False),
+        ("4.46.1", False),
     ],
-    ids=["4.43.4", "4.44.2", "4.45.0"],
+    ids=["4.43.4", "4.44.2", "4.45.0", "4.45.1", "4.46.0", "4.46.1"],
 )
 def test_hf_chat_prefill_transformers_version(
     monkeypatch: pytest.MonkeyPatch,
@@ -546,7 +550,7 @@ def test_hf_chat_prefill_transformers_version(
 
             error_message = str(exc_info.value.message)
             assert transformers_version in error_message
-            assert "4.45.0" in error_message
+            assert "4.46.0" in error_message
         else:
             api.hf_chat(messages, [])
 

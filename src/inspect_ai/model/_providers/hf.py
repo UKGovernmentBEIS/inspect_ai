@@ -542,7 +542,7 @@ class HuggingFaceAPI(ModelAPI):
         # note: prefilled templates doesn't work properly for legacy transformers versions
         if prefilled:
             verify_required_version(
-                "Prefilled messages for Hugging Face models", "transformers", "4.45.0"
+                "Prefilled messages for Hugging Face models", "transformers", "4.46.0"
             )
 
         template_args: dict[str, Any] = dict(
