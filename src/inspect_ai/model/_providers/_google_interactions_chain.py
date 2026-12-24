@@ -132,24 +132,31 @@ def compute_messages_chain_hash(messages: Sequence[ChatMessage]) -> str:
     """Compute a deterministic digest of wire-visible message history.
 
     Includes `ChatMessageSystem` so mid-run system prompt edits invalidate
-    `previous_interaction_id`, while excluding Inspect-only envelope fields
-    (`id`, `source`, `model`, `metadata`) that `Model.generate` may normalize
-    after provider return. Uses zero-copy `model_dump(mode="python")` streamed
+    `previous_interaction_id`, while excluding Inspect-only envelope and
+    display fields (`id`, `source`, `model`, `metadata`, `execution_id`,
+    `tool_call.view`, and `ContentText.cache_breakpoint`) that are never sent
+    on the wire or may be populated after provider return (matching
+    `_cache._cache_key`). Uses zero-copy `model_dump(mode="python")` streamed
     straight into SHA-256 to avoid copying multi-MB base64 payloads.
     """
     hasher = hashlib.sha256()
     for msg in messages:
+        # `Model._generate()` populates `tool_call.view` after provider return,
+        # and the agent bridge may rewrite `execution_id`; exclude both plus
+        # `cache_breakpoint` (unused on Google Interactions) so chains stay
+        # intact when only non-wire fields change.
         dumped = msg.model_dump(
             mode="python",
-            exclude={"id", "source", "model", "metadata"},
+            exclude={
+                "id": True,
+                "source": True,
+                "model": True,
+                "metadata": True,
+                "execution_id": True,
+                "tool_calls": {"__all__": {"view"}},
+                "content": {"__all__": {"cache_breakpoint"}},
+            },
         )
-        # `Model._generate()` populates `tool_call.view` after provider return;
-        # exclude that display-only field so viewer-equipped tools stay chained.
-        raw_calls = dumped.get("tool_calls")
-        if isinstance(raw_calls, list):
-            for tc_dict in raw_calls:
-                if isinstance(tc_dict, dict):
-                    tc_dict.pop("view", None)
         if isinstance(msg, ChatMessageAssistant) and isinstance(msg.metadata, dict):
             stored_id = msg.metadata.get(INTERACTIONS_RESPONSE_ID_KEY)
             if isinstance(stored_id, str) and stored_id:

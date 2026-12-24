@@ -922,6 +922,110 @@ async def test_interactions_stateless_zero_id_leakage_vs_stateful_chaining(
     assert stateful_transport.bodies[1]["previous_interaction_id"] == "int_chain_1"
 
 
+@pytest.mark.parametrize(
+    ("tool_name", "arg_key", "edited_value"),
+    [
+        ("bash", "command", "command pwd"),
+        ("python", "code", "print('edited')"),
+    ],
+)
+@pytest.mark.parametrize("edit_command", [False, True])
+async def test_interactions_stateful_chain_with_viewer_tool_calls(
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    arg_key: str,
+    edited_value: str,
+    edit_command: bool,
+) -> None:
+    """Viewer-equipped tool calls (with thoughts) stay chained unless edited."""
+    from inspect_ai.model import (
+        ChatMessage,
+        ChatMessageAssistant,
+        ChatMessageTool,
+        ChatMessageUser,
+    )
+    from inspect_ai.tool import bash, python
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+    tools = [bash() if tool_name == "bash" else python()]
+    responses: list[httpx.Response | Callable[[httpx.Request], httpx.Response]] = [
+        _json_response(
+            _make_interaction(
+                interaction_id=f"int_{turn}",
+                status="requires_action",
+                steps=[
+                    {
+                        "type": "thought",
+                        "signature": f"sig_{turn}",
+                        "summary": [{"type": "text", "text": f"thinking {turn}"}],
+                    },
+                    {
+                        "type": "function_call",
+                        "id": f"call_{turn}",
+                        "name": tool_name,
+                        "arguments": {
+                            arg_key: (
+                                f"echo {turn}"
+                                if tool_name == "bash"
+                                else f"print({turn})"
+                            )
+                        },
+                    },
+                ],
+            )
+        )
+        for turn in range(1, 6)
+    ]
+    responses.append(
+        _json_response(_make_interaction(interaction_id="int_6", text="done"))
+    )
+    transport = _StubTransport(responses)
+    _patch_default_async_client(monkeypatch, transport)
+
+    messages: list[ChatMessage] = [ChatMessageUser(content="start")]
+    async with get_model(
+        "google/gemini-4-hydrogen",
+        interactions_store=True,
+        memoize=False,
+    ) as model:
+        for turn in range(1, 6):
+            out = await model.generate(messages, tools=tools)
+            calls = out.message.tool_calls
+            assert calls and calls[0].view is not None
+            messages.append(out.message)
+            messages.append(
+                ChatMessageTool(
+                    content=f"out {turn}",
+                    tool_call_id=calls[0].id,
+                    function=tool_name,
+                )
+            )
+        if edit_command:
+            first_assistant = messages[1]
+            assert isinstance(first_assistant, ChatMessageAssistant)
+            assert first_assistant.tool_calls is not None
+            first_assistant.tool_calls[0].arguments[arg_key] = edited_value
+        await model.generate(messages, tools=tools)
+
+    assert len(transport.bodies) == 6
+    for idx in range(5):
+        body = transport.bodies[idx]
+        assert body is not None
+        assert len(body["input"]) == 1
+        if idx > 0:
+            assert body.get("previous_interaction_id") == f"int_{idx}"
+
+    last = transport.bodies[5]
+    assert last is not None
+    if edit_command:
+        assert "previous_interaction_id" not in last
+        assert len(last["input"]) == 16
+        assert last["input"][2]["arguments"] == {arg_key: edited_value}
+    else:
+        assert last.get("previous_interaction_id") == "int_5"
+        assert [step["type"] for step in last["input"]] == ["function_result"]
+
+
 async def test_interactions_vertex_multimodal_inline_pdf_and_tool_image(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

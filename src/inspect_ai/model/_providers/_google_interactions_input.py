@@ -1060,7 +1060,14 @@ def _resolve_thinking_level(
             )
         return None
     if effort in ("xhigh", "max"):
-        return "xhigh" if model_info.supports_xhigh_thinking() else "high"
+        if model_info.supports_xhigh_thinking():
+            return "xhigh"
+        warn_once(
+            logger,
+            "Inspect maps xhigh and max to high for model "
+            f"{model_info.service_model_name()}.",
+        )
+        return "high"
     if effort == "minimal":
         if model_info.supports_minimal_thinking() or (
             gemini_supports_minimal_thinking_interactions(model_info.model_family())

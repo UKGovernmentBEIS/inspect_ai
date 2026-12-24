@@ -7,7 +7,7 @@ import json
 import logging
 from dataclasses import dataclass
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import google.genai.interactions as inter
 import pytest
@@ -745,6 +745,40 @@ def test_thinking_level_mapping_and_minimal_clamping(
     # Validate with SDK GenerationConfig
     validated = inter.GenerationConfig.model_validate(gen_cfg)
     assert validated.thinking_level == expected_level
+
+
+def test_xhigh_lowered_warns_once_per_model(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Lowering xhigh/max to high warns once per model, matching GenerateContent (#7574)."""
+    efforts: tuple[Literal["xhigh", "max"], ...] = ("xhigh", "max")
+    with caplog.at_level(logging.WARNING):
+        for model_name in (
+            "gemini-4-carbon",
+            "gemini-3-flash-preview",
+            "gemini-4-carbon",
+        ):
+            for effort in efforts:
+                gen_cfg, _ = interactions_generation_config(
+                    GenerateConfig(reasoning_effort=effort),
+                    tools=[],
+                    tool_choice="auto",
+                    model_info=_StubModelInfo(model_name),
+                )
+                assert gen_cfg["thinking_level"] == "high"
+        for model_name in ("gemini-4-hydrogen", "gemini-helium"):
+            for effort in efforts:
+                gen_cfg, _ = interactions_generation_config(
+                    GenerateConfig(reasoning_effort=effort),
+                    tools=[],
+                    tool_choice="auto",
+                    model_info=_StubModelInfo(model_name),
+                )
+                assert gen_cfg["thinking_level"] == "xhigh"
+    assert [r.getMessage() for r in caplog.records] == [
+        "Inspect maps xhigh and max to high for model gemini-4-carbon.",
+        "Inspect maps xhigh and max to high for model gemini-3-flash-preview.",
+    ]
 
 
 def test_reasoning_tokens_omitted_and_reasoning_summary_mapped(
@@ -3628,6 +3662,39 @@ def test_chain_hash_ignores_tool_call_view_and_normalizes_enum_and_set() -> None
         ],
     )
     assert compute_messages_chain_hash([msg_a]) == compute_messages_chain_hash([msg_b])
+
+    # Non-wire execution_id and cache_breakpoint fields are excluded (matching _cache.py).
+    tool_with_exec = ChatMessageTool(
+        content="ok", tool_call_id="tc_1", function="bash", execution_id="exec_1"
+    )
+    tool_without_exec = ChatMessageTool(
+        content="ok", tool_call_id="tc_1", function="bash", execution_id=None
+    )
+    tool_changed = ChatMessageTool(
+        content="changed", tool_call_id="tc_1", function="bash", execution_id="exec_1"
+    )
+    assert compute_messages_chain_hash([tool_with_exec]) == compute_messages_chain_hash(
+        [tool_without_exec]
+    )
+    assert compute_messages_chain_hash([tool_with_exec]) != compute_messages_chain_hash(
+        [tool_changed]
+    )
+
+    user_cached = ChatMessageUser(
+        content=[ContentText(text="prompt", cache_breakpoint=True)]
+    )
+    user_uncached = ChatMessageUser(
+        content=[ContentText(text="prompt", cache_breakpoint=None)]
+    )
+    user_changed = ChatMessageUser(
+        content=[ContentText(text="other", cache_breakpoint=True)]
+    )
+    assert compute_messages_chain_hash([user_cached]) == compute_messages_chain_hash(
+        [user_uncached]
+    )
+    assert compute_messages_chain_hash([user_cached]) != compute_messages_chain_hash(
+        [user_changed]
+    )
 
 
 def test_duplicate_call_id_safety_decision_and_orphan_call_id_isolation() -> None:
