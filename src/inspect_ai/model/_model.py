@@ -437,6 +437,18 @@ class ModelAPI(abc.ABC):
     https://inspect.aisi.org.uk/models.html#model-args)
     """
 
+    _served_context_window: int | None = None
+    """Input capacity discovered from this endpoint, independent of the catalog."""
+
+    async def _prepare_context_window(
+        self,
+        input: list[ChatMessage] | None = None,
+        *,
+        attempt_timeout: int | None = None,
+    ) -> float:
+        """Discover the context window and return startup time charged to the attempt."""
+        return 0.0
+
     qualified_model_name: str | None = None
     """Full `provider/model` name (the string `Model.__str__` renders).
 
@@ -2297,14 +2309,21 @@ class Model:
                     _observer.track_model_event(event),
                     model_stream_observer(stream_observer),
                 ):
+                    # Count startup against the attempt, excluding metadata discovery.
+                    startup_elapsed = 0.0
+                    if not fetching:
+                        startup_elapsed = await self.api._prepare_context_window(
+                            input, attempt_timeout=attempt_timeout
+                        )
+
                     # innermost: a call through a sentinel sidecar that is
                     # stopped as its request is sent ends there, on the error
                     # that stopped it, and the attempt's timeout stops while
                     # the request registers its sample with the sidecar
                     # move_on_after sets its deadline on creation. Give each
-                    # send its full timeout after credential refresh.
+                    # send its remaining budget after startup.
                     timeout_cm = (
-                        anyio.move_on_after(attempt_timeout)
+                        anyio.move_on_after(attempt_timeout - startup_elapsed)
                         if attempt_timeout is not None
                         else contextlib.nullcontext()
                     )

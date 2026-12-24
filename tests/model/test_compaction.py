@@ -1852,3 +1852,17 @@ async def test_reset_clears_tracked_state_in_place() -> None:
     # the checkpointer still sees the live state, now cleared
     assert cp.callbacks["compaction"]() is tracked
     assert tracked == _CompactionState()
+
+
+def test_unknown_window_warns_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from inspect_ai.model import get_model
+    from inspect_ai.model._compaction import _compaction
+
+    monkeypatch.setattr("inspect_ai._util.logger._warned", [])
+    monkeypatch.setattr(_compaction, "get_model_input_tokens", lambda _: None)
+    model = get_model("mockllm/unknown-window")
+    for _ in range(2):
+        _compaction._resolve_threshold(model, 0.9)
+    assert caplog.text.count("Unable to determine context window") == 1

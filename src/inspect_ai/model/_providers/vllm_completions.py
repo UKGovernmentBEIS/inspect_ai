@@ -59,6 +59,19 @@ class VLLMCompletionsAPI(VLLMAPI):
     """
 
     @override
+    async def _prepare_context_window(
+        self,
+        input: list[ChatMessage] | None = None,
+        *,
+        attempt_timeout: int | None = None,
+    ) -> float:
+        if input is not None:
+            resolve_completions_prompt(input, "vllm-completions")
+        return await super()._prepare_context_window(
+            input, attempt_timeout=attempt_timeout
+        )
+
+    @override
     async def generate(
         self,
         input: list[ChatMessage],

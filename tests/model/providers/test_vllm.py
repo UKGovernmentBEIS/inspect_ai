@@ -20,6 +20,7 @@ from inspect_ai.model import (
     ContentVideo,
     GenerateConfig,
     get_model,
+    get_model_info,
     messages_to_openai,
 )
 from inspect_ai.model._model_config import model_to_model_config
@@ -377,11 +378,9 @@ def _vllm_api(model_name: str, client: _FakeClient) -> VLLMAPI:
 def isolated_model_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep set_model_info() writes out of the process-wide registry."""
     import inspect_ai.model._model_info as _model_info
-    import inspect_ai.model._providers.vllm as _vllm
 
     monkeypatch.setattr(_model_info, "_custom_models", dict(_model_info._custom_models))
     monkeypatch.setattr(_model_info, "_result_cache", {})
-    monkeypatch.setattr(_vllm, "_registered_context_windows", {})
 
 
 @pytest.mark.anyio
@@ -406,8 +405,7 @@ async def test_context_window_unreachable_server_retries(
     await api._register_context_window()
     assert api._context_window_registered is True
     assert client.calls == 2
-    registered = _get_model_info_direct("my/model")
-    assert registered is not None and registered.context_length == 4096
+    assert api._served_context_window == 4096
 
 
 @pytest.mark.anyio
@@ -466,11 +464,11 @@ async def test_context_window_lookup_does_not_resolve_provider(
     assert _get_model_info_direct(name) is None  # catalog miss
 
     client = _FakeClient(_FakeResponse({"data": [{"id": name, "max_model_len": 4096}]}))
-    await _vllm_api(name, client)._register_context_window()
+    api = _vllm_api(name, client)
+    await api._register_context_window()
 
     assert resolved == []
-    registered = _get_model_info_direct(name)
-    assert registered is not None and registered.context_length == 4096
+    assert api._served_context_window == 4096
 
 
 @pytest.mark.anyio
@@ -491,13 +489,21 @@ async def test_context_window_overrides_explicit_input_tokens(
     client = _FakeClient(
         _FakeResponse({"data": [{"id": "openai/gpt-5.1", "max_model_len": 8192}]})
     )
-    api = _vllm_api("openai/gpt-5.1", client)
-
+    model = get_model(
+        "vllm/openai/gpt-5.1",
+        base_url="http://localhost:8000/v1",
+        api_key="stub",
+        memoize=False,
+    )
+    assert isinstance(model.api, VLLMAPI)
+    api = model.api
+    api.http_client = client
     await api._register_context_window()
 
-    registered = _get_model_info_direct("openai/gpt-5.1")
+    registered = get_model_info(model)
     assert registered is not None
     assert registered.context_length == 8192
+    assert registered.output_tokens == catalog.output_tokens
     assert registered.input_tokens == 8192
 
 
@@ -538,8 +544,7 @@ async def test_context_window_keeps_explicit_set_model_info(
 
     await api._register_context_window()
 
-    registered = _get_model_info_direct("my/model")
-    assert registered is not None and registered.context_length == 2048
+    assert _get_model_info_direct("my/model") == ModelInfo(context_length=2048)
 
 
 @pytest.mark.anyio
@@ -554,16 +559,14 @@ async def test_close_reregisters_context_window(
     api = _vllm_api("my/model", client)
 
     await api._register_context_window()
-    registered = _get_model_info_direct("my/model")
-    assert registered is not None and registered.context_length == 4096
+    assert api._served_context_window == 4096
 
     api.close()
     assert api._context_window_registered is False
 
     await api._register_context_window()
     assert client.calls == 2
-    registered = _get_model_info_direct("my/model")
-    assert registered is not None and registered.context_length == 8192
+    assert api._served_context_window == 8192
 
 
 def test_eager_init_sends_nothing_to_a_redacted_base_url(
@@ -687,3 +690,163 @@ def test_vllm_named_server_keeps_default_key(
     monkeypatch.delenv("VLLM_API_KEY", raising=False)
     api = VLLMAPI("org/model", base_url="http://localhost:8000/v1", lazy_init=False)
     assert api.api_key == "inspectai"
+
+
+async def test_lazy_vllm_keeps_endpoint_from_construction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
+    first = "http://localhost:8001/v1"
+    monkeypatch.setenv("VLLM_BASE_URL", first)
+    api = VLLMAPI("acme/endpoint-test")
+    monkeypatch.setenv("VLLM_BASE_URL", "http://localhost:8002/v1")
+    try:
+        endpoint = await api.proxy_endpoint()
+        assert endpoint is not None and endpoint[1] == first
+        assert api.base_url == first
+    finally:
+        await api.aclose()
+
+
+@pytest.mark.parametrize("served", [8192, None])
+async def test_preloaded_adapter_keeps_qualified_context_override(
+    isolated_model_registry: None, monkeypatch: pytest.MonkeyPatch, served: int | None
+) -> None:
+    from inspect_ai.model._model_info import get_model_input_tokens
+
+    name = "vllm/acme/base:my-adapter"
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.vllm.get_adapter_rank", lambda _: None
+    )
+    set_model_info(name, ModelInfo(context_length=2048))
+    async with get_model(
+        name, base_url="http://localhost:8000/v1", api_key="stub", memoize=False
+    ) as model:
+        assert isinstance(model.api, VLLMAPI)
+        api = model.api
+        assert api.adapter is not None
+        api._server.loaded_adapters.add(api.adapter)
+        await api._resolve_server_off_loop()
+        api.http_client = _FakeClient(
+            _FakeResponse({"data": [{"id": "my-adapter", "max_model_len": served}]})
+        )
+        await api._register_context_window()
+        assert get_model_input_tokens(model) == 2048
+        info = get_model_info(model)
+        assert info is not None and info.input_tokens == 2048
+        assert _get_model_info_direct("vllm/acme/base") is None
+
+
+@pytest.mark.parametrize("suffix", ["/v1/", ""])
+async def test_vllm_shares_server_key(
+    monkeypatch: pytest.MonkeyPatch, suffix: str
+) -> None:
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
+    root = "http://localhost:8001"
+    first = VLLMAPI("acme/model", base_url=root + "/v1")
+    second = VLLMAPI("acme/model", base_url=root + suffix)
+    try:
+        assert first._server is second._server
+        await first.proxy_endpoint()
+        await second.proxy_endpoint()
+        assert second.base_url == root + suffix
+    finally:
+        await first.aclose()
+        await second.aclose()
+
+
+async def test_vllm_startup_wait_obeys_attempt_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tenacity
+
+    from inspect_ai.model._model import AttemptTimeoutError
+
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
+    async with get_model(
+        "vllm/acme/locked", base_url="http://localhost:8001/v1", memoize=False
+    ) as model:
+        assert isinstance(model.api, VLLMAPI)
+        api = model.api
+        async with anyio.create_task_group() as group:
+
+            async def hold_lock(*, task_status: TaskStatus[None]) -> None:
+                async with api._server._init_lock:
+                    task_status.started()
+                    await anyio.sleep_forever()
+
+            await group.start(hold_lock)
+            with anyio.fail_after(4), pytest.raises(tenacity.RetryError) as error:
+                await model.generate(
+                    "hello", config=GenerateConfig(attempt_timeout=1, max_retries=0)
+                )
+            group.cancel_scope.cancel()
+        assert isinstance(error.value.last_attempt.exception(), AttemptTimeoutError)
+
+
+async def test_compaction_waits_for_slow_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.model._compaction._compaction import compaction
+    from inspect_ai.model._compaction.trim import CompactionTrim
+
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
+    monkeypatch.delenv("VLLM_BASE_URL", raising=False)
+    async with get_model(
+        "vllm/acme/slow",
+        config=GenerateConfig(attempt_timeout=1, max_retries=2),
+        memoize=False,
+    ) as model:
+        assert isinstance(model.api, VLLMAPI)
+
+        async def startup() -> None:
+            await anyio.sleep(1.2)
+
+        async def discover() -> None:
+            model.api._served_context_window = 8192
+
+        monkeypatch.setattr(model.api, "_ensure_server_started", startup)
+        monkeypatch.setattr(model.api, "_register_context_window", discover)
+
+        async def compact() -> None:
+            handler = compaction(
+                CompactionTrim(threshold=0.9), prefix=[], tools=None, model=model
+            )
+            await handler.compact_input([ChatMessageUser(content="hello")])
+
+        async with anyio.create_task_group() as group:
+            for _ in range(3):
+                group.start_soon(compact)
+        assert model.api._served_context_window == 8192
+
+
+async def test_startup_and_generation_share_attempt_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tenacity
+
+    from inspect_ai.model import ModelOutput
+    from inspect_ai.model._model import AttemptTimeoutError
+
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
+    async with get_model("vllm/acme/slow", memoize=False) as model:
+        assert isinstance(model.api, VLLMAPI)
+
+        async def startup() -> None:
+            await anyio.sleep(0.65)
+
+        async def discover() -> None:
+            pass
+
+        async def generate(**kwargs: Any) -> ModelOutput:
+            await anyio.sleep(0.65)
+            return ModelOutput.from_content(model="slow", content="ok")
+
+        monkeypatch.setattr(model.api, "_ensure_server_started", startup)
+        monkeypatch.setattr(model.api, "_register_context_window", discover)
+        monkeypatch.setattr(model.api, "generate", generate)
+        with pytest.raises(tenacity.RetryError) as error:
+            await model.generate(
+                "hello", config=GenerateConfig(attempt_timeout=1, max_retries=0)
+            )
+        assert isinstance(error.value.last_attempt.exception(), AttemptTimeoutError)
