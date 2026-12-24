@@ -2160,3 +2160,25 @@ def test_all_none_key_reaches_aggregate_as_missing(reducer: ScoreReducer) -> Non
     assert zero["dict_scorer"].metrics["aggregate"].value == pytest.approx(0.5)
     with pytest.raises(ValueError, match="is None"):
         _key_results(values, [aggregate("k", mean())], reducers=reducer)
+
+
+def test_value_to_float_converter_is_recorded_with_its_arguments() -> None:
+    """A metric's converter is recorded with the sentinels it was created with (#6942)."""
+    to_float = value_to_float(correct="pass", incorrect="fail")
+    log = eval(
+        _pass_fail_task(to_float, Epochs(1, [])), model="mockllm/model", display="none"
+    )[0]
+
+    assert log.status == "success", log.error
+    assert log.eval.scorers is not None
+    assert log.eval.scorers[0].metrics[0].options == {
+        "to_float": {
+            "type": "value_to_float",
+            "params": {
+                "correct": "pass",
+                "incorrect": "fail",
+                "partial": "P",
+                "noanswer": "N",
+            },
+        }
+    }
