@@ -460,6 +460,13 @@
   author: "[AIGovDev](https://github.com/AIGovDev)"
   categories: ["Tooling"]
 
+- name: "[EffectProbe](https://github.com/plasticmemories-0823/effectprobe/blob/main/docs/inspect.md)"
+  description: |
+    Tests how agents recover when a dispatch tool times out before or after sending a parcel.
+    The scorer compares tool calls and final reports with a simulated ledger to flag unsafe retries, duplicate dispatches and unsupported claims of success.
+  author: "[infinity0823](https://github.com/plasticmemories-0823)"
+  categories: ["Tooling"]
+
 - name: "[inspect-receipts (ZAP1)](https://github.com/Zk-nd3r/inspect-receipts)"
   description: |
     Writes a local ZAP1 receipt when an evaluation task ends. Use inspect-receipts-verify to check the receipt against the evaluation log.

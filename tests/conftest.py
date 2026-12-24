@@ -1162,7 +1162,10 @@ def mock_s3():
     # port (e.g. 19100) caused EADDRINUSE flakes when other tests or leftover
     # workers held it; the prior `time.sleep(1)` was working around that race
     # rather than a server-readiness issue.
-    server = ThreadedMotoServer(port=0, verbose=False)
+    # Bind a loopback address instead of ThreadedMotoServer's 0.0.0.0 default:
+    # get_host_and_port() returns that address for AWS_ENDPOINT_URL, and Windows
+    # refuses connections to 0.0.0.0 (WinError 10049).
+    server = ThreadedMotoServer(ip_address="127.0.0.1", port=0, verbose=False)
     server.start()
     host, port = server.get_host_and_port()
 

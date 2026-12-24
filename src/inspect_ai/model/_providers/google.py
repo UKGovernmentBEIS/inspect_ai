@@ -8,6 +8,7 @@ import ssl
 from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass, field
+from datetime import datetime
 from io import BytesIO
 from logging import getLogger
 from typing import Any, Literal, NamedTuple, Sequence, cast
@@ -58,7 +59,7 @@ from google.genai.types import (
     ToolListUnion,
     ToolType,
 )
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue
 from shortuuid import uuid
 from typing_extensions import override
 
@@ -114,7 +115,11 @@ from inspect_ai.model._model_output import (
     sum_usage,
     usage_input_tokens,
 )
-from inspect_ai.model._providers._google_batch import GoogleBatcher, batch_request_dict
+from inspect_ai.model._providers._google_batch import (
+    GoogleBatcher,
+    batch_request_dict,
+    normalize_google_key,
+)
 from inspect_ai.model._providers._google_citations import (
     distribute_citations_to_text_parts,
     get_candidate_citations,
@@ -895,6 +900,8 @@ class GoogleGenAIAPI(ModelAPI):
         tool_choice: ToolChoice,
         config: GenerateConfig,
     ) -> ModelOutput | tuple[ModelOutput | Exception, ModelCall]:
+        extra_body = _google_config_extra_body(config)
+
         await self._ensure_oauth_token()
 
         # http options
@@ -944,7 +951,8 @@ class GoogleGenAIAPI(ModelAPI):
                 parameters = GenerateContentConfig(
                     http_options=HttpOptions(
                         headers={HttpHooks.REQUEST_ID_HEADER: request_id}
-                        | (config.extra_headers or {})
+                        | (config.extra_headers or {}),
+                        extra_body=extra_body,
                     ),
                     temperature=config.temperature,
                     top_p=config.top_p,
@@ -1854,6 +1862,75 @@ class GoogleGenAIAPI(ModelAPI):
             ),
             self.service_model_name(),
         )
+
+
+def _extra_body_json_default(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, BaseModel):
+        return value.model_dump(exclude_unset=True, mode="json", by_alias=True)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def _has_remote_mcp_tool(extra_body: Mapping[str, Any]) -> bool:
+    for key, value in extra_body.items():
+        if normalize_google_key(key) != "tools":
+            continue
+        entries = value if isinstance(value, list) else [value]
+        for entry in entries:
+            if isinstance(entry, Mapping) and any(
+                normalize_google_key(k) == "mcpservers" and v not in (None, [])
+                for k, v in entry.items()
+            ):
+                return True
+    return False
+
+
+def _google_config_extra_body(config: GenerateConfig) -> dict[str, Any] | None:
+    """`config.extra_body` normalized to JSON and checked for blocked fields.
+
+    Normalizing before passing to the SDK ensures the logged model call matches
+    what is checked and sent, and avoids mutating the caller's mapping. Remote
+    MCP server definitions in `tools` are rejected because they bypass Inspect's
+    tool approval policies and header redaction in logs.
+
+    Raises:
+        ValueError: If `extra_body` is not a mapping, is not JSON-serializable,
+            contains NaN or infinity, sets `continuation_token` or
+            `extra_headers`, or defines remote MCP servers in `tools`.
+    """
+    if config.extra_body is None:
+        return None
+    if not isinstance(config.extra_body, Mapping):
+        raise ValueError("extra_body must be a JSON object mapping.")
+    if not config.extra_body:
+        return None
+    try:
+        extra_body: dict[str, Any] = json.loads(
+            json.dumps(
+                config.extra_body, default=_extra_body_json_default, allow_nan=False
+            )
+        )
+    except (TypeError, ValueError) as ex:
+        raise ValueError(f"extra_body can't be serialized to JSON: {ex}") from ex
+    if any(normalize_google_key(k) == "continuationtoken" for k in extra_body):
+        raise ValueError(
+            "Inspect manages continuation_token internally; do not pass it in "
+            "extra_body."
+        )
+    if any(normalize_google_key(k) == "extraheaders" for k in extra_body):
+        raise ValueError(
+            "Pass extra HTTP headers via GenerateConfig.extra_headers, not extra_body."
+        )
+    if _has_remote_mcp_tool(extra_body):
+        raise ValueError(
+            "Inspect blocks remote MCP servers in extra_body['tools'] because "
+            "they bypass approval policies and auth header redaction in logs. "
+            "The Google provider does not support remote MCP execution in "
+            "Inspect; pass the server using mcp_server_http() with local "
+            'execution (the default, execution="local") instead.'
+        )
+    return extra_body
 
 
 def safety_settings_to_list(

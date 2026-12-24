@@ -1249,6 +1249,25 @@ def withhold_client_request_settings(
         config.extra_body = None
 
 
+def drop_client_extra_body_for_google(model: Model, config: GenerateConfig) -> None:
+    """Drop foreign dialect `extra_body` fields before calling a Google model.
+
+    Non-Google bridge dialects copy dialect-specific client fields (such as
+    `metadata` or `prompt_cache_key`) into `config.extra_body`. Because the
+    Google provider forwards `extra_body` into `GenerateContentRequest`, those
+    fields fail with HTTP 400. Clearing them before `resolve_generate_config()`
+    preserves any `extra_body` configured by the eval.
+    """
+    if config.extra_body is None:
+        return
+    try:
+        from inspect_ai.model._providers.google import GoogleGenAIAPI
+    except Exception:
+        return
+    if isinstance(model.api, GoogleGenAIAPI):
+        config.extra_body = None
+
+
 def warn_ignored_client_setting(
     bridge: AgentBridge | None,
     setting: str,
