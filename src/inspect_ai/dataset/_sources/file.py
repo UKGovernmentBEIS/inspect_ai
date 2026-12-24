@@ -1,6 +1,5 @@
 import os
 from typing import Any
-from urllib.parse import urlparse
 
 from .._dataset import (
     Dataset,
@@ -8,7 +7,7 @@ from .._dataset import (
     RecordToSample,
 )
 from .csv import csv_dataset
-from .json import json_dataset
+from .json import _reader_extension_path, json_dataset
 
 
 def file_dataset(
@@ -61,9 +60,7 @@ def file_dataset(
     Returns:
         Dataset read from JSON or CSV/TSV file.
     """
-    parsed_file = urlparse(file)
-    file_path = parsed_file.path if parsed_file.scheme else file
-    ext = os.path.splitext(file_path)[1].lower()
+    ext = os.path.splitext(_reader_extension_path(file))[1].lower()
 
     match ext:
         case ".json" | ".jsonl":
