@@ -945,6 +945,139 @@ def test_publish_steps_skip_what_the_registries_already_have() -> None:
         assert steps[upload]["if"] == "steps.dist.outputs.count != '0'"
 
 
+DIGEST_STEP = "Record distribution digests"
+DIGEST_CHECK_STEP = "Check the files are the build job's"
+PUBLISH_JOBS = [("release.yml", "publish-pypi"), ("publish.yml", "publish")]
+DIST_FILES = {
+    "inspect_ai-1.2.3.tar.gz": "sdist\n",
+    "inspect_ai-1.2.3-py3-none-any.whl": "wheel\n",
+}
+
+
+def test_publish_jobs_check_the_files_against_the_build_jobs_digests() -> None:
+    """The dist artifact is found by name, so the build job's digests bind it."""
+    steps = _load(".github/actions/publish-dist/action.yml")["runs"]["steps"]
+    # Right after the download, before any other step reads the files.
+    assert steps[0]["uses"].startswith("actions/download-artifact@")
+    check = steps[1]
+    assert check["name"] == DIGEST_CHECK_STEP
+    assert "if" not in check
+    assert check["env"] == {"DIGESTS": "${{ inputs.digests }}"}
+
+    records = []
+    for workflow, job in PUBLISH_JOBS:
+        jobs = _load(f".github/workflows/{workflow}")["jobs"]
+        build = jobs["build"]
+        assert build["outputs"]["digests"] == "${{ steps.digests.outputs.digests }}"
+        steps = build["steps"]
+        record = steps[_step_index(steps, DIGEST_STEP)]
+        assert record["id"] == "digests" and "if" not in record
+        assert (
+            _step_index(steps, "./.github/actions/build-dist")
+            < steps.index(record)
+            < _step_index(steps, "actions/upload-artifact@")
+        )
+        records.append(record)
+        dist = next(s for s in jobs[job]["steps"] if s.get("id") == "dist")
+        assert dist["with"]["digests"] == "${{ needs.build.outputs.digests }}"
+    # A step of each workflow, not of build-dist, so release.yml records the
+    # digests for a tag older than the check too; both record them alike.
+    assert records[0] == records[1]
+
+
+needs_digest_tools = pytest.mark.skipif(
+    os.name == "nt" or any(shutil.which(t) is None for t in ("bash", "sha256sum")),
+    reason="needs bash and sha256sum on POSIX",
+)
+
+
+def _record_digests(tmp_path: Path) -> str:
+    """Run the build job's digest step on DIST_FILES; return its output."""
+    build = tmp_path / "build"
+    _write_files(build / "dist", DIST_FILES)
+    steps = _load(".github/workflows/release.yml")["jobs"]["build"]["steps"]
+    result, outputs = _run_workflow_step(
+        steps[_step_index(steps, DIGEST_STEP)], build, {}
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return outputs["digests"]
+
+
+def _check_digests(dist: Path, digests: str) -> subprocess.CompletedProcess[str]:
+    """Run publish-dist's digest check in the parent of `dist`."""
+    steps = _load(".github/actions/publish-dist/action.yml")["runs"]["steps"]
+    check = steps[_step_index(steps, DIGEST_CHECK_STEP)]
+    assert check["shell"] == "bash"
+    return subprocess.run(
+        # The runner's command for `shell: bash`.
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", check["run"]],
+        cwd=dist.parent,
+        env={**os.environ, "DIGESTS": digests},
+        capture_output=True,
+        text=True,
+    )
+
+
+@needs_digest_tools
+@pytest.mark.parametrize("change", [None, "replaced", "extra", "missing"])
+def test_publish_refuses_files_the_build_job_did_not_record(
+    tmp_path: Path, change: str | None
+) -> None:
+    digests = _record_digests(tmp_path)
+    assert digests.splitlines() == [
+        f"{hashlib.sha256(content.encode()).hexdigest()}  ./{name}"
+        for name, content in sorted(DIST_FILES.items())
+    ]
+
+    dist = tmp_path / "publish" / "dist"
+    _write_files(dist, DIST_FILES)
+    wheel = dist / "inspect_ai-1.2.3-py3-none-any.whl"
+    if change == "replaced":
+        wheel.write_text("another wheel\n")
+    elif change == "extra":
+        (dist / "inspect_ai-1.2.4-py3-none-any.whl").write_text("wheel\n")
+    elif change == "missing":
+        wheel.unlink()
+    result = _check_digests(dist, digests)
+    if change is None:
+        assert result.returncode == 0, result.stdout + result.stderr
+    else:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert (
+            "::error::The downloaded distributions are not the files the build "
+            "job recorded" in result.stdout
+        )
+
+
+@needs_digest_tools
+def test_build_records_no_digests_when_listing_fails(tmp_path: Path) -> None:
+    """A listing that fails part way fails the step rather than record a part."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    find = bin_dir / "find"
+    find.write_text("#!/bin/bash\nprintf './inspect_ai-1.2.3.tar.gz\\0'\nexit 1\n")
+    find.chmod(0o755)
+    build = tmp_path / "build"
+    _write_files(build / "dist", DIST_FILES)
+    steps = _load(".github/workflows/release.yml")["jobs"]["build"]["steps"]
+    result, outputs = _run_workflow_step(
+        steps[_step_index(steps, DIGEST_STEP)],
+        build,
+        {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert outputs == {}
+
+
+@needs_digest_tools
+def test_publish_refuses_without_digests(tmp_path: Path) -> None:
+    dist = tmp_path / "dist"
+    _write_files(dist, DIST_FILES)
+    result = _check_digests(dist, "")
+    assert result.returncode == 1
+    assert "::error::No digests from the build job" in result.stdout
+
+
 def test_build_dist_builds_with_the_hashed_toolchain() -> None:
     # Without isolation, the build backend is the one installed from the
     # hashed requirements rather than whatever PyPI serves at build time.
@@ -2198,15 +2331,64 @@ def test_release_builds_only_the_commit_the_viewer_job_read_the_tag_at(
         _git(repo, "checkout", "-q", "HEAD~1")
     elif tag == "not read":
         read_at = ""
-    result, _ = _run_workflow_step(
+    # The later jobs take the commit from this step's output.
+    assert build["outputs"]["commit"] == "${{ steps.tag.outputs.commit }}"
+    assert check["id"] == "tag"
+    result, outputs = _run_workflow_step(
         check, repo, {"TAG": "1.2.3", "VIEWER_TAG_COMMIT": read_at}
     )
     if tag == "where the viewer job read it":
         assert result.returncode == 0, result.stdout + result.stderr
+        assert outputs == {"commit": read_at}
     else:
         assert result.returncode == 1, result.stdout + result.stderr
         assert "::error::Tag 1.2.3 is at" in result.stdout
         assert f"read it at '{read_at}'" in result.stdout
+        assert outputs == {}
+
+
+def test_jobs_after_the_build_use_the_commit_it_checked() -> None:
+    """The PyPI release script and the npm build use the build job's commit.
+
+    publish-pypi checks out the build job's commit, and runs publish-dist from
+    the run's own commit (test_release_publishes_with_this_runs_publish_steps).
+    No later job checks out the tag; announce and docs still read it by name.
+    """
+    jobs = _load(".github/workflows/release.yml")["jobs"]
+    commit = "${{ needs.build.outputs.commit }}"
+    for name, job in jobs.items():
+        if name not in (VIEWER_JOB, "build"):
+            assert "refs/tags/" not in json.dumps(job), name
+
+    checkouts = [
+        s
+        for s in jobs["publish-pypi"]["steps"]
+        if s.get("uses", "").startswith("actions/checkout@")
+    ]
+    assert [c["with"].get("ref") for c in checkouts] == [commit, None]
+    assert "path" not in checkouts[0]["with"]
+    assert jobs["publish-npm"]["with"]["commit"] == commit
+
+
+@pytest.mark.parametrize(
+    "commit,ok", [("a" * 40, True), ("", False), ("1.2.3", False), ("main", False)]
+)
+def test_publish_refuses_to_check_out_anything_but_the_build_commit(
+    tmp_path: Path, commit: str, ok: bool
+) -> None:
+    """An empty ref would make the checkout take the run's own commit."""
+    steps = _load(".github/workflows/release.yml")["jobs"]["publish-pypi"]["steps"]
+    check = steps[0]
+    assert check["name"] == "Check the release commit"
+    assert "if" not in check
+    assert steps[1]["uses"].startswith("actions/checkout@")
+    assert check["env"] == {"COMMIT": "${{ needs.build.outputs.commit }}"}
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    result, _ = _run_workflow_step(check, cwd, {"COMMIT": commit})
+    assert (result.returncode == 0) is ok, result.stdout + result.stderr
+    if not ok:
+        assert "::error::No release commit from the build job" in result.stdout
 
 
 @pytest.mark.parametrize("workflow", ["publish.yml", "release-pr-checks.yml"])

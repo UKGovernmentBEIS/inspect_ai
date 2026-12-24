@@ -14,6 +14,10 @@ on:
         description: "Release tag to publish"
         required: true
         type: string
+      commit:
+        description: "Commit the caller checked the release tag at; the build checks out this commit"
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       dry-run:
@@ -42,11 +46,23 @@ jobs:
     permissions:
       contents: read
     steps:
+      # A call from release.yml builds the commit it checked, never the tag by
+      # name. A release event or a dispatch passes neither input and builds the
+      # run's own commit, the one this workflow file comes from.
+      - name: Check the release commit
+        if: ${{ inputs.tag || inputs.commit }}
+        working-directory: .
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] ||
+            { echo "::error::Called without the release commit (got '$COMMIT')"; exit 1; }
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # empty (the triggering ref) except when called from release.yml
-          ref: ${{ inputs.tag }}
+          # empty (the run's own commit) except when called from release.yml
+          ref: ${{ inputs.commit }}
           fetch-depth: 0
           submodules: recursive
           persist-credentials: false
@@ -75,10 +91,13 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       # The submodule has no tags, so we resolve the version from the parent
-      # repo and write it into package.json before packing.
+      # repo and write it into package.json before packing. A call from
+      # release.yml passes the release tag, which is not looked up again.
       - name: Sync version from git tag
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
-          VERSION=$(git -C ${{ github.workspace }} describe --tags --abbrev=0 --match='[0-9]*.[0-9]*.[0-9]*')
+          VERSION="${TAG:-$(git -C "$GITHUB_WORKSPACE" describe --tags --abbrev=0 --match='[0-9]*.[0-9]*.[0-9]*')}"
           npm version "$VERSION" --no-git-tag-version
 
       - name: Bump to prerelease version
