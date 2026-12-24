@@ -226,10 +226,10 @@ def react(
             )
             state.output = cp.track("output", lambda: state.output, state.output)
 
-            # Scoring-phase resume: the prior attempt's agent loop ran
-            # to clean exit and the harness will run scoring next. State
-            # is fully restored above; return immediately so scoring can
-            # re-run without re-doing the agent's work.
+            # Scoring resume: the prior attempt's agent loop ran to clean
+            # exit, or the restored usage is already over a limit. State is
+            # fully restored above; return immediately so the sample is
+            # scored on it without running the agent.
             if cp.attempt == "resume_for_scoring":
                 return state
 
@@ -521,10 +521,10 @@ def react_no_submit(
             )
             state.output = cp.track("output", lambda: state.output, state.output)
 
-            # Scoring-phase resume: the prior attempt's agent loop ran
-            # to clean exit and the harness will run scoring next. State
-            # is fully restored above; return immediately so scoring can
-            # re-run without re-doing the agent's work.
+            # Scoring resume: the prior attempt's agent loop ran to clean
+            # exit, or the restored usage is already over a limit. State is
+            # fully restored above; return immediately so the sample is
+            # scored on it without running the agent.
             if cp.attempt == "resume_for_scoring":
                 return state
 
