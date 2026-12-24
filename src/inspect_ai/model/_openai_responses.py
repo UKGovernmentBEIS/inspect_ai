@@ -1187,7 +1187,8 @@ def content_from_response_input_content_param(
 def responses_model_usage(usage: ModelUsage | None) -> ResponseUsage | None:
     if usage is not None:
         return ResponseUsage(
-            input_tokens=usage.input_tokens,
+            # the Responses prompt total includes cache reads, `input_tokens` doesn't
+            input_tokens=usage.input_tokens + (usage.input_tokens_cache_read or 0),
             input_tokens_details=InputTokensDetails(
                 cached_tokens=usage.input_tokens_cache_read or 0,
                 cache_write_tokens=usage.input_tokens_cache_write or 0,
