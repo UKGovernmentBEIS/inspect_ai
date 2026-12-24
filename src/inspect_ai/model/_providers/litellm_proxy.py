@@ -1127,15 +1127,18 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         return self._gemini_effort(requested, config)
 
     def _gemini_effort(self, requested: str, config: GenerateConfig) -> str | None:
-        """The effort for a Gemini model, mapped as natively but capped at `high`.
+        """The effort for a Gemini model, mapped as the native provider does.
 
         Gemini 1.5 and 2.0 take none, and thinking-only (Pro) models cannot
         turn thinking off. Gemini 3 and later (including codenames) take
-        `minimal` (where supported) to `high`; LiteLLM rejects `xhigh` even
-        for models that accept it natively. Gemini 2.5 gets a thinking
-        budget instead (see `_thinking_for`), or, if the proxy rejects that,
-        the effort with `xhigh` and `max` lowered to `high`. Other Google
-        models (e.g. Gemma) get `requested`.
+        `minimal` (where supported) to `high`, and `xhigh` for `xhigh` and
+        `max` on models that take it (see `gemini_thinking_level`). A model
+        that gets `high` for `xhigh` or `max` is warned about once. A proxy
+        or model that rejects `xhigh` gets the next lower effort on retry
+        (see `generate`). Gemini 2.5 gets a thinking budget instead (see
+        `_thinking_for`), or, if the proxy rejects that, the effort with
+        `xhigh` and `max` lowered to `high`. Other Google models (e.g. Gemma)
+        get `requested`.
         """
         family = self._gemini_family()
         latest = gemini_is_latest(family)
@@ -1160,7 +1163,13 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                     f"Model {self.service_model_name()} does not support "
                     "minimal thinking; using low instead.",
                 )
-            return "high" if level == "xhigh" else level
+            if requested in ("xhigh", "max") and level == "high":
+                warn_once(
+                    logger,
+                    "Inspect maps xhigh and max to high for model "
+                    f"{self.service_model_name()}.",
+                )
+            return level
         if self._gemini_thinking_budget(requested, config) is not None:
             return None
         return clamp_reasoning_effort_to_minimal_low_medium_high(requested)

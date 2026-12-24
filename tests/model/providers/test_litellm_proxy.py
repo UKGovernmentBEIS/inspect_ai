@@ -3159,13 +3159,18 @@ def _budget(tokens: int) -> dict[str, Any]:
         ("gemini-3.7-flash", "minimal", "low", None),
         ("gemini-3.7-flash", "none", "none", None),
         ("gemini/gemini-helium", "minimal", "minimal", None),
-        # LiteLLM rejects xhigh, which only Hydrogen, Neon and Helium accept natively
-        ("gemini/gemini-4-hydrogen", "xhigh", "high", None),
-        ("gemini/gemini-4-hydrogen", "max", "high", None),
-        ("gemini/gemini-4-neon", "xhigh", "high", None),
-        ("gemini/gemini-4-neon", "max", "high", None),
-        ("gemini/gemini-helium", "xhigh", "high", None),
-        ("gemini/gemini-helium", "max", "high", None),
+        # models that take XHIGH get xhigh for xhigh and max
+        ("gemini/gemini-4-hydrogen", "xhigh", "xhigh", None),
+        ("gemini/gemini-4-hydrogen", "max", "xhigh", None),
+        ("gemini/gemini-4-neon", "xhigh", "xhigh", None),
+        ("gemini/gemini-4-neon", "max", "xhigh", None),
+        ("vertex_ai/gemini-4-neon", "xhigh", "xhigh", None),
+        ("gemini/gemini-helium", "xhigh", "xhigh", None),
+        ("gemini/gemini-helium", "max", "xhigh", None),
+        # models that do not take XHIGH get high
+        ("gemini-3-pro-preview", "xhigh", "high", None),
+        ("gemini/gemini-4-argon", "xhigh", "high", None),
+        ("gemini/gemini-4-carbon", "max", "high", None),
         # thinking-only models keep thinking
         ("gemini-3-pro-preview", "none", None, None),
         ("gemini-2.5-pro", "none", None, None),
@@ -3173,9 +3178,9 @@ def _budget(tokens: int) -> dict[str, Any]:
         ("gemini/gemini-4-neon", "none", None, None),
         ("gemini/gemini-helium", "none", None, None),
         # codenames are the current frontier
-        ("gemini/nimbus-preview", "xhigh", "high", None),
-        ("gemini/gemini-4-example", "xhigh", "high", None),
-        ("gemini/gemini-4-example", "max", "high", None),
+        ("gemini/nimbus-preview", "xhigh", "xhigh", None),
+        ("gemini/gemini-4-example", "xhigh", "xhigh", None),
+        ("gemini/gemini-4-example", "max", "xhigh", None),
         ("gemini/nimbus-preview", "minimal", "low", None),
         ("gemini/orion-pro-preview", "none", None, None),
         # Gemini 2.5: Inspect's thinking budgets
@@ -3235,11 +3240,17 @@ def test_litellm_proxy_gemini_effort_warnings(monkeypatch: pytest.MonkeyPatch) -
     _gemini_request("gemini-3-pro-preview", "minimal")
     _gemini_request("gemini-3-pro-preview", "none")
     _gemini_request("gemini-3-pro-preview", "max")
+    _gemini_request("gemini-3-pro-preview", "xhigh")
+    _gemini_request("gemini/gemini-4-argon", "max")
+    _gemini_request("gemini/gemini-4-neon", "xhigh")
+    _gemini_request("gemini/gemini-4-neon", "max")
     _gemini_request("gemini-2.5-pro", "high")
     assert warnings == [
         "Model gemini-3-pro-preview does not support minimal thinking; "
         "using low instead.",
         "Thinking cannot be disabled for model gemini-3-pro-preview.",
+        "Inspect maps xhigh and max to high for model gemini-3-pro-preview.",
+        "Inspect maps xhigh and max to high for model gemini/gemini-4-argon.",
     ]
 
 
@@ -4135,6 +4146,46 @@ async def test_effort_refused_hint_only_for_adaptive_claude(
     )
     [warning] = warnings
     assert ("supports_adaptive_thinking: true" in warning) == hint
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize("alias", ["gemini/gemini-4-neon", "vertex_ai/gemini-4-neon"])
+@pytest.mark.parametrize("effort", ["xhigh", "max"])
+async def test_litellm_proxy_gemini_xhigh_rejected_is_lowered(
+    monkeypatch: pytest.MonkeyPatch, alias: str, effort: Effort
+) -> None:
+    # an older LiteLLM proxy, or a model without xhigh, rejects xhigh
+    warnings: list[str] = []
+    monkeypatch.setattr(litellm_proxy_module.logger, "warning", warnings.append)
+    monkeypatch.setattr(inspect_logger, "_warned", [])
+    efforts: list[str | None] = []
+
+    async def generate(
+        self: Any, input: Any, tools: Any, tool_choice: Any, config: GenerateConfig
+    ) -> ModelOutput | BadRequestError:
+        efforts.append(config.reasoning_effort)
+        if config.reasoning_effort == "xhigh":
+            return _bad_request(
+                "litellm.UnsupportedParamsError: Invalid `reasoning_effort`: "
+                "'xhigh'. Must be one of: 'minimal', 'low', 'medium', 'high'."
+            )
+        return ModelOutput.from_content(alias, "Hi")
+
+    monkeypatch.setattr(OpenAICompatibleAPI, "generate", generate)
+    api = _alias_provider(alias)
+    for _ in range(2):
+        result = await api.generate(
+            [ChatMessageUser(content="Hi")],
+            [],
+            "none",
+            GenerateConfig(reasoning_effort=effort),
+        )
+        assert isinstance(result, ModelOutput), result
+    # the rejection is remembered, so the second request sends high directly
+    assert efforts == ["xhigh", "high", "high"]
+    assert len(warnings) == 1, warnings
+    assert "does not accept reasoning_effort=" in warnings[0]
+    assert "using 'high'" in warnings[0]
 
 
 @skip_if_no_openai_package
