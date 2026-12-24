@@ -1,5 +1,6 @@
 import contextlib
 import functools
+import os
 import pathlib
 import zipfile
 from typing import Any, AsyncIterator, Iterator
@@ -3259,3 +3260,91 @@ async def test_score_appends_to_dict_scored_eval(tmp_path: pathlib.Path) -> None
         ("match", "loose"),
         ("match", "match"),
     ]
+
+
+_SCORE_DOTENV_VAR = "INSPECT_TEST_SCORE_DOTENV_VAR"
+
+
+@pytest.fixture
+def _score_dotenv_var(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    monkeypatch.delenv(_SCORE_DOTENV_VAR, raising=False)
+    yield _SCORE_DOTENV_VAR
+    os.environ.pop(_SCORE_DOTENV_VAR, None)
+
+
+def _dotenv_env_scorer(var: str) -> Scorer:
+    @scorer(metrics=[accuracy()])
+    def env_scorer() -> Scorer:
+        async def score_fn(state: TaskState, target: Target) -> Score:
+            return Score(value=1.0, explanation=str(os.environ.get(var)))
+
+        return score_fn
+
+    return env_scorer()
+
+
+def _dotenv_eval_log(tmp_path: pathlib.Path, scorer: Scorer) -> EvalLog:
+    from inspect_ai import Task, eval
+
+    return eval(
+        Task(dataset=[Sample(input="hi", target="hi")], scorer=scorer),
+        model="mockllm/model",
+        display="none",
+        log_dir=str(tmp_path / "logs"),
+    )[0]
+
+
+def _use_tmp_dotenv(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, var: str
+) -> None:
+    import inspect_ai._util.dotenv as dotenv_mod
+
+    monkeypatch.setattr(dotenv_mod, "is_running_in_vscode", lambda: False)
+    (tmp_path / ".env").write_text(f"{var}=from-dotenv\n")
+    monkeypatch.chdir(tmp_path)
+
+
+def test_score_loads_dotenv(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _score_dotenv_var: str,
+) -> None:
+    """score() loads the project .env, as eval() does (#7480)."""
+    var = _score_dotenv_var
+    env_scorer = _dotenv_env_scorer(var)
+    log = _dotenv_eval_log(tmp_path, env_scorer)
+
+    _use_tmp_dotenv(tmp_path, monkeypatch, var)
+    assert var not in os.environ
+
+    rescored = score(log, [env_scorer], action="overwrite", display="none")
+
+    assert rescored.samples is not None
+    assert rescored.samples[0].scores is not None
+    assert rescored.samples[0].scores["env_scorer"].explanation == "from-dotenv"
+
+
+async def test_score_async_loads_dotenv(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _score_dotenv_var: str,
+) -> None:
+    """score_async() loads the project .env, as eval() does (#7480)."""
+    from inspect_ai import Task
+
+    var = _score_dotenv_var
+    env_scorer = _dotenv_env_scorer(var)
+    (log,) = await eval_async(
+        Task(dataset=[Sample(input="hi", target="hi")], scorer=env_scorer),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+    )
+
+    _use_tmp_dotenv(tmp_path, monkeypatch, var)
+    assert var not in os.environ
+
+    rescored = await score_async(log, [env_scorer], action="overwrite", display="none")
+
+    assert rescored.samples is not None
+    assert rescored.samples[0].scores is not None
+    assert rescored.samples[0].scores["env_scorer"].explanation == "from-dotenv"

@@ -35,6 +35,7 @@ from inspect_ai._eval.loader import (
 from inspect_ai._eval.task.task import resolve_scorer, resolve_scorer_metrics
 from inspect_ai._sentinel._scope import sentinel_scope
 from inspect_ai._util._async import configured_async_backend, run_coroutine, tg_collect
+from inspect_ai._util.dotenv import init_dotenv
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.platform import platform_init, running_in_notebook
 from inspect_ai._util.redact import redact_url
@@ -176,6 +177,9 @@ def score(
     Returns:
        Log with scores yielded by scorer.
     """
+    # load .env before platform and display init, as eval() does
+    init_dotenv()
+
     # standard platform init for top level entry points
     platform_init()
 
@@ -391,6 +395,8 @@ async def score_async(
     Returns:
        Log with scores yielded by scorer.
     """
+    init_dotenv()
+
     if samples is None and log.samples is None:
         raise ValueError("There are no samples to score in the log.")
     if tamper_evident_store is not None:
