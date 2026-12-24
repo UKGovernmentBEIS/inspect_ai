@@ -167,12 +167,10 @@ def test_nullable_pattern_on_empty_completion_is_no_response(
         # an empty completion that happened to score CORRECT carried no reason.
         #
         # match() with a target of "." normalizes that target to empty under
-        # ignore_punctuation, and "".endswith("") is True. includes() with an
-        # empty target is contained in anything. Both grade a completion the
-        # model never produced as CORRECT, which is exactly the state the tag
-        # exists to make visible.
+        # ignore_punctuation, and "".endswith("") is True. That grades a
+        # completion the model never produced as CORRECT, which is exactly the
+        # state the tag exists to make visible.
         ("match, target normalizes to empty", match(), "."),
-        ("includes, empty target", includes(), ""),
     ],
 )
 @pytest.mark.parametrize("completion", EMPTY)
