@@ -10243,9 +10243,14 @@ def test_a_refused_later_request_of_a_google_call_counts_the_requests_before_it(
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
-@pytest.mark.parametrize("decision", ["modified", "refused"])
+# a refusal as google-genai's `ClientError` (400) or as its `ServerError` (503)
+@pytest.mark.parametrize(
+    "decision,status",
+    [("modified", 200), ("refused", 400), ("refused", 503)],
+    ids=["modified", "refused 400", "refused 503"],
+)
 def test_a_continued_google_reply_whose_later_turn_the_sidecar_changes_fails(
-    decision: str, streaming: bool, monkeypatch: pytest.MonkeyPatch
+    decision: str, status: int, streaming: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Gemini continues a reply that holds a call, and the sidecar, judging the
     # continuation on its own, changes a call's arguments in its turn or
@@ -10256,6 +10261,11 @@ def test_a_continued_google_reply_whose_later_turn_the_sidecar_changes_fails(
         "stage": "tool_call",
         "call": "call_2",
         "decision": {"action": "modify", "modified": modified},
+    }
+    refusal = {
+        "stage": "tool_call",
+        "call": "call_1",
+        "decision": {"action": "reject", "message": "Tokyo is not allowed."},
     }
     withheld = {
         "message": _turn_json(("call_1", "Tokyo")),
@@ -10272,10 +10282,16 @@ def test_a_continued_google_reply_whose_later_turn_the_sidecar_changes_fails(
                 "proposed": {"message": _turn_json(("call_2", "Oslo")), "results": {}},
             },
         )
-        if decision == "changed"
+        if decision == "modified"
         else Turn(
-            status=400,
-            judgment={"outcome": "reject", "withheld": withheld, "usage": _BILLED},
+            status=status,
+            judgment={
+                "outcome": "reject",
+                "steps": [refusal],
+                "withheld": withheld,
+                # a bill unlike a reply's, so that it is told apart
+                "usage": {"input_tokens": 5, "output_tokens": 4, "total_tokens": 9},
+            },
         )
     )
     stand_in = StandInSidecar(
@@ -10295,16 +10311,20 @@ def test_a_continued_google_reply_whose_later_turn_the_sidecar_changes_fails(
         solver=[use_tools(weather()), generate()],
     )
 
-    [log] = eval(task, model=model, display="none", fail_on_error=False)
+    [log] = eval(task, model=model, max_retries=0, display="none", fail_on_error=False)
 
-    # the call fails, no call runs, and both requests were billed
+    # the call fails, no call runs, and both requests were billed: the first
+    # reply's 7 tokens, and the second reply's 7 or the refusal's 9
     assert log.samples is not None
     [sample] = log.samples
     assert sample.error is not None
     assert "continued this model call's reply" in sample.error.message
     assert len(stand_in.model_calls) == 2
     assert _LOOKED_UP == []
-    assert _total_tokens(sample) == 14
+    assert _total_tokens(sample) == (14 if decision == "modified" else 16)
+    # what the sidecar decided is recorded
+    decided = ("call_2", "modify") if decision == "modified" else ("call_1", "reject")
+    assert [(e.step_id, e.action) for e in _sentinel_events(sample)] == [decided]
 
 
 def test_a_google_call_whose_later_request_couldnt_be_judged_counts_the_requests_before_it(
