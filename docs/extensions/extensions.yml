@@ -299,6 +299,12 @@
   author: "[Capsulate](https://github.com/capsulatedev)"
   categories: ["Sandboxes"]
 
+- name: "[Agent37 Sandbox](https://www.agent37.com/docs)"
+  description: |
+    Runs each sample in its own Agent37 Linux VM, deleted when the sample ends. Files stay between tool calls.
+  author: "[Agent37](https://www.agent37.com/?ref=inspect_ai)"
+  categories: ["Sandboxes"]
+
 
 - name: "[Inspect Costs Plugin](https://github.com/jasongwartz/inspect_costs_plugin/)"
   description: |
