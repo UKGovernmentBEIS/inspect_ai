@@ -202,19 +202,13 @@ async def score(
 
     recorder = create_recorder_for_location(log_file, log_dir)
     eval_log = await recorder.read_log(log_file, header_only=bool(stream))
+    # The summary counts planned runs, even when no samples were saved.
+    sample_map: list[tuple[str | int, int]] = []
     if stream:
+        sample_map = await recorder.read_log_sample_ids(log_file)
         eval_log.reductions = await recorder.read_log_reductions(log_file)
-    num_samples = (
-        len(eval_log.samples)
-        if eval_log.samples
-        else eval_log.results.total_samples
-        if eval_log.results
-        else None
-    )
-    if num_samples is None or num_samples == 0:
-        raise ValueError(
-            f"Cannot determine the number of samples to score for {log_file}"
-        )
+    if not (sample_map if stream else eval_log.samples):
+        raise ValueError(f"There are no samples to score in {log_file}.")
 
     # Sample coverage describes the original run, not this scoring pass, and
     # `--action overwrite` replaces `results` with counts taken over the samples
@@ -254,7 +248,6 @@ async def score(
         # an existing output (often the input, which later samples are read
         # from) is only replaced by log_finish
         new_output = not filesystem(output_file).exists(local_path(output_file))
-        sample_map = await recorder.read_log_sample_ids(log_file)
         stream_batch = len(sample_map) if stream is True else stream
         semaphore = anyio.Semaphore(stream_batch)
         samples_written = 0
@@ -289,6 +282,7 @@ async def score(
         action=action,
         copy=False,
         samples=read_sample,
+        sample_count=len(sample_map) if read_sample is not None else None,
         tamper_evident_store=tamper_evident_store,
         _log_scorers=scorer is None,
     )

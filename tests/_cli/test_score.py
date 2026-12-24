@@ -1,4 +1,5 @@
 import pathlib
+from typing import Literal
 
 import pytest
 import rich
@@ -135,6 +136,125 @@ async def test_score(
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("action", ["append", "overwrite"])
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "no-stream"])
+async def test_score_a_log_with_fewer_samples_than_it_planned(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    action: ScoreAction,
+) -> None:
+    """A log that early stopping or a drain ended holds fewer samples than planned.
+
+    Each sample it holds is scored once, streamed or not.
+    """
+    input_file = tmp_path / LOG_SCORED.name
+    output_file = tmp_path / "rescored.eval"
+
+    log = await read_eval_log_async(str(LOG_SCORED))
+    assert log.samples is not None and log.results is not None
+    held = len(log.samples)
+    log.results.total_samples = held + 3
+    log.results.early_stopping = early_stops(3)
+    await write_eval_log_async(log, str(input_file))
+
+    monkeypatch.setattr(score_cli, "init_eval_context", lambda *args, **kwargs: None)
+    monkeypatch.setattr(score_cli, "print_results", lambda *args, **kwargs: None)
+
+    await score(
+        log_dir="",
+        log_file=str(input_file),
+        action=action,
+        log_level=None,
+        output_file=str(output_file),
+        overwrite=True,
+        scorer="f1",
+        s=(),
+        metric=None,
+        model="mockllm/model",
+        stream=stream,
+    )
+
+    rescored = await read_eval_log_async(output_file)
+    assert rescored.samples is not None and rescored.results is not None
+    assert len(rescored.samples) == held
+    assert all(
+        sample.scores is not None and "f1" in sample.scores
+        for sample in rescored.samples
+    )
+    assert "f1" in [score.name for score in rescored.results.scores]
+    if action == "overwrite":
+        # counted over the samples in the log, as without --stream
+        assert rescored.results.total_samples == held
+        assert rescored.results.completed_samples == held
+    else:
+        assert rescored.results.total_samples == held + 3
+
+
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+@pytest.mark.parametrize(
+    "stream", [False, True, 1], ids=["no-stream", "stream", "batch"]
+)
+async def test_score_preserves_summary_only_log(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    log_format: Literal["eval", "json"],
+    stream: bool | int,
+) -> None:
+    """A positive summary count does not mean there are samples to rescore."""
+    (log,) = await eval_async(
+        Task(dataset=[Sample(input="one"), Sample(input="two")], scorer=match()),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        log_format=log_format,
+        log_samples=False,
+    )
+    assert log.results is not None and log.results.completed_samples == 2
+    path = pathlib.Path(log.location)
+    original = path.read_bytes()
+
+    monkeypatch.setattr(score_cli, "init_eval_context", lambda *args, **kwargs: None)
+    with pytest.raises(ValueError, match="no samples to score"):
+        await score(
+            log_dir="",
+            log_file=str(path),
+            action="overwrite",
+            log_level=None,
+            overwrite=True,
+            scorer="f1",
+            s=(),
+            metric=None,
+            stream=stream,
+        )
+    assert path.read_bytes() == original
+
+
+async def test_score_async_needs_samples_for_a_sample_count() -> None:
+    log = await read_eval_log_async(str(LOG_SCORED), header_only=True)
+    log.samples = []
+    with pytest.raises(ValueError, match="requires `samples`"):
+        await score_async(log, scorers=[], sample_count=1)
+
+
+@pytest.mark.parametrize("count", [-1, 0])
+async def test_score_async_requires_a_positive_sample_count(count: int) -> None:
+    from collections.abc import AsyncIterator
+    from contextlib import asynccontextmanager
+
+    from inspect_ai.log import EvalSample
+
+    log = await read_eval_log_async(str(LOG_SCORED), header_only=True)
+
+    @asynccontextmanager
+    async def no_sample(idx: int) -> AsyncIterator[EvalSample]:
+        raise AssertionError("no sample is read")
+        yield
+
+    with pytest.raises(ValueError, match="positive"):
+        await score_async(log, scorers=[], samples=no_sample, sample_count=count)
+
+
+@pytest.mark.anyio
 async def test_score_stream_preserves_log_updates(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -169,6 +289,7 @@ async def test_score_stream_preserves_log_updates(
         action,
         copy,
         samples,
+        sample_count,
         tamper_evident_store,
         _log_scorers,
     ):
@@ -287,6 +408,7 @@ async def test_score_stream_flushes_periodically(
         action,
         copy,
         samples,
+        sample_count,
         tamper_evident_store,
         _log_scorers,
     ):

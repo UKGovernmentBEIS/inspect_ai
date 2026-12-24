@@ -347,6 +347,7 @@ async def score_async(
     samples: Callable[[int], AsyncContextManager[EvalSample]] | None = None,
     tamper_evident_store: str | None = None,
     *,
+    sample_count: int | None = None,
     _log_scorers: bool = False,
 ) -> EvalLog:
     """Score an evaluation log.
@@ -387,12 +388,25 @@ async def score_async(
          Requires the eval's nonce in the
          `INSPECT_TAMPER_EVIDENT_NONCE` environment variable. Experimental:
          not yet a stable API; may change without notice.
+       sample_count: The number of samples `samples` reads, at indexes
+         0 to `sample_count - 1`. Defaults to `log.results.total_samples`,
+         which counts planned samples: a log that early stopping or a drain
+         ended holds fewer.
 
     Returns:
        Log with scores yielded by scorer.
+
+    Raises:
+       ValueError: There are no samples to score, or `sample_count` is
+         non-positive or passed without `samples`.
     """
     if samples is None and log.samples is None:
         raise ValueError("There are no samples to score in the log.")
+    if sample_count is not None:
+        if samples is None:
+            raise ValueError("`sample_count` requires `samples`.")
+        if sample_count <= 0:
+            raise ValueError(f"`sample_count` must be positive (got {sample_count}).")
     if tamper_evident_store is not None:
         check_supported(rescore_file=log.location)
     nonce = rescore_nonce() if tamper_evident_store is not None else None
@@ -489,6 +503,8 @@ async def score_async(
 
         samples = _read_sample
         total_samples = len(_samples)
+    elif sample_count is not None:
+        total_samples = sample_count
     else:
         total_samples = log.results.total_samples if log.results else None
 
