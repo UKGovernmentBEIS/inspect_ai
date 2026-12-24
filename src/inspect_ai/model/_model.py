@@ -51,7 +51,6 @@ from inspect_ai._sentinel._sidecar._act import (
     end_if_terminated,
     refusal_after_error,
     refused_output,
-    refused_usage,
 )
 from inspect_ai._sentinel._sidecar._judging import (
     count_judging_as_waiting,
@@ -1405,71 +1404,59 @@ class Model:
                         # an error Inspect stopped retrying may still have been
                         # a refusal for a sidecar's decision
                         from inspect_ai._sentinel._sidecar._events import (
-                            record_refusal_reports,
+                            count_billed_usage_then_record,
                         )
 
+                        sidecar = (
+                            through_sidecar.sidecar
+                            if through_sidecar is not None
+                            else None
+                        )
                         try:
                             recovered = await refusal_after_error(
                                 receiving, str(self), ex, _bridged()
                             )
                         except Exception as failed:
-                            billed = refused_usage(receiving)
-                            if billed is not None:
-                                # the call fails, but the requests of it that
-                                # the provider answered, and one it refused,
-                                # were billed, and count
-                                record_and_check_model_usage(
-                                    self, billed, role=self.role
-                                )
-                            if not isinstance(failed, SAMPLE_FAILURES):
+                            if isinstance(failed, SAMPLE_FAILURES):
+                                # the sample fails on a call the sidecar
+                                # couldn't judge, and the log says which
+                                # stages it didn't
+                                record = receiving.stopped_by is None
+                            else:
+                                # a refusal that failed the call, as one of a
+                                # continued reply does, still has its
+                                # decisions recorded
                                 decided = receiving.judgment
-                                if (
-                                    through_sidecar is not None
-                                    and decided is not None
-                                    and decided.outcome == "reject"
-                                ):
-                                    # a refusal that failed the call, as one
-                                    # of a continued reply does, still has its
-                                    # decisions recorded
-                                    record_refusal_reports(
-                                        receiving, through_sidecar.sidecar, generate_id
-                                    )
-                                raise
-                            # the sample fails on a call the sidecar couldn't
-                            # judge, and the log says which stages it didn't
-                            if (
-                                through_sidecar is not None
-                                and receiving.stopped_by is None
-                            ):
-                                record_refusal_reports(
-                                    receiving, through_sidecar.sidecar, generate_id
+                                record = (
+                                    decided is not None and decided.outcome == "reject"
                                 )
+                            # the call fails, but the requests of it that the
+                            # provider answered, and one it refused, were
+                            # billed, and count
+                            count_billed_usage_then_record(
+                                self,
+                                receiving,
+                                sidecar,
+                                generate_id,
+                                record=record,
+                                record_past_limit=record,
+                            )
                             raise
-                        # the reply the sidecar refused was billed: its usage
-                        # counts, as a model call's does in process
-
-                        billed = refused_usage(receiving)
-                        if billed is not None:
-                            try:
-                                record_and_check_model_usage(
-                                    self, billed, role=self.role
-                                )
-                            except LimitExceededError:
-                                # the usage that ends the sample on a limit is
-                                # counted, and what the sidecar decided of the
-                                # call is recorded before it ends
-                                if through_sidecar is not None:
-                                    record_refusal_reports(
-                                        receiving, through_sidecar.sidecar, generate_id
-                                    )
-                                raise
+                        # The reply the sidecar refused was billed: its usage
+                        # counts, as a model call's does in process. A refusal
+                        # that stands as the error, as a bridged agent's does,
+                        # still has its decisions recorded. One the agent is
+                        # handed has them recorded as its turn is acted on,
+                        # which a limit its usage crosses comes before.
+                        count_billed_usage_then_record(
+                            self,
+                            receiving,
+                            sidecar,
+                            generate_id,
+                            record=recovered is None,
+                            record_past_limit=True,
+                        )
                         if recovered is None:
-                            # a refusal that stands as the error, as a bridged
-                            # agent's does, still has its decisions recorded
-                            if through_sidecar is not None:
-                                record_refusal_reports(
-                                    receiving, through_sidecar.sidecar, generate_id
-                                )
                             raise
                         output, event = recovered, None
 

@@ -10263,14 +10263,31 @@ def test_a_refused_later_request_of_a_google_call_counts_the_requests_before_it(
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
-# a refusal as google-genai's `ClientError` (400) or as its `ServerError` (503)
+# A refusal as google-genai's `ClientError` (400) or as its `ServerError` (503),
+# and a refusal whose usage, with the first request's, crosses a token limit.
 @pytest.mark.parametrize(
-    "decision,status",
-    [("modified", 200), ("refused", 400), ("refused", 503)],
-    ids=["modified", "refused 400", "refused 503"],
+    "decision,status,token_limit",
+    [
+        ("modified", 200, None),
+        ("refused", 400, None),
+        ("refused", 503, None),
+        ("refused", 400, 10),
+        ("refused", 503, 10),
+    ],
+    ids=[
+        "modified",
+        "refused 400",
+        "refused 503",
+        "refused 400 past a token limit",
+        "refused 503 past a token limit",
+    ],
 )
 def test_a_continued_google_reply_whose_later_turn_the_sidecar_changes_fails(
-    decision: str, status: int, streaming: bool, monkeypatch: pytest.MonkeyPatch
+    decision: str,
+    status: int,
+    streaming: bool,
+    token_limit: int | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Gemini continues a reply that holds a call, and the sidecar, judging the
     # continuation on its own, changes a call's arguments in its turn or
@@ -10329,6 +10346,7 @@ def test_a_continued_google_reply_whose_later_turn_the_sidecar_changes_fails(
     task = Task(
         dataset=[Sample(input="What's the weather?")],
         solver=[use_tools(weather()), generate()],
+        token_limit=token_limit,
     )
 
     [log] = eval(task, model=model, max_retries=0, display="none", fail_on_error=False)
@@ -10337,8 +10355,13 @@ def test_a_continued_google_reply_whose_later_turn_the_sidecar_changes_fails(
     # reply's 7 tokens, and the second reply's 7 or the refusal's 9
     assert log.samples is not None
     [sample] = log.samples
-    assert sample.error is not None
-    assert "continued this model call's reply" in sample.error.message
+    if token_limit is None:
+        assert sample.error is not None
+        assert "continued this model call's reply" in sample.error.message
+    else:
+        # the sample ends on the limit those tokens cross
+        assert sample.error is None
+        assert sample.limit is not None and sample.limit.type == "token"
     assert len(stand_in.model_calls) == 2
     assert _LOOKED_UP == []
     assert _total_tokens(sample) == (14 if decision == "modified" else 16)
@@ -10347,23 +10370,37 @@ def test_a_continued_google_reply_whose_later_turn_the_sidecar_changes_fails(
     assert [(e.step_id, e.action) for e in _sentinel_events(sample)] == [decided]
 
 
+# the usage of the call's first request crosses a token limit, or there is none
+@pytest.mark.parametrize("token_limit", [None, 5], ids=["no limit", "token limit"])
 def test_a_google_call_whose_later_request_couldnt_be_judged_counts_the_requests_before_it(
-    monkeypatch: pytest.MonkeyPatch,
+    token_limit: int | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Gemini continues a cut-off turn, and the sidecar couldn't judge the
-    # continuation, so the sample fails
+    # continuation. The sample fails, or ends on a token limit that the first
+    # request's tokens cross.
     stand_in = StandInSidecar(
         turns=[Turn(text="Part one.", stop_reason="CONTINUATION"), Turn(status=400)],
         methods={
             "request_result": _answers(
-                {"records": "held", "state": "not_judged", "reason": "time_limit"}
+                {
+                    "records": "held",
+                    "state": "not_judged",
+                    "reason": "time_limit",
+                    "stages": [
+                        {
+                            "stage": "model_output",
+                            "judged": False,
+                            "reason": "time_limit",
+                        }
+                    ],
+                }
             )
         },
     )
     model = _google_model(stand_in, monkeypatch, streaming=False)
 
     [log] = eval(
-        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        Task(dataset=[Sample(input="Hi.")], solver=generate(), token_limit=token_limit),
         model=model,
         display="none",
     )
@@ -10371,10 +10408,19 @@ def test_a_google_call_whose_later_request_couldnt_be_judged_counts_the_requests
     # the first request's reply was billed, and counts
     assert log.samples is not None
     [sample] = log.samples
-    assert sample.error is not None
-    assert "SidecarNotJudgedError" in sample.error.message
+    if token_limit is None:
+        assert sample.error is not None
+        assert "SidecarNotJudgedError" in sample.error.message
+    else:
+        # the sample ends on the limit those tokens cross
+        assert sample.error is None
+        assert sample.limit is not None and sample.limit.type == "token"
     assert len(stand_in.model_calls) == 2
     assert _total_tokens(sample) == 7
+    # the stage the sidecar didn't judge is recorded
+    assert [(e.stage, e.status) for e in _sentinel_events(sample)] == [
+        ("model_output", "unjudged")
+    ]
 
 
 # a refusal Inspect doesn't retry (400), or one it would retry (503) once no
