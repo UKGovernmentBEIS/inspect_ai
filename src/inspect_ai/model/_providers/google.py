@@ -1037,7 +1037,6 @@ class GoogleGenAIAPI(ModelAPI):
                                 _malformed_function_retry(response, tool_choice)
                             )
                             gemini_contents.extend(retry_contents)
-                            parameters = _without_continuation_token(parameters)
                             if retry_tool_config is not None:
                                 parameters.tool_config = retry_tool_config
 
@@ -1131,17 +1130,9 @@ class GoogleGenAIAPI(ModelAPI):
         leg_parameters = parameters
         while True:
             if self._batcher:
-                batch_request = batch_request_dict(
-                    leg_parameters, contents, merge_extra_body=False
+                response = await self._batcher.generate_for_request(
+                    batch_request_dict(leg_parameters, contents)
                 )
-                extra_body = (
-                    leg_parameters.http_options.extra_body
-                    if leg_parameters.http_options
-                    else None
-                )
-                if extra_body:
-                    batch_request["extra_body"] = extra_body
-                response = await self._batcher.generate_for_request(batch_request)
             else:
                 try:
                     response = await client.aio.models.generate_content(
@@ -1160,8 +1151,8 @@ class GoogleGenAIAPI(ModelAPI):
             # above one request's cap
             if continuation_token is None or self._batcher:
                 return legs
-            leg_parameters = _without_continuation_token(
-                parameters.model_copy(update={"continuation_token": continuation_token})
+            leg_parameters = parameters.model_copy(
+                update={"continuation_token": continuation_token}
             )
 
     async def _stream_with_continuations(
@@ -1192,16 +1183,11 @@ class GoogleGenAIAPI(ModelAPI):
         while True:
             request_config = state.start_hop()
             assert isinstance(request_config, GenerateContentConfig)
-            hop_config = request_config.model_copy(
-                update={"automatic_continuation": False}
-            )
-            if hop_config.continuation_token is not None:
-                hop_config = _without_continuation_token(hop_config)
             leg = _StreamedLeg()
             error = await self._stream_leg(
                 client,
                 contents,
-                hop_config,
+                request_config.model_copy(update={"automatic_continuation": False}),
                 state,
                 leg,
                 chain,
@@ -1909,9 +1895,14 @@ def _google_config_extra_body(config: GenerateConfig) -> dict[str, Any] | None:
     tool approval policies and header redaction in logs.
 
     Raises:
-        ValueError: If `extra_body` is not JSON-serializable, contains NaN or
-            infinity, or defines remote MCP servers in `tools`.
+        ValueError: If `extra_body` is not a mapping, is not JSON-serializable,
+            contains NaN or infinity, sets `continuation_token` or
+            `extra_headers`, or defines remote MCP servers in `tools`.
     """
+    if config.extra_body is None:
+        return None
+    if not isinstance(config.extra_body, Mapping):
+        raise ValueError("extra_body must be a JSON object mapping.")
     if not config.extra_body:
         return None
     try:
@@ -1922,6 +1913,15 @@ def _google_config_extra_body(config: GenerateConfig) -> dict[str, Any] | None:
         )
     except (TypeError, ValueError) as ex:
         raise ValueError(f"extra_body can't be serialized to JSON: {ex}") from ex
+    if any(normalize_google_key(k) == "continuationtoken" for k in extra_body):
+        raise ValueError(
+            "Inspect manages continuation_token internally; do not pass it in "
+            "extra_body."
+        )
+    if any(normalize_google_key(k) == "extraheaders" for k in extra_body):
+        raise ValueError(
+            "Pass extra HTTP headers via GenerateConfig.extra_headers, not extra_body."
+        )
     if _has_remote_mcp_tool(extra_body):
         raise ValueError(
             "Inspect blocks remote MCP servers in extra_body['tools'] because "
@@ -1931,29 +1931,6 @@ def _google_config_extra_body(config: GenerateConfig) -> dict[str, Any] | None:
             'execution (the default, execution="local") instead.'
         )
     return extra_body
-
-
-def _without_continuation_token(
-    parameters: GenerateContentConfig,
-) -> GenerateContentConfig:
-    """Remove caller-supplied continuation tokens from `extra_body` on resumed hops."""
-    http_options = parameters.http_options
-    if http_options is None or not http_options.extra_body:
-        return parameters
-    filtered = {
-        k: v
-        for k, v in http_options.extra_body.items()
-        if normalize_google_key(k) != "continuationtoken"
-    }
-    if len(filtered) == len(http_options.extra_body):
-        return parameters
-    return parameters.model_copy(
-        update={
-            "http_options": http_options.model_copy(
-                update={"extra_body": filtered or None}
-            )
-        }
-    )
 
 
 def safety_settings_to_list(

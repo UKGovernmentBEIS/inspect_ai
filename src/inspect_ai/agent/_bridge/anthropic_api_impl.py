@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import io
 from logging import getLogger
 from os import PathLike
@@ -98,7 +99,6 @@ from .util import (
     client_request_object,
     client_request_string,
     client_tool_options,
-    drop_client_extra_body_for_google,
     eval_tool_options,
     narrow_max_uses,
     relax_tool_choice_for_withheld,
@@ -108,6 +108,7 @@ from .util import (
     validate_client_config,
     withheld_bridge_tool,
     withhold_client_request_settings,
+    without_client_extra_body_for_google,
 )
 
 logger = getLogger(__name__)
@@ -182,7 +183,9 @@ async def inspect_anthropic_api_request_impl(
         clear_generation_params(config)
     withhold_client_request_settings(bridge, config, _eval_request_settings(model))
     validate_client_config(config)
-    drop_client_extra_body_for_google(model, config)
+    raw_client_extra_body = (
+        copy.deepcopy(config.extra_body) if config.extra_body else {}
+    )
     config.extra_headers = headers
     # Hoist the request's `system` value into leading system messages, ONE PER
     # ANTHROPIC BLOCK. Block boundaries are load-bearing: the API consumes a
@@ -202,6 +205,12 @@ async def inspect_anthropic_api_request_impl(
     apply_message_ids(bridge, messages)
 
     # give inspect-level config priority over agent default config
+    has_eval_extra_body = (
+        resolve_generate_config(model, GenerateConfig()).extra_body is not None
+    )
+    client_extra_body: dict[str, Any] = (
+        {} if has_eval_extra_body else raw_client_extra_body
+    )
     config = resolve_generate_config(model, config)
 
     # if there is a bridge filter give it a shot first
@@ -214,6 +223,9 @@ async def inspect_anthropic_api_request_impl(
         config,
         requested_model=bridge_model_name,
         routing=routing,
+        finalize_config=lambda m, _t, _tc, c: without_client_extra_body_for_google(
+            m, c, client_extra_body
+        ),
     )
     if c_message is not None:
         messages.append(c_message)

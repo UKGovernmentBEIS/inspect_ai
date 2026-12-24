@@ -117,10 +117,7 @@ def merge_google_extra_body(
 
 
 def batch_request_dict(
-    config: GenerateContentConfig,
-    contents: list[Content],
-    *,
-    merge_extra_body: bool = True,
+    config: GenerateContentConfig, contents: list[Content]
 ) -> dict[str, Any]:
     """Build a dict matching the REST GenerateContentRequest schema.
 
@@ -129,11 +126,6 @@ def batch_request_dict(
     etc.) are nested under "generation_config". Fields are dumped in JSON mode
     so bytes (thought signatures, inline media) become base64 strings, as the
     REST API expects.
-
-    Pass `merge_extra_body=False` when constructing a `BatchRequest` so
-    `extra_body` is merged later in `GoogleBatcher._jsonl_line_for_request()`
-    instead of exposing a nested `extra_headers` key to `BatchRequest` header
-    extraction.
     """
     # Route each field to its correct location in the REST schema. Unlisted fields
     # (thinking_config, temperature, etc.) go into generation_config
@@ -155,7 +147,7 @@ def batch_request_dict(
         **({"generation_config": generation_config} if generation_config else {}),
     }
     extra_body = config.http_options.extra_body if config.http_options else None
-    if merge_extra_body and extra_body:
+    if extra_body:
         return merge_google_extra_body(request, extra_body)
     return request
 
@@ -183,20 +175,9 @@ class GoogleBatcher(FileBatcher[GenerateContentResponse, CompletedBatchInfo]):
     def _jsonl_line_for_request(
         self, request: BatchRequest[GenerateContentResponse], custom_id: str
     ) -> dict[str, pydantic.JsonValue]:
-        body: dict[str, Any] = {
-            k: v for k, v in request.request.items() if k != "extra_body"
-        }
-        extra_body = request.request.get("extra_body")
-        if extra_body is not None:
-            if not isinstance(extra_body, Mapping):
-                raise TypeError(
-                    "GoogleBatcher expected request['extra_body'] to be a mapping; "
-                    f"got {type(extra_body).__name__}."
-                )
-            body = merge_google_extra_body(body, extra_body)
         return {
             "key": custom_id,
-            "request": body,
+            "request": dict(request.request),
         }
 
     @override

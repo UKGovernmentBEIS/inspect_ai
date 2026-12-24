@@ -183,7 +183,6 @@ from .util import (
     client_request_string,
     client_response_schema,
     client_tool_options,
-    drop_client_extra_body_for_google,
     eval_tool_options,
     narrow_to_false,
     relax_tool_choice_for_withheld,
@@ -195,6 +194,7 @@ from .util import (
     warn_ignored_client_setting,
     withheld_bridge_tool,
     withhold_client_request_settings,
+    without_client_extra_body_for_google,
 )
 
 logger = getLogger(__name__)
@@ -381,7 +381,9 @@ async def inspect_responses_api_request_impl(
         bridge, config, _eval_request_settings(model, has_computer_use)
     )
     validate_client_config(config)
-    drop_client_extra_body_for_google(model, config)
+    raw_client_extra_body = (
+        copy.deepcopy(config.extra_body) if config.extra_body else {}
+    )
     config.extra_headers = headers
     if config.system_message:
         messages.insert(0, ChatMessageSystem(content=config.system_message))
@@ -391,6 +393,12 @@ async def inspect_responses_api_request_impl(
     apply_message_ids(bridge, messages)
 
     # give inspect-level config priority over agent default config
+    has_eval_extra_body = (
+        resolve_generate_config(model, GenerateConfig()).extra_body is not None
+    )
+    client_extra_body: dict[str, Any] = (
+        {} if has_eval_extra_body else raw_client_extra_body
+    )
     config = resolve_generate_config(model, config)
 
     client_reasoning = json_data.get("reasoning", None)
@@ -401,6 +409,7 @@ async def inspect_responses_api_request_impl(
         tool_choice: ToolChoice | None,
         config: GenerateConfig,
     ) -> GenerateConfig:
+        config = without_client_extra_body_for_google(model, config, client_extra_body)
         # the Responses provider takes the reasoning fields GenerateConfig does
         # not model from extra_body (other providers would send them on as they
         # are); a `reasoning` object in the Inspect model's own extra_body wins
