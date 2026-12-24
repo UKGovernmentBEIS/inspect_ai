@@ -1,5 +1,6 @@
 from contextlib import nullcontext
 from copy import copy
+from dataclasses import dataclass
 from logging import getLogger
 from typing import Literal, Sequence
 
@@ -128,7 +129,9 @@ def react(
     Returns:
         ReAct agent.
     """
-    # if there is no submit tool then delegate to react_no_submit
+    # resolve tools
+    tools = list(tools) if tools is not None else []
+
     if submit is False:
         # if the user passes a `str` for on_continue this won't do anything
         if isinstance(on_continue, str):
@@ -137,79 +140,60 @@ def react(
                 + "because in this case the agent will always terminate when no tool "
                 + "calls are made."
             )
+        if on_continue is not None and not is_callable_coroutine(on_continue):
+            raise ValueError("The on_continue function must be async.")
+        submit_config: _SubmitConfig | None = None
+    else:
+        # if submit is True or None then use default AgentSubmit
+        if submit is True or submit is None:
+            submit = AgentSubmit()
 
-        return react_no_submit(
-            name=name,
-            description=description,
-            prompt=prompt,
-            tools=tools,
-            model=model,
-            on_continue=on_continue,
-            retry_refusals=retry_refusals,
-            compaction=compaction,
-            truncation=truncation,
-            approval=approval,
-            review=review,
+        # default submit tool
+        @tool(name="submit")
+        def default_submit_tool() -> Tool:
+            async def execute(answer: str) -> ToolResult:
+                """Submit an answer for evaluation.
+
+                Args:
+                  answer (str): Submitted answer
+                """
+                return answer
+
+            return execute
+
+        # resolve submit tool
+        submit_tool = (
+            ToolDef(
+                submit.tool or default_submit_tool(),
+                name=submit.name,
+                description=submit.description,
+            )
+            if not isinstance(submit.tool, ToolDef)
+            else copy(submit.tool)
         )
+        # The submit result becomes the completion, so truncating it would score a
+        # truncation notice in place of the model's answer. Defaulted rather than
+        # forced: an explicit max_output on a caller's submit tool is their call.
+        # The copy above leaves their ToolDef alone, but note `as_tool()` writes
+        # tool attributes onto the shared underlying callable, so this (like the
+        # `name`/`description` above it) does reach a Tool they also use elsewhere.
+        if submit_tool.max_output is None:
+            submit_tool.max_output = 0
+        tools.append(submit_tool)
 
-    # if submit is True or None then use default AgentSubmit
-    if submit is True or submit is None:
-        submit = AgentSubmit()
-
-    # default submit tool
-    @tool(name="submit")
-    def default_submit_tool() -> Tool:
-        async def execute(answer: str) -> ToolResult:
-            """Submit an answer for evaluation.
-
-            Args:
-              answer (str): Submitted answer
-            """
-            return answer
-
-        return execute
-
-    # resolve tools
-    tools = list(tools) if tools is not None else []
-
-    # resolve submit tool
-    submit_tool = (
-        ToolDef(
-            submit.tool or default_submit_tool(),
-            name=submit.name,
-            description=submit.description,
+        resolved_attempts = (
+            AgentAttempts(attempts) if isinstance(attempts, int) else attempts
         )
-        if not isinstance(submit.tool, ToolDef)
-        else copy(submit.tool)
-    )
-    # The submit result becomes the completion, so truncating it would score a
-    # truncation notice in place of the model's answer. Defaulted rather than
-    # forced: an explicit max_output on a caller's submit tool is their call.
-    # The copy above leaves their ToolDef alone, but note `as_tool()` writes
-    # tool attributes onto the shared underlying callable, so this (like the
-    # `name`/`description` above it) does reach a Tool they also use elsewhere.
-    if submit_tool.max_output is None:
-        submit_tool.max_output = 0
-    tools.append(submit_tool)
+        submit_config = _SubmitConfig(
+            config=submit,
+            tool_name=submit_tool.name,
+            attempts=resolved_attempts,
+        )
 
     # resolve prompt / system message
-    system_message = _prompt_to_system_message(prompt, tools, submit_tool.name)
-
-    # resolve attempts
-    attempts = AgentAttempts(attempts) if isinstance(attempts, int) else attempts
-
-    def submission(tool_results: list[ChatMessage]) -> str | None:
-        return next(
-            (
-                result.text
-                for result in tool_results
-                if isinstance(result, ChatMessageTool)
-                and result.function == submit_tool.name
-                # Require that the submit tool call has no error
-                and result.error is None
-            ),
-            None,
-        )
+    system_message = _prompt_to_system_message(
+        prompt, tools, submit_config.tool_name if submit_config is not None else None
+    )
 
     async def execute(state: AgentState) -> AgentState:
         async with checkpointer() as cp:
@@ -253,304 +237,17 @@ def react(
                 overflow_compacted = False
 
                 # track attempts (recovered from checkpoint state on resume)
-                attempt_count = cp.track("attempt_count", lambda: attempt_count, 0)
+                attempt_count = (
+                    cp.track("attempt_count", lambda: attempt_count, 0)
+                    if submit_config is not None
+                    else 0
+                )
 
                 # track consecutive content_filter responses
                 consecutive_content_filter = 0
 
-                # main loop = will terminate after submit (subject to max_attempts)
-                # or if a message or token limit is hit
-                while True:
-                    # drain any operator-supplied messages for this turn
-                    state.messages.extend(
-                        await ch.before_turn(state.messages, state=state)
-                    )
-                    if ch._take_rewritten():
-                        await _reset_compaction(compact, state.messages)
-                        # the reduced input this flag describes is gone, so
-                        # the next overflow may force compaction again
-                        overflow_compacted = False
-
-                    # checkpoint at turn boundary (no-op when policy says so)
-                    await cp.tick()
-
-                    try:
-                        with ch.turn_scope():
-                            # generate output and append assistant message
-                            generated = await _agent_generate(
-                                model, state, tools, retry_refusals, compact, approval
-                            )
-                            _absorb(state, generated)
-
-                            # check for context window overflow
-                            if state.output.stop_reason == "model_length":
-                                state, recovery = await _handle_overflow(
-                                    state,
-                                    overflow,
-                                    None if overflow_compacted else overflow_compact,
-                                )
-                                if recovery is None:
-                                    break
-                                if recovery == "compaction":
-                                    overflow_compacted = True
-                                continue
-                            overflow_compacted = False
-
-                            # check for content filter (model refusal) -- allow a few
-                            # chances to recover before breaking to avoid infinite loop
-                            if state.output.stop_reason == "content_filter":
-                                consecutive_content_filter += 1
-                                if consecutive_content_filter >= 3:
-                                    break
-                            else:
-                                consecutive_content_filter = 0
-
-                            # resolve tool calls (if any)
-                            if state.output.message.tool_calls:
-                                # call tool functions
-                                with watch_handoffs() as handoffs:
-                                    messages, output = await execute_tools(
-                                        state.messages,
-                                        tools,
-                                        approval=approval,
-                                        review=review,
-                                    )
-                                # a turn that handed off is not asked about its
-                                # submission, which may not be its own
-                                handed_off = handoffs.called
-                                answer = submission(messages)
-                                if answer is None:
-                                    state.messages.extend(messages)
-                                if output:
-                                    state.output = output
-
-                                if answer is not None:
-                                    # Preserve the answer for scoring if appending
-                                    # the tool results exceeds the message limit.
-                                    if submit.answer_only:
-                                        state.output.completion = answer
-                                    else:
-                                        state.output.completion = f"{state.output.completion}{submit.answer_delimiter}{answer}".strip()
-
-                                    # also populate the message text (as the submit tool will be removed)
-                                    message = (
-                                        state.output.message
-                                        if not submit.keep_in_messages
-                                        and state.output.choices
-                                        else None
-                                    )
-                                    answered = None
-                                    if message is not None:
-                                        answered = edited_message(
-                                            message,
-                                            content=f"{message.content}{submit.answer_delimiter}{answer}".strip()
-                                            if isinstance(message.content, str)
-                                            else [
-                                                *message.content,
-                                                ContentText(text=answer),
-                                            ],
-                                        )
-                                        # a copy: the recorded model event shares the choice
-                                        state.output = state.output.model_copy(
-                                            update={
-                                                "choices": [
-                                                    state.output.choices[0].model_copy(
-                                                        update={"message": answered}
-                                                    ),
-                                                    *state.output.choices[1:],
-                                                ]
-                                            }
-                                        )
-
-                                    state.messages.extend(messages)
-                                    if answered is not None:
-                                        state.messages = [
-                                            answered if m is message else m
-                                            for m in state.messages
-                                        ]
-
-                                    # exit if we are at max_attempts (or continue
-                                    # with fresh attempts if the gate says so)
-                                    attempt_count += 1
-                                    if attempt_count >= attempts.attempts:
-                                        if not handed_off and await after_answer(
-                                            ch, state
-                                        ):
-                                            attempt_count = 0
-                                            continue
-                                        break
-
-                                    # exit if the submission is successful, or if
-                                    # no scorer returned a score to retry against
-                                    answer_scores = await score(state)
-                                    if (
-                                        not answer_scores
-                                        or attempts.score_value(answer_scores[0].value)
-                                        == 1.0
-                                    ):
-                                        if not handed_off and await after_answer(
-                                            ch, state
-                                        ):
-                                            attempt_count = 0
-                                            continue
-                                        break
-
-                                    # otherwise notify the model that it was incorrect and continue
-                                    else:
-                                        if callable(attempts.incorrect_message):
-                                            if not is_callable_coroutine(
-                                                attempts.incorrect_message
-                                            ):
-                                                raise ValueError(
-                                                    "The incorrect_message function must be async."
-                                                )
-                                            response_message: str = (
-                                                await attempts.incorrect_message(
-                                                    state, answer_scores
-                                                )
-                                            )
-                                        else:
-                                            response_message = (
-                                                attempts.incorrect_message
-                                            )
-
-                                        state.messages.append(
-                                            ChatMessageUser(content=response_message)
-                                        )
-                    except AgentInterrupted:
-                        # Repair the conversation shape + drain any redirect
-                        # message posted alongside the interrupt (blocks for
-                        # an operator follow-up if none arrived).
-                        state.messages.extend(await ch.after_cancel(state.messages))
-                        continue
-
-                    # call the on_continue hook (if any)
-                    if callable(on_continue):
-                        do_continue = await _call_on_continue(on_continue, state)
-                        if do_continue is True:
-                            # if there were no tool calls we need to send back a user message
-                            if not state.output.message.tool_calls:
-                                state.messages.append(
-                                    ChatMessageUser(
-                                        content=DEFAULT_CONTINUE_PROMPT.replace(
-                                            "{submit}", submit_tool.name
-                                        )
-                                    )
-                                )
-                        elif isinstance(do_continue, str):
-                            # send back the user message
-                            state.messages.append(
-                                ChatMessageUser(
-                                    content=do_continue.replace(
-                                        "{submit}", submit_tool.name
-                                    )
-                                )
-                            )
-                        elif isinstance(do_continue, AgentState):
-                            state.messages = do_continue.messages
-                            state.output = do_continue.output
-                        else:  # do_continue is False
-                            break
-
-                    # if there is no on_continue hook then add a user message if there were no tool calls
-                    elif not state.output.message.tool_calls:
-                        continue_msg = (
-                            DEFAULT_CONTINUE_PROMPT
-                            if on_continue is None
-                            else str(on_continue)
-                        )
-                        state.messages.append(
-                            ChatMessageUser(
-                                content=continue_msg.replace(
-                                    "{submit}", submit_tool.name
-                                )
-                            )
-                        )
-
-                if not submit.keep_in_messages:
-                    # once we are complete, remove submit tool calls from the history
-                    # (as they will potentially confuse parent agents who also have
-                    # their own submit tools that they are 'watching' for)
-                    state.messages = _remove_submit_tool(
-                        state.messages, submit_tool.name
-                    )
-                return state
-
-    mark_turn_loop(execute)
-    return _resolve_agent(execute, name, description)
-
-
-def react_no_submit(
-    *,
-    name: str | None,
-    description: str | None,
-    prompt: str | AgentPrompt | None,
-    tools: Sequence[Tool | ToolDef | ToolSource] | None,
-    model: str | Model | Agent | None,
-    on_continue: AgentContinue | None,
-    retry_refusals: int | None,
-    compaction: CompactionStrategy | None,
-    truncation: Literal["auto", "disabled"] | MessageFilter,
-    approval: list[ApprovalPolicy] | None,
-    review: list[ReviewPolicy] | None = None,
-) -> Agent:
-    # resolve tools
-    tools = list(tools) if tools is not None else []
-
-    # resolve prompt / system message
-    system_message = _prompt_to_system_message(prompt, tools, None)
-
-    async def execute(state: AgentState) -> AgentState:
-        async with checkpointer() as cp:
-            # prepend system message if we have one
-            if system_message:
-                state.messages.insert(0, system_message)
-
-            # TODO: It would be nice if we could just .track("state", lambda: state,
-            # state). The problem is that AgentState is not a Pydantic BaseModel
-            # (which is required by .track). We could add custom support for serializing/deserializing
-            # AgentState's, but the checkpoint code is layered below AgentState.
-            # So for now, we just track two items.
-
-            # track conversation messages (restored to prior value on resume)
-            state.messages = cp.track(
-                "messages",
-                lambda: state.messages,
-                state.messages,
-                value_type=list[ChatMessage],
-            )
-            state.output = cp.track("output", lambda: state.output, state.output)
-
-            # Scoring-phase resume: the prior attempt's agent loop ran
-            # to clean exit and the harness will run scoring next. State
-            # is fully restored above; return immediately so scoring can
-            # re-run without re-doing the agent's work.
-            if cp.attempt == "resume_for_scoring":
-                return state
-
-            async with (
-                mcp_connection(tools),
-                agent_channel() as ch,
-            ):
-                # resolve overflow handling
-                overflow = _resolve_overflow(truncation)
-
-                # create compact function
-                compact = _agent_compact(compaction, state.messages, tools, model, cp)
-
-                # claiming recovery for a model that never sees the reduced
-                # input would hand it the same conversation and loop forever
-                overflow_compact = compact if _uses_compaction_handler(model) else None
-
-                # the handler does not check that a forced compaction shrank
-                # the input, so an overflow right after one means it did not:
-                # don't force it again, which could resend the same request
-                overflow_compacted = False
-
-                # track consecutive content_filter responses
-                consecutive_content_filter = 0
-
-                # main loop
+                # main loop: terminates after submit (subject to max_attempts),
+                # on no tool calls when submit is disabled, or on a limit
                 while True:
                     # drain any operator-supplied messages for this turn
                     state.messages.extend(
@@ -601,48 +298,234 @@ def react_no_submit(
 
                             # resolve tool calls (if any)
                             if state.output.message.tool_calls:
-                                # call tool functions
-                                messages, output = await execute_tools(
-                                    state.messages,
-                                    tools,
-                                    approval=approval,
-                                    review=review,
+                                with watch_handoffs() as handoffs:
+                                    messages, output = await execute_tools(
+                                        state.messages,
+                                        tools,
+                                        approval=approval,
+                                        review=review,
+                                    )
+                                answer = (
+                                    _submission(messages, submit_config.tool_name)
+                                    if submit_config is not None
+                                    else None
                                 )
-                                state.messages.extend(messages)
+                                if answer is None:
+                                    state.messages.extend(messages)
                                 if output:
                                     state.output = output
+
+                                if answer is not None and submit_config is not None:
+                                    # a turn that handed off is not asked about its
+                                    # submission, which may not be its own
+                                    handed_off = handoffs.called
+                                    _record_submission(
+                                        state,
+                                        messages,
+                                        answer,
+                                        submit_config.config,
+                                    )
+
+                                    # exit if we are at max_attempts (or continue
+                                    # with fresh attempts if the gate says so)
+                                    attempt_count += 1
+                                    if attempt_count >= submit_config.attempts.attempts:
+                                        if not handed_off and await after_answer(
+                                            ch, state
+                                        ):
+                                            attempt_count = 0
+                                            continue
+                                        break
+
+                                    # exit if the submission is successful, or if
+                                    # no scorer returned a score to retry against
+                                    answer_scores = await score(state)
+                                    if (
+                                        not answer_scores
+                                        or submit_config.attempts.score_value(
+                                            answer_scores[0].value
+                                        )
+                                        == 1.0
+                                    ):
+                                        if not handed_off and await after_answer(
+                                            ch, state
+                                        ):
+                                            attempt_count = 0
+                                            continue
+                                        break
+
+                                    # otherwise notify the model that it was incorrect and continue
+                                    incorrect_msg = (
+                                        submit_config.attempts.incorrect_message
+                                    )
+                                    if callable(incorrect_msg):
+                                        if not is_callable_coroutine(incorrect_msg):
+                                            raise ValueError(
+                                                "The incorrect_message function must be async."
+                                            )
+                                        response_message: str = await incorrect_msg(
+                                            state, answer_scores
+                                        )
+                                    else:
+                                        response_message = incorrect_msg
+
+                                    state.messages.append(
+                                        ChatMessageUser(content=response_message)
+                                    )
                     except AgentInterrupted:
+                        # Repair the conversation shape + drain any redirect
+                        # message posted alongside the interrupt (blocks for
+                        # an operator follow-up if none arrived).
                         state.messages.extend(await ch.after_cancel(state.messages))
                         continue
 
                     # call the on_continue hook (if any)
-                    if on_continue:
+                    if callable(on_continue):
                         do_continue = await _call_on_continue(on_continue, state)
                         if do_continue is True:
+                            # if there were no tool calls we need to send back a user message
                             if not state.output.message.tool_calls:
                                 state.messages.append(
                                     ChatMessageUser(
-                                        content=DEFAULT_CONTINUE_PROMPT_NO_SUBMIT
+                                        content=_format_continue_prompt(
+                                            DEFAULT_CONTINUE_PROMPT
+                                            if submit_config is not None
+                                            else DEFAULT_CONTINUE_PROMPT_NO_SUBMIT,
+                                            submit_config,
+                                        )
                                     )
                                 )
                         elif isinstance(do_continue, str):
-                            state.messages.append(ChatMessageUser(content=do_continue))
+                            state.messages.append(
+                                ChatMessageUser(
+                                    content=_format_continue_prompt(
+                                        do_continue, submit_config
+                                    )
+                                )
+                            )
                         elif isinstance(do_continue, AgentState):
                             state.messages = do_continue.messages
                             state.output = do_continue.output
+                        else:  # do_continue is False
+                            if (
+                                submit_config is None
+                                and replied
+                                and await after_answer(ch, state)
+                            ):
+                                continue
+                            break
+
+                    # if there is no on_continue hook then urge continuation with submit
+                    # or exit without submit when there were no tool calls
+                    elif not state.output.message.tool_calls:
+                        if submit_config is not None:
+                            continue_msg = (
+                                DEFAULT_CONTINUE_PROMPT
+                                if on_continue is None
+                                else str(on_continue)
+                            )
+                            state.messages.append(
+                                ChatMessageUser(
+                                    content=_format_continue_prompt(
+                                        continue_msg, submit_config
+                                    )
+                                )
+                            )
                         else:
                             if replied and await after_answer(ch, state):
                                 continue
                             break
-                    elif not state.output.message.tool_calls:
-                        if replied and await after_answer(ch, state):
-                            continue
-                        break
 
+                if (
+                    submit_config is not None
+                    and not submit_config.config.keep_in_messages
+                ):
+                    # once we are complete, remove submit tool calls from the history
+                    # (as they will potentially confuse parent agents who also have
+                    # their own submit tools that they are 'watching' for)
+                    state.messages = _remove_submit_tool(
+                        state.messages, submit_config.tool_name
+                    )
                 return state
 
     mark_turn_loop(execute)
     return _resolve_agent(execute, name, description)
+
+
+@dataclass(frozen=True)
+class _SubmitConfig:
+    config: AgentSubmit
+    tool_name: str
+    attempts: AgentAttempts
+
+
+def _format_continue_prompt(text: str, submit_config: _SubmitConfig | None) -> str:
+    return (
+        text.replace("{submit}", submit_config.tool_name)
+        if submit_config is not None
+        else text
+    )
+
+
+def _submission(tool_results: list[ChatMessage], submit_name: str) -> str | None:
+    return next(
+        (
+            result.text
+            for result in tool_results
+            if isinstance(result, ChatMessageTool)
+            and result.function == submit_name
+            # Require that the submit tool call has no error
+            and result.error is None
+        ),
+        None,
+    )
+
+
+def _record_submission(
+    state: AgentState,
+    messages: list[ChatMessage],
+    answer: str,
+    submit: AgentSubmit,
+) -> None:
+    # Preserve the answer for scoring if appending the tool results exceeds the
+    # message limit.
+    if submit.answer_only:
+        state.output.completion = answer
+    else:
+        state.output.completion = (
+            f"{state.output.completion}{submit.answer_delimiter}{answer}".strip()
+        )
+
+    # also populate the message text (as the submit tool will be removed)
+    message = (
+        state.output.message
+        if not submit.keep_in_messages and state.output.choices
+        else None
+    )
+    answered = None
+    if message is not None:
+        answered = edited_message(
+            message,
+            content=f"{message.content}{submit.answer_delimiter}{answer}".strip()
+            if isinstance(message.content, str)
+            else [
+                *message.content,
+                ContentText(text=answer),
+            ],
+        )
+        # a copy: the recorded model event shares the choice
+        state.output = state.output.model_copy(
+            update={
+                "choices": [
+                    state.output.choices[0].model_copy(update={"message": answered}),
+                    *state.output.choices[1:],
+                ]
+            }
+        )
+
+    state.messages.extend(messages)
+    if answered is not None:
+        state.messages = [answered if m is message else m for m in state.messages]
 
 
 def _prompt_to_system_message(

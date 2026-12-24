@@ -455,9 +455,7 @@ async def test_inject_between_turns() -> None:
 
 
 async def test_react_no_submit_cancel_mid_tool() -> None:
-    """`react_no_submit()` honors the same splice."""
-    from inspect_ai.agent._react import react_no_submit
-
+    """`react(submit=False)` honors the same splice."""
     transcript = Transcript()
     token = _transcript.set(transcript)
     sample_tok = samples_var.set(acp_test_active_sample(transcript))
@@ -466,9 +464,9 @@ async def test_react_no_submit_cancel_mid_tool() -> None:
         ready = anyio.Event()
         release = anyio.Event()
 
-        # react_no_submit doesn't loop forever — it exits on no-tool-calls if
-        # there's no on_continue hook. Sequence: capture tool → slow tool →
-        # (cancel) → on_continue brings us back → final content (no tools) → exit.
+        # Without submit, react() exits on no-tool-calls when there's no
+        # on_continue hook. Sequence: capture tool → slow tool →
+        # (cancel) → redirect brings us back → final content (no tools) → exit.
         outputs = iter(
             [
                 ModelOutput.for_tool_call(
@@ -487,21 +485,14 @@ async def test_react_no_submit_cancel_mid_tool() -> None:
         )
         model = get_model("mockllm/model", memoize=False, custom_outputs=outputs)
 
-        # Build react_no_submit via the same factory path react() uses.
-        agent = react_no_submit(
-            name=None,
-            description=None,
+        agent = react(
             prompt=None,
             tools=[
                 capture_session_tool(captured, ready),
                 slow_tool_with_event(release),
             ],
             model=model,
-            on_continue=None,
-            retry_refusals=None,
-            compaction=None,
-            truncation="disabled",
-            approval=None,
+            submit=False,
         )
 
         final_state: list[AgentState] = []
