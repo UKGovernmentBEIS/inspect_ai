@@ -1,5 +1,6 @@
 import os
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -680,6 +681,61 @@ def test_eval_model_spec_cli_allows_model_env_var():
         assert_model_spec_temperatures(log_dir)
 
 
+def test_eval_set_run_config_reuses_completed_task(tmp_path: Path) -> None:
+    config = tmp_path / "run.yaml"
+    config.write_text(
+        "task: tests/test_eval_config.py@eval_config_task\n"
+        "model: mockllm/from-file\n"
+        "generate_config: {max_tokens: 64, temperature: 0.2}\n",
+        encoding="utf-8",
+    )
+    log_dir = str(tmp_path / "logs")
+    args = [
+        "--run-config",
+        str(config),
+        "--log-dir",
+        log_dir,
+        "--id",
+        "from-cli",
+        "--temperature",
+        "0.5",
+    ]
+    env: dict[str, str | None] = {"INSPECT_EVAL_MODEL": "mockllm/from-env"}
+
+    assert_cli_success(run_eval_set_cli(args, env))
+    (info,) = list_eval_logs(log_dir)
+    log = read_eval_log(info)
+    assert log.eval.eval_set_id == "from-cli"
+    assert log.eval.model == "mockllm/from-file"
+    assert log.plan.config.max_tokens == 64
+    assert log.plan.config.temperature == 0.5
+
+    assert_cli_success(run_eval_set_cli(args, env))
+    (resumed,) = list_eval_logs(log_dir)
+    assert read_eval_log(resumed).eval.eval_id == log.eval.eval_id
+
+
+@pytest.mark.parametrize("invoke", [run_eval_cli, run_eval_set_cli])
+def test_run_config_discovers_tasks_without_explicit_task(
+    invoke: Callable[[list[str]], Result],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "local_task.py").write_text(
+        "from inspect_ai import Task, task\n\n"
+        "@task\n"
+        "def local_task():\n"
+        "    return Task()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "run.json").write_text('{"model": "mockllm/model"}', encoding="utf-8")
+
+    assert_cli_success(invoke(["--run-config", "run.json", "--log-dir", "logs"]))
+    (info,) = list_eval_logs("logs")
+    assert read_eval_log(info).eval.task == "local_task"
+
+
 def test_eval_run_config_cli():
     with tempfile.TemporaryDirectory() as temp_dir:
         temp_path = Path(temp_dir)
@@ -1007,7 +1063,10 @@ eval_config:
         assert log.eval.model_roles["grader"].config.temperature == 0.3
 
 
-def test_eval_run_config_cli_conflicts_with_config_files():
+@pytest.mark.parametrize("invoke", [run_eval_cli, run_eval_set_cli])
+def test_eval_run_config_cli_conflicts_with_config_files(
+    invoke: Callable[[list[str]], Result],
+) -> None:
     with tempfile.TemporaryDirectory() as temp_dir:
         temp_path = Path(temp_dir)
         run_config = temp_path / "run.yaml"
@@ -1029,7 +1088,7 @@ model: mockllm/model
             ],
         ]
         for conflict in conflicts:
-            result = run_eval_cli(
+            result = invoke(
                 [
                     "--run-config",
                     run_config.as_posix(),

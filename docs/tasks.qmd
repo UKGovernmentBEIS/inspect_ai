@@ -562,6 +562,12 @@ The `--run-config` option specifies a single YAML or JSON file that captures a f
 inspect eval --run-config run.yaml
 ```
 
+For an [eval set](eval-sets.qmd), use the same file with `inspect eval-set`. Repeat the command with the same log directory to reuse completed tasks.
+
+``` bash
+inspect eval-set --run-config run.yaml --log-dir logs/my-set
+```
+
 The file schema mirrors the structure of the corresponding `eval()` parameters:
 
 ``` {.yaml filename="run.yaml"}
