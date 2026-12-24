@@ -1830,7 +1830,7 @@ def test_value_to_float_option_dict_is_not_read_as_a_converter(type_name: str):
     ],
 )
 def test_value_to_float_decoder_rejects_unreplayable_sentinels(sentinel: Any):
-    """A saved log lists tuples, drops mapping subclasses and writes non-finite floats as null."""
+    """Markers outside the replayable scalar and flat-dictionary set are rejected."""
     params = {"correct": "pass", "incorrect": "I", "partial": "P", "noanswer": "N"}
     with pytest.raises(ValueError, match="saved log"):
         registry_arg(_recorded_arg({**params, "correct": sentinel}))

@@ -429,10 +429,10 @@ def _replayable_scalar(value: Any) -> bool:
 def _replayable_sentinel(value: Any) -> bool:
     """Whether a sentinel survives a saved log round trip with the same comparison.
 
-    Scalars and flat dictionaries of scalars are preserved by JSON. Null
-    compares the same only as a dictionary value, so a null sentinel, a
-    nested dictionary, or a non-finite float (which JSON may write as null)
-    cannot replay faithfully.
+    Strings, integers, booleans, finite floats and flat dictionaries with
+    string keys holding those values or null compare the same after a saved
+    log round trip. A null sentinel, a nested dictionary, a list or tuple, a
+    mapping subclass and a non-finite float do not.
     """
     if _replayable_scalar(value):
         return True
@@ -485,10 +485,9 @@ def value_to_float(
 
     A sentinel that cannot replay faithfully from a saved log is recorded as
     an unreplayable marker, and rebuilding that converter raises
-    ``ValueError``. A saved log writes non-finite floats as null, lists a
-    tuple, cannot record a mapping subclass, and keeps null only as a
-    dictionary value: use scalar sentinels or flat dictionaries of scalars,
-    with ``None`` only as a dictionary value.
+    ``ValueError``. Saved-log replay supports strings, integers, booleans,
+    finite floats and flat dictionaries with string keys holding those values
+    or ``None``: use one of those as a sentinel.
 
     Args:
        correct (Value): Value that represents a correct answer (1)
@@ -547,9 +546,8 @@ def _value_to_float_from_args(params: dict[str, Any]) -> ValueToFloat:
     values, so an untrusted log cannot pass anything else to the constructor.
     Sentinels that cannot compare the same after a saved log round trip are
     rejected: a list, tuple or mapping subclass, a top-level null, a
-    dictionary that is not flat, and a non-finite float (which JSON may write
-    as null). Replaying such a comparison can change the metric in either
-    direction.
+    dictionary that is not flat, and a non-finite float. Replaying such a
+    comparison can change the metric in either direction.
     """
     if set(params) != set(VALUE_TO_FLOAT_ARG_KEYS):
         raise ValueError(
@@ -560,12 +558,10 @@ def _value_to_float_from_args(params: dict[str, Any]) -> ValueToFloat:
         if not _replayable_sentinel(params[key]):
             raise ValueError(
                 f"value_to_float() sentinel '{key}' cannot be compared faithfully "
-                "across a saved log round trip: score values and parameters are "
-                "saved as JSON, which does not preserve tuples, lists, mapping "
-                "subclasses, non-finite floats, top-level null or nested "
-                "dictionaries. Use scalar sentinels or flat dictionaries of "
-                "scalars (null only as a dictionary value), or recompute from "
-                "the original task."
+                "across a saved log round trip: saved-log replay supports "
+                "strings, integers, booleans, finite floats and flat "
+                "dictionaries with string keys holding those values or null. "
+                "Use one of those sentinels, or recompute from the original task."
             )
     return value_to_float(**params)
 
