@@ -1,8 +1,9 @@
 """Pydantic models for the on-disk checkpoint layout.
 
-Defines the shape of the per-sample ``restic/restic-config.json`` and
-the per-checkpoint ``ckpt-NNNNN.json`` checkpoint files. These are pure
-data types — read/write helpers live with the write code.
+Defines the shape of the per-sample ``restic/restic-config.json``, the
+per-checkpoint ``ckpt-NNNNN.json`` checkpoint files and the per-sample
+``source.json`` source record. These are pure data types — read/write
+helpers live with the write code.
 """
 
 from __future__ import annotations
@@ -81,6 +82,29 @@ class Checkpoint(BaseModel):
     sandboxes: dict[str, SnapshotDetails] = Field(default_factory=dict)
     """Per-sandbox stats keyed by sandbox name. Empty when checkpointing is
     host-only."""
+
+
+class CheckpointSourceRecord(BaseModel):
+    """Where a sample checkpoints dir was seeded from (``<sample-root>/source.json``).
+
+    Written by the checkpoint source copy into each destination sample
+    dir, after the payload. Never written by a sample itself, and copied
+    verbatim by the retry copy like any other payload file.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    log: str
+    """Location of the source eval log."""
+
+    sample_id: int | str
+    """Id of the sample in the source log."""
+
+    epoch: int
+    """Epoch of the sample in the source log."""
+
+    checkpoint_id: int
+    """The checkpoint the copy was cut at (resolved, never ``None``)."""
 
 
 class ResticConfig(BaseModel):
