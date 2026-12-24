@@ -3,7 +3,8 @@ import pathlib
 import pytest
 import rich
 from rich.prompt import Prompt
-from test_helpers.utils import skip_if_no_openai
+from rich.text import Text
+from test_helpers.utils import skip_if_no_openai, symlink_or_skip
 
 from inspect_ai import Task, eval_async
 from inspect_ai._cli import score as score_cli
@@ -11,6 +12,7 @@ from inspect_ai._cli.score import print_results, score
 from inspect_ai._display import display
 from inspect_ai._display.core.results import sample_coverage_messages
 from inspect_ai._eval.score import ScoreAction, score_async
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.dataset import Sample
 from inspect_ai.log import EvalLog, read_eval_log_async, write_eval_log_async
 from inspect_ai.log._edit import (
@@ -360,6 +362,56 @@ async def test_score_stream_in_place_failure_leaves_the_log_unchanged(
     finally:
         # score() does not discard the write recorder when scoring fails
         await recorders[-1].log_discard(log.eval, keep_destination=True)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("separate_output", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_score_refuses_a_linked_output_before_scoring(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    separate_output: bool,
+) -> None:
+    log = await read_eval_log_async(str(LOG_SCORED))
+    real = tmp_path / "real.eval"
+    await write_eval_log_async(log, str(real))
+    original = real.read_bytes()
+    # square brackets in the name must survive the message's Rich markup
+    link = tmp_path / "latest[draft].eval"
+    symlink_or_skip(link, real)
+    # the link is the log being scored, or the output for another log
+    log_file = link
+    if separate_output:
+        log_file = tmp_path / "input.eval"
+        await write_eval_log_async(log, str(log_file))
+
+    async def score_async_not_reached(**kwargs: object) -> None:
+        raise AssertionError("scoring ran before the output file was refused")
+
+    monkeypatch.setattr(score_cli, "score_async", score_async_not_reached)
+
+    with pytest.raises(PrerequisiteError) as refused:
+        await score(
+            log_dir="",
+            log_file=str(log_file),
+            action="overwrite",
+            log_level=None,
+            output_file=str(link) if separate_output else None,
+            overwrite=True,
+            scorer="match",
+            s=(),
+            metric=None,
+            stream=stream,
+        )
+
+    assert Text.from_markup(str(refused.value.message)).plain == (
+        f"The output path {link} is a symbolic link."
+    )
+    assert link.is_symlink() and real.read_bytes() == original
+    assert sorted(path.name for path in tmp_path.iterdir()) == sorted(
+        {"latest[draft].eval", "real.eval", log_file.name}
+    )
 
 
 def early_stops(count: int) -> EarlyStoppingSummary:

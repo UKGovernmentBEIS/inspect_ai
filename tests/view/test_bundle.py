@@ -2,13 +2,16 @@ import base64
 import hashlib
 import json
 import os
+import shutil
+import sys
 import tempfile
+import threading
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
 import pytest
-from test_helpers.utils import skip_if_trio
+from test_helpers.utils import skip_if_link_followed, skip_if_trio, symlink_or_skip
 
 from inspect_ai import Task, eval
 from inspect_ai._util.error import PrerequisiteError
@@ -18,6 +21,7 @@ from inspect_ai._view._csp import CSP_FILENAME, read_content_security_policy
 from inspect_ai._view._dist import resolve_dist_directory
 from inspect_ai.dataset import Sample
 from inspect_ai.log._bundle import (
+    _copy_viewer_to_log_dir,
     _insert_content_security_policy,
     _prepare_viewer,
     bundle_log_dir,
@@ -466,3 +470,105 @@ def test_shipped_viewer_csp_matches_its_index_html() -> None:
     charset = bundled.find(b"<meta charset")
     assert charset != -1
     assert bundled.index(b">", charset) < 1024
+
+
+@skip_if_link_followed
+@pytest.mark.parametrize("referent_exists", [True, False])
+@pytest.mark.parametrize(
+    "name",
+    ["index.html", "robots.txt", "listing.json", CSP_FILENAME, "assets/index.js"],
+)
+def test_embed_refuses_a_linked_viewer_file(
+    tmp_path: Path, name: str, referent_exists: bool
+) -> None:
+    log_dir = tmp_path / "logs"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    referent = outside / "referent"
+    if referent_exists:
+        referent.write_text("original")
+    (log_dir / name).parent.mkdir(parents=True)
+    symlink_or_skip((log_dir / name), referent)
+
+    with pytest.raises(OSError, match="symbolic link"):
+        embed_log_dir(str(log_dir))
+
+    assert (log_dir / name).is_symlink()
+    if referent_exists:
+        assert referent.read_text() == "original"
+    assert [path.name for path in outside.iterdir()] == (
+        ["referent"] if referent_exists else []
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no `:` in a Windows file name")
+def test_embed_in_a_log_dir_that_fsspec_reads_as_a_chain(tmp_path: Path) -> None:
+    # `file()` reads `::` as a chain of filesystems; the viewer copy does not
+    log_dir = tmp_path / "a::b"
+    log_dir.mkdir()
+
+    embed_log_dir(str(log_dir))
+
+    assert (log_dir / "index.html").is_file()
+    assert (log_dir / "assets" / "index.js").is_file()
+    assert not (tmp_path / "a").exists()
+
+
+def test_viewer_copy_keeps_a_file_whose_source_cannot_be_read(tmp_path: Path) -> None:
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    symlink_or_skip(staged / "index.html", staged / "missing")
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "index.html").write_text("previous")
+
+    with pytest.raises(OSError):
+        _copy_viewer_to_log_dir(str(staged), str(log_dir), filesystem(str(log_dir)))
+
+    assert (log_dir / "index.html").read_text() == "previous"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes here")
+def test_viewer_copy_refuses_a_named_pipe_without_waiting(tmp_path: Path) -> None:
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    (staged / "index.html").write_text("new")
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    pipe = log_dir / "index.html"
+    os.mkfifo(pipe)
+
+    # the pipe has no reader; the copy runs in a thread so that a copy that
+    # waits on it fails this test and does not hang it
+    raised: list[Exception] = []
+
+    def copy() -> None:
+        try:
+            _copy_viewer_to_log_dir(str(staged), str(log_dir), filesystem(str(log_dir)))
+        except Exception as ex:
+            raised.append(ex)
+
+    thread = threading.Thread(target=copy, daemon=True)
+    thread.start()
+    thread.join(timeout=30)
+    waited = thread.is_alive()
+    if waited:
+        # a reader lets the open return, which ends the thread
+        reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+        thread.join(timeout=30)
+        os.close(reader)
+
+    assert not waited
+    assert len(raised) == 1 and isinstance(raised[0], shutil.SpecialFileError)
+
+
+def test_embed_writes_through_a_linked_log_dir(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    log_dir = tmp_path / "logs"
+    symlink_or_skip(log_dir, real, directory=True)
+
+    embed_log_dir(str(log_dir))
+
+    assert log_dir.is_symlink()
+    assert (real / "index.html").is_file() and (real / "assets" / "index.js").is_file()
