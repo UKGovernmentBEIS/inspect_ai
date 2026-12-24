@@ -387,9 +387,7 @@ class MistralAPI(ModelAPI):
             if isinstance(prompt_tokens_details, dict):
                 cached_tokens = prompt_tokens_details.get("cached_tokens")
             else:
-                cached_tokens = getattr(
-                    prompt_tokens_details, "cached_tokens", None
-                )
+                cached_tokens = getattr(prompt_tokens_details, "cached_tokens", None)
             if not isinstance(cached_tokens, int):
                 cached_tokens = None
 
