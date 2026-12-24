@@ -269,6 +269,11 @@ class _DollarTokens(NamedTuple):
     doubles: list[int]
 
 
+# Rest of an inline span after its opening `$`: no whitespace just inside either
+# delimiter, and escaped characters are skipped.
+_INLINE_SPAN_REST = re.compile(r"(?!\s)(?:\\.|[^\\$])+(?<!\s)\$", re.DOTALL)
+
+
 def _dollar_tokens(text: str) -> _DollarTokens:
     r"""Locate unescaped `$` and `$$` delimiters.
 
@@ -279,9 +284,10 @@ def _dollar_tokens(text: str) -> _DollarTokens:
     yields n // 2 non-overlapping `$$` tokens (so `$$a$$$$b$$` has four). When
     a run is odd, no display is open and an odd number of single `$` came
     before it, its first `$` closes that inline span (`$x=1$$$y$$`);
-    otherwise the odd leftover stays in the span text. When a display is open
-    and no inline span is, an odd run closes the display and its last `$`
-    opens an inline span (`$$x$$$y$`).
+    otherwise the odd leftover stays in the span text. When a display is open,
+    no inline span is, and a complete inline span follows directly, an odd run
+    closes the display and its last `$` opens that span (`$$x$$$y$`). A stray
+    `$` after a display (`$$x$$$ costs $5`) opens nothing.
     """
     singles: list[int] = []
     doubles: list[int] = []
@@ -309,7 +315,12 @@ def _dollar_tokens(text: str) -> _DollarTokens:
                 singles.append(index)
                 index += 1
                 run -= 1
-            elif run % 2 == 1 and display_open and not inline_open:
+            elif (
+                run % 2 == 1
+                and display_open
+                and not inline_open
+                and _INLINE_SPAN_REST.match(text, run_end)
+            ):
                 # `$$x$$$y$`: the display closes, the last `$` opens an inline span.
                 singles.append(run_end - 1)
                 run -= 1

@@ -1458,3 +1458,28 @@ def test_worker_context_resets_across_event_loops(
 
     anyio.run(run_once)
     anyio.run(run_once)
+
+
+@pytest.mark.parametrize(
+    "output,expected_answer",
+    [
+        pytest.param(
+            "$$\\frac12$$$\nI paid $5 for it.", r"\frac12", id="later_currency"
+        ),
+        pytest.param(
+            "$$2x=1$$$\nSo $x=1/2$ is the answer.", "x=1/2", id="later_inline_answer"
+        ),
+        pytest.param(
+            "$$2x=1$$$$$\nSo $x=1/2$ is the answer.", "x=1/2", id="five_dollar_closer"
+        ),
+        pytest.param(
+            "$$7$$$\n$$\\frac{1}{2}$$ costs $5.", r"\frac{1}{2}", id="later_display"
+        ),
+    ],
+)
+def test_stray_dollar_after_display_does_not_open_inline(
+    output: str, expected_answer: str
+) -> None:
+    result = _score_answer(output, ("1/2",))
+    assert result.answer == expected_answer
+    assert result.status == "correct"
