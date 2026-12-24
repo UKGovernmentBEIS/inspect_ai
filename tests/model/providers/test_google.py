@@ -5721,8 +5721,8 @@ async def test_google_extra_body_model_call_redaction_and_count_tokens() -> None
     assert count_cfg.http_options.extra_body is None
 
 
-async def test_bridge_drops_foreign_client_extra_body_after_filter_for_google() -> None:
-    """Filters still see client `extra_body`; Google generation drops foreign keys."""
+async def test_bridge_drops_foreign_client_extra_body_for_google() -> None:
+    """Google bridge targets drop client `extra_body` before filters and generation."""
     from inspect_ai.agent import AgentState
     from inspect_ai.agent._bridge.anthropic_api_impl import (
         inspect_anthropic_api_request_impl,
@@ -5733,23 +5733,13 @@ async def test_bridge_drops_foreign_client_extra_body_after_filter_for_google() 
     from inspect_ai.agent._bridge.types import AgentBridge
     from inspect_ai.agent._bridge.util import (
         BridgeModelResolution,
-        without_client_extra_body_for_google,
+        drop_client_extra_body_for_google,
     )
     from inspect_ai.model import GenerateInput, Model, get_model
     from inspect_ai.tool import ToolChoice
 
     filter_seen: list[dict[str, Any] | None] = []
     sent_to_model: list[dict[str, Any] | None] = []
-
-    async def observe_only(
-        model: Model,
-        input: list[ChatMessage],
-        tools: list[ToolInfo],
-        tool_choice: ToolChoice | None,
-        config: GenerateConfig,
-    ) -> None:
-        filter_seen.append(config.extra_body)
-        return None
 
     async def fake_generate(
         input: Any,
@@ -5761,7 +5751,21 @@ async def test_bridge_drops_foreign_client_extra_body_after_filter_for_google() 
         sent_to_model.append(config.extra_body)
         return ModelOutput.from_content(model="google/gemini-4-neon", content="ok")
 
-    # No model/eval extra_body default: client fields reach filter, stripped before model.
+    async def delegating_filter(
+        model: Model,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice | None,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        filter_seen.append(config.extra_body)
+        return await model.generate(
+            input=input,
+            tools=tools,
+            tool_choice=tool_choice or "none",
+            config=config,
+        )
+
     google_api = GoogleGenAIAPI(model_name="gemini-4-neon", base_url=None, api_key="k")
     google_model = Model(google_api, GenerateConfig())
     resolution = BridgeModelResolution(
@@ -5770,8 +5774,20 @@ async def test_bridge_drops_foreign_client_extra_body_after_filter_for_google() 
         requested="inspect/google/gemini-4-neon",
         redirected=False,
     )
-    bridge = AgentBridge(state=AgentState(messages=[]), filter=observe_only)
+    anthropic_req: dict[str, Any] = {
+        "model": "inspect/google/gemini-4-neon",
+        "max_tokens": 16,
+        "metadata": {"user_id": "u1"},
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    responses_req: dict[str, Any] = {
+        "model": "inspect/google/gemini-4-neon",
+        "input": "hi",
+        "metadata": {"k": "v"},
+        "prompt_cache_key": "pk1",
+    }
 
+    # No model/eval default: neither bridge generation nor a generating filter sends them.
     with (
         patch.object(google_model, "generate", side_effect=fake_generate),
         patch(
@@ -5783,51 +5799,31 @@ async def test_bridge_drops_foreign_client_extra_body_after_filter_for_google() 
             return_value=resolution,
         ),
     ):
-        await inspect_anthropic_api_request_impl(
-            {
-                "model": "inspect/google/gemini-4-neon",
-                "max_tokens": 16,
-                "metadata": {"user_id": "u1"},
-                "messages": [{"role": "user", "content": "hi"}],
-            },
-            None,
-            None,
-            None,
-            bridge,
-        )
-        await inspect_responses_api_request_impl(
-            {
-                "model": "inspect/google/gemini-4-neon",
-                "input": "hi",
-                "metadata": {"k": "v"},
-                "prompt_cache_key": "pk1",
-            },
-            None,
-            None,
-            None,
-            bridge,
-        )
+        for bridge in (
+            AgentBridge(state=AgentState(messages=[])),
+            AgentBridge(state=AgentState(messages=[]), filter=delegating_filter),
+        ):
+            await inspect_anthropic_api_request_impl(
+                anthropic_req, None, None, None, bridge
+            )
+            await inspect_responses_api_request_impl(
+                responses_req, None, None, None, bridge
+            )
 
-    assert filter_seen == [
-        {"metadata": {"user_id": "u1"}},
-        {"metadata": {"k": "v"}, "prompt_cache_key": "pk1"},
-    ]
-    assert sent_to_model == [None, None]
+    assert filter_seen == [None, None]
+    assert sent_to_model == [None, None, None, None]
 
-    # Filter-added and filter-replaced keys survive while unchanged client keys drop.
+    # Filter-added keys still reach Google.
     sent_to_model.clear()
 
-    async def edit_extra_body(
+    async def add_label(
         model: Model,
         input: list[ChatMessage],
         tools: list[ToolInfo],
         tool_choice: ToolChoice | None,
         config: GenerateConfig,
     ) -> GenerateInput:
-        updated = (config.extra_body or {}) | {
-            "labels": {"from": "filter"},
-            "metadata": {"from": "filter"},
-        }
+        updated = (config.extra_body or {}) | {"labels": {"from": "filter"}}
         return GenerateInput(
             input=input,
             tools=tools,
@@ -5835,9 +5831,7 @@ async def test_bridge_drops_foreign_client_extra_body_after_filter_for_google() 
             config=config.model_copy(update={"extra_body": updated}),
         )
 
-    bridge_with_edit = AgentBridge(
-        state=AgentState(messages=[]), filter=edit_extra_body
-    )
+    bridge_with_edit = AgentBridge(state=AgentState(messages=[]), filter=add_label)
     with (
         patch.object(google_model, "generate", side_effect=fake_generate),
         patch(
@@ -5846,22 +5840,11 @@ async def test_bridge_drops_foreign_client_extra_body_after_filter_for_google() 
         ),
     ):
         await inspect_anthropic_api_request_impl(
-            {
-                "model": "inspect/google/gemini-4-neon",
-                "max_tokens": 16,
-                "metadata": {"user_id": "u1"},
-                "messages": [{"role": "user", "content": "hi"}],
-            },
-            None,
-            None,
-            None,
-            bridge_with_edit,
+            anthropic_req, None, None, None, bridge_with_edit
         )
-    assert sent_to_model == [
-        {"labels": {"from": "filter"}, "metadata": {"from": "filter"}}
-    ]
+    assert sent_to_model == [{"labels": {"from": "filter"}}]
 
-    # Eval-configured extra_body (including empty dict) overrides client fields.
+    # Eval-configured extra_body (including empty dict) is preserved.
     sent_to_model.clear()
     for eval_extra in ({"labels": {"e": "1"}}, {}):
         eval_google = Model(google_api, GenerateConfig(extra_body=eval_extra))
@@ -5880,21 +5863,11 @@ async def test_bridge_drops_foreign_client_extra_body_after_filter_for_google() 
             ),
         ):
             await inspect_anthropic_api_request_impl(
-                {
-                    "model": "inspect/google/gemini-4-neon",
-                    "max_tokens": 16,
-                    "metadata": {"user_id": "u1"},
-                    "messages": [{"role": "user", "content": "hi"}],
-                },
-                None,
-                None,
-                None,
-                plain_bridge,
+                anthropic_req, None, None, None, plain_bridge
             )
     assert sent_to_model == [{"labels": {"e": "1"}}, {}]
 
     mock_model = get_model("mockllm/model")
     mock_cfg = GenerateConfig(extra_body={"metadata": {"user_id": "u1"}})
-    assert without_client_extra_body_for_google(
-        mock_model, mock_cfg, {"metadata": {"user_id": "u1"}}
-    ).extra_body == {"metadata": {"user_id": "u1"}}
+    drop_client_extra_body_for_google(mock_model, mock_cfg)
+    assert mock_cfg.extra_body == {"metadata": {"user_id": "u1"}}

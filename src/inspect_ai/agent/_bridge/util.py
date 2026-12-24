@@ -1249,37 +1249,23 @@ def withhold_client_request_settings(
         config.extra_body = None
 
 
-def without_client_extra_body_for_google(
-    model: Model,
-    config: GenerateConfig,
-    client_extra_body: Mapping[str, Any],
-) -> GenerateConfig:
-    """Drop unchanged client-copied `extra_body` entries for a Google model.
+def drop_client_extra_body_for_google(model: Model, config: GenerateConfig) -> None:
+    """Drop foreign dialect `extra_body` fields before calling a Google model.
 
-    Called from `finalize_config` when `bridge_generate()` executes the request,
-    after any `GenerateFilter` returns `None` or `GenerateInput`. Filters still
-    see the client's fields, and entries added or modified by a filter survive,
-    while unchanged fields copied by non-Google bridge dialects (such as
-    `metadata` or `prompt_cache_key`) are stripped before calling Google.
-    Filters that invoke `model.generate()` themselves and return `ModelOutput`
-    bypass `finalize_config`, matching its existing contract.
+    Non-Google bridge dialects copy dialect-specific client fields (such as
+    `metadata` or `prompt_cache_key`) into `config.extra_body`. Because the
+    Google provider forwards `extra_body` into `GenerateContentRequest`, those
+    fields fail with HTTP 400. Clearing them before `resolve_generate_config()`
+    preserves any `extra_body` configured by the eval.
     """
-    if not client_extra_body or not config.extra_body:
-        return config
+    if config.extra_body is None:
+        return
     try:
         from inspect_ai.model._providers.google import GoogleGenAIAPI
     except Exception:
-        return config
-    if not isinstance(model.api, GoogleGenAIAPI):
-        return config
-    remaining = {
-        k: v
-        for k, v in config.extra_body.items()
-        if not (k in client_extra_body and v == client_extra_body[k])
-    }
-    if len(remaining) == len(config.extra_body):
-        return config
-    return config.model_copy(update={"extra_body": remaining or None})
+        return
+    if isinstance(model.api, GoogleGenAIAPI):
+        config.extra_body = None
 
 
 def warn_ignored_client_setting(
