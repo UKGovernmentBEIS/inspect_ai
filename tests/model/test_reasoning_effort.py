@@ -176,7 +176,14 @@ def test_anthropic_reasoning_effort_supported_on_claude_5():
 
 
 def _google_api(model_name: str) -> GoogleGenAIAPI:
-    return GoogleGenAIAPI(model_name=model_name, base_url=None, api_key="test-key")
+    vertex = model_name.startswith("vertex/")
+    return GoogleGenAIAPI(
+        model_name=model_name,
+        base_url=None,
+        api_key="test-key",
+        project="test-project" if vertex else None,
+        location="us-central1" if vertex else None,
+    )
 
 
 @pytest.mark.parametrize(
@@ -392,14 +399,7 @@ def test_google_reasoning_effort_none(
 ) -> None:
     """`none` disables thinking except on Pro models, Hydrogen, Neon and Helium, which warn instead."""
     monkeypatch.setattr("inspect_ai._util.logger._warned", [])
-    vertex = model_name.startswith("vertex/")
-    api = GoogleGenAIAPI(
-        model_name=model_name,
-        base_url=None,
-        api_key="test-key",
-        project="test-project" if vertex else None,
-        location="us-central1" if vertex else None,
-    )
+    api = _google_api(model_name)
     with caplog.at_level(logging.WARNING):
         thinking_config = api.chat_thinking_config(
             GenerateConfig(reasoning_effort="none")
@@ -411,6 +411,53 @@ def test_google_reasoning_effort_none(
     else:
         assert thinking_config.thinking_budget == 0
         assert "Thinking cannot be disabled" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "config",
+    [GenerateConfig(reasoning_effort="none"), GenerateConfig(reasoning_tokens=0)],
+)
+@pytest.mark.parametrize(
+    "model_name,expected_budget,expected_level",
+    [
+        ("gemini-3.5-flash-lite", None, ThinkingLevel.MINIMAL),
+        (
+            "vertex/projects/my-project/locations/us-central1/publishers/google/models/gemini-3.5-flash-lite",
+            None,
+            ThinkingLevel.MINIMAL,
+        ),
+        ("gemini-3.5-flash", 0, None),
+        ("gemini-3.1-flash-lite", 0, None),
+        (
+            "vertex/projects/gemini-3.5-flash-lite/locations/us-central1/publishers/google/models/gemini-3.5-flash",
+            0,
+            None,
+        ),
+    ],
+)
+def test_google_disable_thinking_flash(
+    model_name: str,
+    config: GenerateConfig,
+    expected_budget: int | None,
+    expected_level: ThinkingLevel | None,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gemini 3.5 Flash-Lite rejects a zero thinking budget."""
+    monkeypatch.setattr("inspect_ai._util.logger._warned", [])
+    api = _google_api(model_name)
+    with caplog.at_level(logging.WARNING):
+        thinking_config = api.chat_thinking_config(config)
+        api.chat_thinking_config(config)
+    assert thinking_config is not None
+    assert thinking_config.include_thoughts is False
+    assert thinking_config.thinking_budget == expected_budget
+    assert thinking_config.thinking_level == expected_level
+    if expected_level is ThinkingLevel.MINIMAL:
+        assert len(caplog.records) == 1
+        assert "minimal" in caplog.text.lower()
+    else:
+        assert caplog.records == []
 
 
 # -- Groq / Ollama / SageMaker / SambaNova / Together clamping --
