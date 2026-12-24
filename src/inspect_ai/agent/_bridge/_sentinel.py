@@ -1463,7 +1463,7 @@ def _content_key(result: ChatMessageTool) -> str:
     `internal`, which a provider can send in its text (Anthropic), in its key
     order. Other parts' `internal` is left out: a provider can replay one
     (Google's `ContentToolUse.internal["gemini_parts"]`), but no bridge
-    dialect sets one from a scaffold's message. A string and a single text
+    dialect sets one on a result from a scaffold's message. A string and a single text
     part are the same content. Everything else is encoded as a step's digest
     encodes it (`_serialized`): no two values are alike.
     """

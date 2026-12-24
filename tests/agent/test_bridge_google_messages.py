@@ -24,14 +24,26 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from google.genai import types
+from pydantic import JsonValue
 from test_helpers.message_ids import edited_id, handed_calls, recording_placements
 
 from inspect_ai._sentinel._config import resolve_sentinel_root, resolve_sentinel_spec
 from inspect_ai._sentinel._context import init_sentinel
-from inspect_ai._util.content import ContentReasoning, ContentText
+from inspect_ai._util.content import (
+    Content,
+    ContentAudio,
+    ContentData,
+    ContentDocument,
+    ContentImage,
+    ContentReasoning,
+    ContentText,
+    ContentToolUse,
+    ContentVideo,
+)
 from inspect_ai.agent._bridge._errors import BridgePolicyError
 from inspect_ai.agent._bridge.google_api_impl import (
     gemini_response_from_output,
@@ -43,6 +55,7 @@ from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageTool,
+    ChatMessageUser,
 )
 from inspect_ai.model._message_ids import content_hash
 from inspect_ai.model._model_output import Logprob, Logprobs, ModelOutput, TopLogprob
@@ -51,6 +64,7 @@ from inspect_ai.model._openrouter_reasoning import (
     reasoning_to_openrouter_reasoning_details,
 )
 from inspect_ai.model._providers.google import completion_choice_from_candidate
+from inspect_ai.model._providers.google import content as google_content
 from inspect_ai.tool import ToolCall
 from inspect_ai.tool._tool_info import ToolInfo
 
@@ -136,6 +150,22 @@ def test_google_bridge_rejects_file_data_parts(role: str) -> None:
 
     with pytest.raises(BridgePolicyError, match="send the bytes as inlineData"):
         messages_from_google_contents(contents, None)
+
+
+@pytest.mark.parametrize("role", ["user", "model"])
+@pytest.mark.parametrize(
+    ("mime_type", "selection"),
+    [
+        ("audio/mpeg", {"audioMetadata": {"startOffset": "3s"}}),
+        ("application/pdf", {"document_metadata": {"start_page": 2}}),
+    ],
+)
+def test_google_bridge_rejects_a_selection_it_would_ignore(
+    role: str, mime_type: str, selection: dict[str, Any]
+) -> None:
+    part = {"inlineData": {"mimeType": mime_type, "data": "AAAA"}, **selection}
+    with pytest.raises(BridgePolicyError, match="audioMetadata|documentMetadata"):
+        messages_from_google_contents([{"role": role, "parts": [part]}], None)
 
 
 def test_google_response_preserves_token_logprobs() -> None:
@@ -1108,6 +1138,11 @@ _REPLY_SHAPES: dict[str, list[types.Part]] = {
         _read_part(signed=True),
         _read_part("b.txt"),
     ],
+    "thought, empty signed text, signed call": [
+        types.Part(text="I should read a.txt", thought=True),
+        types.Part(text="", thought_signature=b"text-signature"),
+        _read_part(signed=True),
+    ],
 }
 """Gemini replies whose parts Gemini CLI merges in its history, or (two) leaves as they are."""
 
@@ -1115,8 +1150,8 @@ _REPLY_SHAPES: dict[str, list[types.Part]] = {
 def _gemini_cli_history(content: dict[str, Any]) -> dict[str, Any]:
     """A reply as Gemini CLI records it (`geminiChat.ts`, `processStreamResponse`, v0.68.0).
 
-    Thought parts are dropped; a non-thought text part is appended to a
-    non-empty non-thought text part before it; a call's id is prefixed with
+    Thought parts and empty text parts are dropped; a non-thought text part is
+    appended to the non-thought text part before it; a call's id is prefixed with
     its name.
     """
 
@@ -1125,7 +1160,7 @@ def _gemini_cli_history(content: dict[str, Any]) -> dict[str, Any]:
 
     parts: list[dict[str, Any]] = []
     for part in content["parts"]:
-        if part.get("thought"):
+        if part.get("thought") or part.get("text") == "":
             continue
         if "functionCall" in part:
             call = part["functionCall"]
@@ -1133,7 +1168,7 @@ def _gemini_cli_history(content: dict[str, Any]) -> dict[str, Any]:
                 **part,
                 "functionCall": {**call, "id": f"{call['name']}__{call['id']}"},
             }
-        if parts and parts[-1].get("text") and is_text(parts[-1]) and is_text(part):
+        if parts and is_text(parts[-1]) and is_text(part):
             parts[-1] = {**parts[-1], "text": parts[-1]["text"] + part["text"]}
         else:
             parts.append(part)
@@ -1336,6 +1371,389 @@ async def test_google_bridge_reads_snake_case_litellm_request() -> None:
     assert tool_message.tool_call_id == assistant.tool_calls[0].id
 
 
+@pytest.mark.parametrize("snake_case", [False, True])
+@pytest.mark.parametrize(
+    ("mime_type", "expected"),
+    [
+        ("image/png", ContentImage(image="data:image/png;base64,+/8=")),
+        ("audio/wav", ContentAudio(audio="data:audio/wav;base64,+/8=", format="wav")),
+        (
+            "application/pdf",
+            ContentDocument(document="data:application/pdf;base64,+/8="),
+        ),
+    ],
+)
+@pytest.mark.parametrize("data", ["+/8=", "-_8", "+/\n8="])
+def test_google_bridge_reads_user_media(
+    data: str, mime_type: str, expected: Content, snake_case: bool
+) -> None:
+    part = (
+        {"inline_data": {"mime_type": mime_type, "data": data}}
+        if snake_case
+        else {"inlineData": {"mimeType": mime_type, "data": data}}
+    )
+    [message] = messages_from_google_contents([{"role": "user", "parts": [part]}], None)
+    assert message.content == [expected]
+
+
+@pytest.mark.parametrize("role", ["user", "model"])
+@pytest.mark.parametrize(
+    ("part", "error"),
+    [
+        (
+            {"inlineData": {"mimeType": "image/png", "data": "not base64!"}},
+            "inlineData.data: input should be base64",
+        ),
+        ({"inlineData": "x"}, "inlineData: input should be an object, got str"),
+        ({"text": 5}, "text: input should be a string, got int"),
+        (
+            {"toolCall": {"toolType": "GOOGLE_SEARCH_WEB", "toolName": 5}},
+            "input should be a string, got int",
+        ),
+        (
+            {"executableCode": {"id": 5, "code": "1"}},
+            "input should be a string, got int",
+        ),
+    ],
+)
+def test_google_bridge_rejects_malformed_parts(
+    role: str, part: dict[str, Any], error: str
+) -> None:
+    with pytest.raises(BridgePolicyError, match=error):
+        messages_from_google_contents([{"role": role, "parts": [part]}], None)
+
+
+_GEMINI_SEARCH = [
+    types.Part(
+        tool_call=types.ToolCall(
+            id="s1",
+            tool_type=types.ToolType.GOOGLE_SEARCH_WEB,
+            args={"queries": ["x"]},
+        ),
+        thought_signature=b"\xfb\xffsearch",
+    ),
+    types.Part(
+        tool_response=types.ToolResponse(
+            id="s1", tool_type=types.ToolType.GOOGLE_SEARCH_WEB, response={"a": "b"}
+        ),
+        thought_signature=b"\xfb\xffresult",
+    ),
+]
+
+# turns as Gemini sends them
+_BRIDGED_TURNS: dict[str, list[types.Part]] = {
+    "thought, text": [
+        types.Part(text="hmm", thought=True),
+        types.Part(text="hi"),
+    ],
+    "text, signed image": [
+        types.Part(text="Here:"),
+        types.Part(
+            inline_data=types.Blob(mime_type="image/png", data=b"\xfb\xffPNG"),
+            thought_signature=b"image-signature",
+        ),
+    ],
+    "signed text, thought, signed image": [
+        types.Part(text="Here:", thought_signature=b"text-signature"),
+        types.Part(text="hmm", thought=True),
+        types.Part(
+            inline_data=types.Blob(mime_type="image/png", data=b"PNG"),
+            thought_signature=b"image-signature",
+        ),
+    ],
+    "draft image, signed image": [
+        types.Part(text="hmm", thought=True),
+        types.Part(
+            inline_data=types.Blob(mime_type="image/png", data=b"draft"), thought=True
+        ),
+        types.Part(text="better", thought=True),
+        types.Part(
+            inline_data=types.Blob(mime_type="image/png", data=b"PNG"),
+            thought_signature=b"image-signature",
+        ),
+    ],
+    "code execution": [
+        types.Part(
+            executable_code=types.ExecutableCode(
+                code="1+1", language=types.Language.PYTHON
+            ),
+            thought_signature=b"\xfb\xffcode",
+        ),
+        types.Part(
+            code_execution_result=types.CodeExecutionResult(
+                outcome=types.Outcome.OUTCOME_OK, output="2"
+            )
+        ),
+        types.Part(text="2"),
+    ],
+    "code execution beside an unsigned call": [
+        types.Part(
+            executable_code=types.ExecutableCode(
+                id="e1", code="1+1", language=types.Language.PYTHON
+            ),
+            thought_signature=b"code",
+        ),
+        _read_part(),
+        types.Part(
+            code_execution_result=types.CodeExecutionResult(
+                id="e1", outcome=types.Outcome.OUTCOME_OK, output="2"
+            )
+        ),
+    ],
+    "code execution in a thought": [
+        types.Part(
+            executable_code=types.ExecutableCode(
+                code="1+1", language=types.Language.PYTHON
+            ),
+            thought=True,
+            thought_signature=b"code",
+        ),
+        types.Part(text="2"),
+    ],
+    "search": [*_GEMINI_SEARCH, types.Part(text="b")],
+    "search, signed text": [
+        *_GEMINI_SEARCH,
+        types.Part(text="b", thought_signature=b"\xfb\xfftext"),
+    ],
+    "search beside an unsigned call, text": [
+        _GEMINI_SEARCH[0],
+        _read_part(),
+        _GEMINI_SEARCH[1],
+        types.Part(text="b"),
+    ],
+    "search, signed empty text, unsigned call": [
+        *_GEMINI_SEARCH,
+        types.Part(text="", thought_signature=b"text-signature"),
+        _read_part(),
+    ],
+    "signed text, signed call": [
+        types.Part(text="Reading.", thought_signature=b"text-signature"),
+        _read_part(signed=True),
+    ],
+    "search beside an unsigned call, signed call": [
+        _GEMINI_SEARCH[0],
+        _read_part(),
+        _GEMINI_SEARCH[1],
+        _read_part("b.txt", signed=True),
+    ],
+    "unsigned call, signed call": [_read_part(), _read_part("b.txt", signed=True)],
+    "signed call, text": [_read_part(signed=True), types.Part(text="b")],
+    "signed text, signed text": [
+        types.Part(text="a", thought_signature=b"first"),
+        types.Part(text="b", thought_signature=b"second"),
+    ],
+    "text, signed empty text": [
+        types.Part(text="a"),
+        types.Part(text="", thought_signature=b"text-signature"),
+    ],
+    "signed thought, search": [
+        types.Part(text="hmm", thought=True, thought_signature=b"\xfb\xffthought"),
+        *_GEMINI_SEARCH,
+    ],
+    "search beside an unsigned call": [
+        _GEMINI_SEARCH[0],
+        _read_part(),
+        _GEMINI_SEARCH[1],
+    ],
+}
+
+
+@pytest.mark.parametrize("sdk_client", [False, True])
+@pytest.mark.parametrize("turn", _BRIDGED_TURNS)
+async def test_gemini_turn_survives_the_bridge(turn: str, sdk_client: bool) -> None:
+    """A bridged client's echo of a Gemini turn is replayed to Gemini as Gemini sent it."""
+    choice = completion_choice_from_candidate(
+        "gemini-3-pro-preview",
+        types.Candidate(
+            content=types.Content(role="model", parts=_BRIDGED_TURNS[turn])
+        ),
+    )
+    response = gemini_response_from_output(
+        ModelOutput(model="gemini-3-pro-preview", choices=[choice]),
+        "model",
+        from_gemini=True,
+    )
+    echo = response["candidates"][0]["content"]
+    if sdk_client:
+        echo = types.Content.model_validate(echo).model_dump(
+            mode="json", exclude_none=True
+        )
+    messages = messages_from_google_contents(
+        [echo], None, handed=lambda _: frozenset({"read_file"})
+    )
+
+    assert isinstance(messages[-1], ChatMessageAssistant)
+    # Go and Java clients read only standard base64
+    for part in response["candidates"][0]["content"]["parts"]:
+        base64.b64decode(part.get("thoughtSignature", ""), validate=True)
+
+    # the replay is the unbridged one, with every part but the thoughts that a
+    # later part's signature stands for
+    replayed = (await google_content(MagicMock(), messages[-1])).parts or []
+    assert replayed == (await google_content(MagicMock(), choice.message)).parts
+    assert [p.thought_signature for p in replayed if p.thought_signature] == [
+        p.thought_signature for p in _BRIDGED_TURNS[turn] if p.thought_signature
+    ]
+    order = [
+        "function_call",
+        "tool_call",
+        "tool_response",
+        "executable_code",
+        "code_execution_result",
+        "inline_data",
+    ]
+    sent = types.Content.model_validate(response["candidates"][0]["content"]).parts
+    for parts in (replayed, sent or []):
+        assert [[f for f in order if getattr(p, f)] for p in parts if not p.text] == [
+            [f for f in order if getattr(p, f)]
+            for p in _BRIDGED_TURNS[turn]
+            if not p.text
+        ]
+
+
+@pytest.mark.parametrize(
+    ("generation_config", "included"),
+    [
+        (None, False),
+        ({"thinkingConfig": {"thinkingBudget": 100}}, False),
+        ({"thinkingConfig": {"includeThoughts": True}}, True),
+        ({"thinking_config": {"include_thoughts": True}}, True),
+    ],
+)
+async def test_google_bridge_sends_thoughts_only_when_asked(
+    generation_config: dict[str, Any] | None, included: bool
+) -> None:
+    from inspect_ai.agent._bridge.google_api import inspect_google_api_request
+
+    code: dict[str, JsonValue] = {
+        "executableCode": {"code": "1", "language": "PYTHON"},
+        "thought": True,
+    }
+    output = ModelOutput.from_content("mockllm/model", "")
+    output.message.content = [
+        ContentReasoning(reasoning="hmm"),
+        ContentToolUse(
+            tool_type="code_execution",
+            id="c",
+            name="code_execution",
+            arguments="1",
+            result="",
+            internal={"gemini_parts": [code]},
+        ),
+        ContentText(text="hi"),
+    ]
+    google = _google_bridge(output)
+    response = await inspect_google_api_request(
+        {
+            "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+            "generationConfig": generation_config,
+        },
+        None,
+        None,
+        google.bridge,
+    )
+    thought = [{"text": "hmm", "thought": True}] if included else []
+    parts = response["candidates"][0]["content"]["parts"]
+    assert parts == [*thought, code, {"text": "hi"}]
+
+
+def test_google_response_text_leaves_out_thoughts() -> None:
+    output = ModelOutput.from_content("mockllm/model", "")
+    output.message.content = [
+        ContentReasoning(reasoning="hmm"),
+        ContentText(text="hi"),
+    ]
+    response = gemini_response_from_output(output, "model")
+    assert response["candidates"][0]["content"]["parts"] == [
+        {"text": "hmm", "thought": True},
+        {"text": "hi"},
+    ]
+    assert response["text"] == "hi"
+
+
+@pytest.mark.parametrize(
+    ("content", "mime_type"),
+    [
+        (ContentImage(image="data:image/png;base64,+/8="), "image/png"),
+        (ContentAudio(audio="data:audio/wav;base64,+/8=", format="wav"), "audio/wav"),
+        (ContentVideo(video="data:video/mp4;base64,+/8=", format="mp4"), "video/mp4"),
+        (
+            ContentDocument(document="data:application/pdf;base64,+/8="),
+            "application/pdf",
+        ),
+    ],
+)
+def test_google_response_sends_media(content: Content, mime_type: str) -> None:
+    output = ModelOutput.from_content("mockllm/model", "")
+    output.message.content = [content]
+    response = gemini_response_from_output(output, "model")
+    assert response["candidates"][0]["content"]["parts"] == [
+        {"inlineData": {"mimeType": mime_type, "data": "+/8="}}
+    ]
+    [echoed] = messages_from_google_contents(
+        [response["candidates"][0]["content"]], None
+    )
+    assert echoed.content == [content]
+
+
+def test_google_response_sends_an_image_without_a_mime_type() -> None:
+    output = ModelOutput.from_content("mockllm/model", "")
+    output.message.content = [ContentImage(image="data:;base64,iVBORw0KGgo=")]
+    response = gemini_response_from_output(output, "model")
+    assert response["candidates"][0]["content"]["parts"] == [
+        {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}}
+    ]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        ContentImage(image="https://example.com/a.png"),
+        ContentData(data={"x": 1}),
+        ContentToolUse(
+            tool_type="web_search", id="w", name="web_search", arguments="", result=""
+        ),
+    ],
+    ids=["remote image", "data", "other provider's tool use"],
+)
+def test_google_response_warns_of_content_it_leaves_out(
+    content: Content, caplog: pytest.LogCaptureFixture
+) -> None:
+    output = ModelOutput.from_content("mockllm/model", "")
+    output.message.content = [content, ContentText(text="done")]
+    # each response's sample log says what it lost
+    gemini_response_from_output(output, "model")
+    response = gemini_response_from_output(output, "model")
+    assert response["candidates"][0]["content"]["parts"] == [{"text": "done"}]
+    assert caplog.text.count(f"can't send {content.type} content") == 2
+
+
+@pytest.mark.parametrize("token", ["ab-_cdef", "YWJjZA"])
+def test_google_bridge_keeps_another_providers_token_as_issued(token: str) -> None:
+    output = ModelOutput.for_tool_call("mockllm/model", "read_file", {"path": "a"})
+    output.message.content = [ContentReasoning(reasoning=token, redacted=True)]
+    parts = gemini_response_from_output(output, "model")["candidates"][0]["content"][
+        "parts"
+    ]
+    assert _reasoning(_assistant_from_parts(parts)).reasoning == token
+
+
+def test_google_bridge_puts_a_result_before_the_file_after_it() -> None:
+    """Gemini CLI sends a PDF its `read_file` read in the turn of the tool's result."""
+    pdf = {"inlineData": {"mimeType": "application/pdf", "data": "+/8="}}
+    contents = echoed_contents("read-1")
+    result_parts = contents[-1]["parts"]
+    assert isinstance(result_parts, list)
+    contents[-1]["parts"] = [*result_parts, pdf]
+
+    result, file = messages_from_google_contents(contents, None)[2:]
+
+    assert isinstance(result, ChatMessageTool)
+    assert file.content == [
+        ContentDocument(document="data:application/pdf;base64,+/8=")
+    ]
+
+
 @pytest.mark.parametrize("google_tool", [{"codeExecution": {}}, {"code_execution": {}}])
 def test_google_bridge_reads_code_execution_tool(
     google_tool: dict[str, object],
@@ -1352,3 +1770,594 @@ def test_google_bridge_reads_code_execution_tool(
     tool = tools[0]
     assert not isinstance(tool, ToolInfo)
     assert ToolDef(tool).name == "code_execution"
+
+
+async def _bridge_reply(
+    google: _GoogleBridge, contents: list[dict[str, Any]], include_thoughts: bool
+) -> types.GenerateContentResponse:
+    """The bridge's response to `contents`, as an SDK client reads it."""
+    from inspect_ai.agent._bridge.google_api import inspect_google_api_request
+
+    thinking = {"includeThoughts": True} if include_thoughts else {}
+    response = await inspect_google_api_request(
+        {
+            "model": "inspect",
+            "contents": contents,
+            "tools": _READ_FILE_TOOLS,
+            "generationConfig": {"thinkingConfig": thinking},
+        },
+        None,
+        None,
+        google.bridge,
+    )
+    # a convenience field of the bridge's, which the SDK's model has no field for
+    response.pop("text", None)
+    return types.GenerateContentResponse.model_validate(response)
+
+
+def _gemini_output(parts: list[types.Part], computer: bool = False) -> ModelOutput:
+    choice = completion_choice_from_candidate(
+        "gemini-3-pro-preview",
+        types.Candidate(content=types.Content(role="model", parts=parts)),
+        computer_use=computer,
+    )
+    return ModelOutput(model="gemini-3-pro-preview", choices=[choice])
+
+
+async def _bridge_and_echo(
+    google: _GoogleBridge, include_thoughts: bool = False
+) -> tuple[types.GenerateContentResponse, list[types.Part]]:
+    """The bridge's response, and what Gemini gets when a client sends it back unchanged."""
+    contents: list[dict[str, Any]] = [{"role": "user", "parts": [{"text": "Go."}]}]
+    response = await _bridge_reply(google, contents, include_thoughts)
+    assert response.candidates and response.candidates[0].content
+    echo = response.candidates[0].content.model_dump(mode="json", exclude_none=True)
+    await _bridge_reply(
+        google,
+        [*contents, echo, {"role": "user", "parts": [{"text": "And?"}]}],
+        include_thoughts,
+    )
+    [reply] = [m for m in google.inputs[1] if isinstance(m, ChatMessageAssistant)]
+    return response, (await google_content(MagicMock(), reply)).parts or []
+
+
+_DONE = ModelOutput.from_content("mockllm/model", "done")
+
+
+@pytest.mark.parametrize("include_thoughts", [False, True])
+async def test_google_bridge_keeps_a_signed_texts_thought_out_of_the_answer(
+    include_thoughts: bool,
+) -> None:
+    google = _google_bridge(
+        _gemini_output(
+            [
+                types.Part(text="a private thought", thought=True),
+                types.Part(text="42", thought_signature=b"text-signature"),
+            ]
+        ),
+        _DONE,
+    )
+    response, replayed = await _bridge_and_echo(google, include_thoughts)
+
+    assert response.text and response.text.endswith("42")
+    assert "private" not in response.text
+    assert ("private" in response.model_dump_json()) == include_thoughts
+    # the signature is for the answer, as without the bridge
+    assert replayed == [types.Part(text="42", thought_signature=b"text-signature")]
+    [reply] = [m for m in google.inputs[1] if isinstance(m, ChatMessageAssistant)]
+    assert _reasoning(reply).summary == (
+        "a private thought" if include_thoughts else None
+    )
+
+
+@pytest.mark.parametrize("include_thoughts", [False, True])
+@pytest.mark.parametrize("draft", ["text", "image"])
+async def test_google_bridge_keeps_the_signature_of_a_thought_it_hides(
+    draft: str, include_thoughts: bool
+) -> None:
+    thought = (
+        types.Part(text="a private thought")
+        if draft == "text"
+        else types.Part(inline_data=types.Blob(mime_type="image/png", data=b"draft"))
+    )
+    thought.thought = True
+    thought.thought_signature = b"thought-signature"
+    answer = types.Part(text="42")
+    google = _google_bridge(_gemini_output([thought, answer]), _DONE)
+
+    response, replayed = await _bridge_and_echo(google, include_thoughts)
+
+    assert response.text == "42"
+    hidden = types.Part(text="", thought=True, thought_signature=b"thought-signature")
+    assert replayed == [thought if include_thoughts else hidden, answer]
+    if not include_thoughts:
+        assert response.candidates and response.candidates[0].content
+        assert response.candidates[0].content.parts == [hidden, answer]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("search", [False, True])
+async def test_google_bridge_signs_only_the_signed_call_of_filtered_calls(
+    search: bool, reverse: bool
+) -> None:
+    """A response filter that reorders the calls keeps each call's signature its own."""
+    calls = [_read_part("a.txt"), _read_part("b.txt", signed=True)]
+    parts = [_GEMINI_SEARCH[0], calls[0], _GEMINI_SEARCH[1], calls[1]]
+    google = _google_bridge(_gemini_output(parts if search else calls), _DONE)
+
+    async def reorder(
+        model: object, output: ModelOutput, *_: object
+    ) -> ModelOutput | None:
+        if reverse and output.message.tool_calls:
+            output.message.tool_calls.reverse()
+            return output
+        return None
+
+    google.bridge.response_filter = reorder
+    _, replayed = await _bridge_and_echo(google)
+
+    def order(parts: list[types.Part]) -> list[tuple[object, bytes | None]]:
+        return [
+            (
+                p.function_call.args if p.function_call else p.tool_call or "response",
+                p.thought_signature,
+            )
+            for p in parts
+        ]
+
+    assert order(replayed) == order(parts if search else calls)
+
+
+async def test_google_bridge_keeps_gemini_computer_actions() -> None:
+    """Actions that Inspect reads as another reach the client, and Gemini again, as sent."""
+    actions: list[tuple[str, dict[str, Any]]] = [
+        ("type_text_at", {"x": 333, "y": 777, "text": "hi", "intent": "greet"}),
+        ("go_back", {}),
+        ("go_forward", {}),
+        ("search", {"query": "cats"}),
+    ]
+    parts = [
+        types.Part(
+            function_call=types.FunctionCall(id=f"c{i}", name=name, args=args),
+            thought_signature=f"signature-{i}".encode(),
+        )
+        for i, (name, args) in enumerate(actions)
+    ]
+    google = _google_bridge(_gemini_output(parts, computer=True), _DONE)
+
+    response, replayed = await _bridge_and_echo(google)
+
+    assert response.candidates and response.candidates[0].content
+    sent = response.candidates[0].content.parts or []
+    assert [p for p in sent if p.function_call] == parts
+    assert replayed == parts
+
+
+async def test_google_bridge_sends_a_changed_computer_call_as_changed() -> None:
+    """The client runs the action, so a search changed to a URL isn't still a search."""
+    search = types.FunctionCall(id="c", name="search", args={"query": "cats"})
+    google = _google_bridge(
+        _gemini_output([types.Part(function_call=search)], computer=True)
+    )
+    changed = {"action": "navigate", "text": "https://example.com"}
+
+    async def change(model: object, output: ModelOutput, *_: object) -> ModelOutput:
+        assert output.message.tool_calls
+        output.message.tool_calls[0].arguments = changed
+        return output
+
+    google.bridge.response_filter = change
+    response = await _bridge_reply(
+        google, [{"role": "user", "parts": [{"text": "Go."}]}], False
+    )
+    assert response.function_calls == [
+        types.FunctionCall(id="c", name="navigate", args={"url": "https://example.com"})
+    ]
+
+
+_CLIP = {"startOffset": "3s", "endOffset": "5s", "fps": 2.0}
+
+
+async def test_google_bridge_sends_a_clipped_video_as_clipped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.model._providers import google as provider
+
+    async def upload(*_: object) -> types.File:
+        return types.File(uri="https://files/1", mime_type="video/mp4")
+
+    monkeypatch.setattr(provider, "file_for_content", upload)
+    [message] = messages_from_google_contents(
+        [
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "inlineData": {"mimeType": "video/mp4", "data": "AAAA"},
+                        "videoMetadata": _CLIP,
+                    }
+                ],
+            }
+        ],
+        None,
+    )
+    assert isinstance(message, ChatMessageUser)
+    [part] = (await google_content(MagicMock(), message)).parts or []
+    assert part == types.Part(
+        file_data=types.FileData(file_uri="https://files/1", mime_type="video/mp4"),
+        video_metadata=types.VideoMetadata(start_offset="3s", end_offset="5s", fps=2),
+    )
+
+
+@pytest.mark.parametrize(
+    ("metadata", "error"),
+    [
+        ({"fps": "fast"}, "contents.parts.videoMetadata"),
+        ({"contentLayers": [1]}, "contents.parts.videoMetadata"),
+        ({"fps": "NaN"}, "videoMetadata: fps should be a finite number"),
+        ("3s", "contents.parts.videoMetadata"),
+    ],
+)
+async def test_google_bridge_rejects_a_clip_it_cannot_send(
+    metadata: object, error: str
+) -> None:
+    google = _google_bridge(_DONE)
+    video = {
+        "inlineData": {"mimeType": "video/mp4", "data": "AAAA"},
+        "videoMetadata": metadata,
+    }
+    with pytest.raises(BridgePolicyError, match=error):
+        await _bridge_reply(google, [{"role": "user", "parts": [video]}], False)
+    assert not google.inputs
+
+
+@pytest.mark.parametrize("summary", ["Let me think.", ""])
+@pytest.mark.parametrize("include_thoughts", [False, True])
+@pytest.mark.parametrize("call", [False, True])
+async def test_google_bridge_keeps_claudes_thinking_with_its_signature(
+    call: bool, include_thoughts: bool, summary: str
+) -> None:
+    """Claude's thinking is a signature with a summary, as Gemini's is, but replay needs both."""
+    thinking = ContentReasoning(reasoning="Y2xhdWRl", summary=summary, redacted=True)
+    output = (
+        ModelOutput.for_tool_call("mockllm/model", "read_file", {"path": "a"})
+        if call
+        else ModelOutput.from_content("mockllm/model", "")
+    )
+    output.message.content = [thinking, ContentText(text="Reading.")]
+    google = _google_bridge(output, _DONE)
+
+    await _bridge_and_echo(google, include_thoughts)
+
+    [reply] = [m for m in google.inputs[1] if isinstance(m, ChatMessageAssistant)]
+    assert [c for c in reply.content if isinstance(c, ContentReasoning)] == [thinking]
+
+
+async def test_google_bridge_keeps_a_thought_beside_another_providers_token() -> None:
+    """Only a thought the bridge took out of the embedded reasoning goes back in it."""
+    content: list[Content] = [
+        ContentReasoning(reasoning="readable"),
+        ContentReasoning(reasoning="RU5D", redacted=True),
+        ContentText(text="Hi."),
+    ]
+    output = ModelOutput.from_content("mockllm/model", "")
+    output.message.content = list(content)
+    google = _google_bridge(output, _DONE)
+
+    await _bridge_and_echo(google, include_thoughts=True)
+
+    [reply] = [m for m in google.inputs[1] if isinstance(m, ChatMessageAssistant)]
+    assert reply.content == content
+
+
+async def test_google_bridge_keeps_claudes_thinking_from_a_google_route() -> None:
+    """A request filter can answer for the routed model with another one."""
+    from inspect_ai.model import get_model
+
+    thinking = ContentReasoning(
+        reasoning="Y2xhdWRl", summary="Let me think.", redacted=True
+    )
+    output = ModelOutput.from_content("claude-opus-5-6", "")
+    output.message.content = [thinking, ContentText(text="Hi.")]
+
+    async def answer(*_: object) -> ModelOutput:
+        return output
+
+    google = _google_bridge()
+    google.bridge.model_aliases = {
+        "inspect": get_model(
+            "google/gemini-3-pro-preview", api_key="unused", memoize=False
+        )
+    }
+    google.bridge.filter = answer
+    response = await _bridge_reply(
+        google, [{"role": "user", "parts": [{"text": "Go."}]}], False
+    )
+    assert response.candidates and response.candidates[0].content
+    echo = response.candidates[0].content.model_dump(mode="json", exclude_none=True)
+    [_, reply] = messages_from_google_contents(
+        [{"role": "user", "parts": [{"text": "Go."}]}, echo], None
+    )
+    assert reply.content == [thinking, ContentText(text="Hi.")]
+
+
+def test_google_response_sends_a_videos_clip() -> None:
+    turn = {
+        "role": "model",
+        "parts": [
+            {
+                "inlineData": {"mimeType": "video/mp4", "data": "AAAA"},
+                "videoMetadata": _CLIP,
+            }
+        ],
+    }
+    [message] = messages_from_google_contents([turn], None)
+    assert isinstance(message, ChatMessageAssistant)
+    response = gemini_response_from_output(ModelOutput.from_message(message), "model")
+    assert response["candidates"][0]["content"]["parts"] == turn["parts"]
+
+
+def test_google_bridge_warns_of_a_clip_on_other_media(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    audio = {
+        "inlineData": {"mimeType": "audio/mp3", "data": "AAAA"},
+        "videoMetadata": _CLIP,
+    }
+    messages_from_google_contents([{"role": "user", "parts": [audio]}], None)
+    assert "videoMetadata" in caplog.text
+
+
+def test_google_bridge_puts_a_user_turn_before_a_split_leading_call() -> None:
+    parts = [
+        p.model_dump(mode="json", exclude_none=True)
+        for p in (_GEMINI_SEARCH[0], _read_part(), _GEMINI_SEARCH[1])
+    ]
+    split = [{"role": "model", "parts": [p]} for p in parts]
+
+    messages = messages_from_google_contents(split, None)
+
+    assert [m.role for m in messages] == ["user", "assistant"]
+
+
+@pytest.mark.parametrize(
+    ("routed", "reported", "from_gemini"),
+    [
+        ("google/gemini-3-pro-preview", "gemini-3-pro-preview", True),
+        ("google/zeta-exp", "zeta-exp-0827", True),
+        ("google/zeta-exp", "claude-opus-5-6", False),
+        ("google/zeta-exp", "", False),
+        ("mockllm/model", "gemini-3-pro-preview", True),
+        ("mockllm/model", "model", False),
+    ],
+)
+def test_google_bridge_tells_a_gemini_output_by_its_model(
+    routed: str, reported: str, from_gemini: bool
+) -> None:
+    from inspect_ai.agent._bridge.google_api_impl import _is_from_gemini
+    from inspect_ai.model import get_model
+
+    model = get_model(routed, api_key="unused", memoize=False)
+    assert _is_from_gemini(ModelOutput(model=reported), model) == from_gemini
+
+
+_CLIPPED: dict[str, Any] = {
+    "role": "user",
+    "parts": [
+        {
+            "inlineData": {"mimeType": "video/mp4", "data": "AAAA"},
+            "videoMetadata": _CLIP,
+        }
+    ],
+}
+
+
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize("receiver", ["google", "other"])
+async def test_a_clip_is_checked_against_the_model_that_receives_it(
+    receiver: str, filtered: bool
+) -> None:
+    """A request filter can send the client's video to another model than the routed one."""
+    from inspect_ai._util.http import status_code_of
+    from inspect_ai.model import Model, get_model
+
+    received: list[ChatMessage] = []
+
+    async def generate(input: list[ChatMessage], **_: object) -> ModelOutput:
+        received.extend(input)
+        return ModelOutput.from_content("model", "done")
+
+    google_model = get_model(
+        "google/gemini-3-pro-preview", api_key="unused", memoize=False
+    )
+    other_model = get_model("mockllm/model", memoize=False)
+    for model in (google_model, other_model):
+        setattr(model.api, "generate", generate)
+    target, unused = (
+        (google_model, other_model)
+        if receiver == "google"
+        else (other_model, google_model)
+    )
+
+    async def send_to_target(
+        model: Model, messages: list[ChatMessage], *_: object
+    ) -> ModelOutput:
+        return await target.generate(messages)
+
+    google = _google_bridge()
+    google.bridge.model_aliases = {"inspect": unused if filtered else target}
+    if filtered:
+        google.bridge.filter = send_to_target
+
+    if receiver == "google":
+        await _bridge_reply(google, [_CLIPPED], False)
+        assert isinstance(received[0].content, list)
+        [video] = received[0].content
+        assert isinstance(video, ContentVideo)
+        assert video.internal == {"gemini_video_metadata": _CLIP}
+    else:
+        with pytest.raises(ValueError, match="only a Google model") as error:
+            await _bridge_reply(google, [_CLIPPED], False)
+        assert status_code_of(error.value) == 400
+        assert not received
+
+
+async def test_a_clip_a_hook_adds_is_not_sent_to_another_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.hooks import _hooks
+    from inspect_ai.model import get_model
+
+    async def add_clip(*, input: list[ChatMessage], **_: object) -> None:
+        input.extend(messages_from_google_contents([_CLIPPED], None))
+
+    monkeypatch.setattr(_hooks, "emit_before_model_generate", add_clip)
+    with pytest.raises(ValueError, match="only a Google model"):
+        await get_model("mockllm/model").generate("Hi.")
+
+
+@pytest.mark.parametrize(
+    "thought",
+    [
+        types.Part(text="Hm.", thought=True, thought_signature=b"thought"),
+        types.Part(
+            inline_data=types.Blob(data=b"draft", mime_type="image/png"),
+            thought=True,
+            thought_signature=b"thought",
+        ),
+    ],
+    ids=["text", "image"],
+)
+async def test_a_thoughts_own_signature_is_not_put_on_a_call_a_filter_adds(
+    thought: types.Part,
+) -> None:
+    google = _google_bridge(_gemini_output([thought, types.Part(text="Done.")]), _DONE)
+
+    async def add_call(model: object, output: ModelOutput, *_: object) -> ModelOutput:
+        if len(google.inputs) == 1:
+            output.message.tool_calls = [
+                ToolCall(id="c1", function="read_file", arguments={"path": "a"})
+            ]
+        return output
+
+    google.bridge.response_filter = add_call
+    response, replayed = await _bridge_and_echo(google, include_thoughts=True)
+    assert response.candidates and response.candidates[0].content
+    for parts in (response.candidates[0].content.parts or [], replayed):
+        assert [
+            (bool(p.function_call), p.thought_signature)
+            for p in parts
+            if p.function_call or p.thought_signature
+        ] == [(False, b"thought"), (True, None)]
+
+
+def test_a_call_signature_from_an_old_log_does_not_sign_an_image() -> None:
+    """Without anchors, the provider replays a turn's signature on its first call."""
+    output = ModelOutput.from_content("gemini-3-pro-image", "")
+    output.message.content = [
+        ContentReasoning(reasoning="c2ln", redacted=True),
+        ContentImage(image="data:image/png;base64,AAAA"),
+    ]
+    output.message.tool_calls = [ToolCall(id="c1", function="bash", arguments={})]
+    response = gemini_response_from_output(output, "model", from_gemini=True)
+    signed = [
+        [name for name in ("inlineData", "functionCall") if name in part]
+        for part in response["candidates"][0]["content"]["parts"]
+        if "thoughtSignature" in part
+    ]
+    assert signed == [["functionCall"]]
+
+
+async def test_a_clip_is_not_sent_to_another_model_to_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.model import get_model
+
+    model = get_model("mockllm/model", memoize=False)
+    # a provider can count any of these with a request
+    sent = AsyncMock(return_value=0)
+    for method in ("count_tokens", "count_text_tokens", "count_media_tokens"):
+        monkeypatch.setattr(model.api, method, sent)
+    clip_and_text = {**_CLIPPED, "parts": [*_CLIPPED["parts"], {"text": "Hi."}]}
+    messages = messages_from_google_contents([clip_and_text], None)
+    assert await model.count_tokens(messages) > 0
+    sent.assert_not_called()
+
+
+async def test_a_clip_is_not_sent_to_another_model_to_compact() -> None:
+    from inspect_ai.model import get_model
+
+    [message] = messages_from_google_contents([_CLIPPED], None)
+    with pytest.raises(ValueError, match="only a Google model"):
+        await get_model("mockllm/model").compact([message], [])
+
+
+async def test_compaction_does_not_reuse_a_message_whose_clip_changed() -> None:
+    from inspect_ai.agent import AgentState
+    from inspect_ai.model import CompactionTrim, get_model
+
+    received: list[list[ChatMessage]] = []
+
+    def respond(input: list[ChatMessage], *_: object) -> ModelOutput:
+        received.append(list(input))
+        return _DONE
+
+    model = get_model("mockllm/model", custom_outputs=respond, memoize=False)
+    bridge = AgentBridge(
+        AgentState(messages=[]),
+        compaction=CompactionTrim(threshold=1_000_000),
+        model_aliases={"inspect": model},
+    )
+    google = _GoogleBridge(bridge, received)
+    whole = {
+        "role": "user",
+        "parts": [{"inlineData": _CLIPPED["parts"][0]["inlineData"]}],
+    }
+    await _bridge_reply(google, [whole], False)
+    with pytest.raises(ValueError, match="only a Google model"):
+        await _bridge_reply(google, [_CLIPPED], False)
+    assert len(received) == 1
+
+
+@pytest.mark.parametrize("include_thoughts", [False, True])
+@pytest.mark.parametrize(
+    "media",
+    [
+        ContentImage(image="data:image/png;base64,AAAA"),
+        ContentAudio(audio="data:audio/mpeg;base64,AAAA", format="mp3"),
+        ContentVideo(video="data:video/mp4;base64,AAAA", format="mp4"),
+        ContentDocument(
+            document="data:application/pdf;base64,AAAA", mime_type="application/pdf"
+        ),
+    ],
+    ids=lambda media: media.type,
+)
+async def test_google_bridge_keeps_claudes_thinking_before_media_from_a_filter(
+    media: Content, include_thoughts: bool
+) -> None:
+    thinking = ContentReasoning(
+        reasoning="Y2xhdWRl", summary="Let me think.", redacted=True
+    )
+    output = ModelOutput.from_content("claude-opus-5-6", "")
+    output.message.content = [thinking, ContentText(text="Hi.")]
+    google = _google_bridge(output, _DONE)
+
+    async def to_media(
+        model: object, output: ModelOutput, *_: object
+    ) -> ModelOutput | None:
+        if output.completion == "done":
+            return None
+        output.message.content = [thinking, media]
+        return output
+
+    google.bridge.response_filter = to_media
+    contents: list[dict[str, Any]] = [{"role": "user", "parts": [{"text": "Go."}]}]
+    response = await _bridge_reply(google, contents, include_thoughts)
+    assert response.candidates and response.candidates[0].content
+    echo = response.candidates[0].content.model_dump(mode="json", exclude_none=True)
+    await _bridge_reply(google, [*contents, echo, contents[0]], include_thoughts)
+
+    [reply] = [m for m in google.inputs[1] if isinstance(m, ChatMessageAssistant)]
+    assert isinstance(reply.content, list)
+    assert reply.content[0] == thinking
+    assert [c.type for c in reply.content] == ["reasoning", media.type]

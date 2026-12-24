@@ -239,6 +239,23 @@ async def test_vllm_api() -> None:
     assert len(response.completion) >= 1
 
 
+async def test_vllm_gets_no_request_for_a_clipped_video(
+    vllm_http_server: _VLLMHTTPServer,
+) -> None:
+    """The settings are a Gemini client's, and vLLM would get the whole video."""
+    video = ContentVideo(
+        video="data:video/mp4;base64,AAAA",
+        format="mp4",
+        internal={"gemini_video_metadata": {"startOffset": "3s", "endOffset": "5s"}},
+    )
+    async with get_model(
+        "vllm/my-model", base_url=vllm_http_server.base_url, memoize=False
+    ) as model:
+        with pytest.raises(ValueError, match="only a Google model"):
+            await model.generate([ChatMessageUser(content=[video])])
+    assert vllm_http_server.requests == []
+
+
 def test_server_context_length_matches_model_id() -> None:
     data = {
         "data": [

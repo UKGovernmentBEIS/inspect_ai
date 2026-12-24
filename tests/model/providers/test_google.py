@@ -2301,6 +2301,72 @@ async def test_streamed_signed_non_text_parts_are_kept(case: str) -> None:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("streaming", [False, True], ids=["plain", "streamed"])
+async def test_draft_image_replays_as_a_thought(streaming: bool) -> None:
+    """Gemini rejects a turn whose thought image comes back as an unsigned image."""
+    draft = Part(inline_data=Blob(mime_type="image/png", data=b"draft"), thought=True)
+    parts = [_thought("hmm"), draft, _SIGNED_IMAGE]
+    if streaming:
+        last = _chunk([parts[-1]], FinishReason.STOP)
+        output, _, _ = await _generate_streamed(
+            [[*(_chunk([part]) for part in parts[:-1]), last]]
+        )
+    else:
+        output, _, _ = await _generate_with_legs([_leg(parts, FinishReason.STOP)])
+
+    stored = ModelOutput.model_validate_json(output.model_dump_json())
+    assert (await content(MagicMock(), stored.message)).parts == parts
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("streaming", [False, True], ids=["plain", "streamed"])
+@pytest.mark.parametrize("text", [None, "", "king"])
+async def test_signed_thought_stays_a_thought(
+    text: str | None, streaming: bool
+) -> None:
+    """A signature on a thought is the thought's, and its text is not output."""
+    signed = Part(text=text, thought=True, thought_signature=b"S")
+    parts = [_thought("thin"), signed, Part(text="answer")]
+    if streaming:
+        output, _, _ = await _generate_streamed(
+            [
+                [
+                    _chunk([parts[0]]),
+                    _chunk([signed]),
+                    _chunk([parts[2]], FinishReason.STOP),
+                ]
+            ]
+        )
+    else:
+        choice = completion_choice_from_candidate(
+            "gemini-3-pro-preview", Candidate(content=Content(parts=parts))
+        )
+        output = ModelOutput(model="gemini-3-pro-preview", choices=[choice])
+
+    assert output.completion == "answer"
+    stored = ModelOutput.model_validate_json(output.model_dump_json())
+    replayed = (await content(MagicMock(), stored.message)).parts or []
+    assert replayed[-1] == Part(text="answer")
+    assert replayed[-2].thought and replayed[-2].thought_signature == b"S"
+    assert "".join(p.text or "" for p in replayed[:-1]) == "thin" + (text or "")
+
+
+@pytest.mark.parametrize("before", [[], [Part(text="a")]], ids=["first", "after-text"])
+async def test_streamed_signature_of_an_empty_thought_is_not_the_texts(
+    before: list[Part],
+) -> None:
+    signed = Part(thought=True, thought_signature=b"S")
+    output, _, _ = await _generate_streamed(
+        [[_chunk([*before, signed]), _chunk([Part(text="b")], FinishReason.STOP)]]
+    )
+    assert (await content(MagicMock(), output.message)).parts == [
+        *before,
+        Part(text="", thought=True, thought_signature=b"S"),
+        Part(text="b"),
+    ]
+
+
+@pytest.mark.anyio
 async def test_streamed_signature_with_metadata_goes_on_text() -> None:
     """A streamed signature with only metadata is a bare signature for the text before it."""
     signature = Part(thought_signature=b"S", part_metadata={"source": "x"})
@@ -2532,7 +2598,9 @@ async def test_continuation_bridges_like_one_response(bridge: str) -> None:
 
     async def round_trip(output: ModelOutput) -> tuple[Any, list[Part] | None]:
         if bridge == "google":
-            response = gemini_response_from_output(output, "gemini-2.5-pro")
+            response = gemini_response_from_output(
+                output, "gemini-2.5-pro", from_gemini=True
+            )
             wire = response["candidates"][0]["content"]
             messages = messages_from_google_contents([wire], None)
         else:

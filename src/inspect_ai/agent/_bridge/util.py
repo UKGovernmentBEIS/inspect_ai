@@ -78,6 +78,7 @@ from inspect_ai.model._generate_config import (
     ResponseSchema,
     active_generate_config,
 )
+from inspect_ai.model._google_parts import is_gemini_thought, is_thought_media
 from inspect_ai.model._message_ids import (
     canonical_tool_arguments,
     content_hash,
@@ -676,7 +677,8 @@ def gemini_first_call_signature(
     unsigned: a signature that came with
     another part (a signed text part) is never a call's. A message without
     anchors (logged before them, or rebuilt from a scaffold's history) gives
-    its last signature to its first call. None for no call or no signature.
+    its last signature to its first call, unless a thought has it
+    (`is_gemini_thought`). None for no call or no signature.
     """
     calls = message.tool_calls or []
     if not calls:
@@ -687,16 +689,18 @@ def gemini_first_call_signature(
         else gemini_anchors_with_functions(message) or message.content
     )
     if not any(_anchor_call_id(part) is not None for part in content):
-        return next(
-            (
-                part
-                for part in reversed(content)
-                if isinstance(part, ContentReasoning)
-                and part.redacted
-                and part.reasoning
-            ),
-            None,
-        )
+        followed_by: Content | None = None
+        for part in reversed(content):
+            if isinstance(part, ContentReasoning):
+                if (
+                    part.redacted
+                    and part.reasoning
+                    and not is_gemini_thought(part)
+                    and not is_thought_media(followed_by)
+                ):
+                    return part
+            followed_by = part
+        return None
     # the first call takes the first anchor naming its ID, unless it is shared
     if calls[0].id in gemini_shared_call_ids(message):
         return None
@@ -2489,7 +2493,7 @@ def resolve_bridge_code_execution(
     return providers
 
 
-def _bridge_media_uri(content: Content) -> str | None:
+def bridge_media_uri(content: Content) -> str | None:
     match content:
         case ContentImage():
             return content.image
@@ -2503,7 +2507,7 @@ def _bridge_media_uri(content: Content) -> str | None:
             return None
 
 
-def _bridge_media_mime_type(content: Content) -> str | None:
+def bridge_media_mime_type(content: Content) -> str | None:
     if isinstance(content, ContentAudio):
         return "audio/mpeg" if content.format == "mp3" else "audio/wav"
     elif isinstance(content, ContentVideo):
@@ -2560,7 +2564,7 @@ async def validate_bridge_media(
                     except ValueError as ex:
                         raise BridgePolicyError(str(ex)) from ex
                 continue
-            uri = _bridge_media_uri(content)
+            uri = bridge_media_uri(content)
             if uri is None or is_data_uri(uri):
                 continue
             if not bridge.allow_remote_media:
@@ -2572,9 +2576,7 @@ async def validate_bridge_media(
                 )
             _set_bridge_media_uri(
                 content,
-                await materialize_media(
-                    uri, mime_type=_bridge_media_mime_type(content)
-                ),
+                await materialize_media(uri, mime_type=bridge_media_mime_type(content)),
             )
 
 

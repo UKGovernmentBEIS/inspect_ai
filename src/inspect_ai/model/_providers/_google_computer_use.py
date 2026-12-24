@@ -201,13 +201,9 @@ def gemini_replay_args(
     Otherwise they are rebuilt from its arguments, as for a call approval or
     a filter changed.
     """
-    if (
-        sent is not None
-        and sent.args is not None
-        and sent.action == action_name
-        and _parse_gemini_action(action_name, dict(sent.args)) == tool_call.arguments
-    ):
-        return dict(sent.args)
+    as_sent = gemini_call_as_sent(tool_call, sent)
+    if as_sent is not None and as_sent.action == action_name:
+        return dict(as_sent.args or {})
     # go_back, go_forward and search are parsed as other Inspect actions, so
     # their arguments are rebuilt in their own schema when that reproduces the
     # call's current arguments (which an edit may have changed).
@@ -219,6 +215,23 @@ def gemini_replay_args(
         if _parse_gemini_action(action_name, args) == tool_call.arguments:
             return args
     return gemini_action_from_tool_call(tool_call)[1]
+
+
+def gemini_call_as_sent(
+    tool_call: ToolCall, sent: GeminiComputerCall | None
+) -> GeminiComputerCall | None:
+    """The Gemini action and arguments a computer call was sent as.
+
+    None if they no longer parse as its arguments (approval or a filter
+    changed it), or its reasoning anchor doesn't have them.
+    """
+    if (
+        sent is not None
+        and sent.args is not None
+        and _parse_gemini_action(sent.action, dict(sent.args)) == tool_call.arguments
+    ):
+        return sent
+    return None
 
 
 def _parse_gemini_action(name: str, args: dict[str, object]) -> dict[str, object]:
