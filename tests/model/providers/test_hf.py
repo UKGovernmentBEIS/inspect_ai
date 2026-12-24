@@ -1,5 +1,6 @@
 import contextlib
 import importlib
+import json
 import sys
 from concurrent.futures import Future
 from threading import Thread
@@ -1843,3 +1844,103 @@ def test_hf_generation_config_default_rejects_config_subclass() -> None:
 
     with pytest.raises(ValueError, match="CustomGenerationConfig"):
         resolve_generation_config("default", repo_config, token=None)
+
+
+_get_balance_tool = ToolInfo(
+    name="get_balance",
+    description="Get the account balance",
+    parameters=ToolParams(),
+)
+_get_weather_tool = ToolInfo(
+    name="get_weather",
+    description="Get the weather",
+    parameters=ToolParams(
+        properties={"city": ToolParam(type="string")},
+        required=["city"],
+    ),
+)
+
+
+def test_hf_tool_call_accepts_empty_arguments_dict() -> None:
+    from inspect_ai.model._providers.util.hf_handler import parse_tool_call_content
+
+    tool_call = parse_tool_call_content(
+        json.dumps({"name": "get_balance", "arguments": {}}), [_get_balance_tool]
+    )
+
+    assert tool_call.parse_error is None
+    assert tool_call.function == "get_balance"
+    assert tool_call.arguments == {}
+
+
+def test_hf_tool_call_accepts_empty_arguments_under_parameters_key() -> None:
+    from inspect_ai.model._providers.util.hf_handler import parse_tool_call_content
+
+    tool_call = parse_tool_call_content(
+        json.dumps({"name": "get_balance", "parameters": {}}), [_get_balance_tool]
+    )
+
+    assert tool_call.parse_error is None
+    assert tool_call.function == "get_balance"
+    assert tool_call.arguments == {}
+
+
+def test_hf_handler_parses_tool_call_with_no_arguments() -> None:
+    from inspect_ai.model._providers.util.hf_handler import HFHandler
+
+    handler = HFHandler("org/qwen-instruct-model", "qwen-instruct")
+    message = handler.parse_assistant_response(
+        '<tool_call>{"name": "get_balance", "arguments": {}}</tool_call>',
+        [_get_balance_tool],
+    )
+
+    assert message.tool_calls is not None
+    assert len(message.tool_calls) == 1
+    assert message.tool_calls[0].parse_error is None
+    assert message.tool_calls[0].function == "get_balance"
+    assert message.tool_calls[0].arguments == {}
+
+
+def test_hf_tool_call_keeps_string_arguments_mapping() -> None:
+    from inspect_ai.model._providers.util.hf_handler import parse_tool_call_content
+
+    tool_call = parse_tool_call_content(
+        json.dumps({"name": "get_weather", "arguments": "Paris"}),
+        [_get_weather_tool],
+    )
+
+    assert tool_call.parse_error is None
+    assert tool_call.function == "get_weather"
+    assert tool_call.arguments == {"city": "Paris"}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"arguments": {}},
+        {"name": "", "arguments": {}},
+        {"name": "get_balance"},
+        {"name": "get_balance", "arguments": None},
+    ],
+)
+def test_hf_tool_call_rejects_missing_name_or_arguments(
+    payload: dict[str, Any],
+) -> None:
+    from inspect_ai.model._providers.util.hf_handler import parse_tool_call_content
+
+    tool_call = parse_tool_call_content(json.dumps(payload), [_get_balance_tool])
+
+    assert tool_call.parse_error is not None
+    assert "Required 'name' and 'arguments' not provided" in tool_call.parse_error
+    assert tool_call.function == "unknown"
+    assert tool_call.arguments == {}
+
+
+@pytest.mark.parametrize("content", ["[]", "not json"])
+def test_hf_tool_call_rejects_non_dictionary_content(content: str) -> None:
+    from inspect_ai.model._providers.util.hf_handler import parse_tool_call_content
+
+    tool_call = parse_tool_call_content(content, [_get_balance_tool])
+
+    assert tool_call.parse_error is not None
+    assert tool_call.function == "unknown"
