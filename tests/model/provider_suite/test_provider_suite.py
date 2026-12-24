@@ -14,6 +14,7 @@ from test_helpers.utils import skip_if_trio
 
 import inspect_ai.log._samples as samples_module
 import inspect_ai.model._model as model_module
+from inspect_ai._sentinel._sidecar._received import receiving_call
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.model._model_call import ModelRequestId
 from inspect_ai.model._response_headers import (
@@ -22,9 +23,9 @@ from inspect_ai.model._response_headers import (
 )
 
 from .adapters import ADAPTERS
-from .fixtures import WIRES, load_fixtures
+from .fixtures import WIRES, Mode, load_fixtures
 from .matrix import DOES_NOT_APPLY, GAPS, MISSING
-from .player import Delivery
+from .player import Delivery, Fault
 from .runner import baseline, generate, outcome, prepare, recorded_retries, run
 from .scenarios import SuiteTest, check_matrix, plan
 
@@ -105,6 +106,40 @@ async def test_bedrock_stream_without_usage_is_retried(
             "streamed",
             [Delivery(without_usage), Delivery(ok)],
             "inspect",
+        )
+    assert outcome(outputs[0]) == expected
+    assert retries == ["transient"]
+    assert player.requests == 2
+
+
+@skip_if_trio
+@pytest.mark.parametrize("mode", ["streamed", "non_streamed"])
+@pytest.mark.parametrize("fault", ["cut", "drop"])
+async def test_google_call_through_a_sentinel_sidecar_is_retried_on_httpx(
+    mode: Mode, fault: Fault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Google call through a sentinel sidecar recovers from a failed connection.
+
+    The provider sends such a call with httpx, where every other call under
+    asyncio is sent with aiohttp, and classifies httpx's connection errors
+    for it. No adapter reaches that transport: the player is no sidecar, so
+    this marks the call as one through a sidecar (`receiving_call`) and
+    serves row 4's deliveries: the recorded `ok` cut part-way or dropped
+    before any response, then the whole `ok`.
+    """
+    adapter = ADAPTERS["google"]
+    ok = next(
+        f
+        for f in FIXTURES
+        if f.wire == adapter.wire and f.case == "ok" and f.mode == mode
+    )
+    first = Delivery(ok, fault="cut") if fault == "cut" else Delivery(None, fault=fault)
+
+    prepare(adapter, monkeypatch)
+    expected = await baseline(adapter, mode, ok)
+    with receiving_call(), recorded_retries(monkeypatch) as retries:
+        outputs, player = await generate(
+            adapter, mode, [first, Delivery(ok)], "inspect"
         )
     assert outcome(outputs[0]) == expected
     assert retries == ["transient"]

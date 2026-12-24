@@ -21,7 +21,13 @@ from test_helpers.service_dispatch import (
     dispatching_service,
     serve_beside_failure_monitor,
 )
-from test_helpers.stand_in_sidecar import WINDOW, StandInSidecar, Turn
+from test_helpers.stand_in_sidecar import (
+    GEMINI,
+    GEMINI_STREAM,
+    WINDOW,
+    StandInSidecar,
+    Turn,
+)
 from test_helpers.utils import recorded_kind
 
 from inspect_ai import Task, eval_async
@@ -48,6 +54,7 @@ from inspect_ai._sentinel._sidecar._events import (
 from inspect_ai._sentinel._sidecar._lookup import (
     RESULT_WAIT,
     Looked,
+    ProviderFailure,
     StageOutcome,
     ask_request_result,
     epoch_seconds,
@@ -63,7 +70,9 @@ from inspect_ai._sentinel._sidecar._received import (
     sending,
 )
 from inspect_ai._sentinel._sidecar._review import (
+    FAILED_TRY_HEADER,
     check_reviews,
+    finish_paused_call,
     log_reviews,
     warn_reviews_unavailable,
 )
@@ -166,6 +175,10 @@ def _nothing_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "HF_INFERENCE_PROVIDERS_BASE_URL",
         "VLLM_BASE_URL",
         "INSPECT_EVAL_MODEL_BASE_URL",
+        "GOOGLE_BASE_URL",
+        "GOOGLE_VERTEX_BASE_URL",
+        "VERTEX_BASE_URL",
+        "GOOGLE_GEMINI_BASE_URL",
     ]:
         monkeypatch.delenv(name, raising=False)
 
@@ -615,6 +628,536 @@ async def test_a_model_whose_base_url_was_not_set_is_not_probed(
     stand_in = StandInSidecar()
 
     assert await proxy_client(_model(stand_in, provider, base_url=None).api) is None
+
+
+_GOOGLE: dict[str, tuple[str, dict[str, Any]]] = {
+    "gemini": ("google/gemini-2.5-flash", {}),
+    # with an API key, as Vertex AI's express mode has, and a project and
+    # location, which its paths name
+    "vertex": (
+        "google/vertex/gemini-2.5-flash",
+        {"project": "proj", "location": "us-central1"},
+    ),
+}
+
+
+def _google_model(
+    stand_in: StandInSidecar,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str = "gemini",
+    base_url: str | None = "http://proxy.test",
+    api_key: str | None = "test-key",
+    env: dict[str, str] | None = None,
+    **model_args: Any,
+) -> Model:
+    # google-genai takes no HTTP client as a model arg, so the stand-in's is
+    # what the model's calls through a sidecar and its calls to the sidecar
+    # are sent with
+    from inspect_ai._sentinel._sidecar import _http
+    from inspect_ai.model._providers import google
+
+    for name in [
+        "GOOGLE_API_KEY",
+        "GEMINI_API_KEY",
+        "VERTEX_API_KEY",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_GENAI_API_VERSION",
+        "GOOGLE_USE_ADC",
+    ]:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in (env or {}).items():
+        monkeypatch.setenv(name, value)
+
+    def client(**kwargs: Any) -> httpx2.AsyncClient:
+        return stand_in.http_client()
+
+    monkeypatch.setattr(google, "default_async_client", client)
+    monkeypatch.setattr(_http, "default_async_client", client)
+    name, args = _GOOGLE[backend]
+    return get_model(
+        name,
+        base_url=base_url,
+        api_key=api_key,
+        memoize=False,
+        **(args | model_args),
+    )
+
+
+@pytest.mark.parametrize("backend", ["gemini", "vertex"])
+async def test_a_sidecar_behind_a_google_models_base_url_is_found(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stand_in = StandInSidecar()
+    model = _google_model(stand_in, monkeypatch, backend, "http://proxy.test/gemini")
+
+    found = await _probed(model)
+
+    assert isinstance(found, Sidecar)
+    assert found.origin == "http://proxy.test"
+    [asked] = stand_in.probes
+    assert str(asked.url) == "http://proxy.test/sentinel/info"
+    assert asked.headers["x-goog-api-key"] == "test-key"
+    # the model reaches the sidecar through one client, call after call
+    again = await proxy_client(model.api)
+    assert again is not None and again.sdk is found.client
+    # a model at Google's own address is not probed
+    at_google = _google_model(stand_in, monkeypatch, backend, base_url=None)
+    assert await proxy_client(at_google.api) is None
+
+
+class _GoogleToken:
+    """Google credentials whose token is fresh, as `google-auth` gives them."""
+
+    valid = True
+    token = "adc-token"
+    quota_project_id = "quota-project"
+
+
+async def test_a_google_models_calls_to_a_sidecar_carry_its_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.model._providers import google
+    from inspect_ai.model._providers.util import GoogleOAuthCredentials
+
+    stand_in = StandInSidecar()
+
+    async def sent(model: Model) -> dict[str, str]:
+        client = await proxy_client(model.api)
+        assert client is not None
+        stand_in.requests.clear()
+        await probe(client)
+        [asked] = stand_in.probes
+        return {
+            name: asked.headers[name]
+            for name in ("x-goog-api-key", "authorization", "x-goog-user-project")
+            if name in asked.headers
+        }
+
+    # an API key google-genai reads from the environment: GEMINI_API_KEY, or
+    # GOOGLE_API_KEY before it, as from a `.env` file that `eval()` loaded
+    # after the model was made
+    model = _google_model(
+        stand_in, monkeypatch, api_key=None, env={"GEMINI_API_KEY": "env-key"}
+    )
+    assert await sent(model) == {"x-goog-api-key": "env-key"}
+    monkeypatch.setenv("GOOGLE_API_KEY", "google-key")
+    assert await sent(model) == {"x-goog-api-key": "google-key"}
+    by_sdk = await _sent_by_google_genai(model, stand_in)
+    assert by_sdk.headers["x-goog-api-key"] == "google-key"
+
+    # the bearer token and quota project of OAuth on the Gemini API
+    monkeypatch.setattr(
+        google,
+        "resolve_google_credentials",
+        lambda scopes: GoogleOAuthCredentials(_GoogleToken()),
+    )
+    oauth = _google_model(
+        stand_in, monkeypatch, api_key=None, use_adc=True, quota_project_id="billed"
+    )
+    assert await sent(oauth) == {
+        "authorization": "Bearer adc-token",
+        "x-goog-user-project": "billed",
+    }
+
+    # on Vertex AI without an API key, the token of the credentials it uses
+    vertex = _google_model(
+        stand_in, monkeypatch, "vertex", api_key=None, credentials=_GoogleToken()
+    )
+    assert await sent(vertex) == {
+        "authorization": "Bearer adc-token",
+        "x-goog-user-project": "quota-project",
+    }
+
+
+async def test_only_a_google_call_through_a_sidecar_is_sent_with_httpx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # other calls keep google-genai's own transport, aiohttp under asyncio
+    model = _google_model(StandInSidecar(), monkeypatch)
+    given: list[Any] = []
+
+    class _Built(Exception):
+        pass
+
+    def model_client(http_options: Any = None) -> Any:
+        given.append(http_options.httpx_async_client)
+        raise _Built()
+
+    async def generate() -> None:
+        for through_sidecar in (False, True):
+            with receiving_call() if through_sidecar else contextlib.nullcontext():
+                with pytest.raises(_Built):
+                    await model.api.generate(
+                        [ChatMessageUser(content="Hi.")], [], "auto", GenerateConfig()
+                    )
+
+    monkeypatch.setattr(model.api, "model_client", model_client)
+    await generate()
+    assert given[0] is None
+    assert given[1] is not None
+
+    # an httpx client the HTTP options already carry is the one used
+    from inspect_ai.model._providers.google import GoogleGenAIAPI
+
+    assert isinstance(model.api, GoogleGenAIAPI)
+    http_options = model.api._http_options
+    async with httpx2.AsyncClient() as carried:
+        monkeypatch.setattr(
+            model.api,
+            "_http_options",
+            lambda config=None: http_options(config).model_copy(
+                update={"httpx_async_client": carried}
+            ),
+        )
+        given.clear()
+        await generate()
+    assert given == [carried, carried]
+
+
+async def _sent_by_google_genai(
+    model: Model, stand_in: StandInSidecar
+) -> httpx2.Request:
+    # a model request as google-genai sends it, through the stand-in
+    from google.genai.types import HttpOptions
+
+    from inspect_ai.model._providers.google import GoogleGenAIAPI
+
+    api = model.api
+    assert isinstance(api, GoogleGenAIAPI)
+    client = api.model_client(
+        HttpOptions(base_url=api.base_url, httpx_async_client=stand_in.http_client())
+    )
+    stand_in.requests.clear()
+    with contextlib.suppress(Exception):
+        await client.aio.models.generate_content(
+            model="gemini-2.5-flash", contents="Hi."
+        )
+    [sent] = stand_in.requests
+    return sent
+
+
+async def test_a_vertex_gateway_is_probed_without_a_token_as_google_genai_sends_it_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # With a base URL that isn't Google's and a project and location only
+    # from the environment, google-genai sends Vertex AI requests to an API
+    # gateway at the URL, which takes credentials from headers someone set,
+    # and sends no token. The probe needs none either.
+    from inspect_ai.model._providers import google
+
+    def no_adc(scopes: Any) -> Any:
+        raise AssertionError("Application Default Credentials were looked for")
+
+    monkeypatch.setattr(google, "resolve_google_credentials", no_adc)
+    stand_in = StandInSidecar()
+    model = _google_model(
+        stand_in,
+        monkeypatch,
+        "vertex",
+        "http://proxy.test/gateway",
+        api_key=None,
+        env={
+            "GOOGLE_CLOUD_PROJECT": "proj",
+            "GOOGLE_CLOUD_LOCATION": "us-central1",
+            # google-genai finds no credentials, were it to look
+            "GOOGLE_APPLICATION_CREDENTIALS": "/nonexistent/adc.json",
+        },
+        project=None,
+        location=None,
+    )
+
+    found = await _probed(model)
+
+    assert isinstance(found, Sidecar)
+    [asked] = stand_in.probes
+    assert "authorization" not in asked.headers
+    sent = await _sent_by_google_genai(model, stand_in)
+    assert "authorization" not in sent.headers
+
+
+@pytest.mark.parametrize(
+    ("backend", "variable", "env"),
+    [
+        ("gemini", "GOOGLE_GEMINI_BASE_URL", {}),
+        ("vertex", "GOOGLE_VERTEX_BASE_URL", {}),
+        # Inspect's base URL is then empty, which google-genai takes for none
+        ("gemini", "GOOGLE_GEMINI_BASE_URL", {"INSPECT_EVAL_MODEL_BASE_URL": ""}),
+    ],
+    ids=["gemini", "vertex", "an empty INSPECT_EVAL_MODEL_BASE_URL"],
+)
+async def test_a_sidecar_behind_the_base_url_google_genai_reads_is_found(
+    backend: str, variable: str, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # google-genai reads the variable, for each client it makes, where
+    # Inspect has no base URL: as where the model was made before `eval()`
+    # loaded the `.env` file that sets it
+    stand_in = StandInSidecar()
+    model = _google_model(stand_in, monkeypatch, backend, base_url=None, env=env)
+    monkeypatch.setenv(variable, "http://proxy.test/google")
+
+    found = await _probed(model)
+
+    assert isinstance(found, Sidecar)
+    assert found.origin == "http://proxy.test"
+    sent = await _sent_by_google_genai(model, stand_in)
+    assert sent.url.host == "proxy.test"
+
+
+async def test_vertex_models_with_other_credentials_at_one_address_are_each_probed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # with no API key to tell them apart, a probe refused with one model's
+    # credentials says nothing of another's, and holds for its own
+    stand_in = StandInSidecar(probe_statuses=[403])
+    refused = _GoogleToken()
+    first = _google_model(
+        stand_in, monkeypatch, "vertex", api_key=None, credentials=refused
+    )
+    other = _google_model(
+        stand_in, monkeypatch, "vertex", api_key=None, credentials=_GoogleToken()
+    )
+    same = _google_model(
+        stand_in, monkeypatch, "vertex", api_key=None, credentials=refused
+    )
+    sidecars = TaskSidecars("auto", _FACTS)
+
+    assert await sidecars.sidecar(first.api) is None
+    assert isinstance(await sidecars.sidecar(other.api), Sidecar)
+    assert await sidecars.sidecar(same.api) is None
+    assert len(stand_in.probes) == 2
+
+
+async def test_a_vertex_gateways_refused_probe_leaves_a_model_with_a_token_to_be_probed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # google-genai sends an API gateway no token (a project and location only
+    # from the environment), and sends one for Application Default
+    # Credentials where both were given: a probe refused without a token says
+    # nothing of one sent with a token
+    from inspect_ai.model._providers import google
+    from inspect_ai.model._providers.util import GoogleOAuthCredentials
+
+    monkeypatch.setattr(
+        google,
+        "resolve_google_credentials",
+        lambda scopes: GoogleOAuthCredentials(_GoogleToken()),
+    )
+    stand_in = StandInSidecar(probe_statuses=[403])
+    gateway = _google_model(
+        stand_in,
+        monkeypatch,
+        "vertex",
+        api_key=None,
+        env={"GOOGLE_CLOUD_PROJECT": "proj", "GOOGLE_CLOUD_LOCATION": "us-central1"},
+        project=None,
+        location=None,
+    )
+    with_token = _google_model(stand_in, monkeypatch, "vertex", api_key=None)
+    sidecars = TaskSidecars("auto", _FACTS)
+
+    assert await sidecars.sidecar(gateway.api) is None
+    assert isinstance(await sidecars.sidecar(with_token.api), Sidecar)
+    without, with_one = stand_in.probes
+    assert "authorization" not in without.headers
+    assert with_one.headers["authorization"] == "Bearer adc-token"
+
+
+async def test_a_reused_gemini_model_sends_each_proxy_only_its_own_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # google-genai reads GOOGLE_GEMINI_BASE_URL and GEMINI_API_KEY again for
+    # each client, so one model, kept from one eval to the next, follows both
+    stand_in = StandInSidecar()
+    model = _google_model(
+        stand_in,
+        monkeypatch,
+        base_url=None,
+        api_key=None,
+        env={
+            "GOOGLE_GEMINI_BASE_URL": "http://one.test",
+            "GEMINI_API_KEY": "key-one",
+        },
+    )
+    earlier = await proxy_client(model.api)
+    assert earlier is not None
+    await probe(earlier)
+
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", "http://two.test")
+    monkeypatch.setenv("GEMINI_API_KEY", "key-two")
+    later = await proxy_client(model.api)
+    assert later is not None
+    await probe(later)
+    # the earlier eval's client, were anything of it still to call
+    await probe(earlier)
+
+    assert [(r.url.host, r.headers["x-goog-api-key"]) for r in stand_in.probes] == [
+        ("one.test", "key-one"),
+        ("two.test", "key-two"),
+        ("one.test", "key-one"),
+    ]
+    sent = await _sent_by_google_genai(model, stand_in)
+    assert (sent.url.host, sent.headers["x-goog-api-key"]) == ("two.test", "key-two")
+
+
+class _RevokedToken:
+    """Google credentials whose token was revoked before it expired, which `google-auth` still takes for valid."""
+
+    token: str | None = "revoked-token"
+    quota_project_id = None
+
+    @property
+    def valid(self) -> bool:
+        return self.token is not None
+
+    def refresh(self, request: Any) -> None:
+        self.token = "new-token"
+
+
+async def test_a_probe_refused_for_a_revoked_google_token_is_sent_again_with_a_new_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a model request refused with a 401 gets a new token and is retried
+    # (`GoogleGenAIAPI.should_retry`), so a probe's 401 kept for the task
+    # would leave every later call unjudged
+    from inspect_ai.model._providers import google
+    from inspect_ai.model._providers.util import GoogleOAuthCredentials
+
+    monkeypatch.setattr(
+        google,
+        "resolve_google_credentials",
+        lambda scopes: GoogleOAuthCredentials(_RevokedToken()),
+    )
+    stand_in = StandInSidecar(probe_statuses=[401])
+    oauth = _google_model(stand_in, monkeypatch, api_key=None, use_adc=True)
+    sidecars = TaskSidecars("auto", _FACTS)
+
+    assert isinstance(await sidecars.sidecar(oauth.api), Sidecar)
+    assert [r.headers["authorization"] for r in stand_in.probes] == [
+        "Bearer revoked-token",
+        "Bearer new-token",
+    ]
+
+    # an API key can't be renewed, so its 401 is the answer
+    refused = StandInSidecar(probe_status=401)
+    with_key = _google_model(refused, monkeypatch)
+    found = await _probed(with_key)
+    assert isinstance(found, NoSidecar) and found.definite
+    assert len(refused.probes) == 1
+
+
+class _NoOtherToken:
+    """Google credentials that hold a token and nothing to get another with, as `google.oauth2.credentials.Credentials(token=...)` are."""
+
+    token: str | None = "given-token"
+    quota_project_id = None
+
+    @property
+    def valid(self) -> bool:
+        return self.token is not None
+
+    def refresh(self, request: Any) -> None:
+        raise RuntimeError("The credentials hold nothing to refresh the token with.")
+
+
+async def test_a_refused_probe_leaves_a_google_model_the_token_its_calls_are_sent_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a proxy with no sidecar may answer the probe with a 401 and take the
+    # model's calls, which are sent with the same credentials
+    from inspect_ai.model._providers import google
+    from inspect_ai.model._providers.util import GoogleOAuthCredentials
+
+    # the `credentials` model arg is the caller's, and its 401 is the answer
+    stand_in = StandInSidecar(probe_status=401)
+    given = _NoOtherToken()
+    vertex = _google_model(
+        stand_in, monkeypatch, "vertex", api_key=None, credentials=given
+    )
+    found = await _probed(vertex)
+    assert isinstance(found, NoSidecar) and found.definite
+    assert len(stand_in.probes) == 1
+    assert given.token == "given-token"
+
+    # Inspect's own for OAuth on the Gemini API, when no new token is to be had
+    own = _NoOtherToken()
+    monkeypatch.setattr(
+        google, "resolve_google_credentials", lambda scopes: GoogleOAuthCredentials(own)
+    )
+    oauth = _google_model(stand_in, monkeypatch, api_key=None, use_adc=True)
+    found = await _probed(oauth)
+    assert isinstance(found, NoSidecar) and not found.definite
+    assert own.token == "given-token"
+
+
+async def test_a_google_sidecar_is_called_with_the_api_key_that_replaced_the_one_it_was_found_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # an agent call keeps the sidecar it was begun with, and asks it about
+    # the call after a 401 had an API key override replace the model's key
+    stand_in = StandInSidecar()
+    model = _google_model(stand_in, monkeypatch)
+    held = await TaskSidecars("auto", _FACTS).sidecar(model.api)
+    assert isinstance(held, Sidecar)
+
+    model.api.api_key = "new-key"
+    await model.api.refresh_credentials()
+    await held.eval_call("request_result", {"id": "irid-1"})
+
+    assert stand_in.requests[-1].url.path == "/sentinel/v1"
+    assert stand_in.requests[-1].headers["x-goog-api-key"] == "new-key"
+
+
+async def test_a_fetched_error_googles_provider_made_its_own_is_known_by_its_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Google's provider makes a `RuntimeError`, which holds no response, from
+    # a 429 for a quota of zero. Fetched for a paused call, it is the
+    # provider's error that the sidecar marked, so it is fetched once.
+    from inspect_ai.model._providers import google
+    from inspect_ai.model._response_headers import (
+        ResponseHeaders,
+        track_response_headers,
+    )
+
+    model = _google_model(StandInSidecar(), monkeypatch)
+    quota = "You exceeded your current quota. Quota exceeded for metric: generate_content_free_tier_requests, limit: 0"
+    fetches: list[httpx2.Request] = []
+
+    def fetched(request: httpx2.Request) -> httpx2.Response:
+        fetches.append(request)
+        return httpx2.Response(
+            429,
+            headers={FAILED_TRY_HEADER: "1"},
+            json={
+                "error": {"code": 429, "message": quota, "status": "RESOURCE_EXHAUSTED"}
+            },
+        )
+
+    monkeypatch.setattr(
+        google,
+        "default_async_client",
+        lambda **kwargs: httpx2.AsyncClient(transport=httpx2.MockTransport(fetched)),
+    )
+    headers = ResponseHeaders()
+
+    async def send_again() -> Any:
+        with track_response_headers(headers):
+            return await model.api.generate(
+                [ChatMessageUser(content="Hi.")], [], "auto", GenerateConfig()
+            )
+
+    with receiving_call() as received:
+        received.reviewed_request_id = "irid-1"
+        received.looked = Looked(
+            "awaiting_resend", "provider_error", failure=ProviderFailure(1, 429)
+        )
+        after = await finish_paused_call(received, send_again, False, headers)
+
+    assert len(fetches) == 1
+    assert after.returned_error is not None
+    error, _ = after.returned_error
+    assert type(error) is RuntimeError and str(error) == quota
+    assert received.handled_failures == {1}
 
 
 async def test_a_named_provider_at_its_own_address_is_not_probed() -> None:
@@ -3246,6 +3789,113 @@ def test_an_agent_call_names_its_sample(provider: str, base_url: str) -> None:
     ]
     assert completed == [completed[0]]
     assert completed[0] < stand_in.requests.index(call)
+
+
+@pytest.mark.parametrize(
+    ("backend", "streaming", "path"),
+    [
+        ("gemini", False, "/v1beta/models/gemini-2.5-flash" + GEMINI),
+        ("gemini", True, "/v1beta/models/gemini-2.5-flash" + GEMINI_STREAM),
+        (
+            "vertex",
+            False,
+            "/v1beta1/projects/proj/locations/us-central1/publishers/google/models/gemini-2.5-flash"
+            + GEMINI,
+        ),
+    ],
+)
+def test_a_google_agent_call_goes_through_the_sidecar_signed(
+    backend: str, streaming: bool, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stand_in = StandInSidecar()
+    model = _google_model(stand_in, monkeypatch, backend, streaming=streaming)
+    task = Task(dataset=[Sample(input="Hi.", id="a")], solver=generate())
+
+    [log] = eval(task, model=model, display="none")
+
+    assert log.status == "success"
+    assert stand_in.refused == []
+    [call] = stand_in.model_calls
+    assert call.url.path == path
+    context = _context(call)
+    assert context is not None
+    assert context["model"] == _GOOGLE[backend][0]
+    # signed with the eval's token and the call's `x-irid` as it was sent
+    [token] = stand_in.tokens.values()
+    irid = call.headers[HttpxHooks.REQUEST_ID_HEADER]
+    assert context["mac"] == sign(
+        token, model_request_message(context, irid, context["timestamp"])
+    )
+    # the sample was registered before the call was sent, and the sidecar
+    # was asked about the call after it
+    methods = [
+        (stand_in.requests.index(r), json.loads(r.content)["method"])
+        for r in stand_in.requests
+        if r.url.path == "/sentinel/v1"
+    ]
+    sent = stand_in.requests.index(call)
+    assert [m for at, m in methods if at < sent][-1] == "complete_registration"
+    assert [
+        c["params"]["id"] for c in stand_in.calls if c["method"] == "request_result"
+    ] == [irid]
+
+
+@pytest.mark.parametrize("status", [200, 403], ids=["returned", "raised"])
+def test_the_client_a_google_call_through_a_sidecar_is_sent_with_is_closed_after_it(
+    status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # google-genai doesn't close a client it was given, so Inspect closes the
+    # one it makes for each agent call, whether the call returns or raises
+    from inspect_ai.model._providers import google
+
+    stand_in = StandInSidecar(turns=[Turn(status=status)])
+    model = _google_model(stand_in, monkeypatch, streaming=False)
+    made: list[httpx2.AsyncClient] = []
+
+    def client(**kwargs: Any) -> httpx2.AsyncClient:
+        made.append(stand_in.http_client())
+        return made[-1]
+
+    monkeypatch.setattr(google, "default_async_client", client)
+    task = Task(dataset=[Sample(input="What's the weather?")], solver=[generate()])
+
+    [log] = eval(task, model=model, display="none", fail_on_error=False)
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert (sample.error is None) == (status == 200)
+    assert len(stand_in.model_calls) == 1
+    assert made and all(client.is_closed for client in made)
+
+
+@pytest.mark.parametrize("leg", ["CONTINUATION", "MALFORMED_FUNCTION_CALL"])
+def test_each_request_of_a_google_call_goes_under_its_x_irid_and_is_signed(
+    leg: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Gemini continues a cut-off turn, and Inspect asks again after a
+    # malformed function call, with another request in the same model call
+    stand_in = StandInSidecar(turns=[Turn(text="Part one.", stop_reason=leg), Turn()])
+    model = _google_model(stand_in, monkeypatch, streaming=False)
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=[use_tools(weather()), generate()],
+    )
+
+    [log] = eval(task, model=model, display="none")
+
+    assert log.status == "success"
+    # each request was signed as it was sent, as the stand-in checked
+    assert stand_in.refused == []
+    first, second = stand_in.model_calls
+    assert _context(first) is not None and _context(second) is not None
+    # the same `x-irid`, with another body
+    irid = first.headers[HttpxHooks.REQUEST_ID_HEADER]
+    assert second.headers[HttpxHooks.REQUEST_ID_HEADER] == irid
+    assert first.content != second.content
+    # the sidecar is asked about the call once, by that `x-irid`
+    assert [
+        c["params"]["id"] for c in stand_in.calls if c["method"] == "request_result"
+    ] == [irid]
 
 
 def test_no_model_request_carries_the_eval_token_and_each_is_signed() -> None:
@@ -9567,6 +10217,210 @@ def test_a_refused_turn_counts_the_usage_the_provider_billed() -> None:
     [sample] = log.samples
     assert _total_tokens(sample) == 14
     assert sample.limit is not None and sample.limit.type == "token"
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+# a refusal as google-genai's `ClientError` or as its `ServerError`
+@pytest.mark.parametrize("status", [400, 503])
+def test_a_refused_later_request_of_a_google_call_counts_the_requests_before_it(
+    status: int, streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Inspect asks again after a malformed function call, and the sidecar
+    # refuses that second request. The malformed reply is dropped, so the
+    # refusal is the call's whole turn.
+    withheld = {
+        "message": _turn_json(("call_1", "Tokyo")),
+        "results": {"call_1": "Tokyo is not allowed."},
+    }
+    refused = {"outcome": "reject", "withheld": withheld, "usage": _BILLED}
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(text="Part one.", stop_reason="MALFORMED_FUNCTION_CALL"),
+            Turn(status=status, judgment=refused),
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=streaming)
+    seen: list[ModelOutput] = []
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=[use_tools(weather()), _generate_once(seen)],
+    )
+
+    [log] = eval(task, model=model, max_retries=0, display="none")
+
+    # the first request's tokens and the refused one's: each was billed
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is None
+    assert len(stand_in.model_calls) == 2
+    assert _total_tokens(sample) == 14
+    # the agent is handed the refusal, whose input was billed twice, though
+    # the call's input is the first request's
+    [refusal] = seen
+    assert refusal.message.tool_calls is not None
+    assert refusal.usage is not None and refusal.usage.input_tokens == 10
+    assert refusal.input_context_tokens == 5
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+# A refusal as google-genai's `ClientError` (400) or as its `ServerError` (503),
+# and a refusal whose usage, with the first request's, crosses a token limit.
+@pytest.mark.parametrize(
+    "decision,status,token_limit",
+    [
+        ("modified", 200, None),
+        ("refused", 400, None),
+        ("refused", 503, None),
+        ("refused", 400, 10),
+        ("refused", 503, 10),
+    ],
+    ids=[
+        "modified",
+        "refused 400",
+        "refused 503",
+        "refused 400 past a token limit",
+        "refused 503 past a token limit",
+    ],
+)
+def test_a_continued_google_reply_whose_later_turn_the_sidecar_changes_fails(
+    decision: str,
+    status: int,
+    streaming: bool,
+    token_limit: int | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Gemini continues a reply that holds a call, and the sidecar, judging the
+    # continuation on its own, changes a call's arguments in its turn or
+    # refuses the turn. Applied to the whole reply, either would drop the
+    # first request's call.
+    modified = {"id": "call_2", "function": "weather", "arguments": {"city": "Oslo"}}
+    step = {
+        "stage": "tool_call",
+        "call": "call_2",
+        "decision": {"action": "modify", "modified": modified},
+    }
+    refusal = {
+        "stage": "tool_call",
+        "call": "call_1",
+        "decision": {"action": "reject", "message": "Tokyo is not allowed."},
+    }
+    withheld = {
+        "message": _turn_json(("call_1", "Tokyo")),
+        "results": {"call_1": "Tokyo is not allowed."},
+    }
+    later = (
+        # the sidecar wrote the change into the reply
+        Turn(
+            text="",
+            calls=[("call_2", "weather", {"city": "Oslo"})],
+            judgment={
+                "outcome": "proceed",
+                "steps": [step],
+                "proposed": {"message": _turn_json(("call_2", "Oslo")), "results": {}},
+            },
+        )
+        if decision == "modified"
+        else Turn(
+            status=status,
+            judgment={
+                "outcome": "reject",
+                "steps": [refusal],
+                "withheld": withheld,
+                # a bill unlike a reply's, so that it is told apart
+                "usage": {"input_tokens": 5, "output_tokens": 4, "total_tokens": 9},
+            },
+        )
+    )
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                text="Part one.",
+                calls=[("call_0", "weather", {"city": "Paris"})],
+                stop_reason="CONTINUATION",
+            ),
+            later,
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=streaming)
+    _LOOKED_UP.clear()
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=[use_tools(weather()), generate()],
+        token_limit=token_limit,
+    )
+
+    [log] = eval(task, model=model, max_retries=0, display="none", fail_on_error=False)
+
+    # the call fails, no call runs, and both requests were billed: the first
+    # reply's 7 tokens, and the second reply's 7 or the refusal's 9
+    assert log.samples is not None
+    [sample] = log.samples
+    if token_limit is None:
+        assert sample.error is not None
+        assert "continued this model call's reply" in sample.error.message
+    else:
+        # the sample ends on the limit those tokens cross
+        assert sample.error is None
+        assert sample.limit is not None and sample.limit.type == "token"
+    assert len(stand_in.model_calls) == 2
+    assert _LOOKED_UP == []
+    assert _total_tokens(sample) == (14 if decision == "modified" else 16)
+    # what the sidecar decided is recorded
+    decided = ("call_2", "modify") if decision == "modified" else ("call_1", "reject")
+    assert [(e.step_id, e.action) for e in _sentinel_events(sample)] == [decided]
+
+
+# the usage of the call's first request crosses a token limit, or there is none
+@pytest.mark.parametrize("token_limit", [None, 5], ids=["no limit", "token limit"])
+def test_a_google_call_whose_later_request_couldnt_be_judged_counts_the_requests_before_it(
+    token_limit: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Gemini continues a cut-off turn, and the sidecar couldn't judge the
+    # continuation. The sample fails, or ends on a token limit that the first
+    # request's tokens cross.
+    stand_in = StandInSidecar(
+        turns=[Turn(text="Part one.", stop_reason="CONTINUATION"), Turn(status=400)],
+        methods={
+            "request_result": _answers(
+                {
+                    "records": "held",
+                    "state": "not_judged",
+                    "reason": "time_limit",
+                    "stages": [
+                        {
+                            "stage": "model_output",
+                            "judged": False,
+                            "reason": "time_limit",
+                        }
+                    ],
+                }
+            )
+        },
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=False)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate(), token_limit=token_limit),
+        model=model,
+        display="none",
+    )
+
+    # the first request's reply was billed, and counts
+    assert log.samples is not None
+    [sample] = log.samples
+    if token_limit is None:
+        assert sample.error is not None
+        assert "SidecarNotJudgedError" in sample.error.message
+    else:
+        # the sample ends on the limit those tokens cross
+        assert sample.error is None
+        assert sample.limit is not None and sample.limit.type == "token"
+    assert len(stand_in.model_calls) == 2
+    assert _total_tokens(sample) == 7
+    # the stage the sidecar didn't judge is recorded
+    assert [(e.stage, e.status) for e in _sentinel_events(sample)] == [
+        ("model_output", "unjudged")
+    ]
 
 
 # a refusal Inspect doesn't retry (400), or one it would retry (503) once no

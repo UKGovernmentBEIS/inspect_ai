@@ -293,6 +293,29 @@ class ReceivedCall:
         """
         self.fetch_sent = False
         """Whether the latest attempt sent a fetch to the sidecar's judged-reply path."""
+        self.send_bodies: list[bytes] = []
+        """A digest of the body of each request the latest send has made, in order, each once.
+
+        A provider's code can make more than one request in a send, such as a
+        continuation of a reply that stopped short. The SDK's retries of a
+        request have its body, so they add nothing. The request the sidecar
+        paused is the send's last.
+        """
+        self.earlier_usage: ModelUsage | None = None
+        """What the provider billed for the requests of the latest send before the one that returned its error, if its code reported it.
+
+        A refusal of a later request, such as a continuation, counts it with what the refused request billed.
+        """
+        self.reply_continued = False
+        """Whether the latest request of the latest send continued the reply of the one before it, as Gemini's continuation of a reply that stopped short does.
+
+        The sidecar judges each request on its own, so a decision that changes or refuses the turn of such a request can't be applied to the whole reply.
+        """
+        self.earlier_input_context_tokens: int | None = None
+        """The input size of the latest send's first request, if its code reported it with `earlier_usage`.
+
+        A refusal of a later request gives it as its input's context size, which the summed usage overstates.
+        """
         self.resent = False
         """Whether the latest attempt has resent the request for the provider.
 
@@ -477,6 +500,10 @@ def begin_attempt() -> None:
         received.judgment = None
         received.fetching = False
         received.fetch_body = None
+        received.send_bodies = []
+        received.earlier_usage = None
+        received.earlier_input_context_tokens = None
+        received.reply_continued = False
         received.reply_fetch_tried = False
         received.fetch_sent = False
         received.resent = False
@@ -516,6 +543,51 @@ def request_id_to_reuse() -> str | None:
     if received is None or received.request_id is not None:
         return None
     return received.reviewed_request_id
+
+
+def record_request_body(request: Any) -> None:
+    """Record the body of a request of the current agent call as it is sent, once for each body.
+
+    Args:
+        request: The request about to be sent, as the SDK's HTTP client built it.
+    """
+    received = _received.get()
+    if received is None or received.request_id is None:
+        return
+    from inspect_ai.model._providers.util.hooks import HttpHooks
+
+    if request.headers.get(HttpHooks.REQUEST_ID_HEADER) != received.request_id:
+        return
+    body = _body_digest(request)
+    if body not in received.send_bodies:
+        received.send_bodies.append(body)
+
+
+def report_earlier_usage(
+    usage: ModelUsage | None, input_context_tokens: int | None
+) -> None:
+    """Report what the provider billed for the requests of the current send that have returned a response.
+
+    A provider whose code makes more than one request in a send, such as a continuation of a reply, reports it as each request returns, so that a sidecar's refusal of a later request is counted with the requests before it.
+
+    Args:
+        usage: What the requests that returned a response billed, in total.
+        input_context_tokens: The input size of the send's first request.
+    """
+    received = _received.get()
+    if received is not None:
+        received.earlier_usage = usage
+        received.earlier_input_context_tokens = input_context_tokens
+
+
+def report_continued(continued: bool) -> None:
+    """Report whether the request the provider's code is about to send continues the reply of the one before it.
+
+    A provider whose code continues a reply that stopped short in a further request, as Google's does, reports it before each request of a send.
+    """
+    received = _received.get()
+    if received is not None:
+        received.reply_continued = continued
 
 
 def route_fetch_to_sidecar(request: Any) -> None:

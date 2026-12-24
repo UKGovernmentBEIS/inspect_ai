@@ -12,6 +12,8 @@ from ._endpoint import Sidecar
 from ._received import ReceivedCall
 
 if TYPE_CHECKING:
+    from inspect_ai.model._model import Model
+
     from ._lookup import Looked
 
 logger = getLogger(__name__)
@@ -246,6 +248,51 @@ def record_refusal_reports(
     """
     if received.looked is not None:
         record_sidecar_reports(received, received.looked, sidecar, generate_id)
+
+
+def count_billed_usage_then_record(
+    model: "Model",
+    received: ReceivedCall,
+    sidecar: Sidecar | None,
+    generate_id: str,
+    *,
+    record: bool,
+    record_past_limit: bool,
+) -> None:
+    """Count the usage of a call whose request ended on an error, and write what the sidecar said of the call into the transcript where the caller asks for it.
+
+    The usage is what the provider reported for the requests of the call that it answered, and what the sidecar reported for a reply it refused. It counts whether or not the call failed. The count comes first. Where `record` is set, the reports are written after it. Where the usage takes the sample past a limit and `record_past_limit` is set, the reports are written before the limit ends the sample.
+
+    Args:
+        model: The model called.
+        received: The call.
+        sidecar: The sidecar the call went through, or None, where there are no reports to write.
+        generate_id: The id the reports' events are tied to.
+        record: Whether the reports are written here, as for a call that ends on its error. They aren't for a refusal the agent is handed, whose reports are written as its turn is acted on.
+        record_past_limit: Whether the reports are written where the usage takes the sample past a limit, which ends the sample before any turn is acted on.
+
+    Raises:
+        LimitExceededError: If the usage takes the sample past a token or cost limit.
+    """
+    from inspect_ai.model._model import record_and_check_model_usage
+    from inspect_ai.util._limit import LimitExceededError
+
+    from ._act import refused_usage
+
+    def record_reports() -> None:
+        if sidecar is not None:
+            record_refusal_reports(received, sidecar, generate_id)
+
+    billed = refused_usage(received)
+    if billed is not None:
+        try:
+            record_and_check_model_usage(model, billed, role=model.role)
+        except LimitExceededError:
+            if record_past_limit:
+                record_reports()
+            raise
+    if record:
+        record_reports()
 
 
 def record_cancelled_call(
