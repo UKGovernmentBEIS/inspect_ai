@@ -618,6 +618,123 @@ async def test_revised_final_answer_validates_separated_choices(
         assert score is not None and score.value == CORRECT
 
 
+@pytest.mark.parametrize("multiple_correct", [False, True])
+@pytest.mark.parametrize("marker", ["$", "**"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("suffix", ["", "They wrote ANSWER: B."])
+@pytest.mark.parametrize("prefix", ["", "ANSWER: B\n"])
+async def test_opening_marker_wrap_preserves_choice_list(
+    multiple_correct: bool, marker: str, newline: str, suffix: str, prefix: str
+) -> None:
+    completion = f"{prefix}ANSWER: {marker}A{marker}, {marker}{newline}C{marker}"
+    if suffix:
+        completion += newline + suffix
+    state = simple_task_state(
+        choices=["Berlin", "Madrid", "Paris"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    result = await multiple_choice(cot=True, multiple_correct=multiple_correct)(
+        state=state, generate=generate_for_multiple_correct(completion)
+    )
+    assert choices_marked_correct(result.choices) == (
+        {"Berlin", "Paris"} if multiple_correct else set()
+    )
+    for target in ("A", "B"):
+        score = await choice()(result, Target(target))
+        assert score is not None and score.value == INCORRECT
+    if multiple_correct:
+        score = await choice()(result, Target("A, C"))
+        assert score is not None and score.value == CORRECT
+
+
+@pytest.mark.parametrize("multiple_correct", [False, True])
+@pytest.mark.parametrize(
+    ("completion", "expected"),
+    [
+        ("ANSWER: $\nA$, **\nC\n**", {"A", "C"}),
+        ("ANSWER: $A$, ** \r\n  C**. Another ANSWER: B.", {"A", "C"}),
+        ("ANSWER: $A$, $\nC$ / **B**", {"A", "B", "C"}),
+        ("ANSWER: $A$ / $\nC$", {"A", "C"}),
+        ("ANSWER: $A$, $\nC$, **\nB**", {"A", "B", "C"}),
+        ("ANSWER: **A**, $\nZ$", set()),
+        ("ANSWER: $\nC$\nThey wrote $ANSWER: B$.", {"C"}),
+        ("ANSWER: $A$, $\n12$", {"A", "12"}),
+    ],
+)
+async def test_opening_marker_wrap_boundary_cases(
+    multiple_correct: bool, completion: str, expected: set[str]
+) -> None:
+    # The invalid Z example has only three choices; the numeric example
+    # intentionally crosses the alphabetic/numeric choice boundary.
+    choice_count = 38 if "12" in expected else 3
+    choices = [answer_character(i) for i in range(choice_count)]
+    state = simple_task_state(
+        choices=choices,
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    result = await multiple_choice(cot=True, multiple_correct=multiple_correct)(
+        state=state, generate=generate_for_multiple_correct(completion)
+    )
+    assert choices_marked_correct(result.choices) == (
+        expected if multiple_correct or len(expected) == 1 else set()
+    )
+
+
+@pytest.mark.parametrize("multiple_correct", [False, True])
+@pytest.mark.parametrize("marker", ["$", "**"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("punctuation", ["!", "?"])
+async def test_opening_marker_wrap_with_punctuation(
+    multiple_correct: bool, marker: str, newline: str, punctuation: str
+) -> None:
+    completion = (
+        f"ANSWER:{newline}{marker}A{marker}, {marker}{newline}C{marker}"
+        f"{punctuation}{newline}They wrote ANSWER: B."
+    )
+    state = simple_task_state(
+        choices=["A", "B", "C"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    result = await multiple_choice(cot=True, multiple_correct=multiple_correct)(
+        state=state, generate=generate_for_multiple_correct(completion)
+    )
+    assert choices_marked_correct(result.choices) == (
+        {"A", "C"} if multiple_correct else set()
+    )
+    score = await choice()(result, Target("A"))
+    assert score is not None and score.value == INCORRECT
+
+
+@pytest.mark.parametrize("multiple_correct", [False, True])
+@pytest.mark.parametrize(
+    "revision",
+    [
+        "  ANSWER: $A$, $\nC$",
+        "FINAL ANSWER: **A**, **\nC**",
+        "**ANSWER: $A$, $\nC$**",
+        "$ANSWER: **A**, **\nC**$",
+        "ANSWER: $A$, $\nC$ (both)",
+    ],
+)
+@pytest.mark.parametrize("later_revision", [False, True])
+async def test_opening_marker_wrap_preserves_revision_precedence(
+    multiple_correct: bool, revision: str, later_revision: bool
+) -> None:
+    completion = f"ANSWER: B\n{revision}\nThey wrote ANSWER: B."
+    if later_revision:
+        completion += "\nANSWER: D"
+    state = simple_task_state(
+        choices=["A", "B", "C", "D"],
+        messages=[ChatMessageUser(content="What's the answer?", source="input")],
+    )
+    result = await multiple_choice(cot=True, multiple_correct=multiple_correct)(
+        state=state, generate=generate_for_multiple_correct(completion)
+    )
+    assert choices_marked_correct(result.choices) == (
+        {"D"} if later_revision else ({"A", "C"} if multiple_correct else set())
+    )
+
+
 def test_revised_final_answer_eval_scores(tmp_path: Path) -> None:
     completion = "ANSWER: B\nLet me reconsider.\n**ANSWER: C**"
     task = Task(

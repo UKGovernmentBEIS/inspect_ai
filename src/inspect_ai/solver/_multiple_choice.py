@@ -79,6 +79,40 @@ def prompt(question: str, choices: Choices, template: str) -> str:
     )
 
 
+# The same line prefixes are used for wrapper normalization and revision
+# selection. Once a list starts, separator-delimited items keep an enclosing
+# answer marker from being interpreted as another choice.
+_ANSWER_WRAPPER = r"(?:\*{1,2}|__|`|[$]{1,2})[ \t]*+"
+_ANSWER_PREFIX = (
+    rf"^[ \t]*+(?:{_ANSWER_WRAPPER})?(?:final[ \t]++(?:{_ANSWER_WRAPPER})?)?"
+)
+_LABELS = r"[A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?"
+_WRAPPED_CHOICE = rf"(?P<marker>\$|\*\*)\s*(?P<labels>{_LABELS})\s*(?P=marker)"
+_ANSWER_ITEM = rf"(?:[A-Za-z\d]++|\$\s*{_LABELS}\s*\$|\*\*\s*{_LABELS}\s*\*\*)"
+_WRAPPED_ANSWER_LINE = re.compile(
+    rf"(?P<prefix>{_ANSWER_PREFIX}ANSWER[ \t]*+:\s*+)"
+    rf"(?P<choices>{_ANSWER_ITEM}(?:[ ,/&;+|]++{_ANSWER_ITEM})*+[ ,]*+)"
+    r"(?:(?P<punctuation>[ \t]*+[!?])|"
+    r"(?=[ \t]*+(?:[.(]|(?:\*{1,2}|__|`|[$]{1,2})?[.!?]?[ \t]*+\r?$)))",
+    flags=re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _normalize_wrapped_answer_line(match: re.Match[str]) -> str:
+    labels = match.group("choices")
+    punctuation = match.group("punctuation") or ""
+    # A newline inside this list can only occur in a balanced wrapper.
+    # Treat its terminal ! or ? like a period in the normalized line, but
+    # leave ordinary non-wrapped answer punctuation and precedence alone.
+    if punctuation and "\n" in labels:
+        punctuation = punctuation[:-1] + "."
+    return (
+        match.group("prefix")
+        + re.sub(_WRAPPED_CHOICE, r"\g<labels>", labels)
+        + punctuation
+    )
+
+
 def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
     """
     Convenience function for extracting answers from the state output.
@@ -90,6 +124,12 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
     However, if the answer isn't in the expected format the model has
     failed in the task so we'll ultimately just mark it as incorrect
     """
+    # Normalize complete answer lists first, where balanced wrappers can
+    # safely span an opening newline without consuming a later prose mention.
+    completion = _WRAPPED_ANSWER_LINE.sub(
+        _normalize_wrapped_answer_line, state.output.completion
+    )
+
     # Remove wrappers before matching so trailing text still reaches the lenient fallback.
     # Require content on the opening line so a closing marker cannot pair
     # with prose on the next line. The closing marker itself may wrap.
@@ -98,7 +138,7 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
     completion = re.sub(
         r"\x24[^\S\r\n]*([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)\s*\x24",
         r"\1",
-        state.output.completion,
+        completion,
     )
     completion = re.sub(
         r"\*\*[^\S\r\n]*([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)\s*\*\*",
@@ -133,8 +173,7 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
     end = r"(?:[^\w]|$)"
     start = 0
     if last_strict:
-        wrapper = r"(?:\*{1,2}|__|`|\${1,2})[ \t]*+"
-        prefix = rf"^[ \t]*+(?:{wrapper})?(?:final[ \t]++(?:{wrapper})?)?"
+        prefix = _ANSWER_PREFIX
         # Unlike other wrappers, closing underscores are word characters.
         end = r"(?:[^\w]|__(?=[.!?]?[ \t]*+\r?$)|$)"
         start = last_strict.start() + 1
