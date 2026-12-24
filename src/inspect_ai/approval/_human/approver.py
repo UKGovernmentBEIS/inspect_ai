@@ -140,6 +140,6 @@ async def _read_human_choice(request: ApprovalRequest) -> Approval:
             request.choices,
         )
     except NotImplementedError:
-        return console_approval(
+        return await console_approval(
             request.message, request.view, request.choices, request.call
         )

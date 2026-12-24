@@ -28,7 +28,7 @@ class Surface:
         async def panel(*args: object, **kwargs: object) -> Approval:
             raise NotImplementedError
 
-        def console(
+        async def console(
             message: str, view: ToolCallView, choices: list[str], *args: object
         ) -> Approval:
             self.views.append(view)
@@ -216,6 +216,7 @@ async def test_console_reviewer_waits_for_explicit_termination(
 ) -> None:
     from inspect_ai._display.core.active import clear_task_screen, init_task_screen
     from inspect_ai._display.core.display import TaskScreen
+    from inspect_ai.approval._human import console as console_module
 
     async def no_acp(**kwargs: object) -> Approval | None:
         return None
@@ -226,7 +227,10 @@ async def test_console_reviewer_waits_for_explicit_termination(
     answers = iter(["", "t"])  # the operator hits Enter, then types t
     monkeypatch.setattr(acp_module, "request_human_approval_via_acp", no_acp)
     monkeypatch.setattr(human_module, "panel_approval", no_panel)
-    monkeypatch.setattr("builtins.input", lambda *args: next(answers))
+    monkeypatch.setattr(
+        console_module, "_read_stdin_chunk", lambda: (next(answers) + "\n").encode()
+    )
+    monkeypatch.setattr(console_module, "_stdin", console_module._StdinLines())
     init_task_screen(TaskScreen())
     try:
         decided = await review(human_reviewer(choices=["terminate"]))
