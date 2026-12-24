@@ -459,3 +459,10 @@
     Synthetic tool-execution reference using AIGov Core's signed authorization and independent SQLite state readback in Inspect evaluations.
   author: "[AIGovDev](https://github.com/AIGovDev)"
   categories: ["Tooling"]
+
+- name: "[EffectProbe](https://github.com/plasticmemories-0823/effectprobe/blob/main/docs/inspect.md)"
+  description: |
+    Tests how agents recover when a dispatch tool times out before or after sending a parcel.
+    The scorer compares tool calls and final reports with a simulated ledger to flag unsafe retries, duplicate dispatches and unsupported claims of success.
+  author: "[infinity0823](https://github.com/plasticmemories-0823)"
+  categories: ["Tooling"]
