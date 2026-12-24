@@ -1314,6 +1314,381 @@ async def test_model_proxy_responses_streaming(
 
 
 @pytest.mark.asyncio
+async def test_model_proxy_responses_streaming_logprobs() -> None:
+    """Streaming Responses API carries aligned logprobs on delta, done, and final response."""
+    tokens = [
+        ("Streaming", -0.1, [("Streaming", -0.1), ("Sending", -2.0)]),
+        (" aligned", -0.2, [(" aligned", -0.2)]),
+        (" token", -0.3, [(" token", -0.3)]),
+        (" probabilities", -0.4, [(" probabilities", -0.4)]),
+        (" across", -0.5, [(" across", -0.5)]),
+        (" multiple", -0.6, [(" multiple", -0.6)]),
+        (" simulated", -0.7, [(" simulated", -0.7)]),
+        (" delta", -0.8, [(" delta", -0.8)]),
+        (" chunks!", -0.9, [(" chunks!", -0.9)]),
+    ]
+    full_text = "".join(tok for tok, _, _ in tokens)
+    assert len(full_text) > 48
+    wire_logprobs = [
+        {
+            "token": tok,
+            "bytes": list(tok.encode("utf-8")),
+            "logprob": lp,
+            "top_logprobs": [
+                {
+                    "token": top_tok,
+                    "bytes": list(top_tok.encode("utf-8")),
+                    "logprob": top_lp,
+                }
+                for top_tok, top_lp in tops
+            ],
+        }
+        for tok, lp, tops in tokens
+    ]
+
+    responses_queue = [
+        {
+            "id": "resp_stream_lp",
+            "object": "response",
+            "created_at": 1700000000,
+            "model": "gpt-4o",
+            "status": "completed",
+            "output": [
+                {
+                    "id": "msg_stream_lp",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": full_text,
+                            "annotations": [],
+                            "logprobs": wire_logprobs,
+                        }
+                    ],
+                }
+            ],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        },
+        {
+            "id": "resp_stream_no_lp",
+            "object": "response",
+            "created_at": 1700000001,
+            "model": "gpt-4o",
+            "status": "completed",
+            "output": [
+                {
+                    "id": "msg_stream_no_lp",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "Plain reply",
+                            "annotations": [],
+                            "logprobs": [],
+                        }
+                    ],
+                }
+            ],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        },
+    ]
+
+    async def mock_bridge_service(method: str, **params: Any) -> dict[str, Any]:
+        assert method == "generate_responses"
+        return responses_queue.pop(0)
+
+    server = await model_proxy_server(
+        port=0, call_bridge_model_service_async=mock_bridge_service
+    )
+    server.server = await asyncio.start_server(
+        server._handle_client, server.host, server.port
+    )
+    port = server.server.sockets[0].getsockname()[1]
+    base_url = f"http://127.0.0.1:{port}"
+
+    try:
+        client = AsyncOpenAI(base_url=f"{base_url}/v1", api_key="test")
+
+        # 1. Stream with populated logprobs across multiple chunks
+        delta_events: list[Any] = []
+        done_events: list[Any] = []
+        async with client.responses.stream(
+            model="gpt-4o",
+            input="Stream with logprobs",
+        ) as stream:
+            async for event in stream:
+                if event.type == "response.output_text.delta":
+                    delta_events.append(event)
+                elif event.type == "response.output_text.done":
+                    done_events.append(event)
+            final_response = await stream.get_final_response()
+
+        assert len(delta_events) >= 2
+        assert "".join(e.delta for e in delta_events) == full_text
+        for event in delta_events:
+            assert "".join(lp.token for lp in event.logprobs) == event.delta
+
+        flattened_delta_lps = [
+            (
+                lp.token,
+                lp.logprob,
+                [(t.token, t.logprob) for t in (lp.top_logprobs or [])],
+            )
+            for event in delta_events
+            for lp in event.logprobs
+        ]
+        assert flattened_delta_lps == tokens
+
+        assert len(done_events) == 1
+        assert done_events[0].text == full_text
+        assert [
+            (
+                lp.token,
+                lp.logprob,
+                [(t.token, t.logprob) for t in (lp.top_logprobs or [])],
+            )
+            for lp in done_events[0].logprobs
+        ] == tokens
+
+        assert len(final_response.output) == 1
+        final_msg = final_response.output[0]
+        assert final_msg.type == "message"
+        final_text = final_msg.content[0]
+        assert isinstance(final_text, ResponseOutputText)
+        assert final_text.text == full_text
+        assert final_text.logprobs is not None
+        assert [lp.model_dump() for lp in final_text.logprobs] == wire_logprobs
+
+        # 2. Stream without logprobs preserves empty logprobs lists
+        no_lp_deltas: list[Any] = []
+        no_lp_dones: list[Any] = []
+        async with client.responses.stream(
+            model="gpt-4o",
+            input="Stream without logprobs",
+        ) as stream2:
+            async for event in stream2:
+                if event.type == "response.output_text.delta":
+                    no_lp_deltas.append(event)
+                elif event.type == "response.output_text.done":
+                    no_lp_dones.append(event)
+            final_no_lp = await stream2.get_final_response()
+
+        assert all(e.logprobs == [] for e in no_lp_deltas)
+        assert len(no_lp_dones) == 1
+        assert no_lp_dones[0].logprobs == []
+        final_msg2 = final_no_lp.output[0]
+        assert final_msg2.type == "message"
+        final_text2 = final_msg2.content[0]
+        assert isinstance(final_text2, ResponseOutputText)
+        assert final_text2.logprobs == []
+    finally:
+        if server.server:
+            server.server.close()
+            await server.server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_model_proxy_responses_streaming_split_utf8_logprobs() -> None:
+    """Split UTF-8 BPE tokens align via token bytes across chunks, and invalid bytes fall back cleanly."""
+    prefix = "Streaming split UTF-8 characters across chunk: "  # 47 chars
+    e_acute = "é".encode("utf-8")
+    euro = "€".encode("utf-8")
+    rocket = "🚀".encode("utf-8")
+    suffix = " end!"
+    full_text = f"{prefix}é€🚀{suffix}"
+    assert len(prefix) == 47
+
+    split_wire_logprobs: list[dict[str, Any]] = [
+        {
+            "token": prefix,
+            "bytes": list(prefix.encode("utf-8")),
+            "logprob": -0.1,
+            "top_logprobs": [
+                {
+                    "token": prefix,
+                    "bytes": list(prefix.encode("utf-8")),
+                    "logprob": -0.1,
+                }
+            ],
+        },
+        {"token": "\ufffd", "bytes": [e_acute[0]], "logprob": -0.2, "top_logprobs": []},
+        {
+            "token": "\ufffd",
+            "bytes": [e_acute[1]],
+            "logprob": -0.25,
+            "top_logprobs": [],
+        },
+        {"token": "\ufffd", "bytes": [euro[0]], "logprob": -0.3, "top_logprobs": []},
+        {"token": "\ufffd", "bytes": [euro[1]], "logprob": -0.35, "top_logprobs": []},
+        {"token": "\ufffd", "bytes": [euro[2]], "logprob": -0.4, "top_logprobs": []},
+        {"token": "\ufffd", "bytes": [rocket[0]], "logprob": -0.5, "top_logprobs": []},
+        {"token": "\ufffd", "bytes": [rocket[1]], "logprob": -0.55, "top_logprobs": []},
+        {"token": "\ufffd", "bytes": [rocket[2]], "logprob": -0.6, "top_logprobs": []},
+        {"token": "\ufffd", "bytes": [rocket[3]], "logprob": -0.65, "top_logprobs": []},
+        {
+            "token": suffix,
+            "bytes": list(suffix.encode("utf-8")),
+            "logprob": -0.7,
+            "top_logprobs": [
+                {
+                    "token": suffix,
+                    "bytes": list(suffix.encode("utf-8")),
+                    "logprob": -0.7,
+                }
+            ],
+        },
+    ]
+
+    responses_queue = [
+        {
+            "id": "resp_split_utf8",
+            "object": "response",
+            "created_at": 1700000010,
+            "model": "gpt-4o",
+            "status": "completed",
+            "output": [
+                {
+                    "id": "msg_split_utf8",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": full_text,
+                            "annotations": [],
+                            "logprobs": split_wire_logprobs,
+                        }
+                    ],
+                }
+            ],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        },
+        {
+            "id": "resp_bad_bytes",
+            "object": "response",
+            "created_at": 1700000011,
+            "model": "gpt-4o",
+            "status": "completed",
+            "output": [
+                {
+                    "id": "msg_bad_bytes",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "Fallback",
+                            "annotations": [],
+                            "logprobs": [
+                                {
+                                    "token": "\ufffd",
+                                    "bytes": [0xFF, 0xFE],
+                                    "logprob": -0.5,
+                                    "top_logprobs": [],
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+            "parallel_tool_calls": True,
+            "tool_choice": "auto",
+            "tools": [],
+        },
+    ]
+
+    async def mock_bridge_service(method: str, **params: Any) -> dict[str, Any]:
+        assert method == "generate_responses"
+        return responses_queue.pop(0)
+
+    server = await model_proxy_server(
+        port=0, call_bridge_model_service_async=mock_bridge_service
+    )
+    server.server = await asyncio.start_server(
+        server._handle_client, server.host, server.port
+    )
+    port = server.server.sockets[0].getsockname()[1]
+    base_url = f"http://127.0.0.1:{port}"
+
+    try:
+        client = AsyncOpenAI(base_url=f"{base_url}/v1", api_key="test")
+
+        # 1. Split UTF-8 tokens across chunk boundary
+        delta_events: list[Any] = []
+        done_events: list[Any] = []
+        async with client.responses.stream(
+            model="gpt-4o",
+            input="Stream split UTF-8",
+        ) as stream:
+            async for event in stream:
+                if event.type == "response.output_text.delta":
+                    delta_events.append(event)
+                elif event.type == "response.output_text.done":
+                    done_events.append(event)
+            final_response = await stream.get_final_response()
+
+        assert len(delta_events) >= 2
+        assert "".join(e.delta for e in delta_events) == full_text
+        for event in delta_events:
+            assert "\ufffd" not in event.delta
+            assert len(event.logprobs) > 0
+
+        expected_pairs = [(lp["token"], lp["logprob"]) for lp in split_wire_logprobs]
+        assert [
+            (lp.token, lp.logprob) for event in delta_events for lp in event.logprobs
+        ] == expected_pairs
+        assert len(done_events) == 1
+        assert done_events[0].text == full_text
+        assert [(lp.token, lp.logprob) for lp in done_events[0].logprobs] == (
+            expected_pairs
+        )
+
+        final_msg = final_response.output[0]
+        assert final_msg.type == "message"
+        final_text = final_msg.content[0]
+        assert isinstance(final_text, ResponseOutputText)
+        assert final_text.text == full_text
+        assert final_text.logprobs is not None
+        assert [lp.model_dump() for lp in final_text.logprobs] == split_wire_logprobs
+
+        # 2. Invalid UTF-8 bytes fall back cleanly without crashing
+        bad_deltas: list[Any] = []
+        bad_dones: list[Any] = []
+        async with client.responses.stream(
+            model="gpt-4o",
+            input="Stream invalid bytes",
+        ) as stream2:
+            async for event in stream2:
+                if event.type == "response.output_text.delta":
+                    bad_deltas.append(event)
+                elif event.type == "response.output_text.done":
+                    bad_dones.append(event)
+            final2 = await stream2.get_final_response()
+
+        assert "".join(e.delta for e in bad_deltas) == "Fallback"
+        assert all(e.logprobs == [] for e in bad_deltas)
+        assert len(bad_dones) == 1
+        assert bad_dones[0].logprobs == []
+        assert final2.output[0].type == "message"
+    finally:
+        if server.server:
+            server.server.close()
+            await server.server.wait_closed()
+
+
+@pytest.mark.asyncio
 async def test_model_proxy_responses_with_tool_calls(
     proxy_server: tuple[AsyncHTTPServer, str],
 ) -> None:
