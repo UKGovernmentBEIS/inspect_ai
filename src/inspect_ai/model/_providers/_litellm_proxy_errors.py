@@ -22,7 +22,6 @@ from .._model_output import ModelOutput, StopDetails
 from .._openai import CONTEXT_LENGTH_EXCEEDED_MESSAGE, openai_refusal_model_output
 
 CONTEXT_WINDOW_MARKERS = (
-    "litellm.contextwindowexceedederror",
     "context_length_exceeded",
     "maximum context length",  # openai (legacy), deepseek, vllm
     "exceeds the context window",  # openai
@@ -54,15 +53,24 @@ _TRAILER_ANY = re.compile(
 _STATUS_PREFIX = re.compile(r"Error code:[ \t]*\d+[ \t]*-[ \t]*")
 # `litellm.BadRequestError: ContextWindowExceededError: ` ...
 _ERROR_CLASSES = re.compile(r"(?:(?:litellm\.)?\w+Error:[ \t]*)+")
+_SINGLE_ERROR_CLASS = re.compile(r"((?:litellm\.)?\w+Error):[ \t]*")
 # non-400/422 LiteLLM error classes that must not be reclassified as refusals
-_NON_BAD_REQUEST_CLASSES = re.compile(
-    r"\b(?:PermissionDenied|Authentication|RateLimit|InternalServer|"
-    r"ServiceUnavailable|APITimeout|APIConnection|NotFound)Error\b",
-    re.IGNORECASE,
+_NON_BAD_REQUEST_CLASS_NAMES = frozenset(
+    {
+        "permissiondeniederror",
+        "authenticationerror",
+        "ratelimiterror",
+        "internalservererror",
+        "serviceunavailableerror",
+        "apitimeouterror",
+        "apiconnectionerror",
+        "notfounderror",
+    }
 )
 # `AnthropicError - `, `BedrockException: us-east-1 - `, `OpenAIException: {...}`
 _PROVIDER_PREFIX = re.compile(
-    r"\w+(?:Exception|Error)\b(?:[^\n{]*?[ \t]-[ \t]*|:[ \t]*(?=[{\[]|b['\"]))"
+    r"(\w+(?:Exception|Error))\b"
+    r"(?:[^\n{]*?[ \t]-[ \t]*|:[ \t]*(?:\r?\n[ \t]*)?(?=[{\[]|b['\"]|\"[ \t]*[{\[]))"
 )
 _BYTES_REPR = re.compile(r"^b(['\"])(.*)\1$", re.DOTALL)
 _JSON_DECODER = json.JSONDecoder(strict=False)
@@ -76,11 +84,13 @@ class _PrimarySplit(NamedTuple):
 class _PrefixSplit(NamedTuple):
     prefix: str
     rest: str
+    classes: tuple[str, ...] = ()
 
 
 class _DecodedDict(NamedTuple):
     body: dict[Any, Any]
     trailer: str
+    classes: tuple[str, ...] = ()
 
 
 class _OpenAIErrorFields(NamedTuple):
@@ -95,16 +105,18 @@ class PrimaryErrorDetails(NamedTuple):
 
 class _JsonErrorFields(NamedTuple):
     message: str | None
+    nested_body: dict[Any, Any] | None
     code: str | None
     error_type: str | None
     param: str | None
     has_message_key: bool
     has_code_key: bool
     has_provider_specific_fields: bool
+    psf_has_code: bool
 
 
 class _ParsedLiteLLMError(NamedTuple):
-    trusted_prefix: str
+    trusted_classes: tuple[str, ...]
     primary_message: str
     code: str | None
     error_type: str | None
@@ -181,14 +193,13 @@ def litellm_error_model_output(
             so blocked API keys are not treated as refusals).
     """
     parsed = _parse_litellm_error(message)
-    trusted_classes = _trusted_exception_classes(parsed)
-    trusted_lowered = trusted_classes.lower()
+    trusted_class_names = _trusted_exception_class_names(parsed)
     primary = parsed.primary_message
     primary_lowered = primary.lower()
 
     # Match explicit LiteLLM exception classes before broad upstream substrings
     # (e.g. `"input length"`) so a mapped refusal cannot be reclassified.
-    if "litellm.contextwindowexceedederror" in trusted_lowered:
+    if "litellm.contextwindowexceedederror" in trusted_class_names:
         content = upstream_message(message, fallback=CONTEXT_LENGTH_EXCEEDED_MESSAGE)
         return ModelOutput.from_content(
             model=model_name,
@@ -196,7 +207,7 @@ def litellm_error_model_output(
             stop_reason="model_length",
             error=content,
         )
-    if any(marker in trusted_lowered for marker in CONTENT_POLICY_MARKERS):
+    if any(marker in trusted_class_names for marker in CONTENT_POLICY_MARKERS):
         content = upstream_message(message)
         return ModelOutput.from_content(
             model=model_name,
@@ -212,7 +223,7 @@ def litellm_error_model_output(
             stop_reason="content_filter",
             stop_details=StopDetails(type="refusal", explanation=content),
         )
-    if not openai_classification or _NON_BAD_REQUEST_CLASSES.search(trusted_classes):
+    if not openai_classification or _has_non_bad_request_class(trusted_class_names):
         return None
     if any(marker in primary_lowered for marker in CONTEXT_WINDOW_MARKERS):
         content = upstream_message(message, fallback=CONTEXT_LENGTH_EXCEEDED_MESSAGE)
@@ -261,32 +272,82 @@ def with_upstream_refusals(completion: ChatCompletion) -> ChatCompletion:
 
 
 def _split_prefix(text: str) -> _PrefixSplit:
-    """Split leading LiteLLM/provider/status prefixes from the error body."""
+    """Split leading LiteLLM/provider/status prefixes and record exact class names."""
     pos = 0
     length = len(text)
+    classes: list[str] = []
     while pos < length and text[pos] in " \t":
         pos += 1
     while pos < length:
         advanced = False
-        for pattern in (_STATUS_PREFIX, _ERROR_CLASSES, _PROVIDER_PREFIX):
-            match = pattern.match(text, pos)
-            if match and match.end() > pos:
-                pos = match.end()
-                while pos < length and text[pos] in " \t":
-                    pos += 1
+        status_match = _STATUS_PREFIX.match(text, pos)
+        if status_match and status_match.end() > pos:
+            pos = status_match.end()
+            advanced = True
+        else:
+            class_match = _SINGLE_ERROR_CLASS.match(text, pos)
+            if class_match and class_match.end() > pos:
+                classes.append(class_match.group(1).lower())
+                pos = class_match.end()
                 advanced = True
+            else:
+                provider_match = _PROVIDER_PREFIX.match(text, pos)
+                if provider_match and provider_match.end() > pos:
+                    classes.append(provider_match.group(1).lower())
+                    pos = provider_match.end()
+                    advanced = True
         if not advanced:
             break
-    return _PrefixSplit(prefix=text[:pos], rest=text[pos:])
+        while pos < length and text[pos] in " \t":
+            pos += 1
+        # Allow a newline between stacked prefixes (or before a wrapped body),
+        # while preserving routing/fallback trailers that begin on a new line.
+        if (
+            pos < length
+            and text[pos] in "\r\n"
+            and _TRAILER_ANY.match(text, pos) is None
+        ):
+            nl_pos = pos
+            while nl_pos < length and text[nl_pos] in " \t\r\n":
+                nl_pos += 1
+            if nl_pos < length and (
+                text[nl_pos] in '{["'
+                or text.startswith(("b'", 'b"'), nl_pos)
+                or _STATUS_PREFIX.match(text, nl_pos) is not None
+                or _SINGLE_ERROR_CLASS.match(text, nl_pos) is not None
+                or _PROVIDER_PREFIX.match(text, nl_pos) is not None
+            ):
+                pos = nl_pos
+    return _PrefixSplit(prefix=text[:pos], rest=text[pos:], classes=tuple(classes))
 
 
 def _is_empty_or_trailer(after: str) -> bool:
-    stripped = after.lstrip(" \t")
-    if not stripped:
+    stripped_all = after.strip()
+    if not stripped_all:
         return True
+    stripped = after.lstrip(" \t")
     if _TRAILER_ANY.match(stripped) is not None:
         return True
-    return stripped.startswith(".") and _TRAILER_ANY.match(stripped[1:]) is not None
+    if stripped.startswith(".") and _TRAILER_ANY.match(stripped[1:]) is not None:
+        return True
+    return stripped_all.startswith(". Received Model Group=")
+
+
+def _is_strict_error_envelope(obj: dict[Any, Any]) -> bool:
+    return (
+        isinstance(obj.get("error"), dict)
+        or isinstance(obj.get("detail"), dict)
+        or "provider_specific_fields" in obj
+    )
+
+
+def _is_error_envelope_dict(obj: dict[Any, Any]) -> bool:
+    return (
+        _is_strict_error_envelope(obj)
+        or isinstance(obj.get("detail"), str)
+        or "message" in obj
+        or ("error" in obj and "code" in obj)
+    )
 
 
 def _scan_quoted_literal_end(text: str, start: int, quote: str) -> int | None:
@@ -345,7 +406,7 @@ def _decode_json_prefix(text: str) -> _DecodedDict | None:
     if not isinstance(obj, dict):
         return None
     after = text[end:]
-    if not _is_empty_or_trailer(after):
+    if not _is_empty_or_trailer(after) and not _is_strict_error_envelope(obj):
         return None
     return _DecodedDict(body=obj, trailer=after)
 
@@ -353,29 +414,25 @@ def _decode_json_prefix(text: str) -> _DecodedDict | None:
 def _decode_python_dict_prefix(text: str) -> _DecodedDict | None:
     """Decode a Python error-dict repr (e.g. from `str(openai.APIStatusError)`).
 
-    Accepts only error-envelope mappings (`"error"` is a dict, `"message"` or
-    `"provider_specific_fields"` is present, or xAI's `{"code": ..., "error": ...}`)
-    so plain single-quoted snippets stay on the unstructured path.
+    Accepts only error-envelope mappings (`"error"` is a dict, `"detail"` is a
+    dict/str, `"message"` or `"provider_specific_fields"` is present, or xAI's
+    `{"code": ..., "error": ...}`) so plain single-quoted snippets stay on the
+    unstructured path.
     """
     end = _scan_brace_end(text, 0)
     if end is None:
         return None
     candidate = text[: end + 1]
     after = text[end + 1 :]
-    if not _is_empty_or_trailer(after):
-        return None
     try:
         obj = ast.literal_eval(candidate)
     except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
         return None
-    if isinstance(obj, dict) and (
-        isinstance(obj.get("error"), dict)
-        or "message" in obj
-        or "provider_specific_fields" in obj
-        or ("error" in obj and "code" in obj)
-    ):
-        return _DecodedDict(body=obj, trailer=after)
-    return None
+    if not isinstance(obj, dict) or not _is_error_envelope_dict(obj):
+        return None
+    if not _is_empty_or_trailer(after) and not _is_strict_error_envelope(obj):
+        return None
+    return _DecodedDict(body=obj, trailer=after)
 
 
 def _decode_bytes_literal_dict(stripped: str) -> _DecodedDict | None:
@@ -384,24 +441,31 @@ def _decode_bytes_literal_dict(stripped: str) -> _DecodedDict | None:
     end = _scan_quoted_literal_end(stripped, 2, quote)
     if end is not None:
         after = stripped[end + 1 :]
-        if _is_empty_or_trailer(after):
-            literal = stripped[: end + 1]
-            try:
-                raw_bytes = ast.literal_eval(literal)
-            except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
-                raw_bytes = None
-            if isinstance(raw_bytes, bytes):
-                decoded_text = raw_bytes.decode("utf-8", errors="replace").strip()
-                parsed = _decode_json_prefix(
-                    decoded_text
-                ) or _decode_python_dict_prefix(decoded_text)
-                if parsed is not None and not parsed.trailer.strip():
-                    return _DecodedDict(body=parsed.body, trailer=after)
+        literal = stripped[: end + 1]
+        try:
+            raw_bytes = ast.literal_eval(literal)
+        except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+            raw_bytes = None
+        if isinstance(raw_bytes, bytes):
+            decoded_text = raw_bytes.decode("utf-8-sig", errors="replace").strip()
+            parsed = _decode_json_prefix(decoded_text) or _decode_python_dict_prefix(
+                decoded_text
+            )
+            if parsed is not None and (
+                _is_empty_or_trailer(after) or _is_strict_error_envelope(parsed.body)
+            ):
+                return _DecodedDict(body=parsed.body, trailer=parsed.trailer + after)
     # Fallback for unescaped inner quotes (e.g. `b'{"error": "..."}'` where JSON
     # itself wasn't escaped as a valid Python bytes literal).
     start = 2
     while start < len(stripped) and stripped[start].isspace():
         start += 1
+    for bom in ("\\xef\\xbb\\xbf", "\ufeff"):
+        if stripped.startswith(bom, start):
+            start += len(bom)
+            while start < len(stripped) and stripped[start].isspace():
+                start += 1
+            break
     try:
         obj, json_end = _JSON_DECODER.raw_decode(stripped, start)
     except ValueError:
@@ -415,16 +479,51 @@ def _decode_bytes_literal_dict(stripped: str) -> _DecodedDict | None:
             close += 1
         if close < len(stripped) and stripped[close] == quote:
             after = stripped[close + 1 :]
-            if _is_empty_or_trailer(after):
+            if _is_empty_or_trailer(after) or _is_strict_error_envelope(obj):
                 return _DecodedDict(body=obj, trailer=after)
+        close_quote = stripped.rfind(quote)
+        if close_quote >= close:
+            inner_after = stripped[json_end:close_quote]
+            outer_after = stripped[close_quote + 1 :]
+            if (
+                _is_empty_or_trailer(inner_after) or _is_strict_error_envelope(obj)
+            ) and (_is_empty_or_trailer(outer_after) or _is_strict_error_envelope(obj)):
+                return _DecodedDict(body=obj, trailer=inner_after + outer_after)
     return None
 
 
-def _decode_wrapped_dict(rest: str) -> _DecodedDict | None:
-    """Decode a leading JSON, `b'...'` JSON, or Python error-dict wrapper."""
+def _decode_json_string_dict(stripped: str, *, _depth: int = 0) -> _DecodedDict | None:
+    """Decode a double-encoded JSON string wrapping a JSON/dict error body."""
+    if _depth >= 4:
+        return None
+    try:
+        inner, end = _JSON_DECODER.raw_decode(stripped)
+    except ValueError:
+        return None
+    if not isinstance(inner, str):
+        return None
+    after = stripped[end:]
+    inner_text = inner.lstrip("\ufeff").strip()
+    inner_split = _split_prefix(inner_text)
+    parsed = _decode_wrapped_dict(inner_split.rest, _depth=_depth + 1)
+    if parsed is not None and (
+        _is_empty_or_trailer(after) or _is_strict_error_envelope(parsed.body)
+    ):
+        return _DecodedDict(
+            body=parsed.body,
+            trailer=parsed.trailer + after,
+            classes=(*inner_split.classes, *parsed.classes),
+        )
+    return None
+
+
+def _decode_wrapped_dict(rest: str, *, _depth: int = 0) -> _DecodedDict | None:
+    """Decode a leading JSON, JSON-string, `b'...'` JSON, or Python error-dict wrapper."""
     if _TRAILER_ANY.match(rest.lstrip(" \t")):
         return None
     stripped = rest.lstrip()
+    if stripped.startswith("\ufeff"):
+        stripped = stripped.lstrip("\ufeff").lstrip()
     if not stripped:
         return None
     if stripped.startswith("{"):
@@ -433,17 +532,19 @@ def _decode_wrapped_dict(rest: str) -> _DecodedDict | None:
         return _decode_json_prefix(stripped)
     if stripped.startswith(("b'", 'b"')):
         return _decode_bytes_literal_dict(stripped)
+    if stripped.startswith('"'):
+        return _decode_json_string_dict(stripped, _depth=_depth)
     return None
 
 
 def _parse_litellm_error(message: str) -> _ParsedLiteLLMError:
-    """Parse a LiteLLM error into trusted prefixes, primary text, and body fields.
+    """Parse a LiteLLM error into trusted classes, primary text, and body fields.
 
     Wrapped JSON/dict bodies are parsed before splitting routing trailers so
     sibling or fallback fields (such as `provider_specific_fields`) never leak
     into the primary message regardless of key order.
     """
-    trusted_prefixes: list[str] = []
+    trusted_classes: list[str] = []
     outer_has_fallback = False
     inner_has_fallback = False
     has_wrapped_body = False
@@ -455,37 +556,43 @@ def _parse_litellm_error(message: str) -> _ParsedLiteLLMError:
     param: str | None = None
 
     current = message
-    for _ in range(3):
-        prefix_split = _split_prefix(current)
-        if prefix_split.prefix:
-            trusted_prefixes.append(prefix_split.prefix)
-        decoded = _decode_wrapped_dict(prefix_split.rest)
-        if decoded is None:
-            primary, trailer = _split_primary(prefix_split.rest)
-            if _has_fallback_failure(trailer):
-                if has_wrapped_body:
-                    inner_has_fallback = True
-                else:
-                    outer_has_fallback = True
-            primary_stripped = primary.strip()
-            bytes_match = _BYTES_REPR.match(primary_stripped)
-            if bytes_match:
-                primary = bytes_match.group(2)
-            return _ParsedLiteLLMError(
-                trusted_prefix=" ".join(
-                    p.strip() for p in trusted_prefixes if p.strip()
-                ),
-                primary_message=primary.strip() if has_wrapped_body else primary,
-                code=code,
-                error_type=error_type,
-                param=param,
-                has_wrapped_body=has_wrapped_body,
-                has_message_key=has_message_key,
-                has_code_key=has_code_key,
-                has_provider_specific_fields=has_provider_specific_fields,
-                outer_has_fallback=outer_has_fallback,
-                inner_has_fallback=inner_has_fallback,
-            )
+    pending_body: dict[Any, Any] | None = None
+    for _ in range(8):
+        if pending_body is not None:
+            decoded = _DecodedDict(body=pending_body, trailer="")
+            pending_body = None
+        else:
+            prefix_split = _split_prefix(current)
+            if prefix_split.classes:
+                trusted_classes.extend(prefix_split.classes)
+            maybe_decoded = _decode_wrapped_dict(prefix_split.rest)
+            if maybe_decoded is None:
+                primary, trailer = _split_primary(prefix_split.rest)
+                if _has_fallback_failure(trailer):
+                    if has_wrapped_body:
+                        inner_has_fallback = True
+                    else:
+                        outer_has_fallback = True
+                primary_stripped = primary.strip()
+                bytes_match = _BYTES_REPR.match(primary_stripped)
+                if bytes_match:
+                    primary = bytes_match.group(2)
+                return _ParsedLiteLLMError(
+                    trusted_classes=tuple(trusted_classes),
+                    primary_message=primary.strip() if has_wrapped_body else primary,
+                    code=code,
+                    error_type=error_type,
+                    param=param,
+                    has_wrapped_body=has_wrapped_body,
+                    has_message_key=has_message_key,
+                    has_code_key=has_code_key,
+                    has_provider_specific_fields=has_provider_specific_fields,
+                    outer_has_fallback=outer_has_fallback,
+                    inner_has_fallback=inner_has_fallback,
+                )
+            decoded = maybe_decoded
+            if decoded.classes:
+                trusted_classes.extend(decoded.classes)
 
         if _has_fallback_failure(decoded.trailer):
             if has_wrapped_body:
@@ -501,7 +608,9 @@ def _parse_litellm_error(message: str) -> _ParsedLiteLLMError:
         has_provider_specific_fields = (
             has_provider_specific_fields or fields.has_provider_specific_fields
         )
-        if fields.has_code_key:
+        if fields.psf_has_code:
+            code = None
+        elif fields.has_code_key:
             code = fields.code
         elif outer_had_psf:
             # Outer wrapper carried `provider_specific_fields`; do not carry its
@@ -510,11 +619,13 @@ def _parse_litellm_error(message: str) -> _ParsedLiteLLMError:
         error_type = fields.error_type or error_type
         param = fields.param or param
 
+        if fields.nested_body is not None:
+            pending_body = fields.nested_body
+            continue
+
         if fields.message is None:
             return _ParsedLiteLLMError(
-                trusted_prefix=" ".join(
-                    p.strip() for p in trusted_prefixes if p.strip()
-                ),
+                trusted_classes=tuple(trusted_classes),
                 primary_message="",
                 code=code,
                 error_type=error_type,
@@ -536,7 +647,7 @@ def _parse_litellm_error(message: str) -> _ParsedLiteLLMError:
         if _has_fallback_failure(inner_trailer):
             inner_has_fallback = True
         return _ParsedLiteLLMError(
-            trusted_prefix=" ".join(p.strip() for p in trusted_prefixes if p.strip()),
+            trusted_classes=tuple(trusted_classes),
             primary_message=inner_primary.strip(),
             code=code,
             error_type=error_type,
@@ -549,33 +660,34 @@ def _parse_litellm_error(message: str) -> _ParsedLiteLLMError:
             inner_has_fallback=inner_has_fallback,
         )
 
-    primary, trailer = _split_primary(current)
-    if _has_fallback_failure(trailer):
-        inner_has_fallback = True
+    # Pathologically deep (>8 layers) wrapped payload: fail closed rather than
+    # leaking unparsed JSON/dict text (and any sibling fields) into matchers.
     return _ParsedLiteLLMError(
-        trusted_prefix=" ".join(p.strip() for p in trusted_prefixes if p.strip()),
-        primary_message=primary.strip(),
-        code=code,
-        error_type=error_type,
-        param=param,
-        has_wrapped_body=has_wrapped_body,
+        trusted_classes=tuple(trusted_classes),
+        primary_message="",
+        code=None,
+        error_type=None,
+        param=None,
+        has_wrapped_body=True,
         has_message_key=has_message_key,
         has_code_key=has_code_key,
-        has_provider_specific_fields=has_provider_specific_fields,
+        has_provider_specific_fields=True,
         outer_has_fallback=outer_has_fallback,
         inner_has_fallback=inner_has_fallback,
     )
 
 
-def _trusted_exception_classes(parsed: _ParsedLiteLLMError) -> str:
-    """Trusted leading exception classes from the prefix and primary message."""
-    parts: list[str] = []
-    if parsed.trusted_prefix:
-        parts.append(parsed.trusted_prefix)
-    leading = _split_prefix(parsed.primary_message).prefix.strip()
-    if leading:
-        parts.append(leading)
-    return " ".join(parts)
+def _trusted_exception_class_names(parsed: _ParsedLiteLLMError) -> frozenset[str]:
+    """Exact lowercased leading exception classes from prefix and primary message."""
+    leading = _split_prefix(parsed.primary_message).classes
+    return frozenset((*parsed.trusted_classes, *leading))
+
+
+def _has_non_bad_request_class(trusted_class_names: frozenset[str]) -> bool:
+    return any(
+        cls.removeprefix("litellm.") in _NON_BAD_REQUEST_CLASS_NAMES
+        for cls in trusted_class_names
+    )
 
 
 def _effective_openai_error_fields(
@@ -672,10 +784,19 @@ def sanitize_litellm_error_response(
     return {k: _sanitize(k, v) for k, v in response.items()}
 
 
+def _psf_flags(mapping: dict[Any, Any]) -> tuple[bool, bool]:
+    """Return `(has_nonempty_psf, psf_has_code)` for an error mapping."""
+    psf = mapping.get("provider_specific_fields")
+    if not psf:
+        return False, False
+    return True, isinstance(psf, dict) and bool(psf.get("code"))
+
+
 def _extract_dict_error_fields(body: dict[Any, Any]) -> _JsonErrorFields:
     error = body.get("error")
     detail = body.get("detail")
-    has_provider_specific_fields = "provider_specific_fields" in body
+    outer_psf, outer_psf_code = _psf_flags(body)
+    has_provider_specific_fields = outer_psf
     if isinstance(error, dict):
         # `{"error": {"message": ..., "code": ..., "type": ...}}`
         message = error.get("message")
@@ -684,20 +805,23 @@ def _extract_dict_error_fields(body: dict[Any, Any]) -> _JsonErrorFields:
         param = error.get("param")
         has_message_key = "message" in error
         has_code_key = "code" in error
-        has_provider_specific_fields = (
-            has_provider_specific_fields or "provider_specific_fields" in error
-        )
+        inner_psf, inner_psf_code = _psf_flags(error)
+        has_provider_specific_fields = outer_psf or inner_psf
+        # Only taint `code` when `provider_specific_fields.code` lives on the
+        # same mapping that supplied `code`.
+        psf_has_code = inner_psf_code
     elif isinstance(detail, dict):
         # FastAPI / proxy `{"detail": {"message": ..., "code": ..., "type": ...}}`
         message = detail.get("message")
-        code = detail.get("code") or body.get("code")
+        detail_code = detail.get("code")
+        code = detail_code or body.get("code")
         error_type = detail.get("type") or body.get("type")
         param = detail.get("param") or body.get("param")
         has_message_key = "message" in detail
         has_code_key = "code" in detail or "code" in body
-        has_provider_specific_fields = (
-            has_provider_specific_fields or "provider_specific_fields" in detail
-        )
+        inner_psf, inner_psf_code = _psf_flags(detail)
+        has_provider_specific_fields = outer_psf or inner_psf
+        psf_has_code = inner_psf_code if detail_code else outer_psf_code
     else:
         # `{"error": "Bad Request", "message": ...}`, xAI's
         # `{"code": ..., "error": "..."}`, FastAPI's `{"detail": "..."}`,
@@ -709,21 +833,25 @@ def _extract_dict_error_fields(body: dict[Any, Any]) -> _JsonErrorFields:
             errors = body.get("errors")
             if isinstance(errors, list) and errors and isinstance(errors[0], dict):
                 first_msg = errors[0].get("message")
-                if isinstance(first_msg, str):
+                if isinstance(first_msg, (str, dict)):
                     message = first_msg
         code = body.get("code")
         error_type = body.get("type")
         param = body.get("param")
-        has_message_key = isinstance(message, str) or (
+        has_message_key = isinstance(message, (str, dict)) or (
             message is None and ("message" in body or "error" in body)
         )
         has_code_key = "code" in body
+        psf_has_code = outer_psf_code
+    nested_body = message if isinstance(message, dict) else None
     return _JsonErrorFields(
         message=message if isinstance(message, str) and message else None,
+        nested_body=nested_body,
         code=code if isinstance(code, str) and code else None,
         error_type=error_type if isinstance(error_type, str) and error_type else None,
         param=param if isinstance(param, str) and param else None,
         has_message_key=has_message_key,
         has_code_key=has_code_key,
         has_provider_specific_fields=has_provider_specific_fields,
+        psf_has_code=psf_has_code,
     )

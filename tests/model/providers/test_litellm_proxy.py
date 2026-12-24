@@ -3102,6 +3102,284 @@ def test_litellm_error_wrapped_fallback_shapes() -> None:
 
 
 @skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "field_order",
+    list(itertools.permutations(("provider_specific_fields", "type", "message"))),
+    ids=lambda order: "-".join(order),
+)
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "trailing-lf",
+        "trailing-crlf",
+        "unknown-suffix",
+        "py-dict-crlf",
+        "bytes-trailing-lf",
+        "bytes-inner-trailer",
+        "bytes-utf8-bom",
+        "py-detail-dict",
+        "prefix-newline-colon",
+        "prefix-newline-dash",
+        "double-encoded-json",
+    ],
+)
+def test_litellm_wrapped_psf_isolation_variants(
+    field_order: tuple[str, str, str], variant: str
+) -> None:
+    api = _provider()
+    ordered_fields = {
+        "provider_specific_fields": {"code": "context_length_exceeded"},
+        "type": "invalid_request_error",
+        "message": "Invalid tools parameter",
+    }
+    ordered_obj = {k: ordered_fields[k] for k in field_order}
+    payload_json = json.dumps({"error": ordered_obj})
+    payload_py = repr({"error": ordered_obj})
+
+    if variant == "trailing-lf":
+        wrapped = f"litellm.BadRequestError: OpenAIException - {payload_json}\n"
+    elif variant == "trailing-crlf":
+        wrapped = f"litellm.BadRequestError: OpenAIException - {payload_json}\r\n"
+    elif variant == "unknown-suffix":
+        wrapped = f"litellm.BadRequestError: OpenAIException - {payload_json} (request_id=req_1)"
+    elif variant == "py-dict-crlf":
+        wrapped = f"Error code: 400 - {payload_py}\r\n"
+    elif variant == "bytes-trailing-lf":
+        wrapped = f"litellm.BadRequestError: OpenAIException - b'{payload_json}'\n"
+    elif variant == "bytes-inner-trailer":
+        wrapped = (
+            f"litellm.BadRequestError: OpenAIException - b'{payload_json}\\n\\n"
+            "LiteLLM: model group primary failed. Fallback to backup also failed: "
+            "context_length_exceeded'"
+        )
+    elif variant == "bytes-utf8-bom":
+        wrapped = "litellm.BadRequestError: OpenAIException - " + repr(
+            b"\xef\xbb\xbf" + payload_json.encode("utf-8")
+        )
+    elif variant == "py-detail-dict":
+        wrapped = f"Error code: 400 - {repr({'detail': ordered_obj})}"
+    elif variant == "prefix-newline-colon":
+        wrapped = f"litellm.BadRequestError: OpenAIException:\n{payload_json}"
+    elif variant == "prefix-newline-dash":
+        wrapped = f"litellm.BadRequestError:\nOpenAIException - {payload_json}"
+    else:
+        wrapped = (
+            f"litellm.BadRequestError: OpenAIException - {json.dumps(payload_json)}"
+        )
+
+    http_ex = _bad_request(wrapped, code="context_length_exceeded")
+    assert api.handle_bad_request(http_ex) is http_ex
+    assert (
+        api.handle_stream_error(OpenAIResponseError("context_length_exceeded", wrapped))
+        is None
+    )
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "msg,expected_stop",
+    [
+        (
+            "litellm.BadRequestError: OpenAIException - Invalid tool name: "
+            "litellm.ContextWindowExceededError",
+            None,
+        ),
+        (
+            "litellm.BadRequestError: OpenAIException - Tool failed: "
+            "litellm.ContextWindowExceededError: unexpected argument",
+            None,
+        ),
+        (
+            "litellm.ContentPolicyViolationErrorOtherError: OpenAIException - "
+            "Invalid tools parameter",
+            None,
+        ),
+        (
+            "litellm.ContextWindowExceededErrorOtherError: OpenAIException - "
+            "Invalid tools parameter",
+            None,
+        ),
+        (
+            "OpenAIException: Invalid tool litellm.ContextWindowExceededError: "
+            "unsupported - Invalid tools parameter",
+            None,
+        ),
+        (
+            "OpenAIException: Invalid tool litellm.ContentPolicyViolationError: "
+            "unsupported - Invalid tools parameter",
+            None,
+        ),
+        (
+            "litellm.BadRequestError:litellm.ContextWindowExceededError: "
+            "Request rejected",
+            "model_length",
+        ),
+        (
+            "litellm.BadRequestError:litellm.ContentPolicyViolationError: "
+            "Request rejected",
+            "content_filter",
+        ),
+    ],
+)
+def test_litellm_exact_exception_class_matching(
+    msg: str, expected_stop: str | None
+) -> None:
+    out = litellm_error_model_output("model", msg)
+    if expected_stop is None:
+        assert out is None
+    else:
+        assert out is not None
+        assert out.stop_reason == expected_stop
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize(
+    "primary_code,expected_stop",
+    [
+        ("context_length_exceeded", "model_length"),
+        ("cyber_policy", "content_filter"),
+    ],
+)
+def test_litellm_psf_layer_scoping_and_empty_psf(
+    primary_code: str, expected_stop: str
+) -> None:
+    api = _provider()
+    req = httpx2.Request("POST", "http://proxy/v1/responses")
+
+    # Empty `provider_specific_fields: {}` + outer fallback trailer preserves primary code.
+    empty_psf_json = (
+        "litellm.BadRequestError: OpenAIException - "
+        + json.dumps(
+            {
+                "error": {
+                    "message": "Request cannot be processed",
+                    "type": "invalid_request_error",
+                    "code": primary_code,
+                    "provider_specific_fields": {},
+                }
+            }
+        )
+        + "\n\nLiteLLM: model group 'primary' failed with the error above. "
+        "Fallback to backup also failed: Invalid tools parameter"
+    )
+    empty_psf_out = litellm_error_model_output("model", empty_psf_json, code="400")
+    assert empty_psf_out is not None
+    assert empty_psf_out.stop_reason == expected_stop
+
+    # Direct `ex.body` with empty `provider_specific_fields: {}` preserves `ex.code`.
+    empty_psf_body: dict[str, Any] = {
+        "message": "Request cannot be processed",
+        "type": "invalid_request_error",
+        "code": primary_code,
+        "provider_specific_fields": {},
+    }
+    empty_psf_http = BadRequestError(
+        "Error code: 400 - Request cannot be processed",
+        response=httpx2.Response(400, request=req),
+        body=empty_psf_body,
+    )
+    http_res = api.handle_bad_request(empty_psf_http)
+    assert isinstance(http_res, ModelOutput)
+    assert http_res.stop_reason == expected_stop
+
+    # Outer `provider_specific_fields.code="400"` must not clear inner `error.code`.
+    outer_psf_inner_code = "litellm.BadRequestError: OpenAIException - " + json.dumps(
+        {
+            "provider_specific_fields": {"code": "400"},
+            "error": {
+                "message": "Request rejected",
+                "type": "invalid_request_error",
+                "code": primary_code,
+            },
+        }
+    )
+    outer_psf_out = litellm_error_model_output("model", outer_psf_inner_code)
+    assert outer_psf_out is not None
+    assert outer_psf_out.stop_reason == expected_stop
+
+
+@skip_if_no_openai_package
+def test_litellm_nested_message_dict_and_depth_bounds() -> None:
+    # 4-layer string-wrapped JSON and pathological >8-layer nesting fail closed.
+    deep_msg = json.dumps(
+        {
+            "error": {
+                "provider_specific_fields": {"code": "context_length_exceeded"},
+                "type": "invalid_request_error",
+                "message": "Invalid tools parameter",
+            }
+        }
+    )
+    for _ in range(3):
+        deep_msg = json.dumps({"error": {"message": deep_msg}})
+    assert (
+        litellm_error_model_output(
+            "model",
+            f"litellm.BadRequestError: OpenAIException - {deep_msg}",
+            code="context_length_exceeded",
+        )
+        is None
+    )
+    too_deep = deep_msg
+    for _ in range(7):
+        too_deep = json.dumps({"error": {"message": too_deep}})
+    assert (
+        litellm_error_model_output(
+            "model",
+            f"litellm.BadRequestError: OpenAIException - {too_deep}",
+            code="context_length_exceeded",
+        )
+        is None
+    )
+
+    # Same-layer `provider_specific_fields.code` mirroring `error.code` is not trusted.
+    same_layer_psf_code = (
+        'litellm.BadRequestError: OpenAIException - {"error": {"code": '
+        '"context_length_exceeded", "provider_specific_fields": '
+        '{"code": "context_length_exceeded"}, "type": "invalid_request_error", '
+        '"message": "Invalid tools parameter"}}'
+    )
+    assert litellm_error_model_output("model", same_layer_psf_code) is None
+
+    # Nested dict `error.message` preserves genuine overflow and isolates nested PSF.
+    nested_dict_overflow = "litellm.BadRequestError: OpenAIException - " + json.dumps(
+        {
+            "error": {
+                "message": {
+                    "message": "Your input exceeds the context window of this model.",
+                    "type": "invalid_request_error",
+                }
+            }
+        }
+    )
+    nested_overflow_out = litellm_error_model_output("model", nested_dict_overflow)
+    assert nested_overflow_out is not None
+    assert nested_overflow_out.stop_reason == "model_length"
+    assert (
+        nested_overflow_out.completion
+        == "Your input exceeds the context window of this model."
+    )
+
+    nested_dict_psf = "litellm.BadRequestError: OpenAIException - " + json.dumps(
+        {
+            "error": {
+                "message": {
+                    "provider_specific_fields": {"code": "context_length_exceeded"},
+                    "message": "Invalid tools parameter",
+                    "type": "invalid_request_error",
+                }
+            }
+        }
+    )
+    assert (
+        litellm_error_model_output(
+            "model", nested_dict_psf, code="context_length_exceeded"
+        )
+        is None
+    )
+
+
+@skip_if_no_openai_package
 def test_provider_stream_error_context_window() -> None:
     output = _provider().handle_stream_error(
         OpenAIResponseError(
