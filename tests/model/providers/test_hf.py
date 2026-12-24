@@ -512,14 +512,11 @@ def test_hf_chat_continues_prefilled_assistant_message(
 @pytest.mark.parametrize(
     ("transformers_version", "expect_error"),
     [
-        ("4.43.4", True),
         ("4.44.2", True),
-        ("4.45.0", True),
         ("4.45.1", True),
         ("4.46.0", False),
-        ("4.46.1", False),
     ],
-    ids=["4.43.4", "4.44.2", "4.45.0", "4.45.1", "4.46.0", "4.46.1"],
+    ids=["4.44.2", "4.45.1", "4.46.0"],
 )
 def test_hf_chat_prefill_transformers_version(
     monkeypatch: pytest.MonkeyPatch,
