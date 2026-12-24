@@ -510,7 +510,8 @@ jobs:
       # of the keys that matched; the slow-tests matrix fans out over it.
       # Convention: each key is also the tests/<key>/ directory to run.
       # Tests needing an API key self-skip via skip_if_no_* (no secrets here),
-      # so only add an area whose slow tests need no build artifact or secret.
+      # so only add an area whose slow tests need no secret. The log job
+      # builds its own sandbox tools when the injectable source changes.
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: areas
         with:
@@ -886,6 +887,15 @@ jobs:
         with:
           versions: locked
           python-version: "3.11"
+
+      # The log suite runs a sandbox agent bridge. Binaries from the
+      # slow-tool-tests-dev runner aren't available on this runner.
+      - name: Build sandbox tools for the log bridge tests
+        if: matrix.area == 'log' && needs.detect-slow.outputs.injectable_src_changed == 'true'
+        env:
+          DOCKER_BUILDKIT: 1
+          BUILDKIT_PROGRESS: plain
+        run: uv run --locked python src/inspect_ai/tool/_sandbox_tools_utils/build_within_container.py --arch amd64
 
       - name: Run slow tests
         env:

@@ -719,15 +719,31 @@ def test_sandbox_bridge_validates_forward_client_headers() -> None:
         _bridge({"Authorization": ["Bearer x"]})
 
 
+@pytest.mark.parametrize(
+    ("agent", "native"),
+    [
+        ("", False),
+        ("GeminiCLI/0.55.0", False),
+        ("GeminiCLI/0.56.0", True),
+        ("GeminiCLI-tui/0.69.0", True),
+        ("GeminiCLI-tui/0.55.0", False),
+        ("GeminiCLI/dev", False),
+    ],
+)
 async def test_sandbox_google_generation_accepts_service_headers(
     monkeypatch: pytest.MonkeyPatch,
+    agent: str,
+    native: bool,
 ) -> None:
     async def request(
         json_data: dict[str, JsonValue],
         web_search: WebSearchProviders,
         code_execution: CodeExecutionProviders,
         bridge: SandboxAgentBridge,
+        *,
+        gemini_cli_native: bool,
     ) -> dict[str, JsonValue]:
+        assert gemini_cli_native is native
         return {"id": "completion"}
 
     monkeypatch.setattr(bridge_service, "inspect_google_api_request", request)
@@ -737,7 +753,9 @@ async def test_sandbox_google_generation_accepts_service_headers(
         cast(SandboxAgentBridge, None),
     )
 
-    result = await generate({"model": "inspect"}, {"x-claude-code-agent-id": "toolu_x"})
+    result = await generate(
+        {"model": "inspect"}, {"x-claude-code-agent-id": "toolu_x", "user-agent": agent}
+    )
 
     assert result == {"id": "completion"}
 

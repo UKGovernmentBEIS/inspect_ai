@@ -29,6 +29,7 @@ from inspect_ai.model._model_output import ModelOutput, ModelUsage, StopReason
 from inspect_ai.model._providers._google_computer_use import (
     gemini_action_from_tool_call,
 )
+from inspect_ai.model._providers._google_reasoning import GEMINI_FUNCTION_CALL_ID_KEY
 from inspect_ai.model._reasoning import (
     ReasoningCapsule,
     parse_content_with_reasoning,
@@ -77,6 +78,7 @@ async def inspect_google_api_request_impl(
     bridge: AgentBridge,
     *,
     requested_model: str | None = None,
+    gemini_cli_native: bool = False,
 ) -> dict[str, Any]:
     # resolve model
     client_model = json_data.get("model")
@@ -182,7 +184,9 @@ async def inspect_google_api_request_impl(
     debug_log("INSPECT OUTPUT", output.message)
 
     # translate response to Gemini format
-    response = gemini_response_from_output(output, model.api.model_name)
+    response = gemini_response_from_output(
+        output, model.api.model_name, gemini_cli_native=gemini_cli_native
+    )
     debug_log("SCAFFOLD RESPONSE", response)
     # re-parse the JSON the client receives (e.g. integer argument keys become
     # strings) as a later request's history is parsed, so an unchanged echo
@@ -1128,12 +1132,14 @@ def _extract_model_parts(
     return None, tool_calls
 
 
-def gemini_response_from_output(output: ModelOutput, model_name: str) -> dict[str, Any]:
+def gemini_response_from_output(
+    output: ModelOutput, model_name: str, *, gemini_cli_native: bool = False
+) -> dict[str, Any]:
     """The Gemini response for `output`.
 
-    The first call carries the one signature the response hands over, and the
-    same reasoning is embedded as a text part (`reasoning_to_think_tag`): that
-    of the call's own anchor, or none (`gemini_first_call_signature`). A
+    The first call carries its own signature, if any
+    (`gemini_first_call_signature`). Clients that can drop this field
+    also receive a copy in a text part (`reasoning_to_think_tag`). A
     response without calls embeds its last signed reasoning. Each call
     carries its id, which a scaffold that keeps it (Gemini CLI) sends back
     with the call and its response.
@@ -1172,15 +1178,25 @@ def gemini_response_from_output(output: ModelOutput, model_name: str) -> dict[st
 
             parts.append(fc_part)
 
-    # Embed reasoning as a <think> tag text part so it survives the CLI's history
-    # reconstruction (which strips API-level thoughtSignature but preserves text).
-    if working_reasoning_block is not None:
+    # Gemini CLI 0.56 keeps the native signature on the call. Older clients
+    # can drop it, and other providers need the capsule's extra metadata.
+    if working_reasoning_block is not None and not (
+        gemini_cli_native
+        and output.message.tool_calls
+        and isinstance(working_reasoning_block.internal, dict)
+        and working_reasoning_block.internal.get(GEMINI_FUNCTION_CALL_ID_KEY)
+        == output.message.tool_calls[0].id
+        and not working_reasoning_block.signature
+        and not working_reasoning_block.summary
+    ):
         think_tag = reasoning_to_think_tag(working_reasoning_block)
         insert_pos = next((i for i, p in enumerate(parts) if "functionCall" in p), 0)
         parts.insert(insert_pos, {"text": think_tag})
 
     if not parts:
-        parts.append({"text": ""})
+        # Gemini CLI retries empty replies. The history parser already
+        # drops this marker when the client sends the reply back.
+        parts.append({"text": "(no content)" if gemini_cli_native else ""})
 
     response: dict[str, Any] = {
         "candidates": [
