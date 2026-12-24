@@ -477,9 +477,7 @@ def leaf_events(
             InfoEvent,
             timestamp=_timestamps,
             source=st.none() | _ascii,
-            # Known bug: None is dropped from the log, which then fails to read
-            # (test_info_event_with_none_data_reads_back).
-            data=slots.json.filter(lambda data: data is not None),
+            data=slots.json,
         ),
         st.builds(
             StoreEvent,
