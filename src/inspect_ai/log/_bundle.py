@@ -16,6 +16,7 @@ from inspect_ai._view._csp import read_content_security_policy
 from ._file import (
     contained_log_destination,
     log_files_from_ls,
+    resolve_local_path,
     without_excluded_dirs,
     without_merged_shards,
     write_log_listing,
@@ -292,6 +293,43 @@ def copy_file_to_bundle(
     log_fs.get_file(file_path, output_path)
 
 
+def _inside_log_dir(file_path: str, log_dir: str, log_fs: Any) -> bool:
+    """Whether a file listed from a local log directory really is inside it.
+
+    A symbolic link (or, on Windows, a junction) in a log directory can point
+    anywhere, and copying through it would put a file from outside the log
+    directory into the bundle. Both paths are compared after links are
+    resolved, so a link that stays inside the log directory is fine, as is a
+    log directory that is itself a link. Remote stores have no links, so
+    their files are always inside.
+    """
+    if not log_fs.is_local():
+        return True
+    root = resolve_local_path(log_dir)
+    resolved = resolve_local_path(file_path)
+    try:
+        return os.path.commonpath([root, resolved]) == root
+    except ValueError:
+        # different drives on Windows
+        return False
+
+
+def _without_files_outside_log_dir(
+    file_paths: list[str], log_dir: str, log_fs: Any
+) -> list[str]:
+    """Drop files that a link leads out of the log directory, with a warning."""
+    inside = []
+    for file_path in file_paths:
+        if _inside_log_dir(file_path, log_dir, log_fs):
+            inside.append(file_path)
+        else:
+            logger.warning(
+                f"Leaving '{file_path}' out of the bundle: it is a link to a "
+                f"file outside the log directory '{log_dir}'."
+            )
+    return inside
+
+
 def copy_log_files(
     log_dir: str,
     target_dir: str,
@@ -304,6 +342,13 @@ def copy_log_files(
             log_fs.ls(log_dir, recursive=True), log_dir, log_fs
         )
         eval_logs = log_files_from_ls(files, ["json", "eval"], False)
+        # before anything reads a log: a link could lead outside log_dir
+        inside = set(
+            _without_files_outside_log_dir(
+                [eval_log.name for eval_log in eval_logs], log_dir, log_fs
+            )
+        )
+        eval_logs = [eval_log for eval_log in eval_logs if eval_log.name in inside]
         if len(eval_logs) == 0:
             raise PrerequisiteError(
                 f"The log directory {log_dir} doesn't contain any log files."
@@ -312,11 +357,14 @@ def copy_log_files(
         eval_logs = without_merged_shards(eval_logs, fs_options)
 
         # find any eval-set files and move those as well
-        eval_set_files = set()
-        for eval_log in eval_logs:
-            eval_set_path = f"{os.path.dirname(eval_log.name)}/eval-set.json"
-            if log_fs.exists(eval_set_path):
-                eval_set_files.add(eval_set_path)
+        eval_set_paths = {
+            f"{os.path.dirname(eval_log.name)}/eval-set.json" for eval_log in eval_logs
+        }
+        eval_set_files = _without_files_outside_log_dir(
+            sorted(path for path in eval_set_paths if log_fs.exists(path)),
+            log_dir,
+            log_fs,
+        )
 
         base_log_dir = log_fs.info(log_dir).name
         with progress_adapter(p, 200, len(eval_logs) + len(eval_set_files)) as tick:
