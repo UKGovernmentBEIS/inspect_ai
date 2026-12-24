@@ -122,139 +122,123 @@ def parse_sample_totals(result: dict[str, object]) -> SampleTotals | str:
     )
 
 
-class _Request(NamedTuple):
-    """What the sidecar last said of a request the attempt sent through it."""
-
-    records: str | None = None
-    """Its records of the request, or None before it answered, or where it didn't say."""
-    settled: bool = False
-    """Whether it has nothing left to judge of the request, as far as Inspect knows: its answer was final, or it never kept the request."""
-
-
-class CopyBegan(NamedTuple):
-    """How things stood for an attempt at a sidecar when a copy of its monitor state began."""
+class _Answered(NamedTuple):
+    """What a sidecar answered a copy of an attempt's monitor state with."""
 
     number: int
     """The copy's number, from 1. Copies can overlap, as when an agent scores twice at once, and settle out of order."""
-    sends: int
-    """The sends of the attempt's requests through the sidecar so far."""
-    settled: bool
-    """Whether the sidecar had nothing left to judge of the attempt's requests, as far as Inspect knew."""
-    placed: bool
-    """Whether the sidecar was known to have taken a request of the attempt, so that what it answers is the attempt's. As the copy began: an answer may have been given before a request that is taken while the copy waits."""
-
-
-class _Answered(NamedTuple):
-    began: CopyBegan
     totals: SampleTotals | str
-
-
-_FINAL_STATES = frozenset({"decided", "not_judged"})
-
-_PLACED_STATES = frozenset(
-    {"decided", "awaiting_reply", "awaiting_review", "awaiting_resend"}
-)
-"""The states of a request the sidecar read and took as its attempt's. One it is still reading, or couldn't read, may not be."""
-
-_PLACED_REASONS = frozenset({"provider_error", "cancelled", "expired"})
-"""Why a request the sidecar took as its attempt's wasn't judged: it was passed on to the provider, or a person was asked about it. The other reasons also cover a request the sidecar never took."""
-
-_REPLY_STAGES = frozenset({"model_output", "tool_call"})
-"""The stages of a reply, which only a request the sidecar took has."""
+    final: bool | None
+    """Whether the sidecar said the counts are the attempt's last, or None where it didn't say, as a sidecar that doesn't close attempts doesn't."""
 
 
 class AttemptTally:
-    """Inspect's count of one attempt's calls through a sidecar, and the sidecar's totals at the latest copy of monitor state that answered.
+    """Inspect's count of one attempt's calls through a sidecar, and the sidecar's totals at the latest copy of monitor state that answered."""
 
-    Args:
-        first: Whether the attempt is its sample's first. The sidecar counts by sample, and starts the counts again only when a request of a later attempt reaches it, so until one is known to have, the counts it sends may be an earlier attempt's.
-    """
-
-    def __init__(self, first: bool = True) -> None:
-        self._requests: dict[str, _Request] = {}
-        # every send of the attempt's requests, the provider SDK's retries and
-        # resends included
-        self._sends = 0
-        self._placed = first
+    def __init__(self) -> None:
+        # what the sidecar last said of its records of each request, or None
+        # before it answered, or where it didn't say
+        self._requests: dict[str, str | None] = {}
         self._copies = 0
+        # whether a copy asked the sidecar to close the attempt, as the sample's
+        # last does
+        self._closing = False
+        self.close_asked = False
+        """Whether a copy that asks the sidecar to close the attempt was sent. A sidecar that closes attempts then refuses a later request of the attempt, and keeps no record of it. Set as the copy is sent, as the sidecar closes the attempt before its answer arrives."""
         self._answered: _Answered | None = None
         # why the latest copy to begin failed, where it did
         self._failed: str | None = None
         self._withheld = False
+        self.held_at: float | None = None
+        """When the sidecar first answered a copy of the attempt, and so held its sample, by the event loop's clock."""
+        # whether the sidecar said it holds nothing for the sample once it
+        # had held it
+        self._lost = False
 
     def sent(self, request_id: str) -> None:
         """Count a send of a request of the attempt through the sidecar."""
-        self._sends += 1
         # asked about again after every send, a fetch of a held reply included
-        self._requests[request_id] = _Request()
+        self._requests[request_id] = None
 
     def answered_about(self, request_id: str, result: dict[str, Any]) -> None:
-        """Keep what the sidecar said of a request the attempt sent, as it answers `request_result`."""
-        if request_id not in self._requests:
-            return
-        records, state = result.get("records"), result.get("state")
-        # what can't be read is no answer: it settles nothing
-        records = records if isinstance(records, str) else None
-        state = state if isinstance(state, str) else None
-        held = records == "held"
-        # A request whose records were dropped may still be judged: the sidecar
-        # says so once any try's records have expired. So it stands as it did.
-        settled = (
-            self._requests[request_id].settled
-            if records == "dropped"
-            else records == "unknown" or (held and state in _FINAL_STATES)
-        )
-        self._requests[request_id] = _Request(records, settled)
-        if held and (
-            state in _PLACED_STATES
-            or (state == "not_judged" and _was_placed(result.get("reason")))
-            or _stages_show_placed(result.get("stages"))
-        ):
-            self._placed = True
+        """Keep what the sidecar said of its records of a request the attempt sent, as it answers `request_result`."""
+        if request_id in self._requests:
+            records = result.get("records")
+            self._requests[request_id] = records if isinstance(records, str) else None
 
-    def copy_began(self) -> CopyBegan:
-        """Note that a copy of the attempt's monitor state began, which counts as failed until it is settled."""
+    def copy_began(self) -> int:
+        """Note that a copy of the attempt's monitor state began, which counts as failed until it is settled.
+
+        Returns:
+            The copy's number, to settle it with.
+        """
         self._copies += 1
         self._failed = "the copy didn't finish"
         self._withheld = False
-        return CopyBegan(
-            self._copies,
-            self._sends,
-            all(request.settled for request in self._requests.values()),
-            self._placed,
-        )
+        return self._copies
 
-    def copy_answered(self, began: CopyBegan, totals: SampleTotals | str) -> None:
-        """Settle a copy the sidecar answered, with the totals it sent."""
-        if self._answered is None or began.number > self._answered.began.number:
-            self._answered = _Answered(
-                began,
-                totals
-                if began.placed
-                else "the sidecar isn't known to have received a call of the sample's last attempt, so its counts may be an earlier attempt's",
-            )
-        if began.number == self._copies:
+    def copy_answered(
+        self,
+        number: int,
+        totals: SampleTotals | str,
+        closing: bool = False,
+        final: bool | None = None,
+    ) -> None:
+        """Settle a copy the sidecar answered, with the totals it sent.
+
+        Args:
+            number: The copy's number.
+            totals: The totals, or why there are none.
+            closing: Whether the copy asked the sidecar to close the attempt.
+            final: Whether the sidecar said the totals are the attempt's last, or None where it didn't say.
+        """
+        self._closing = self._closing or closing
+        # An answer the sidecar called final stands whatever is copied after
+        # it: every later answer about the attempt is the same.
+        # One that can't be read gives way to one that can.
+        latest = self._answered
+        if (
+            latest is None
+            or (latest.final is not True and (final is True or number > latest.number))
+            or (isinstance(latest.totals, str) and final is True)
+        ):
+            self._answered = _Answered(number, totals, final)
+        if number == self._copies:
             self._failed = None
 
     def copy_failed(
-        self, began: CopyBegan, reason: str, withheld: bool = False
+        self, number: int, reason: str, withheld: bool = False, lost: bool = False
     ) -> None:
-        """Settle a copy that failed, or that the sidecar refused because it withholds its results."""
-        if began.number == self._copies:
+        """Settle a copy that failed, or that the sidecar refused because it withholds its results.
+
+        Args:
+            number: The copy's number.
+            reason: Why it failed.
+            withheld: Whether the sidecar withholds its results.
+            lost: Whether the sidecar said it holds nothing for the sample, in answer to a call sent once it had answered a copy. It then holds the attempt closed no longer.
+        """
+        if lost:
+            self._lost = True
+        if number == self._copies:
             self._failed = reason
             self._withheld = withheld
 
     def stats(
-        self, sidecar: "Sidecar", cancelled: bool, resumed: bool = False
+        self,
+        sidecar: "Sidecar",
+        cancelled: bool,
+        resumed: bool = False,
+        restarted: bool = False,
     ) -> SentinelStats:
         """The attempt's stats for the sidecar, once the sample won't be retried.
 
-        The counts are complete only where the latest copy answered, no call went through the sidecar after it began, and the sidecar had nothing left to judge when it began, as far as Inspect knew. Otherwise they are the latest answer's, where there is one, and `incomplete_reason` says why they fall short.
+        Inspect can't see a request of the attempt that is still on its way to the sidecar, such as one a proxy holds, so it can't tell by itself whether the counts will still change. So the counts are complete only where the sidecar answered a copy that they are the attempt's last, and it hasn't restarted or lost the sample since, and the attempt didn't resume from a checkpoint. The sidecar says that only of an attempt it closed, once nothing of the attempt is still being judged, and it refuses and doesn't count a request of the attempt that reaches it after the close. A later copy that fails for another reason leaves them complete. Where they aren't complete, they are the final answer's where there is one, or else the latest answer's where there is one, and `incomplete_reason` says why they fall short.
 
         Args:
             sidecar: The sidecar, as the attempt's latest request reached it.
             cancelled: Whether the sample was cancelled. Its teardown asks the sidecar nothing.
             resumed: Whether the attempt resumed the sample from a checkpoint. The sidecar counts an attempt from its first request, so what it did before the checkpoint isn't in its counts.
+            restarted: Whether the sidecar was found to have restarted since the attempt's first request. A restarted sidecar no longer holds an attempt closed.
         """
         remote = SentinelRemoteStats(
             proxy_url=sidecar.proxy_url,
@@ -262,9 +246,7 @@ class AttemptTally:
             release=sidecar.release,
             model_calls=len(self._requests),
             unrecorded_calls=sum(
-                1
-                for request in self._requests.values()
-                if request.records in UNRECORDED
+                1 for records in self._requests.values() if records in UNRECORDED
             ),
             results_withheld=sidecar.results_withheld,
         )
@@ -275,14 +257,20 @@ class AttemptTally:
                 incomplete_reason=self._unanswered(sidecar, cancelled),
                 remote=remote,
             )
-        if self._failed is not None:
-            reason: str | None = (
-                f"the latest copy of the sidecar's counts failed ({self._failed}), so they are an earlier copy's"
-            )
-        elif not answered.began.settled:
-            reason = "the sidecar may still have been judging a model call when its counts were copied"
-        elif answered.began.sends != self._sends:
-            reason = "model calls went through the sidecar after its counts were copied"
+        reason: str | None
+        if answered.final is not True:
+            if self._failed is not None:
+                reason = f"the latest copy of the sidecar's counts failed ({self._failed}), so they are an earlier copy's"
+            elif not self._closing:
+                reason = "the sidecar's counts were copied before the sample's last scoring, so model calls may have gone through it since"
+            elif answered.final is None:
+                reason = "the sidecar didn't say its counts are final, as a sidecar that doesn't close attempts doesn't, so a model call may have reached it since"
+            else:
+                reason = "the sidecar was still judging a model call, or waiting for its reply, when its counts were copied"
+        elif restarted:
+            reason = "the sidecar restarted after its counts were copied, so a model call may have reached it since"
+        elif self._lost:
+            reason = "the sidecar no longer holds the sample its counts were copied from, so a model call may have reached it since"
         elif resumed:
             reason = "the sample was resumed from a checkpoint, and what the sidecar did before it isn't counted"
         else:
@@ -310,20 +298,6 @@ class AttemptTally:
         if cancelled:
             return "the sample was cancelled before the sidecar's counts were copied"
         return "the sidecar's counts were never copied"
-
-
-def _was_placed(reason: object) -> bool:
-    return isinstance(reason, str) and reason in _PLACED_REASONS
-
-
-def _stages_show_placed(stages: object) -> bool:
-    # only a stage that can be read shows anything
-    from ._lookup import parse_stages
-
-    return any(
-        stage.judged or stage.stage in _REPLY_STAGES
-        for stage in parse_stages(stages) or []
-    )
 
 
 def with_sidecar_stats(

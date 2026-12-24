@@ -2838,7 +2838,14 @@ class Model:
             base_config = base_config.merge(inherited)
 
         # merge passed config
-        return base_config.merge(config or GenerateConfig())
+        resolved = base_config.merge(config or GenerateConfig())
+
+        # without a sentinel sidecar's header reused from an agent call's
+        # recorded config, before any provider sees it; an agent call through
+        # a sidecar gets its own afterwards (`SidecarCall.config`)
+        from inspect_ai._sentinel._sidecar._call import without_reused_context
+
+        return without_reused_context(resolved)
 
     def _refuse_redacted_credentials(
         self, config: GenerateConfig, hint: str = ""

@@ -68,23 +68,23 @@ def gemini_version(family: str) -> tuple[int, ...] | None:
 
 
 def is_gemini(family: str, latest: bool) -> bool:
-    return "gemini-" in family or latest
+    return "gemini-" in _model_segment(family) or latest
 
 
 def is_gemini_1_5(family: str) -> bool:
-    return "gemini-1.5" in family
+    return "gemini-1.5" in _model_segment(family)
 
 
 def is_gemini_2_0(family: str) -> bool:
-    return "gemini-2.0" in family
+    return "gemini-2.0" in _model_segment(family)
 
 
 def is_gemini_2_5(family: str) -> bool:
-    return "gemini-2.5" in family
+    return "gemini-2.5" in _model_segment(family)
 
 
 def is_gemini_3(family: str) -> bool:
-    return "gemini-3" in family
+    return "gemini-3" in _model_segment(family)
 
 
 def gemini_has_thinking_config(family: str, latest: bool) -> bool:
@@ -106,25 +106,29 @@ def gemini_thinking_only(family: str, latest: bool) -> bool:
 
     Pro names newer than those verified (e.g. a future gemini-4-pro) count as
     thinking-only, so disabling thinking warns rather than risking a 400.
-    Gemini 4 Hydrogen and Neon accept thinking_budget=0 but keep thinking.
+    Gemini 4 Hydrogen, Gemini 4 Neon and Gemini Helium accept
+    thinking_budget=0 but keep thinking.
     Only the final path segment is checked, so a vertex project id such as
     my-project does not make a model thinking-only.
     """
     name = _model_segment(family)
     return gemini_has_thinking_config(family, latest) and (
-        "-pro" in name or _is_gemini_4_hydrogen_or_neon(family)
+        "-pro" in name or _keeps_thinking_at_zero_budget(family)
     )
 
 
 def gemini_supports_minimal_thinking(family: str) -> bool:
     """Whether the model accepts thinking_level=MINIMAL.
 
-    True only for releases documented to accept it: Flash 3.0-3.6 and
-    Flash-Lite 3.1-3.5. Gemini 3 Pro never has, 3.7 Flash and later reject
-    it with a 400, and anything unverified (newer versions, codenames,
-    rolling aliases such as gemini-flash-lite-latest) is downgraded to LOW
-    rather than risk a 400. https://ai.google.dev/gemini-api/docs/thinking
+    True only for releases documented to accept it: Flash 3.0-3.6,
+    Flash-Lite 3.1-3.5 and Gemini Helium. Gemini 3 Pro never has, 3.7 Flash
+    and the Gemini 4 models reject it with a 400, and anything unverified
+    (newer versions, codenames, rolling aliases such as
+    gemini-flash-lite-latest) is downgraded to LOW rather than risk a 400.
+    https://aistudio.google.com/docs/thinking
     """
+    if _is_gemini_helium(family):
+        return True
     version = gemini_version(family)
     name = _model_segment(family)
     if version is None or "flash" not in name:
@@ -133,21 +137,50 @@ def gemini_supports_minimal_thinking(family: str) -> bool:
     return low <= version < high
 
 
-def _is_gemini_4_hydrogen_or_neon(family: str) -> bool:
-    """Gemini 4 Hydrogen or Neon, which accept XHIGH and keep thinking at budget 0."""
+def _is_gemini_helium(family: str) -> bool:
+    return "gemini-helium" in _model_segment(family)
+
+
+def _keeps_thinking_at_zero_budget(family: str) -> bool:
+    """Gemini 4 Hydrogen, Gemini 4 Neon or Gemini Helium."""
     name = _model_segment(family)
-    return "gemini-4-hydrogen" in name or "gemini-4-neon" in name
+    return (
+        "gemini-4-hydrogen" in name
+        or "gemini-4-neon" in name
+        or _is_gemini_helium(family)
+    )
+
+
+GEMINI_WITHOUT_XHIGH = re.compile(
+    r"gemini-(4-argon|4-carbon|nano-banana|robotics-er)(?![a-z0-9])"
+    r"|gemini-(flash|flash-lite|pro)-latest$"
+)
+"""Gemini 4 and unversioned models that get `high` for `xhigh`.
+
+Argon and Carbon reject XHIGH. Google documents no XHIGH for the current Nano
+Banana and Robotics-ER models, so the rest of those families get `high` too,
+as do the rolling aliases.
+"""
 
 
 def gemini_supports_xhigh_thinking(family: str) -> bool:
-    """Whether the model accepts thinking_level=XHIGH.
+    """Whether to send thinking_level=XHIGH for `xhigh` and `max`.
 
-    True only for Gemini 4 Hydrogen and Neon, the models documented to
-    accept it. Argon and Carbon reject it with a 400, and unverified names
-    get `high` rather than risk one.
+    Hydrogen, Neon and Helium are documented to accept it. Other Gemini 4 and
+    later names, unversioned `gemini-*` names and codenames are assumed to, as
+    current releases do. Gemini 3 and `GEMINI_WITHOUT_XHIGH` get `high`.
     https://aistudio.google.com/docs/thinking
     """
-    return _is_gemini_4_hydrogen_or_neon(family)
+    name = _model_segment(family).lower()
+    if "gemini" not in name:
+        return gemini_is_latest(name)
+    name = name[name.index("gemini") :]
+    if GEMINI_WITHOUT_XHIGH.match(name) or not set(name.split("-")).isdisjoint(
+        NON_GENERATIVE_TOKENS
+    ):
+        return False
+    version = gemini_version(name)
+    return version is None or version >= (4,)
 
 
 def gemini_thinking_level(
@@ -155,9 +188,9 @@ def gemini_thinking_level(
 ) -> Literal["minimal", "low", "medium", "high", "xhigh"] | None:
     """The Gemini 3+ thinking level for a `reasoning_effort`.
 
-    `xhigh`/`max` become `xhigh` for models that accept it and `high`
-    otherwise, and `minimal` becomes `low` for models that reject it. None
-    for no effort or `none`.
+    `xhigh`/`max` become `xhigh` or `high` (see
+    `gemini_supports_xhigh_thinking`), and `minimal` becomes `low` for models
+    not known to accept it. None for no effort or `none`.
     """
     if effort in ("xhigh", "max") and gemini_supports_xhigh_thinking(family):
         return "xhigh"

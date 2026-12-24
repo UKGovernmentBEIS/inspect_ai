@@ -98,9 +98,9 @@ def log_basename(log_location: str) -> str:
     """Return the log's basename with recovery and log suffixes stripped.
 
     Used to derive the checkpoints directory beside the log
-    (``<log-base>.checkpoints/``) and the matching per-eval checkpoint
-    working dir under ``inspect_cache_dir("checkpoints")/`` (ephemeral, host
-    cache), which a log and its ``-recovered`` copy share.
+    (``<log-base>.checkpoints/``), which a log and its ``-recovered``
+    copy share; the host-local staging dir derives from that
+    destination, so they share staging too.
     """
     base = merged_log_name(log_location)
     if base.endswith(_RECOVERED_SUFFIX):
