@@ -4453,9 +4453,8 @@ def test_unreadable_record_is_finding(
             del data["version"]
             clean_run.put(key, json.dumps(data))
         case "bad_event":
-            clean_run.put(
-                key, clean_run.forged_record(seq, {"uuid": "u", "event": "info"})
-            )
+            event = {"uuid": "u", "event": "info", "timestamp": "not a time"}
+            clean_run.put(key, clean_run.forged_record(seq, event))
         case "replaced_row":
             # a row that is not JSON, replaced by a later version of its
             # event: the rebuild reads only the later one

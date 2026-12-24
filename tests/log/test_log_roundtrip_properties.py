@@ -32,7 +32,6 @@ from typing import Any, Literal
 
 import pytest
 from hypothesis import HealthCheck, example, given, settings
-from pydantic import ValidationError
 from test_helpers.log_strategies import MAX_JSON_DEPTH, eval_samples
 
 from inspect_ai._util.hash import content_key
@@ -413,11 +412,6 @@ def test_writable_deep_content_survives_condensing() -> None:
     _assert_same(resolve_sample_attachments(condense_sample(sample), "full"), expected)
 
 
-@_known_bug(
-    "an InfoEvent with data=None is written without its data",
-    ValidationError,
-    r"\bevents\.0\.info\.data\n\s*Field required",
-)
 @pytest.mark.parametrize("log_format", ["eval", "json"])
 def test_info_event_with_none_data_reads_back(tmp_path: Path, log_format: str) -> None:
     sample = _sample(events=[InfoEvent(data=None)])
