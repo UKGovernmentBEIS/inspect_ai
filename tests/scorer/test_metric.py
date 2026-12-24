@@ -915,6 +915,63 @@ def test_dict_metric_first_sample_unscored():
     assert by_name["two"].metrics["mean"].value == 4.0
 
 
+def test_dict_metric_literal_key_missing_from_all_samples_raises():
+    # Regression: a literal metric key that no score has (e.g. a typo) was
+    # dropped while resolving glob keys, so its metrics silently vanished.
+    from inspect_ai._eval.task.results import scorers_from_metric_dict
+
+    sample_scores = [
+        SampleScore(score=Score(value={"correct": 1.0}), sample_id=1),
+        SampleScore(score=Score(value={"correct": 0.0}), sample_id=2),
+    ]
+
+    with pytest.raises(TypeError, match="key 'corect' isn't present"):
+        scorers_from_metric_dict(
+            scorer_name="test_scorer",
+            scorer_info=_scorer_info_for_dict_metrics(),
+            sample_scores=sample_scores,
+            metrics={"correct": [mean()], "corect": [mean()]},
+        )
+
+
+def test_dict_metric_literal_key_missing_from_first_sample_raises():
+    # Keys are resolved against the first dict-valued score only, so a key
+    # missing from it but present later was also dropped.
+    from inspect_ai._eval.task.results import scorers_from_metric_dict
+
+    sample_scores = [
+        SampleScore(score=Score(value={"one": 1}), sample_id=1),
+        SampleScore(score=Score(value={"one": 3, "two": 2}), sample_id=2),
+    ]
+
+    with pytest.raises(TypeError, match="key 'two' isn't present"):
+        scorers_from_metric_dict(
+            scorer_name="test_scorer",
+            scorer_info=_scorer_info_for_dict_metrics(),
+            sample_scores=sample_scores,
+            metrics={"one": [mean()], "two": [mean()]},
+        )
+
+
+def test_dict_metric_glob_key_matching_nothing_is_ignored():
+    from inspect_ai._eval.task.results import scorers_from_metric_dict
+
+    sample_scores = [
+        SampleScore(score=Score(value={"basic": 1.0}), sample_id=1),
+        SampleScore(score=Score(value={"basic": 0.0}), sample_id=2),
+    ]
+
+    results = scorers_from_metric_dict(
+        scorer_name="test_scorer",
+        scorer_info=_scorer_info_for_dict_metrics(),
+        sample_scores=sample_scores,
+        metrics={"*": [mean()], "fancy_*": [accuracy()]},
+    )
+
+    assert [r.name for r in results] == ["basic"]
+    assert results[0].metrics["mean"].value == 0.5
+
+
 def test_dict_metric_all_samples_unscored():
     # When every sample is NaN-at-root, no key-globbing happens, every
     # metric value is NaN, and unscored_samples equals the sample count.
