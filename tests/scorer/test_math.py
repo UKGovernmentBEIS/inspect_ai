@@ -623,6 +623,243 @@ def test_prose_wrapped_numeric_answers_are_extracted(answer: str, target: str) -
 
 
 @pytest.mark.parametrize(
+    ("output", "target", "expected_answer"),
+    [
+        pytest.param(
+            "Janet's ducks lay $16$ eggs per day.\n"
+            "She eats $3$ for breakfast and bakes muffins with $4$, leaving $16 - 3 - 4 = 9$ eggs.\n"
+            "Selling the remaining eggs at $\\$2$ each yields:\n"
+            "$$9 \\times 2 = 18$$",
+            "18",
+            r"9 \times 2 = 18",
+            id="gsm8k_cot_double_dollar",
+        ),
+        pytest.param(
+            "Let $x = 3$.\nMultiply by $2$ to get $6$.\nAdd $36$ to obtain:\n$$42$$",
+            "42",
+            "42",
+            id="math_cot_double_dollar",
+        ),
+        pytest.param(
+            "Let x = 3.\nMultiply by 2 to get 6.\nAdd 36 to obtain:\n$$42$$",
+            "42",
+            "42",
+            id="math_cot_double_dollar_control",
+        ),
+        pytest.param(
+            r"Since $x = 3$, substituting gives $$\frac{1}{2}$$",
+            "1/2",
+            r"\frac{1}{2}",
+            id="math_single_line_display_frac",
+        ),
+        pytest.param(
+            "We have $n = 3$ items.\n"
+            "Each item costs $14$ dollars.\n"
+            "So the total is:\n"
+            "\\[42\\]\n"
+            "That is \\$42 in total.",
+            "42",
+            "42",
+            id="math_cot_bracket_followed_by_currency",
+        ),
+        pytest.param(
+            "We have $n = 3$ items.\n"
+            "Each item costs $14$ dollars.\n"
+            "So the total is:\n"
+            "\\(42\\)\n"
+            "That is \\$42 in total.",
+            "42",
+            "42",
+            id="math_cot_paren_followed_by_currency",
+        ),
+        pytest.param(
+            "At $3$ each\nTotal is $$42$$\nPrice $5",
+            "42",
+            "42",
+            id="display_dollar_before_unclosed_currency_dollar",
+        ),
+        pytest.param(
+            "From $$x = 3$$ we obtain $42$.",
+            "42",
+            "42",
+            id="inline_dollar_after_display_dollar",
+        ),
+        pytest.param(
+            "So $x = 5$.\nCheck: $$2\\cdot 5 = 10$$",
+            "10",
+            r"2\cdot 5 = 10",
+            id="final_display_dollar_wins_over_inline_answer",
+        ),
+    ],
+)
+def test_last_delimited_math_prefers_final_span(
+    output: str, target: str, expected_answer: str
+) -> None:
+    result = _score_answer(output, (target,))
+    assert result.status == "correct"
+    assert result.answer == expected_answer
+
+
+@pytest.mark.parametrize(
+    "output,target,expected_answer,expected_status",
+    [
+        # `$$` delimiters pair left to right, so the unterminated trailing `$$`
+        # is not a span. The last complete span is the inline `$x = 42$` that
+        # follows the complete display `$$6x=252$$`.
+        pytest.param(
+            "We have\n$$6x=252$$\nSo $x = 42$.\nCheck: $$6 * 7 =",
+            "42",
+            "x = 42",
+            "correct",
+            id="unterminated_display_after_correct_inline",
+        ),
+        # The unterminated `$$6 * 42` must not earn credit for 42.
+        pytest.param(
+            "We have\n$$6x=252$$\nSo $x = 43$.\nCheck: $$6 * 42",
+            "42",
+            "x = 43",
+            "incorrect",
+            id="unterminated_display_does_not_earn_credit",
+        ),
+        # A complete display pair after an inline answer still wins.
+        pytest.param(
+            "We have\n$$6x=252$$\nSo $x = 43$.\nCheck: $$6 * 7 = 42$$",
+            "42",
+            "6 * 7 = 42",
+            "correct",
+            id="complete_display_after_inline",
+        ),
+        # Adjacent display spans are separate pairs, not one `$$$$` closer.
+        pytest.param(
+            "$$a = 1$$$$b = 42$$",
+            "42",
+            "b = 42",
+            "correct",
+            id="adjacent_display_spans",
+        ),
+        # A trailing lone `$` after a closed display pair is ignored.
+        pytest.param(
+            "So $$x = 42$$ and $5",
+            "42",
+            "x = 42",
+            "correct",
+            id="display_then_unclosed_inline",
+        ),
+        # An escaped `\$` before a display pair is literal, not a delimiter.
+        pytest.param(
+            "It costs \\$5, so $$x = 42$$",
+            "42",
+            "x = 42",
+            "correct",
+            id="escaped_dollar_before_display",
+        ),
+        # Two backslashes are a LaTeX line break, so the `$$` after them still
+        # opens a display; three backslashes escape the first `$` again.
+        pytest.param(
+            r"Working ends \\$$\frac{2}{7}$$ after this.",
+            "2/7",
+            r"\frac{2}{7}",
+            "correct",
+            id="line_break_before_display",
+        ),
+        pytest.param(
+            r"It costs \\\$5 and $42$",
+            "42",
+            "42",
+            "correct",
+            id="escaped_dollar_after_line_break",
+        ),
+        pytest.param(
+            "The quantity is\n$$3$$\nThe total price is\n\\\\$42$",
+            "42",
+            "42",
+            "correct",
+            id="line_break_before_inline",
+        ),
+        # An escaped dollar consumes only itself, so the `$$` after it still
+        # closes the display.
+        pytest.param(
+            "The quantity is\n$$3$$\nThe total price is\n$$42\\$$$",
+            "42",
+            "42\\$",
+            "correct",
+            id="escaped_dollar_before_display_close",
+        ),
+        pytest.param(
+            "The quantity is\n$$42$$\nThe total price is\n$$43\\$$$",
+            "42",
+            "43\\$",
+            "incorrect",
+            id="escaped_dollar_before_display_close_wrong",
+        ),
+        # A display right after an inline span keeps the inline closer.
+        pytest.param(
+            r"$x=1$$$\frac{1}{2}$$",
+            "1/2",
+            r"\frac{1}{2}",
+            "correct",
+            id="display_right_after_inline",
+        ),
+        # A stray currency `$` must not turn a display's `$$$` closer into an
+        # inline closer.
+        pytest.param(
+            "I paid $5 for it.\n$$\\frac12$$$",
+            "1/2",
+            r"\frac12",
+            "correct",
+            id="currency_then_display_closed_by_triple_dollar",
+        ),
+        # An inline span right after a display keeps its opener.
+        pytest.param(
+            "We get\n$$\\frac{1}{2}$$$43$ is the total.",
+            "43",
+            "43",
+            "correct",
+            id="inline_after_display_correct",
+        ),
+        pytest.param(
+            "$$2x=1$$$x=1/2$$$\\frac{1}{2}$$",
+            "1/2",
+            r"\frac{1}{2}",
+            "correct",
+            id="display_inline_display_chain",
+        ),
+        # Truncated check with no inline math in between.
+        pytest.param(
+            "We have\n$$x=42$$\nCheck: $$6 * 7 =",
+            "42",
+            "x=42",
+            "correct",
+            id="unterminated_display_without_inline",
+        ),
+    ],
+)
+def test_last_delimited_math_ignores_unterminated_display(
+    output: str, target: str, expected_answer: str, expected_status: str
+) -> None:
+    result = _score_answer(output, (target,))
+    assert result.answer == expected_answer
+    assert result.status == expected_status
+
+
+@pytest.mark.parametrize(
+    "output,target,expected_extracted",
+    [
+        # The inline `$43$` after the display is the answer, not the display.
+        ("We get\n$$\\frac{1}{2}$$$43$ is the total.", "1/2", "43"),
+        # A stray currency `$` earlier must not make the `$` after the
+        # display's closer an inline opener.
+        ("I paid $5 for it.\n$$\\frac12$$$", "5", r"\frac12"),
+    ],
+)
+def test_inline_after_display_extraction_does_not_earn_display_credit(
+    output: str, target: str, expected_extracted: str
+) -> None:
+    assert math_module._last_delimited_math(output) == expected_extracted
+    assert _score_answer(output, (target,)).status == "incorrect"
+
+
+@pytest.mark.parametrize(
     "answer,target",
     [
         (r"\boxed{\frac{x}{2}}", "x/2"),
@@ -1224,3 +1461,28 @@ def test_worker_context_resets_across_event_loops(
 
     anyio.run(run_once)
     anyio.run(run_once)
+
+
+@pytest.mark.parametrize(
+    "output,expected_answer",
+    [
+        pytest.param(
+            "$$\\frac12$$$\nI paid $5 for it.", r"\frac12", id="later_currency"
+        ),
+        pytest.param(
+            "$$2x=1$$$\nSo $x=1/2$ is the answer.", "x=1/2", id="later_inline_answer"
+        ),
+        pytest.param(
+            "$$2x=1$$$$$\nSo $x=1/2$ is the answer.", "x=1/2", id="five_dollar_closer"
+        ),
+        pytest.param(
+            "$$7$$$\n$$\\frac{1}{2}$$ costs $5.", r"\frac{1}{2}", id="later_display"
+        ),
+    ],
+)
+def test_stray_dollar_after_display_does_not_open_inline(
+    output: str, expected_answer: str
+) -> None:
+    result = _score_answer(output, ("1/2",))
+    assert result.answer == expected_answer
+    assert result.status == "correct"
