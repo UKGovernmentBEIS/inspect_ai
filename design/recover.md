@@ -235,25 +235,25 @@ Creates a new file alongside the original: `<name>-recovered.eval`. The original
 
 ### Extracting Messages from Buffer DB Events
 
-The buffer DB `events` table stores the full event stream. To extract messages for a recovered `EvalSample`, use the same approach as `inspect_scout`'s `span_messages()`:
+The buffer DB `events` table stores the full event stream. `MessageAccumulator` (`src/inspect_ai/log/_recover/_reconstruct.py`) walks it in order to extract the messages of a recovered `EvalSample`:
 
-1. Call `timeline_build(events)` (from `inspect_ai.event`) to build a hierarchical timeline from the flat event list — this discovers the "main" trajectory
-2. Walk the timeline's root span, filtering for `ModelEvent` instances
-3. For each `ModelEvent`, extract `input` messages + assistant output message (from `output.choices[0].message`)
+1. Leave out scoring: everything from the top-level `scorers` span to the next top-level span, and the model events of a `score()` made while solving (`origin="scorer"`)
+2. Follow the primary role only (the role of the first remaining `ModelEvent`), so that the conversations of other agents stay out
+3. Take the last such `ModelEvent`'s `input` messages + assistant output message (from `output.choices[0].message`)
 4. Handle `CompactionEvent` boundaries (summary grafts pre+post, trim prepends prefix, edit is transparent)
 
-This gives us the reconstructed `messages` list. The last `ModelEvent.output` provides the `output` field for the `EvalSample`.
+This gives us the reconstructed `messages` list. The last such `ModelEvent.output` provides the `output` field for the `EvalSample`.
 
 ### Reconstructing EvalSample from Buffer DB
 
 | Field | Source |
 |-------|--------|
 | `id`, `epoch`, `input`, `choices`, `target`, `metadata` | `EvalSampleSummary` from `samples` table |
-| `messages` | Extracted from events via `timeline_build` + `ModelEvent` walking (see above) |
-| `output` | Last `ModelEvent.output` from event stream |
+| `messages` | Extracted from events by `MessageAccumulator` (see above) |
+| `output` | Last `ModelEvent.output` of the same walk |
 | `scores` | From summary (if completed), `None` (if in-progress) |
 | `events` | Directly from `events` table |
-| `timelines` | Built via `timeline_build(events)` |
+| `timelines` | Not rebuilt (`None`) |
 | `attachments` | From `attachments` table |
 | `model_usage`, `role_usage` | From summary |
 | `error` | From summary (if completed) or synthesized cancellation `EvalError` (if in-progress) |
