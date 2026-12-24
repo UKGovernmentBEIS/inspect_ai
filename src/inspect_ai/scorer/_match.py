@@ -33,7 +33,9 @@ def match(
           percentage-formatted answer, pass both forms as targets, e.g.
           `Target(["60", "60%"])`, where the non-numeric `"60%"` is
           matched as a string. For text targets with units, the sign
-          matters. An answer of `5 million` can omit a leading `$`, `€`,
+          matters, also when a minus opens a currency prefix: neither
+          `-USD 5 million` nor `-US$5 million` matches `5 million` or
+          `$5 million`. An answer of `5 million` can omit a leading `$`, `€`,
           or `£` from the target. A different currency symbol or a
           recognized currency code blocks that fallback. For example,
           neither `€5 million` nor `CHF 5 million` matches `$5 million`.

@@ -188,7 +188,7 @@ def _match_text_at_number_boundary(
         return re.match(pattern, value) is not None
     if location == "end":
         pattern += r"\Z"
-    if not bare_only and not re.match(r"\.?\d", target):
+    if not bare_only and not _starts_with_amount(target):
         return re.search(pattern, value) is not None
     # An invalid prefix must not hide a later valid match at "any".
     return any(
@@ -198,35 +198,79 @@ def _match_text_at_number_boundary(
 
 
 # Keep the code list explicit. Treating any three letters as currency
-# would reject ordinary answers such as "it was 5 million".
+# would reject ordinary answers such as "it was 5 million". Codes that are
+# also common English words (ALL, CUP, MAD, RUB, TOP, TRY) are left out.
 _CURRENCY_CODE = (
-    r"(?:USD|EUR|GBP|CHF|JPY|CNY|INR|KRW|CAD|AUD|NZD|SGD|HKD|"
-    r"BRL|MXN|SEK|NOK|DKK|ZAR)"
+    r"(?:USD|EUR|GBP|CHF|JPY|CNY|RMB|INR|KRW|CAD|AUD|NZD|SGD|HKD|TWD|"
+    r"BRL|MXN|ARS|CLP|SEK|NOK|DKK|ISK|PLN|CZK|HUF|RON|ZAR|NGN|EGP|KES|"
+    r"AED|SAR|QAR|KWD|BHD|OMR|ILS|PKR|BDT|THB|IDR|MYR|VND)"
 )
-_CURRENCY_PREFIX = re.compile(
-    r"(?P<minus>(?<![A-Za-z\d%°])-)?"
-    rf"(?:\b{_CURRENCY_CODE}|[A-Za-z]{{0,3}}\$|(?P<symbol>[^\w\s]))\Z",
-    re.I,
-)
+_IS_CURRENCY_CODE = re.compile(rf"{_CURRENCY_CODE}\Z", re.I)
+_LETTER_PREFIX = re.compile(r"(?<![A-Za-z])[A-Za-z]{1,3}\Z")
+
+
+def _is_currency_symbol(c: str) -> bool:
+    return unicodedata.category(c) == "Sc"
+
+
+def _skip_back(value: str, start: int, chars: str) -> int:
+    while start and value[start - 1] in chars:
+        start -= 1
+    return start
 
 
 def _allows_amount_prefix(value: str, start: int, bare_only: bool) -> bool:
-    """Check for currency left behind by a line break, code or emphasis."""
-    while start and value[start - 1] in "*_":
-        start -= 1
-    while start and value[start - 1].isspace():
-        start -= 1
-    # A sign, up to three region letters and a dollar sign. Limit each search
-    # to this window even in a long completion with repeated amounts.
-    prefix = _CURRENCY_PREFIX.search(value, max(0, start - 5), start)
-    if not prefix or (
-        prefix["symbol"] and unicodedata.category(prefix["symbol"]) != "Sc"
-    ):
-        return True
-    return not bare_only and prefix["minus"] is None
+    """Check the currency and sign in front of an amount at `start`.
+
+    Line breaks, spaces or emphasis can split the prefix, as in
+    "-**US$** 5,000", "-USD $5,000" or "-AED 5,000". A minus that opens it
+    makes the whole amount negative, so it never matches a target without
+    one. With `bare_only` (the answer left out the target's `$`, `€` or
+    `£`), any currency in front of the amount also blocks the match.
+    """
+    pos = _skip_back(value, start, "*_" + string.whitespace)
+    has_symbol = pos > 0 and _is_currency_symbol(value[pos - 1])
+    if has_symbol:
+        pos -= 1
+        if pos and value[pos - 1] == "\\":
+            pos -= 1
+    letters_end = _skip_back(value, pos, "*_ \t\u00a0") if has_symbol else pos
+    letters = _LETTER_PREFIX.search(value, max(0, letters_end - 4), letters_end)
+    if letters:
+        # region letters on a dollar sign ("US$") or a known code ("USD")
+        is_code = (has_symbol and letters_end == pos) or bool(
+            _IS_CURRENCY_CODE.match(letters.group())
+        )
+        pos = letters.start()
+    else:
+        is_code = False
+    pos = _skip_back(value, pos, "*_")
+    # Any letters count for the sign: a minus right before a word is never
+    # a hyphen ("x-5"), so "-XYZ 5" is a negative amount.
+    signed = (
+        (has_symbol or letters is not None)
+        and pos > 0
+        and value[pos - 1] == "-"
+        and re.match(r"[A-Za-z\d%°]", value[pos - 2 : pos - 1] or " ") is None
+    )
+    if signed:
+        return False
+    return not (bare_only and (has_symbol or is_code))
 
 
 _MINUS_TO_ASCII = str.maketrans(dict.fromkeys(_MINUS_CHARS - {"-"}, "-"))
+
+
+_SIGNED_LETTER_PREFIX = re.compile(
+    r"[A-Za-z]{1,3}(?![A-Za-z])[*_]*[^\S\r\n]*[*_]*"
+    r"(?:\\?(?P<symbol>[^\w\s])[*_]*\s*[*_]*)?(?=\.?\d)"
+)
+
+
+def _opens_letter_prefixed_amount(text: str) -> bool:
+    """Letters such as "USD", "AED" or "USD $" followed by an amount."""
+    m = _SIGNED_LETTER_PREFIX.match(text)
+    return m is not None and (m["symbol"] is None or _is_currency_symbol(m["symbol"]))
 
 
 def _starts_with_amount(text: str) -> bool:
@@ -242,8 +286,15 @@ def _strip_punctuation_keep_sign(s: str, keep_currency: bool) -> str:
     """Trim enclosing punctuation without splitting a signed or decimal number."""
     s = s.translate(_MINUS_TO_ASCII)
     # A closing math delimiter must not consume the next currency prefix
-    # in an answer such as "$-5 million or $5 million".
-    s = re.sub(r"^(\${1,2})(-\.?\d[^$\r\n]*)(?<![\s\\])\1(?!\$|\.?\d)", r"\2", s)
+    # in an answer such as "$-5 million or $5 million", even when spaces
+    # or emphasis come before the amount ("/$ 5 million", "/$**5 million**").
+    # Emphasis or brackets may enclose the pair ("**$-5°C$**", "($-5°C$)").
+    s = re.sub(
+        r"^([*_(\[{]*)(\${1,2})(-\.?\d[^$\r\n]*)(?<![\s\\])\2"
+        r"(?!\$|[*_]*[^\S\r\n]*[*_]*\.?\d)",
+        r"\1\3",
+        s,
+    )
 
     def currency_prefix(m: re.Match[str]) -> str:
         if unicodedata.category(m["symbol"]) != "Sc":
@@ -256,7 +307,7 @@ def _strip_punctuation_keep_sign(s: str, keep_currency: bool) -> str:
     s = re.sub(
         r"(?<!\d)"
         r"(?:(?<=-)(?:\*\*?|__?)?(?P<region>[A-Za-z]{1,3}(?=\\?\$))?)?"
-        r"\\?(?P<symbol>[^\w\s])[^\S\r\n]*"
+        r"\\?(?P<symbol>[^\w\s])(?:(?:\*\*?|__?)(?=[^\S\r\n]))?[^\S\r\n]*"
         r"(?P<em>\*\*?|__?)?(?P<amount>\.?\d+(?:[.,]\d+)*)(?P=em)?",
         currency_prefix,
         s,
@@ -275,9 +326,9 @@ def _strip_punctuation_keep_sign(s: str, keep_currency: bool) -> str:
     # still trim a closing math delimiter for a currency-free target.
     trim = string.whitespace + string.punctuation.replace("$", "")
     stripped = s.lstrip(trim).rstrip(trim if keep_currency else trim + "$")
-    if _starts_with_amount(stripped):
+    if _starts_with_amount(stripped) or _opens_letter_prefixed_amount(stripped):
         leading = s[: len(s) - len(s.lstrip(trim))]
-        prefix = re.search(r"-?\.\Z|-\Z", leading)
+        prefix = re.search(r"-?\.\Z|-(?=[*_]*\Z)", leading)
         if prefix:
             return prefix.group() + stripped
     return stripped
