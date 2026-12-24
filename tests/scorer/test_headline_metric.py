@@ -3,6 +3,7 @@
 import inspect
 from typing import Any
 
+import pandas as pd
 import pytest
 
 from inspect_ai import Epochs, Task, eval, score
@@ -536,6 +537,65 @@ def test_default_headline_stable_across_order_and_recompute(
                 assert row.score_headline_stderr == pytest.approx(1 / 3)
             snapshots.append((list(values), headline))
     assert all(snapshot == snapshots[0] for snapshot in snapshots)
+
+
+# stderr() of [1, 1, 0, 0]: sample std sqrt(1/3) over sqrt(4)
+POOLED_STDERR = pytest.approx((1 / 3) ** 0.5 / 2)
+
+
+@pytest.mark.parametrize(
+    "grouped_metric,headline,expected_stderr",
+    [
+        (grouped(accuracy(), "category"), "boundary", None),
+        (grouped(accuracy(), "category"), "all", POOLED_STDERR),
+        (grouped(accuracy(), "category"), None, POOLED_STDERR),
+        (
+            grouped(accuracy(), "category", all="samples", all_label="overall"),
+            "overall",
+            POOLED_STDERR,
+        ),
+        (grouped(accuracy(), "category", all="groups"), "all", None),
+    ],
+    ids=["subgroup", "aggregate", "default", "aggregate-label", "group-mean"],
+)
+def test_evals_df_headline_stderr_matches_headline_samples(
+    grouped_metric: Metric, headline: str | None, expected_stderr: Any
+) -> None:
+    """The pooled `stderr` is reported only for a headline over the same samples."""
+
+    @scorer(metrics=[grouped_metric, stderr()])
+    def verdict() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            return Score(value=target.text)
+
+        return score
+
+    samples = [
+        Sample(input="q", target="C", metadata={"category": "benign"}),
+        Sample(input="q", target="C", metadata={"category": "benign"}),
+        Sample(input="q", target="I", metadata={"category": "boundary"}),
+        Sample(input="q", target="I", metadata={"category": "boundary"}),
+    ]
+    (live,) = eval(
+        Task(
+            dataset=samples,
+            scorer=verdict(),
+            headline_metric=HeadlineMetric(metric=headline) if headline else None,
+        ),
+        model="mockllm/model",
+        display="none",
+    )
+    saved = read_eval_log(live.location)
+    for log in (live, saved):
+        row = evals_df(log).iloc[0]
+        if headline is not None:
+            assert row.score_headline_metric == headline
+        if expected_stderr is None:
+            assert row.score_headline_stderr is None or pd.isna(
+                row.score_headline_stderr
+            )
+        else:
+            assert row.score_headline_stderr == expected_stderr
 
 
 def test_headline_survives_recompute_and_rescore() -> None:
