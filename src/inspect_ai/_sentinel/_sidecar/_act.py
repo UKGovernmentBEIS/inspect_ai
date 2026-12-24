@@ -232,7 +232,12 @@ async def refusal_after_error(
     unjudged_error(
         received.looked, error, received.registered_beforehand, received.mode
     )
-    return _refusal(received, model, bridged)
+    refusal = _refusal(received, model, bridged)
+    if received.stopped_by is not None:
+        # a refusal of a continued reply, which stops the call
+        await _settle_stopped_call(received)
+        raise received.stopped_by
+    return refusal
 
 
 STOPPED_CALL_TIMEOUT = 10.0
@@ -319,6 +324,14 @@ def _refusal(received: ReceivedCall, model: str, bridged: bool) -> ModelOutput |
     # the rejection to the conversation's later requests.
     if judgment.outcome == "reject" and (bridged or judgment.withheld is None):
         return None
+    if judgment.outcome == "reject" and received.reply_continued:
+        # The sidecar refused only the latest request's turn, and the earlier
+        # requests' calls would be lost. The call fails, and Inspect cleans
+        # up after it where it stops retrying.
+        from ._review import CONTINUED_REPLY_CHANGED, UnfinishedCallError
+
+        received.stop(UnfinishedCallError(CONTINUED_REPLY_CHANGED))
+        return None
     # The reply the sidecar refused was billed, and counts as the call's usage.
     # The input's size is the first request's, which the usage of more than
     # one request overstates.
@@ -357,6 +370,21 @@ def _usage(judgment: Judgment | None) -> ModelUsage | None:
     if judgment is None or judgment.usage is None:
         return None
     return ModelUsage.model_validate(judgment.usage)
+
+
+def continued_reply_changed(
+    received: ReceivedCall, judgment: Judgment, bridged: bool
+) -> bool:
+    """Whether the sidecar's decision changes the turn of a reply that the provider continued in a further request, which fails the call.
+
+    The decision covers only that request's turn, so applying it to the whole reply would drop the earlier requests' calls. A bridged agent is handed the turn as the sidecar left it, so nothing is applied to it.
+    """
+    if bridged or not received.reply_continued or judgment.outcome != "proceed":
+        return False
+    return judgment.proposed is not None or any(
+        step.stage == "tool_call" and step.decision.get("action") == "modify"
+        for step in judgment.steps
+    )
 
 
 def act_on_judgment(

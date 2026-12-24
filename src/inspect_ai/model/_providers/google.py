@@ -67,6 +67,7 @@ from typing_extensions import override
 from inspect_ai._sentinel._sidecar._http import SidecarHttpClient
 from inspect_ai._sentinel._sidecar._received import (
     current_receiving,
+    report_continued,
     report_earlier_usage,
 )
 from inspect_ai._util.constants import BASE_64_DATA_REMOVED, NO_CONTENT
@@ -1181,6 +1182,8 @@ class GoogleGenAIAPI(ModelAPI):
         legs: list[GenerateContentResponse] = []
         leg_parameters = parameters
         while True:
+            # for a sentinel sidecar, which judges each request on its own
+            report_continued(bool(legs))
             if self._batcher:
                 response = await self._batcher.generate_for_request(
                     batch_request_dict(leg_parameters, contents)
@@ -1233,6 +1236,8 @@ class GoogleGenAIAPI(ModelAPI):
         )
         legs: list[GenerateContentResponse] = []
         while True:
+            # for a sentinel sidecar, which judges each request on its own
+            report_continued(bool(legs))
             request_config = state.start_hop()
             assert isinstance(request_config, GenerateContentConfig)
             leg = _StreamedLeg()

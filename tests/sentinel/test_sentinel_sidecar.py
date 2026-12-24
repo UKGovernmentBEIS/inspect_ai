@@ -10202,12 +10202,12 @@ def test_a_refused_turn_counts_the_usage_the_provider_billed() -> None:
 @pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
 # a refusal as google-genai's `ClientError` or as its `ServerError`
 @pytest.mark.parametrize("status", [400, 503])
-@pytest.mark.parametrize("leg", ["CONTINUATION", "MALFORMED_FUNCTION_CALL"])
 def test_a_refused_later_request_of_a_google_call_counts_the_requests_before_it(
-    leg: str, status: int, streaming: bool, monkeypatch: pytest.MonkeyPatch
+    status: int, streaming: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Gemini continues a cut-off turn, or Inspect asks again after a
-    # malformed function call, and the sidecar refuses that second request
+    # Inspect asks again after a malformed function call, and the sidecar
+    # refuses that second request. The malformed reply is dropped, so the
+    # refusal is the call's whole turn.
     withheld = {
         "message": _turn_json(("call_1", "Tokyo")),
         "results": {"call_1": "Tokyo is not allowed."},
@@ -10215,7 +10215,7 @@ def test_a_refused_later_request_of_a_google_call_counts_the_requests_before_it(
     refused = {"outcome": "reject", "withheld": withheld, "usage": _BILLED}
     stand_in = StandInSidecar(
         turns=[
-            Turn(text="Part one.", stop_reason=leg),
+            Turn(text="Part one.", stop_reason="MALFORMED_FUNCTION_CALL"),
             Turn(status=status, judgment=refused),
         ]
     )
@@ -10240,6 +10240,71 @@ def test_a_refused_later_request_of_a_google_call_counts_the_requests_before_it(
     assert refusal.message.tool_calls is not None
     assert refusal.usage is not None and refusal.usage.input_tokens == 10
     assert refusal.input_context_tokens == 5
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+@pytest.mark.parametrize("decision", ["modified", "refused"])
+def test_a_continued_google_reply_whose_later_turn_the_sidecar_changes_fails(
+    decision: str, streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Gemini continues a reply that holds a call, and the sidecar, judging the
+    # continuation on its own, changes a call's arguments in its turn or
+    # refuses the turn. Applied to the whole reply, either would drop the
+    # first request's call.
+    modified = {"id": "call_2", "function": "weather", "arguments": {"city": "Oslo"}}
+    step = {
+        "stage": "tool_call",
+        "call": "call_2",
+        "decision": {"action": "modify", "modified": modified},
+    }
+    withheld = {
+        "message": _turn_json(("call_1", "Tokyo")),
+        "results": {"call_1": "Tokyo is not allowed."},
+    }
+    later = (
+        # the sidecar wrote the change into the reply
+        Turn(
+            text="",
+            calls=[("call_2", "weather", {"city": "Oslo"})],
+            judgment={
+                "outcome": "proceed",
+                "steps": [step],
+                "proposed": {"message": _turn_json(("call_2", "Oslo")), "results": {}},
+            },
+        )
+        if decision == "changed"
+        else Turn(
+            status=400,
+            judgment={"outcome": "reject", "withheld": withheld, "usage": _BILLED},
+        )
+    )
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                text="Part one.",
+                calls=[("call_0", "weather", {"city": "Paris"})],
+                stop_reason="CONTINUATION",
+            ),
+            later,
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=streaming)
+    _LOOKED_UP.clear()
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=[use_tools(weather()), generate()],
+    )
+
+    [log] = eval(task, model=model, display="none", fail_on_error=False)
+
+    # the call fails, no call runs, and both requests were billed
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None
+    assert "continued this model call's reply" in sample.error.message
+    assert len(stand_in.model_calls) == 2
+    assert _LOOKED_UP == []
+    assert _total_tokens(sample) == 14
 
 
 def test_a_google_call_whose_later_request_couldnt_be_judged_counts_the_requests_before_it(

@@ -47,6 +47,7 @@ from tenacity.wait import WaitBaseT
 from inspect_ai._sentinel._context import is_agent_generate
 from inspect_ai._sentinel._sidecar._act import (
     act_on_judgment,
+    continued_reply_changed,
     end_if_terminated,
     refusal_after_error,
     refused_output,
@@ -1412,13 +1413,27 @@ class Model:
                                 receiving, str(self), ex, _bridged()
                             )
                         except Exception as failed:
-                            if receiving.earlier_usage is not None:
+                            billed = refused_usage(receiving)
+                            if billed is not None:
                                 # the call fails, but the requests of it that
-                                # the provider answered were billed, and count
+                                # the provider answered, and one it refused,
+                                # were billed, and count
                                 record_and_check_model_usage(
-                                    self, receiving.earlier_usage, role=self.role
+                                    self, billed, role=self.role
                                 )
                             if not isinstance(failed, SAMPLE_FAILURES):
+                                decided = receiving.judgment
+                                if (
+                                    through_sidecar is not None
+                                    and decided is not None
+                                    and decided.outcome == "reject"
+                                ):
+                                    # a refusal that failed the call, as one
+                                    # of a continued reply does, still has its
+                                    # decisions recorded
+                                    record_refusal_reports(
+                                        receiving, through_sidecar.sidecar, generate_id
+                                    )
                                 raise
                             # the sample fails on a call the sidecar couldn't
                             # judge, and the log says which stages it didn't
@@ -1526,6 +1541,19 @@ class Model:
                 and receiving is not None
                 and receiving.looked is not None
             ):
+                if continued_reply_changed(receiving, judgment, _bridged()):
+                    from inspect_ai._sentinel._sidecar._review import (
+                        CONTINUED_REPLY_CHANGED,
+                        UnfinishedCallError,
+                    )
+
+                    record_sidecar_reports(
+                        receiving,
+                        receiving.looked,
+                        through_sidecar.sidecar,
+                        generate_id,
+                    )
+                    raise UnfinishedCallError(CONTINUED_REPLY_CHANGED)
                 output = act_on_judgment(judgment, output, _bridged())
                 if event is not None:
                     from inspect_ai.log._transcript import transcript

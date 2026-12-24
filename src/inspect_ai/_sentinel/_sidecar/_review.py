@@ -162,6 +162,13 @@ _LATER_REQUEST_AFTER_ANSWER = (
     "sidecar doesn't take under the call's id. So the call fails."
 )
 
+CONTINUED_REPLY_CHANGED = (
+    "The provider continued this model call's reply in a further request, "
+    "and a sentinel in the sidecar changed or refused the turn of that "
+    "request. The sidecar judges each request on its own, so its decision "
+    "can't be applied to the whole reply, and the call fails."
+)
+
 R = TypeVar("R")
 
 
@@ -294,6 +301,7 @@ async def finish_paused_call(
         received.send_bodies = []
         received.earlier_usage = None
         received.earlier_input_context_tokens = None
+        received.reply_continued = False
         received.sent = False
         received.looked = None
         received.judgment = None

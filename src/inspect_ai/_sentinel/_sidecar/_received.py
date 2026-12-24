@@ -306,6 +306,11 @@ class ReceivedCall:
 
         A refusal of a later request, such as a continuation, counts it with what the refused request billed.
         """
+        self.reply_continued = False
+        """Whether the latest request of the latest send continued the reply of the one before it, as Gemini's continuation of a reply that stopped short does.
+
+        The sidecar judges each request on its own, so a decision that changes or refuses the turn of such a request can't be applied to the whole reply.
+        """
         self.earlier_input_context_tokens: int | None = None
         """The input size of the latest send's first request, if its code reported it with `earlier_usage`.
 
@@ -498,6 +503,7 @@ def begin_attempt() -> None:
         received.send_bodies = []
         received.earlier_usage = None
         received.earlier_input_context_tokens = None
+        received.reply_continued = False
         received.reply_fetch_tried = False
         received.fetch_sent = False
         received.resent = False
@@ -572,6 +578,16 @@ def report_earlier_usage(
     if received is not None:
         received.earlier_usage = usage
         received.earlier_input_context_tokens = input_context_tokens
+
+
+def report_continued(continued: bool) -> None:
+    """Report whether the request the provider's code is about to send continues the reply of the one before it.
+
+    A provider whose code continues a reply that stopped short in a further request, as Google's does, reports it before each request of a send.
+    """
+    received = _received.get()
+    if received is not None:
+        received.reply_continued = continued
 
 
 def route_fetch_to_sidecar(request: Any) -> None:
