@@ -460,6 +460,12 @@
   author: "[AIGovDev](https://github.com/AIGovDev)"
   categories: ["Tooling"]
 
+- name: "[CacheCheck](https://github.com/aditi-p31/cache-divergence-study/blob/main/cachecheck/INSPECT.md)"
+  description: |
+    Compare two Inspect logs of the same task, one run with prompt caching and one without, and find samples whose grades changed, even when the overall score stayed the same. Uses the reported token counts to check that one run reused cached tokens and the other reused none.
+  author: "[Aditi Patodiya](https://github.com/aditi-p31)"
+  categories: ["Analysis"]
+
 - name: "[EffectProbe](https://github.com/plasticmemories-0823/effectprobe/blob/main/docs/inspect.md)"
   description: |
     Tests how agents recover when a dispatch tool times out before or after sending a parcel.
@@ -467,8 +473,8 @@
   author: "[infinity0823](https://github.com/plasticmemories-0823)"
   categories: ["Tooling"]
 
-- name: "[CacheCheck](https://github.com/aditi-p31/cache-divergence-study/blob/main/cachecheck/INSPECT.md)"
+- name: "[evalgate](https://github.com/mojopoly/evalgate#with-inspect-ai)"
   description: |
-    Compare two Inspect logs of the same task, one run with prompt caching and one without, and find samples whose grades changed, even when the overall score stayed the same. Uses the reported token counts to check that one run reused cached tokens and the other reused none.
-  author: "[Aditi Patodiya](https://github.com/aditi-p31)"
+    CI gate for LLM features over Inspect logs. Fails a run on mean absolute error against hand labels, on any flagged span you marked never flag, or on mean cost per sample over a cap. Loads its JSON fixtures as an Inspect dataset.
+  author: "[Cyrus Eslamian](https://github.com/mojopoly)"
   categories: ["Analysis"]
