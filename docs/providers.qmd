@@ -1112,6 +1112,8 @@ Or to bypass templates:
 inspect eval gsm8k.py --model hf/Qwen/Qwen3-1.7B-Base -M use_chat_template=false
 ```
 
+To use prefilled chat templates, please note that a `transformers` version of at least 4.46.0 is required.
+
 ### Hidden States
 
 If you wish to access hidden states (activations) from generation, use the `hidden_states` model arg. For example:
