@@ -728,8 +728,17 @@ class VLLMAPI(OpenAICompatibleAPI):
                 "maximum context length" in content
                 or "max_tokens must be at least 1" in content
             ):
+                lowered = content.lower()
+                is_context_overflow = (
+                    "maximum context length" in lowered
+                    or "input tokens" in lowered
+                    or "max_tokens must be at least 1, got -" in lowered
+                )
                 return ModelOutput.from_content(
-                    self.model_name, content=content, stop_reason="model_length"
+                    self.model_name,
+                    content=content,
+                    stop_reason="model_length",
+                    error=content if is_context_overflow else None,
                 )
         return ex
 
