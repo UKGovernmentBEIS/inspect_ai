@@ -472,3 +472,9 @@
     CI gate for LLM features over Inspect logs. Fails a run on mean absolute error against hand labels, on any flagged span you marked never flag, or on mean cost per sample over a cap. Loads its JSON fixtures as an Inspect dataset.
   author: "[Cyrus Eslamian](https://github.com/mojopoly)"
   categories: ["Analysis"]
+
+- name: "[grader-check](https://github.com/tunassahin/grader-check)"
+  description: |
+    Scorer for numeric answers with units. If the target is 87.97 N·m, it accepts 0.088 kN·m and marks 87.97 kN·m as incorrect. Replies it can't settle, such as two different answers, are counted in a separate `unclear` metric.
+  author: "[Tuna Şahin](https://github.com/tunassahin)"
+  categories: ["Analysis"]
