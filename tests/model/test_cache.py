@@ -7,7 +7,7 @@ import sys
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Iterator, Literal, NamedTuple, cast
 
 import httpx2
@@ -52,6 +52,7 @@ from inspect_ai.model._cache import (
     _CACHE_KEY_NEUTRALIZED_FIELDS,
     CacheEntry,
     _cache_key_config,
+    _directory_model,
     _model_directory,
     cache_clear,
     cache_fetch,
@@ -1006,6 +1007,14 @@ def test_cache_escapes_characters_windows_does_not_allow(
     not_allowed = set('<>:"|?*') | {chr(code) for code in range(1, 32)}
     assert not any(not_allowed & set(path.name) for path in cache_root.rglob("*"))
 
+    # sizes are found by, and listed under, the model name
+    _plant(cache_root / "ollama/llama3.1" / f"{_KEY}.jsonl", "other", expiry=_FUTURE)
+    file = model_dir / f"{entry.key}.jsonl"
+    sizes = [(model, file.stat().st_size)]
+    assert cache_size(subdirs=[model]) == sizes
+    assert cache_size(files=[file]) == sizes
+    assert [name for name, _ in cache_size()] == ["ollama/llama3.1", model]
+
     # clear, list and prune find the escaped directory by model name
     expired = model_dir / f"{_KEY}.jsonl"
     _plant(expired, "old", expiry=_PAST)
@@ -1027,8 +1036,15 @@ def test_cache_windows_escape_keeps_model_directories_apart(
     assert _model_directory("a/b%3Ac") == "a/b%253Ac"
     assert _model_directory("openai/gpt-4") == "openai/gpt-4"
 
+    root = PureWindowsPath(r"C:\cache\generate")
+    for model in ["openai/gpt-4", "a/b:c", "a/b%3Ac", 'a/b<>:"|?*\x01']:
+        assert _directory_model(root / _model_directory(model), root) == model
+    assert _directory_model(root, root) == str(root)
+
     monkeypatch.setattr(cache_module, "is_windows", lambda: False)
     assert _model_directory("a/b:c%") == "a/b:c%"
+    posix_root = PurePosixPath("/cache/generate")
+    assert _directory_model(posix_root / "a/b%3Ac", posix_root) == "a/b%3Ac"
 
 
 def test_cache_refusals_create_nothing(absent_cache_root: Path, tmp_path: Path):

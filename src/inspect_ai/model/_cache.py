@@ -7,9 +7,10 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from hashlib import md5, sha256
 from io import BytesIO
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from shutil import rmtree
 from typing import Any, BinaryIO, Optional
+from urllib.parse import unquote
 
 from dateutil.relativedelta import relativedelta
 from pydantic import (
@@ -87,6 +88,18 @@ def _model_directory(model: str) -> str:
     if not is_windows():
         return model
     return _WINDOWS_UNSAFE_CHARS.sub(lambda m: f"%{ord(m.group()):02X}", model)
+
+
+def _directory_model(directory: PurePath, root: PurePath) -> str:
+    """The model whose cache directory under `root` is `directory`.
+
+    Reverses `_model_directory()`. Returns the path itself if `directory` is
+    not below `root`.
+    """
+    if root not in directory.parents:
+        return str(directory)
+    name = directory.relative_to(root).as_posix()
+    return unquote(name) if is_windows() else name
 
 
 def _cache_entry_path(entry: "CacheEntry") -> Path | None:
@@ -721,14 +734,16 @@ def _cache_size_directories_only(filter_by: list[str]) -> list[tuple[str, int]]:
             non_empty_directories.append(dirpath)
             continue
 
-        filtered_path = any(model in str(dirpath) for model in filter_by)
+        filtered_path = any(
+            _model_directory(model) in Path(dirpath).as_posix() for model in filter_by
+        )
         if filtered_path:
             non_empty_directories.append(dirpath)
 
     models_with_sizes = []
 
     for directory in non_empty_directories:
-        model_name = directory.replace(f"{root}/", "")
+        model_name = _directory_model(Path(directory), root)
         size = sum(
             f.stat().st_size for f in Path(directory).glob("**/*") if f.is_file()
         )
@@ -742,11 +757,11 @@ def _cache_size_files_only(files: list[Path]) -> list[tuple[str, int]]:
         return []
 
     directories: dict[str, int] = {}
-    root = str(cache_path())
+    root = cache_path()
 
     for file in files:
-        if root in str(file) and file.exists():
-            model = str(file.parent).replace(f"{root}/", "")
+        if str(root) in str(file) and file.exists():
+            model = _directory_model(file.parent, root)
             if directories.get(model):
                 directories[model] += file.stat().st_size
             else:
