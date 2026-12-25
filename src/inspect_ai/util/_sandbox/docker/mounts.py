@@ -1,6 +1,8 @@
 import json
 import os
+import posixpath
 import re
+from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
@@ -15,10 +17,14 @@ from .prereqs import (
 
 
 async def validate_compose_mounts(config: dict[str, Any], project_name: str) -> None:
-    """Reject host writes and unverifiable mounts across all Compose services."""
+    """Reject host writes, Docker socket access and unverifiable Compose mounts."""
     _reject_binds_into_auto_compose_dir(config)
-    if _unsafe_mounts_allowed(config):
+    allow_writes = _unsafe_opt_in(config, "unsafe_allow_writable_host_mounts")
+    allow_socket = _unsafe_opt_in(config, "unsafe_allow_docker_socket_mounts")
+    if allow_writes:
         return
+    if not allow_socket:
+        _reject_docker_socket_mounts(config)
 
     volumes = config.get("volumes", {})
     bind_runtimes: dict[str | None, str] = {
@@ -35,21 +41,112 @@ async def validate_compose_mounts(config: dict[str, Any], project_name: str) -> 
         await _validate_read_only_support(bind_runtimes)
 
 
-def _unsafe_mounts_allowed(config: dict[str, Any]) -> bool:
+def _unsafe_opt_in(config: dict[str, Any], name: str) -> bool:
     """Require an explicit boolean opt-in to unsafe host access.
 
     Compose preserves extension value types: interpolation produces a string,
     so only a literal boolean can authorize unsafe mounts.
     """
-    settings = docker_sandbox_settings(config)
-    allow_writes = settings.get("unsafe_allow_writable_host_mounts", False)
-    if type(allow_writes) is not bool:
+    allow = docker_sandbox_settings(config).get(name, False)
+    if type(allow) is not bool:
         raise PrerequisiteError(
-            "x-inspect_docker_sandbox.unsafe_allow_writable_host_mounts must be a "
+            f"x-inspect_docker_sandbox.{name} must be a "
             "literal boolean (true or false), without environment or sample "
             "metadata interpolation."
         )
-    return allow_writes
+    return allow
+
+
+# Socket file names, wherever the file is. Docker Desktop, rootless Docker and
+# other Docker products can keep the socket in the user's home directory.
+_DOCKER_SOCKET_NAMES = ("docker*.sock", "containerd*.sock")
+
+
+def _reject_docker_socket_mounts(config: dict[str, Any]) -> None:
+    """Reject bind mounts that put the Docker or containerd socket in a container.
+
+    A container that can connect to either socket controls containers on the
+    host. A read-only mount still allows connecting, so Inspect's advice to add
+    `:ro` to host mounts would otherwise make such a mount look safe.
+
+    This is deliberately not a complete check. It reads only the bind mounts in
+    a service's `volumes`, because that is where a Compose file could include
+    the socket by accident. Other ways to give a container the socket are not
+    checked. Some examples:
+
+    - options that grant host access by name, such as `use_api_socket`,
+      `privileged` or `devices`;
+    - a Compose `configs` or `secrets` entry whose file is the socket;
+    - other container definitions, such as a service's `pre_start` hooks or
+      top-level `jobs`.
+
+    The scope is a balance between preventing common accidental configuration
+    mistakes and enumerating, and staying up to date with, the whole range of
+    Docker Compose behaviour.
+    """
+    for service_name, service in config["services"].items():
+        for mount in service.get("volumes", []):
+            if mount["type"] != "bind":
+                continue
+            source, target = mount.get("source"), mount["target"]
+            reason = _docker_socket_access(source)
+            if reason is not None:
+                make_read_only = (
+                    ""
+                    if mount.get("read_only") is True
+                    else " and make the mount read-only (add :ro)"
+                )
+                raise PrerequisiteError(
+                    f"Docker service '{service_name}' mount '{source} -> {target}' "
+                    "is not permitted, because it could give the container access "
+                    f"to a Docker or containerd socket: {reason}. Inspect checks "
+                    "only the path, so there may be no socket there. If there is, "
+                    "the container could use it to control the host, even when the "
+                    "mount is read-only. Use a different host path or, to allow "
+                    "this for the whole Compose project, set top-level "
+                    "x-inspect_docker_sandbox.unsafe_allow_docker_socket_mounts "
+                    f"to literal true{make_read_only}.\n\n"
+                    "See https://inspect.aisi.org.uk/sandboxing.html#mounting-host-directories"
+                )
+
+
+def _docker_socket_access(source: Any) -> str | None:
+    """Say why a bind mount's host path may give access to a socket, or None.
+
+    Two rules, both on the path text:
+
+    - The mount includes `/run` or `/var/run`, or is anywhere inside them. This is
+      deliberately blunt, and also blocks paths with no Docker socket, such as
+      `/run/udev`, and `/var` where `/var/run` is only a symlink to `/run`.
+      Manual tests found working sockets at many paths in `/run`, some
+      undocumented and varying by Docker product, so a list of known paths would
+      miss some.
+    - The mount is a file named like a Docker or containerd socket, for a socket
+      kept elsewhere, such as `~/.docker/run/docker.sock`.
+
+    This is best-effort: a socket can be at any path, so one in an unusual place,
+    or behind a symlink, can be missed.
+
+    The directories above a socket outside `/run`, such as `~/.docker` or `~`,
+    are not blocked. With Docker Desktop on macOS they do not need to be: in manual
+    tests, only a mount of the socket file itself gave a usable socket. With
+    rootless Docker on Linux without systemd, a mount of the directory can give
+    one, and is missed: the path does not show which case applies, and blocking
+    it would reject every mount of a home directory.
+    """
+    if not isinstance(source, str) or not source.startswith("/"):
+        return None
+    # Docker cleans the path as text; normpath keeps a leading "//"
+    path = PurePosixPath("/" + posixpath.normpath(source).lstrip("/"))
+    for run in (PurePosixPath("/run"), PurePosixPath("/var/run")):
+        if path.is_relative_to(run) or run.is_relative_to(path):
+            return (
+                "the host path includes or is inside /run or /var/run, where those "
+                "sockets are usually kept"
+            )
+    if any(fnmatchcase(path.name, name) for name in _DOCKER_SOCKET_NAMES):
+        return "the host path is named like one of those sockets"
+    return None
 
 
 def _validate_service_mounts(
