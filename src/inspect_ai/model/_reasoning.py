@@ -18,6 +18,11 @@ from inspect_ai.model._internal import NotInternal, decode_internal
 
 logger = getLogger(__name__)
 
+# `ContentReasoning.internal` key set to True on redacted reasoning from the
+# Responses API, where `reasoning` is the opaque payload and `signature` the
+# item id (elsewhere `signature` can be the payload and `reasoning` display text).
+RESPONSES_ENCRYPTED_REASONING = "responses_encrypted_reasoning"
+
 
 # Fixed effort -> token budget table used to bridge `reasoning_effort` onto
 # providers that only accept an explicit token budget (Anthropic Claude 3.7-4.5,
