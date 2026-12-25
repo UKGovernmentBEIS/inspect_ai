@@ -34,6 +34,7 @@ from inspect_ai.event._info import InfoEvent
 from inspect_ai.event._input import InputEvent
 from inspect_ai.event._interrupt import InterruptEvent
 from inspect_ai.event._logger import LoggerEvent
+from inspect_ai.event._message import MessageEvent
 from inspect_ai.event._model import CANCEL_ERRORS, ModelEvent
 from inspect_ai.event._review import ReviewEvent
 from inspect_ai.event._sample_init import SampleInitEvent
@@ -47,6 +48,7 @@ from inspect_ai.event._tool import ToolEvent
 from inspect_ai.log._samples import ActiveSample
 from inspect_ai.model._chat_message import (
     ChatMessage,
+    ChatMessageAssistant,
     ChatMessageTool,
     ChatMessageUser,
 )
@@ -503,6 +505,15 @@ def render_swarm_event(event: SwarmEvent) -> EventDisplay:
     return EventDisplay(f"swarm: {escape(_display_text(event.kind))}", line)
 
 
+def render_message_event(event: MessageEvent) -> EventDisplay:
+    message = event.message
+    content = render_message(message)
+    if isinstance(message, ChatMessageAssistant) and message.tool_calls:
+        content.append(Text())
+        content.extend(render_tool_calls(message.tool_calls))
+    return EventDisplay(f"message: {message.role}", Group(*content))
+
+
 def render_info_event(event: InfoEvent) -> EventDisplay:
     if isinstance(event.data, str):
         content: RenderableType = transcript_markdown(event.data)
@@ -611,6 +622,7 @@ _renderers: list[tuple[Type[Event], EventRenderer]] = [
     (InterruptEvent, render_interrupt_event),
     (ModelEvent, render_model_event),
     (ToolEvent, render_tool_event),
+    (MessageEvent, render_message_event),
     (SubtaskEvent, render_subtask_event),
     (ScoreEvent, render_score_event),
     (InputEvent, render_input_event),

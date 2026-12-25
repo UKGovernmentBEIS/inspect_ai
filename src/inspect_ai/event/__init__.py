@@ -19,6 +19,7 @@ from ._info import InfoEvent
 from ._input import InputEvent
 from ._interrupt import InterruptEvent
 from ._logger import LoggerEvent, LoggingLevel, LoggingMessage
+from ._message import MessageEvent
 from ._model import ModelEvent
 from ._review import ReviewEvent
 from ._sample_init import SampleInitEvent
@@ -91,6 +92,7 @@ __all__ = [
     "InputEvent",
     "InterruptEvent",
     "LoggerEvent",
+    "MessageEvent",
     "ModelEvent",
     "CompactionEvent",
     "SampleInitEvent",

@@ -245,6 +245,7 @@ def test_filter_default_is_high_signal() -> None:
     assert "sentinel" in HIGH_SIGNAL_EVENT_TYPES
     assert "communication" in HIGH_SIGNAL_EVENT_TYPES
     assert "swarm" in HIGH_SIGNAL_EVENT_TYPES
+    assert "message" in HIGH_SIGNAL_EVENT_TYPES
     events: list[Event] = [_info_at("a", _now()), _error_event("boom")]
     assert [e.event for e in _filter(events, None, None, None)] == ["info", "error"]
 
@@ -460,6 +461,33 @@ def test_project_swarm_event() -> None:
     assert out["data"].startswith('{"note": "zzz') and len(out["data"]) <= 256
 
     assert _project(event, content=False, full=True) == event.model_dump(mode="json")
+
+
+def test_message_event_summary() -> None:
+    """`inspect ctl sample events` says who sent a message and what it holds."""
+    from inspect_ai._cli.ctl._render import _event_summary
+    from inspect_ai.event import MessageEvent
+    from inspect_ai.model import ChatMessageAssistant
+    from inspect_ai.tool import ToolCall
+
+    event = MessageEvent(
+        message=ChatMessageAssistant(
+            content="Let me look.",
+            tool_calls=[ToolCall(id="c1", function="bash", arguments={"cmd": "ls"})],
+        )
+    )
+
+    summary = _event_summary(_project(event, content=True, full=False))
+    assert "assistant" in summary
+    assert "Let me look." in summary
+    assert "bash" in summary
+
+    # without --content, the role and tool name show but the text does not
+    projected = _project(event, content=False, full=False)
+    assert "Let me look." not in str(projected)
+    summary = _event_summary(projected)
+    assert "assistant" in summary
+    assert "bash" in summary
 
 
 def test_project_full_is_raw_dump() -> None:

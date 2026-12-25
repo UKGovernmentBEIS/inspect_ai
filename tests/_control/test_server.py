@@ -23,8 +23,11 @@ from inspect_ai.event import (
     CommunicationSend,
     CommunicationWait,
     Event,
+    MessageEvent,
     SwarmEvent,
 )
+from inspect_ai.model import ChatMessageTool
+from inspect_ai.tool import ToolCallError
 
 
 def _worker_threads() -> int:
@@ -1015,10 +1018,45 @@ async def test_sample_events_endpoint_serializes_surrogates_in_swarm_events(
     Producers record these strings as given, so any of them can hold one; the
     response escapes it rather than failing to encode, at both compact tiers.
     """
+    key, expected, content_only, event = _SURROGATE_FIELDS[field]
+    projected = await _get_projected_event(monkeypatch, event, content=content)
+    if content or not content_only:
+        assert projected[key] == expected
+    else:
+        assert key not in projected
+
+
+@pytest.mark.parametrize("content", [False, True], ids=["metadata", "content"])
+async def test_sample_events_endpoint_serializes_surrogates_in_message_events(
+    monkeypatch: pytest.MonkeyPatch, content: bool
+) -> None:
+    """A lone surrogate in a message event's nested message is escaped."""
+    event = MessageEvent(
+        message=ChatMessageTool(
+            id="m1",
+            content=_SURROGATE,
+            function=_SURROGATE,
+            error=ToolCallError("unknown", _SURROGATE),
+        )
+    )
+    expected: dict[str, object] = {
+        "id": "m1",
+        "role": "tool",
+        "function": _SURROGATE_ESCAPED,
+        "has_error": True,
+    }
+    if content:
+        expected |= {"content": _SURROGATE_ESCAPED, "error": _SURROGATE_ESCAPED}
+    projected = await _get_projected_event(monkeypatch, event, content=content)
+    assert projected["message"] == expected
+
+
+async def _get_projected_event(
+    monkeypatch: pytest.MonkeyPatch, event: Event, *, content: bool
+) -> dict[str, object]:
+    """Request one event from the sample-events route in its compact form."""
     from inspect_ai._control import server as server_mod
     from inspect_ai._control.events import _project
-
-    key, expected, content_only, event = _SURROGATE_FIELDS[field]
 
     async def _fake(
         eval_id: str, sample_id: str, epoch: int, *, content: bool, **kwargs: object
@@ -1037,10 +1075,8 @@ async def test_sample_events_endpoint_serializes_surrogates_in_swarm_events(
         response = await client.get("/evals/e1/sample/events", params=params)
     assert response.status_code == 200, response.text
     [projected] = response.json()["events"]
-    if content or not content_only:
-        assert projected[key] == expected
-    else:
-        assert key not in projected
+    assert isinstance(projected, dict)
+    return projected
 
 
 async def test_sample_messages_endpoint_round_trips_and_404(
