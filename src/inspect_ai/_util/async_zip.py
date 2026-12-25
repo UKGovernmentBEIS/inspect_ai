@@ -8,9 +8,10 @@ import struct
 import zlib
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
-from typing import Any
+from types import TracebackType
 
 import anyio
+from anyio.abc import ByteReceiveStream
 from typing_extensions import Self
 
 from inspect_ai._util.asyncfiles import AsyncFilesystem
@@ -296,6 +297,93 @@ async def _parse_central_directory(
     return CentralDirectory(entries, cd_loc.etag)
 
 
+class _ZipMemberChunks(AsyncGenerator[bytes, None]):
+    """One iteration over a member's data.
+
+    A class with the async generator interface, not an async generator
+    function, so that each `__anext__` is a plain coroutine. ijson's C parser
+    strands the read it is awaiting when its task is cancelled: the read is
+    never resumed, only closed once the parser is freed. Before Python 3.13
+    that close does not reach an async generator (python/cpython#117714): it
+    stays suspended, holding the read's worker thread limiter token, so the
+    close in `_ZipMemberBytes.__aexit__` fails. A coroutine is unwound on
+    every version.
+    """
+
+    def __init__(self, member: "_ZipMemberBytes") -> None:
+        self._member = member
+        self._stream: CompressedToUncompressedStream | ByteReceiveStream | None = None
+        self._crc = 0
+        self._running = False
+        self._finished = False
+
+    async def asend(self, value: None) -> bytes:
+        if self._running:
+            raise RuntimeError("anext(): zip member iteration is already running")
+        if self._finished:
+            raise StopAsyncIteration
+        self._running = True
+        try:
+            return await self._read()
+        except BaseException:
+            # as for a generator, an iteration that raises is over
+            self._finished = True
+            raise
+        finally:
+            self._running = False
+
+    async def _read(self) -> bytes:
+        member = self._member
+        if self._stream is None:
+            byte_stream = await member._filesystem.read_file_bytes(
+                member._filename, member._offset, member._end
+            )
+            self._stream = (
+                byte_stream
+                if member._raw or member._method == ZipCompressionMethod.STORED
+                else CompressedToUncompressedStream(byte_stream, member._method)
+            )
+            member._active_streams.add(self._stream)
+        try:
+            chunk = await self._stream.__anext__()
+        except StopAsyncIteration:
+            pass
+        else:
+            if member._verify is not None:
+                self._crc = zlib.crc32(chunk, self._crc)
+            return chunk
+        # Close only here, on normal exhaustion, and never from a `finally`:
+        # when a stranded read is closed, GeneratorExit lands at an await
+        # above, and a close awaited there raises "coroutine ignored
+        # GeneratorExit", leaking the stream. __aexit__ owns every other exit.
+        # Shielded: a decompressing stream's close cannot be retried, so
+        # __aexit__ could not finish one that a cancelled scope abandoned.
+        with anyio.CancelScope(shield=True):
+            await self._stream.aclose()
+        member._active_streams.discard(self._stream)
+        # as a finished generator drops its frame: a source may hold the
+        # whole member, and a caller may hold this iteration after its end
+        self._stream = None
+        # reached only when the stream was consumed to its end: a stream
+        # closed early is never treated as verified
+        if member._verify is not None:
+            _check_crc(member._filename, member._verify, self._crc)
+        raise StopAsyncIteration
+
+    async def athrow(
+        self,
+        typ: type[BaseException] | BaseException,
+        val: object = None,
+        tb: TracebackType | None = None,
+        /,
+    ) -> bytes:
+        # nothing to unwind: the stream stays registered for __aexit__
+        self._finished = True
+        if isinstance(val, BaseException):
+            raise val.with_traceback(tb)
+        raise typ
+
+
 class _ZipMemberBytes:
     """AsyncIterable + AsyncContextManager for zip member data.
 
@@ -307,6 +395,9 @@ class _ZipMemberBytes:
 
             async for chunk in member:  # second read (e.g., retry on error)
                 process_differently(chunk)
+
+    Must be used as an async context manager: an iteration abandoned before
+    exhaustion releases its stream at context exit, not when the loop ends.
     """
 
     def __init__(
@@ -325,50 +416,32 @@ class _ZipMemberBytes:
         # entry whose CRC-32 the decompressed stream is checked against once
         # fully consumed (never for raw reads, whose bytes are compressed)
         self._verify = None if raw else verify
-        self._active_streams: set[CompressedToUncompressedStream] = set()
+        self._active_streams: set[
+            CompressedToUncompressedStream | ByteReceiveStream
+        ] = set()
 
-    async def __aiter__(self) -> AsyncGenerator[bytes, None]:
-        byte_stream = await self._filesystem.read_file_bytes(
-            self._filename, self._offset, self._end
-        )
-
-        crc = 0
-        if self._raw or self._method == ZipCompressionMethod.STORED:
-            # Pass through raw bytes directly - no decompression needed
-            try:
-                async for chunk in byte_stream:
-                    if self._verify is not None:
-                        crc = zlib.crc32(chunk, crc)
-                    yield chunk
-            finally:
-                # a cancelled read must still close the source
-                with anyio.CancelScope(shield=True):
-                    await byte_stream.aclose()
-        else:
-            # Decompress using the appropriate method
-            stream = CompressedToUncompressedStream(byte_stream, self._method)
-            self._active_streams.add(stream)
-            try:
-                async for chunk in stream:
-                    if self._verify is not None:
-                        crc = zlib.crc32(chunk, crc)
-                    yield chunk
-            finally:
-                self._active_streams.discard(stream)
-                with anyio.CancelScope(shield=True):
-                    await stream.aclose()
-        # reached only when the stream was consumed to its end: a stream
-        # closed early is never treated as verified
-        if self._verify is not None:
-            _check_crc(self._filename, self._verify, crc)
+    def __aiter__(self) -> AsyncGenerator[bytes, None]:
+        return _ZipMemberChunks(self)
 
     async def __aenter__(self) -> Self:
         return self
 
-    async def __aexit__(self, *_args: Any) -> None:
+    async def __aexit__(self, *_args: object) -> None:
+        error: Exception | None = None
         for stream in list(self._active_streams):
-            await stream.aclose()
-        self._active_streams.clear()
+            # Shielded: a close that yields to a cancelled scope would be
+            # abandoned mid-flight, and a decompressing stream cannot be
+            # closed twice (its aclose() marks itself done before awaiting),
+            # so its file would be left to the finalizer. Untrack only once
+            # the close lands.
+            with anyio.CancelScope(shield=True):
+                try:
+                    await stream.aclose()
+                    self._active_streams.discard(stream)
+                except Exception as ex:
+                    error = error if error is not None else ex
+        if error is not None:
+            raise error
 
 
 class AsyncZipReader:
@@ -458,6 +531,8 @@ class AsyncZipReader:
         Content-Encoding: deflate).
 
         Returns a "cold" iterable - the stream is not opened until iteration.
+        Must be used as an async context manager, as for open_member(): an
+        iteration abandoned before exhaustion is closed at context exit.
 
         Args:
             member: Name or ZipEntry of the member file within the archive
