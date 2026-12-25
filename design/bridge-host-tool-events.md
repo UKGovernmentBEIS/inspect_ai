@@ -439,8 +439,9 @@ Cancellation:
   message, whatever the tool did after the cancel.
 - **Outer cancellation** (bridge teardown, a sample limit) that escapes the
   tool is recorded as `cancelled` ("Host tool call was cancelled before
-  completing.") and propagates; the request gets no reply. A tool that
-  catches it is recorded by what it then does (`_execute_granted()`).
+  completing. Any sandbox command it started may still be running.") and
+  propagates; the request gets no reply. A tool that catches it is recorded
+  by what it then does (`_execute_granted()`).
 - **ACP turn cancel.** The event is registered with the execution observer
   (`track_tool_call`), so `cancel_current_turn` marks it cancelled and failed
   and records an `InterruptEvent`; `_set_result()` keeps that marker

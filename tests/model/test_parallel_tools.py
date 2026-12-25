@@ -391,6 +391,7 @@ async def test_unhandled_exception_in_parallel_cancels_siblings_and_raises():
     assert "operator" not in sibling_event.error.message
     assert "timeout" not in sibling_event.error.message.lower()
     assert "sibling" in sibling_event.error.message.lower()
+    assert "may still be running" in sibling_event.error.message
 
 
 def _raise_wrapped() -> NoReturn:
@@ -965,7 +966,9 @@ async def test_interrupt_keeps_tool_events_already_finalised() -> None:
     assert events["slow-1"].error == acp_error
     assert events["slow-1"].completed is None
     assert events["slow-2"].error is not None
-    assert events["slow-2"].error.message == "Tool call was cancelled."
+    assert events["slow-2"].error.message == (
+        "Tool call was cancelled. Any sandbox command it started may still be running."
+    )
 
 
 async def test_interrupt_times_each_call_by_its_own_cleanup() -> None:

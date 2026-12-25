@@ -11629,7 +11629,8 @@ async def test_host_call_served_by_the_sandbox_service_links_its_answer(
     [info] = declare("read_file")
     conversation = _HostConversation(dialect, "Read p.", info)
     answer = (
-        "Host tool call was cancelled before completing."
+        "Host tool call was cancelled before completing. Any sandbox command it "
+        "started may still be running."
         if shape == "cancelled"
         else _host_contents("p")
     )
@@ -11646,6 +11647,9 @@ async def test_host_call_served_by_the_sandbox_service_links_its_answer(
 
     [event] = [e for e in recorded.events if isinstance(e, ToolEvent)]
     assert event.result == ("" if shape == "cancelled" else _host_contents("p"))
+    if shape == "cancelled":
+        assert event.error is not None
+        assert event.error.message == answer
     assert len(service.responses) == (shape == "result")
     model_events = [e for e in recorded.events if isinstance(e, ModelEvent)]
     [sent] = [m.id for m in model_events[-1].input if m.role == "tool"]
