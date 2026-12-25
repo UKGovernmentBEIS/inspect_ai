@@ -445,4 +445,4 @@ By default `scores="auto"` so metrics receive reduced scores unless epoch reduce
 | `scores="reduced"` | Reduced scores; requires an epoch reducer when multiple epoch scores are present. |
 | `scores="unreduced"` | Raw sample-epoch scores, one observation for each scored epoch. |
 
-For example, `frequency()` declares `scores="unreduced"` because it reports the distribution of categorical outcomes across all scored observations.
+For example, `frequency()` declares `scores="unreduced"` because it reports the distribution of categorical outcomes across all scored observations, and `perplexity_per_token()` and `perplexity_per_seq()` declare `scores="unreduced"` so multi-epoch runs aggregate token counts and log probabilities across all scored epochs rather than only the first epoch's metadata.

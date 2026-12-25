@@ -11,16 +11,18 @@ Two aggregation strategies are provided:
   the HuggingFace Transformers documentation and the EleutherAI
   lm-evaluation-harness (``weighted_perplexity``).
 
-- ``perplexity_per_seq``: Equal weight per sample regardless of length.
-  Computes ``exp(mean_over_samples(-sum_log_probs_i / num_tokens_i))``
-  -- the geometric mean of per-sample perplexities.  This has no
+- ``perplexity_per_seq``: Equal weight per scored sample epoch regardless of
+  length.  Computes ``exp(mean_over_samples(-sum_log_probs_i / num_tokens_i))``
+  -- the geometric mean of per-sequence perplexities.  This has no
   equivalent in the EleutherAI lm-evaluation-harness: its ``perplexity``
   aggregation is ``exp(-mean(loglikelihood_i))`` over raw per-document
   log-likelihoods, with no per-token normalization.
 
-Both metrics expect each score's metadata to contain ``"num_tokens"``
-and ``"sum_log_probs"`` (set by the perplexity and target_perplexity
-scorers).
+Both metrics declare ``scores="unreduced"`` so multi-epoch runs aggregate
+over every scored sample epoch instead of reducing each sample to the first
+epoch's metadata. Both expect each score's metadata to contain
+``"num_tokens"`` and ``"sum_log_probs"`` (set by the perplexity and
+target_perplexity scorers).
 
 References:
     - HuggingFace Transformers, "Perplexity of fixed-length models":
@@ -43,8 +45,11 @@ def _get_perplexity_metadata(
 ) -> tuple[int, float]:
     """Extract num_tokens and sum_log_probs from score metadata.
 
-    Returns (0, 0.0) and logs a warning if keys are missing.
+    Returns (0, 0.0) without warning for unscored (NaN) scores, or logs a
+    warning and returns (0, 0.0) if keys are missing.
     """
+    if isinstance(sample.score.value, float) and math.isnan(sample.score.value):
+        return (0, 0.0)
     md = sample.score.metadata or {}
     num_tokens = md.get("num_tokens")
     sum_log_probs = md.get("sum_log_probs")
@@ -69,12 +74,15 @@ def _exp_or_inf(value: float) -> float:
         return float("inf")
 
 
-@metric
+@metric(scores="unreduced")
 def perplexity_per_token() -> Metric:
     """Corpus-level perplexity weighted by token count.
 
     Longer samples contribute proportionally more.  Computed as
     ``exp(-total_sum_log_probs / total_num_tokens)``.
+
+    Declares ``scores="unreduced"``, so multi-epoch runs pool token counts
+    and log probabilities across all scored sample epochs.
 
     This is the standard definition of corpus perplexity used in the
     HuggingFace Transformers documentation and the EleutherAI
@@ -86,8 +94,9 @@ def perplexity_per_token() -> Metric:
         total_tokens = 0
         for sample in scores:
             n, s = _get_perplexity_metadata(sample)
-            total_log_probs += s
-            total_tokens += n
+            if n > 0:
+                total_log_probs += s
+                total_tokens += n
         if total_tokens == 0:
             return float("nan")
         return _exp_or_inf(-total_log_probs / total_tokens)
@@ -95,16 +104,20 @@ def perplexity_per_token() -> Metric:
     return metric_fn
 
 
-@metric
+@metric(scores="unreduced")
 def perplexity_per_seq() -> Metric:
-    """Corpus-level perplexity with equal weight per sample.
+    """Corpus-level perplexity with equal weight per scored sample epoch.
 
-    Each sample's per-token NLL is averaged, then exponentiated.
+    Each scored sample epoch's per-token NLL is averaged, then exponentiated.
     Computed as ``exp(mean_over_samples(-sum_log_probs_i / num_tokens_i))``
-    -- the geometric mean of per-sample perplexities.
+    -- the geometric mean of per-sequence perplexities.
+
+    Declares ``scores="unreduced"``, so multi-epoch runs weight every scored
+    sample epoch equally rather than reducing each sample to its first
+    epoch's metadata.
 
     Unlike ``perplexity_per_token``, this gives equal weight to each
-    sample regardless of length, preventing long samples from
+    scored sequence regardless of length, preventing long samples from
     dominating the metric.  The EleutherAI lm-evaluation-harness
     ``perplexity`` aggregation is a different metric,
     ``exp(-mean(loglikelihood_i))`` over raw per-document
