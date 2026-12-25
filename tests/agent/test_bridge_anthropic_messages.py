@@ -3,9 +3,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
-from anthropic.types import ThinkingBlockParam
+from anthropic.types import ContentBlockParam, ThinkingBlockParam
 
-from inspect_ai._util.content import ContentDocument
+from inspect_ai._util.content import ContentDocument, ContentReasoning
 from inspect_ai.agent._bridge.anthropic_api_impl import (
     anthropic_system_to_texts,
     base_64_data,
@@ -24,12 +24,22 @@ from inspect_ai.model._chat_message import (
     ChatMessageUser,
 )
 from inspect_ai.model._message_ids import content_hash
+from inspect_ai.model._openai_responses import (
+    is_response_reasoning_item,
+    openai_responses_inputs,
+    reasoning_from_responses_reasoning,
+)
+from inspect_ai.model._openrouter_reasoning import (
+    openrouter_reasoning_details_to_reasoning,
+)
 from inspect_ai.model._providers.anthropic import (
     DEFER_LOADING_TOOL_OPTION,
     AnthropicAPI,
+    assistant_message_blocks,
+    init_sample_anthropic_assistant_internal,
     message_block_params,
 )
-from inspect_ai.tool import WebSearchProviders
+from inspect_ai.tool import ToolCall, WebSearchProviders
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.tool._tool_util import tool_to_tool_info
 
@@ -213,6 +223,84 @@ async def test_unexpected_input_parameter_error_includes_value() -> None:
         )
     assert "thinking" in str(exc_info.value)
     assert "{c}" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("summary", [None, "Checking the forecast."])
+async def test_responses_reasoning_survives_anthropic_tool_turn(
+    summary: str | None,
+) -> None:
+    init_sample_anthropic_assistant_internal()
+    reasoning = reasoning_from_responses_reasoning(
+        {
+            "type": "reasoning",
+            "id": "rs_123",
+            "encrypted_content": "opaque-payload",
+            "summary": [{"type": "summary_text", "text": summary}] if summary else [],
+        }
+    )
+    reply = ChatMessageAssistant(
+        content=[reasoning],
+        tool_calls=[ToolCall(id="call_1", function="forecast", arguments={})],
+    )
+    blocks = [
+        cast(ContentBlockParam, block.model_dump(mode="json", exclude_none=True))
+        for block in await assistant_message_blocks(reply)
+    ]
+    messages = await messages_from_anthropic_input(
+        [
+            {"role": "assistant", "content": blocks},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "call_1", "content": "Rain"}
+                ],
+            },
+        ],
+        tools=[],
+    )
+    replay, call, result = await openai_responses_inputs(messages)
+    assert is_response_reasoning_item(replay)
+    assert replay["encrypted_content"] == "opaque-payload"
+    assert call["type"] == "function_call"
+    assert result["type"] == "function_call_output"
+    if summary:
+        assert blocks[0]["type"] == "thinking"
+        assert blocks[0]["thinking"] == summary
+    else:
+        assert blocks[0]["type"] == "redacted_thinking"
+
+
+async def test_anthropic_redacted_thinking_round_trip() -> None:
+    init_sample_anthropic_assistant_internal()
+    block: ContentBlockParam = {"type": "redacted_thinking", "data": "opaque-data"}
+    [message] = await messages_from_anthropic_input(
+        [{"role": "assistant", "content": [block, {"type": "text", "text": "Done"}]}],
+        tools=[],
+    )
+    assert isinstance(message, ChatMessageAssistant)
+    blocks = await assistant_message_blocks(message)
+    assert blocks[0].model_dump(exclude_none=True) == block
+
+
+@pytest.mark.parametrize("placeholder", ["[REDACTED]", "***"])
+async def test_imported_redacted_thinking_keeps_signature(placeholder: str) -> None:
+    init_sample_anthropic_assistant_internal()
+    reasoning = ContentReasoning(
+        reasoning=placeholder, signature="opaque-signature", redacted=True
+    )
+    assert await message_block_params(reasoning) == [
+        {"type": "redacted_thinking", "data": "opaque-signature"}
+    ]
+
+
+async def test_openrouter_redacted_thinking_keeps_reasoning_details() -> None:
+    init_sample_anthropic_assistant_internal()
+    reasoning = openrouter_reasoning_details_to_reasoning(
+        [{"type": "reasoning.encrypted", "data": "encrypted", "id": "e1"}]
+    )
+    assert await message_block_params(reasoning) == [
+        {"type": "redacted_thinking", "data": reasoning.signature}
+    ]
 
 
 @pytest.mark.anyio
