@@ -1,4 +1,6 @@
 import time
+from collections.abc import Mapping
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, TypeAlias
 
@@ -77,6 +79,43 @@ def _normalize_system_instruction_for_batch(
     raise TypeError(f"Unexpected system_instruction type: {type(system_instruction)}")
 
 
+def normalize_google_key(key: str) -> str:
+    """Normalize a REST field name for case- and underscore-insensitive matching."""
+    return key.replace("_", "").lower()
+
+
+def _copy_extra_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {k: _copy_extra_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_copy_extra_value(v) for v in value]
+    return deepcopy(value)
+
+
+def merge_google_extra_body(
+    target: Mapping[str, Any], extra_body: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Deep-merge `extra_body` into a copy of `target`, aligning to target keys.
+
+    Mirrors `google-genai`'s `align_key_case` and `recursive_dict_update`
+    without mutating either input: key matching is anchored only to keys
+    already present in `target` (ignoring case and underscores), so sibling
+    keys introduced solely by `extra_body` (such as distinct `foo_bar` and
+    `foobar` schema or label keys) keep their own names. Nested dicts are
+    merged; lists and scalars in `extra_body` replace the target value.
+    """
+    merged: dict[str, Any] = _copy_extra_value(target)
+    key_map = {normalize_google_key(k): k for k in merged}
+    for key, value in extra_body.items():
+        dest_key = key_map.get(normalize_google_key(key), key)
+        existing = merged.get(dest_key)
+        if isinstance(existing, dict) and isinstance(value, Mapping):
+            merged[dest_key] = merge_google_extra_body(existing, value)
+        else:
+            merged[dest_key] = _copy_extra_value(value)
+    return merged
+
+
 def batch_request_dict(
     config: GenerateContentConfig, contents: list[Content]
 ) -> dict[str, Any]:
@@ -102,11 +141,15 @@ def batch_request_dict(
         for k, v in params.items()
         if k not in _REQUEST_TOP_LEVEL_FIELDS and k not in _SDK_ONLY_FIELDS
     }
-    return {
+    request: dict[str, Any] = {
         "contents": [c.model_dump(mode="json", exclude_none=True) for c in contents],
         **top_level,
         **({"generation_config": generation_config} if generation_config else {}),
     }
+    extra_body = config.http_options.extra_body if config.http_options else None
+    if extra_body:
+        return merge_google_extra_body(request, extra_body)
+    return request
 
 
 class GoogleBatcher(FileBatcher[GenerateContentResponse, CompletedBatchInfo]):
