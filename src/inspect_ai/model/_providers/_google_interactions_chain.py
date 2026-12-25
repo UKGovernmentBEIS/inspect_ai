@@ -46,36 +46,34 @@ def _optional_str(value: Any) -> str:
     return value if isinstance(value, str) else ""
 
 
-def build_chain_scope(client: Any, model_name: str) -> str:
+def build_chain_scope(
+    model_name: str,
+    *,
+    vertex: bool = False,
+    api_version: str | None = None,
+    project: str | None = None,
+    location: str | None = None,
+    base_url: str | None = None,
+    quota_project: str | None = None,
+    api_key: str | None = None,
+) -> str:
     """Build a SHA-256 scope digest binding stateful chains to model, endpoint, and account.
 
     Redacts any URL credentials before hashing and returns only the hex digest so
     raw endpoint URLs, proxies, or credentials never appear in message metadata.
     """
-    api_client = getattr(client, "_api_client", None)
-    http_opts = getattr(api_client, "_http_options", None)
-    raw_base_url = _optional_str(getattr(http_opts, "base_url", None))
+    raw_base_url = _optional_str(base_url)
     safe_base_url = redact_url(raw_base_url) if raw_base_url else ""
-    api_version = _optional_str(getattr(http_opts, "api_version", None))
-    headers = getattr(http_opts, "headers", None)
-    quota_project = (
-        _optional_str(headers.get("x-goog-user-project"))
-        if isinstance(headers, Mapping)
-        else ""
-    )
-    api_key = _optional_str(getattr(api_client, "api_key", None))
-    project = _optional_str(getattr(api_client, "project", None))
-    location = _optional_str(getattr(api_client, "location", None))
-    backend = "vertex" if bool(getattr(client, "vertexai", False)) else "gemini"
+    backend = "vertex" if vertex else "gemini"
     scope = [
         backend,
         model_name,
-        api_version,
-        project,
-        location,
+        _optional_str(api_version),
+        _optional_str(project),
+        _optional_str(location),
         safe_base_url,
-        quota_project,
-        api_key,
+        _optional_str(quota_project),
+        _optional_str(api_key),
     ]
     return hashlib.sha256(json.dumps(scope).encode("utf-8")).hexdigest()
 

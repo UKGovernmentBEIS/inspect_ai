@@ -209,8 +209,6 @@ def is_zero_quota_error(message: str | None) -> bool:
     return "quota" in lower and "limit: 0" in lower
 
 
-_FALLBACK_UNSET_SENTINEL = "__SPEAKEASY_UNSET__"
-
 MEDIA_TYPES: frozenset[str] = frozenset({"image", "audio", "video", "document"})
 INPUT_STEP_TYPES: frozenset[str] = frozenset({"user_input", "system_input"})
 
@@ -300,34 +298,26 @@ class InteractionsModelInfo(Protocol):
 
 class _GaosSentinels(NamedTuple):
     unset: Any
-    unset_type: type[Any] | None
+    unset_type: type[Any]
     unset_sentinel: str
-    base_model: type[Any] | None
+    base_model: type[Any]
 
 
 @functools.cache
 def _gaos_sentinels() -> _GaosSentinels:
-    """Resolve optional `google.genai._gaos.types.basemodel` sentinels lazily."""
-    try:
-        from google.genai._gaos.types.basemodel import (  # noqa: PLC2701  # google-genai does not publicly export its Interactions UNSET sentinel or BaseModel; needed to omit unset fields when normalizing SDK responses
-            UNSET,
-            UNSET_SENTINEL,
-            BaseModel,
-        )
+    """Resolve `google.genai._gaos.types.basemodel` sentinels lazily."""
+    from google.genai._gaos.types.basemodel import (  # noqa: PLC2701  # google-genai does not publicly export UNSET, UNSET_SENTINEL, or its Interactions BaseModel; public to_dict() only strips UNSET_SENTINEL from declared model_fields (not extra fields, raw dicts/lists, or direct UNSET values), and BaseModel distinguishes SDK models from other Pydantic models
+        UNSET,
+        UNSET_SENTINEL,
+        BaseModel,
+    )
 
-        return _GaosSentinels(
-            unset=UNSET,
-            unset_type=type(UNSET),
-            unset_sentinel=str(UNSET_SENTINEL),
-            base_model=BaseModel,
-        )
-    except ImportError:
-        return _GaosSentinels(
-            unset=object(),
-            unset_type=None,
-            unset_sentinel=_FALLBACK_UNSET_SENTINEL,
-            base_model=None,
-        )
+    return _GaosSentinels(
+        unset=UNSET,
+        unset_type=type(UNSET),
+        unset_sentinel=str(UNSET_SENTINEL),
+        base_model=BaseModel,
+    )
 
 
 def is_int(value: Any) -> TypeGuard[int]:
@@ -340,7 +330,7 @@ def is_unset(value: Any) -> bool:
     sentinels = _gaos_sentinels()
     if value is sentinels.unset:
         return True
-    if sentinels.unset_type is not None and isinstance(value, sentinels.unset_type):
+    if isinstance(value, sentinels.unset_type):
         return True
     return isinstance(value, str) and value == sentinels.unset_sentinel
 
@@ -393,9 +383,7 @@ def serialize_interactions_obj(obj: Any) -> Any:
 
     if isinstance(obj, PydanticBaseModel):
         sentinels = _gaos_sentinels()
-        is_gaos = sentinels.base_model is not None and isinstance(
-            obj, sentinels.base_model
-        )
+        is_gaos = isinstance(obj, sentinels.base_model)
         dumped = obj.model_dump(
             mode="json",
             by_alias=True,

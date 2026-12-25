@@ -14,7 +14,7 @@ from typing_extensions import TypedDict
 
 from inspect_ai._util.constants import DEFAULT_BATCH_SIZE, DESERIALIZING
 from inspect_ai._util.error import PrerequisiteError
-from inspect_ai._util.redact import redact_credentials
+from inspect_ai._util.redact import redact_credentials, redact_url
 from inspect_ai.model._cache import CachePolicy
 from inspect_ai.util._concurrency import AdaptiveConcurrency
 from inspect_ai.util._json import JSONSchema
@@ -420,17 +420,41 @@ def generate_config_dict(config: GenerateConfig) -> dict[str, Any]:
     return config_dict
 
 
-def generate_config_for_log(config: GenerateConfig) -> GenerateConfig:
-    """`config` as logs record it, with credentials in `extra_headers` redacted.
-
-    Types that record a config serialize it through this function. The config
-    itself keeps its headers, which are sent with requests.
-    """
-    if not config.extra_headers:
-        return config
-    return config.model_copy(
-        update={"extra_headers": redact_credentials(config.extra_headers)}
+def _redact_extra_body_for_log(extra_body: dict[str, Any]) -> dict[str, Any]:
+    """Return `extra_body` with credentials in `webhook_config.uris` redacted."""
+    webhook_config = extra_body.get("webhook_config")
+    if not isinstance(webhook_config, dict):
+        return extra_body
+    uris = webhook_config.get("uris")
+    if not isinstance(uris, (list, tuple)):
+        return extra_body
+    new_uris_list = [redact_url(u) if isinstance(u, str) else u for u in uris]
+    new_uris: list[Any] | tuple[Any, ...] = (
+        tuple(new_uris_list) if isinstance(uris, tuple) else new_uris_list
     )
+    if new_uris == uris:
+        return extra_body
+    return {**extra_body, "webhook_config": {**webhook_config, "uris": new_uris}}
+
+
+def generate_config_for_log(config: GenerateConfig) -> GenerateConfig:
+    """`config` as logs record it, with credentials redacted.
+
+    Redacts `extra_headers` and URL credentials in
+    `extra_body.webhook_config.uris`. Types that record a config serialize it
+    through this function. The config itself keeps its original values, which
+    are sent with requests.
+    """
+    update: dict[str, Any] = {}
+    if config.extra_headers:
+        update["extra_headers"] = redact_credentials(config.extra_headers)
+    if config.extra_body:
+        redacted_body = _redact_extra_body_for_log(config.extra_body)
+        if redacted_body is not config.extra_body:
+            update["extra_body"] = redacted_body
+    if not update:
+        return config
+    return config.model_copy(update=update)
 
 
 GenerateConfigForLog = Annotated[

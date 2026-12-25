@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from logging import getLogger
 from typing import Any, Literal, NamedTuple, cast
+from urllib.parse import urlsplit
 from weakref import WeakSet
 
 # SDK Docs: https://googleapis.github.io/python-genai/
@@ -816,8 +817,7 @@ class GoogleGenAIAPI(ModelAPI):
         # Keep raw Interactions overrides without importing Interactions modules
         # on default GenerateContent initialization.
         self.safety_settings: list[SafetySettingDict] = [
-            cast(SafetySettingDict, dict(setting))
-            for setting in DEFAULT_SAFETY_SETTINGS
+            setting.copy() for setting in DEFAULT_SAFETY_SETTINGS
         ]
         self._has_interactions_safety = False
         self._raw_interactions_safety_overrides: dict[str, str] = {}
@@ -1116,6 +1116,7 @@ class GoogleGenAIAPI(ModelAPI):
             from .google_interactions import generate_interactions
 
             http_options = self._http_options(config)
+            chain_scope = self._interactions_chain_scope(http_options, config)
             async with self._managed_client(
                 http_options, for_interactions=True
             ) as client:
@@ -1145,6 +1146,8 @@ class GoogleGenAIAPI(ModelAPI):
                             if self._oauth and self._credentials is not None
                             else None
                         ),
+                        chain_scope=chain_scope,
+                        async_httpx_client=async_httpx_client,
                     )
                 except Exception as ex:
                     with suppress(TypeError):
@@ -1883,6 +1886,9 @@ class GoogleGenAIAPI(ModelAPI):
                     for k, v in async_client_args.items()
                     if k not in ("ssl", "verify", "timeout")
                 }
+                # Do not follow redirects by default so Interactions requests
+                # (including OAuth bearer headers) stay on the target origin.
+                httpx_overrides.setdefault("follow_redirects", False)
                 http_options.httpx_async_client = default_async_client(
                     verify=verify,
                     timeout=async_client_args.get(
@@ -1935,8 +1941,21 @@ class GoogleGenAIAPI(ModelAPI):
                     assert credentials is not None
                     creds = credentials
                     quota_project = self._quota_project_id
+                    expected_origin = _url_origin(api_client._http_options.base_url)
 
                     async def _inject_fresh_oauth(request: Any) -> None:
+                        # Guard against cross-origin redirects on caller-supplied
+                        # httpx clients that enable follow_redirects (httpx runs
+                        # request hooks after stripping Authorization).
+                        req_url = getattr(request, "url", None)
+                        if (
+                            expected_origin is None
+                            or _url_origin(
+                                str(req_url) if req_url is not None else None
+                            )
+                            != expected_origin
+                        ):
+                            return
                         await creds.ensure_valid()
                         for hk, hv in creds.headers(quota_project).items():
                             request.headers[hk] = hv
@@ -1944,16 +1963,85 @@ class GoogleGenAIAPI(ModelAPI):
                     async_httpx.event_hooks["request"].append(_inject_fresh_oauth)
         if self.is_vertex() and current_async_backend() == "trio":
             api_client = client._api_client  # noqa: SLF001  # google-genai has no public async auth hook; BaseApiClient._async_access_token calls asyncio.to_thread and fails on Vertex under Trio
-            if hasattr(api_client, "_access_token"):
+            try:
+                sync_access_token = api_client._access_token  # noqa: SLF001  # google-genai has no public sync token accessor to run via anyio.to_thread under Trio
+            except AttributeError:
+                pass
+            else:
                 # google-genai's BaseApiClient._async_access_token() calls
                 # asyncio.get_running_loop() / asyncio.to_thread() directly; this
                 # serves GenerateContent and `count_tokens()` on Vertex under Trio
                 # (`client.aio.interactions` calls sync `_access_token()` via hooks).
                 async def _trio_async_access_token() -> str:
-                    return await anyio.to_thread.run_sync(api_client._access_token)  # noqa: SLF001  # google-genai has no public sync token accessor to run via anyio.to_thread under Trio
+                    return await anyio.to_thread.run_sync(sync_access_token)
 
-                setattr(api_client, "_async_access_token", _trio_async_access_token)
+                api_client._async_access_token = _trio_async_access_token  # type: ignore[method-assign]  # replaces the asyncio-only method on this client under Trio  # noqa: SLF001  # google-genai has no public async auth hook
         return client
+
+    def _interactions_chain_scope(
+        self, http_options: HttpOptions, config: GenerateConfig
+    ) -> str:
+        """Compute the stateful Interactions chain scope without reading SDK internals."""
+        from ._google_interactions_chain import build_chain_scope
+
+        vertex = self.is_vertex()
+        raw_agent = (
+            config.extra_body.get("agent")
+            if isinstance(config.extra_body, Mapping)
+            else None
+        )
+        target_name = (
+            raw_agent.strip()
+            if isinstance(raw_agent, str) and raw_agent.strip()
+            else self.service_model_name()
+        )
+        oauth = self._oauth and self._credentials is not None
+        base_url = http_options.base_url or os.environ.get(
+            "GOOGLE_VERTEX_BASE_URL" if vertex else "GOOGLE_GEMINI_BASE_URL"
+        )
+        api_version = http_options.api_version or os.environ.get(
+            "GOOGLE_GENAI_API_VERSION"
+        )
+        project = (
+            self.model_args.get("project") or os.environ.get("GOOGLE_CLOUD_PROJECT")
+            if vertex
+            else None
+        )
+        location = (
+            self.model_args.get("location") or os.environ.get("GOOGLE_CLOUD_LOCATION")
+            if vertex
+            else None
+        )
+        if oauth:
+            api_key: str | None = None
+        elif vertex:
+            api_key = self.api_key
+        else:
+            api_key = (
+                self.api_key
+                or os.environ.get(GOOGLE_API_KEY)
+                or os.environ.get(GEMINI_API_KEY)
+            )
+        headers = (
+            http_options.headers if isinstance(http_options.headers, Mapping) else {}
+        )
+        quota_project = headers.get("x-goog-user-project")
+        if not quota_project and oauth and self._credentials is not None:
+            quota_project = self._credentials.headers(self._quota_project_id).get(
+                "x-goog-user-project"
+            )
+        if not quota_project:
+            quota_project = self._quota_project_id
+        return build_chain_scope(
+            target_name,
+            vertex=vertex,
+            api_version=api_version,
+            project=project,
+            location=location,
+            base_url=base_url,
+            quota_project=quota_project,
+            api_key=api_key,
+        )
 
     @asynccontextmanager
     async def _managed_client(
@@ -3586,6 +3674,23 @@ def str_to_harm_block_threshold(threshold: str) -> HarmBlockThreshold:
     if "OFF" in threshold:
         return HarmBlockThreshold.OFF
     raise ValueError(f"Unknown HarmBlockThreshold: {threshold}")
+
+
+def _url_origin(url: str | None) -> tuple[str, str, int | None] | None:
+    """Return normalized `(scheme, host, port)` origin for a URL, or None."""
+    if not url:
+        return None
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return None
+    if not parsed.scheme or not parsed.hostname:
+        return None
+    scheme = parsed.scheme.lower()
+    if port is None:
+        port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+    return (scheme, parsed.hostname.lower(), port)
 
 
 def _client_async_httpx(client: Client) -> Any:

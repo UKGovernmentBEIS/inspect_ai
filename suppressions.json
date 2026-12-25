@@ -798,11 +798,14 @@
       "count": 2
     },
     "noqa:SLF001": {
-      "count": 6
+      "count": 7
     },
     "type: ignore[arg-type]": {
       "count": 4,
       "undescribed": 4
+    },
+    "type: ignore[method-assign]": {
+      "count": 1
     },
     "type: ignore[union-attr]": {
       "count": 2,
@@ -811,6 +814,9 @@
   },
   "src/inspect_ai/model/_providers/google_interactions.py": {
     "noqa:PLC2701": {
+      "count": 2
+    },
+    "noqa:SLF001": {
       "count": 2
     }
   },

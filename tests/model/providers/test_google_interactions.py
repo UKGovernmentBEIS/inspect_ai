@@ -1525,6 +1525,126 @@ async def test_interactions_oauth_never_sends_placeholder_api_key(
     assert sent_headers["x-goog-user-project"] == "my-quota-proj"
 
 
+async def test_interactions_oauth_does_not_leak_bearer_on_cross_origin_redirect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Interactions disables redirects by default and skips OAuth headers off-origin."""
+    from unittest.mock import MagicMock
+
+    from google.genai.types import HttpOptions
+
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    fake_creds = MagicMock()
+    fake_creds.token = "test-oauth-bearer-token"
+    fake_creds.valid = True
+
+    async def _noop_ensure() -> None:
+        return None
+
+    fake_creds.ensure_valid = _noop_ensure
+    fake_creds.headers.return_value = {
+        "Authorization": "Bearer test-oauth-bearer-token",
+        "x-goog-user-project": "my-quota-proj",
+    }
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.google.resolve_google_credentials",
+        lambda _scopes: fake_creds,
+    )
+
+    api = GoogleGenAIAPI(
+        "gemini-4-hydrogen",
+        base_url=None,
+        api_key=None,
+        interactions_api=True,
+        use_adc=True,
+        quota_project_id="my-quota-proj",
+    )
+
+    # Default Interactions client does not follow redirects.
+    async with api._managed_client(for_interactions=True) as default_client:
+        assert default_client._api_client._async_httpx_client is not None
+        assert default_client._api_client._async_httpx_client.follow_redirects is False
+
+    # Even with a caller-supplied client that enables follow_redirects, the
+    # request hook must not re-attach the bearer token on another origin.
+    seen: list[tuple[str, str | None]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), request.headers.get("authorization")))
+        if request.url.host == "generativelanguage.googleapis.com":
+            return httpx.Response(
+                307, headers={"location": "https://other.example.invalid/v1beta/next"}
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler), follow_redirects=True
+    ) as caller_httpx:
+        opts = HttpOptions(httpx_async_client=caller_httpx)
+        async with api._managed_client(opts, for_interactions=True):
+            resp = await caller_httpx.post(
+                "https://generativelanguage.googleapis.com/v1beta/interactions"
+            )
+            assert resp.status_code == 200
+
+    assert seen == [
+        (
+            "https://generativelanguage.googleapis.com/v1beta/interactions",
+            "Bearer test-oauth-bearer-token",
+        ),
+        ("https://other.example.invalid/v1beta/next", None),
+    ]
+
+
+def test_interactions_chain_scope_uses_provider_and_env_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_interactions_chain_scope binds key, env fallback, endpoint, project, and agent."""
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_GEMINI_BASE_URL", raising=False)
+    monkeypatch.delenv("GOOGLE_GENAI_API_VERSION", raising=False)
+
+    monkeypatch.setenv("GEMINI_API_KEY", "env-key-1")
+    api = GoogleGenAIAPI(
+        "gemini-4-hydrogen", base_url=None, api_key=None, interactions_api=True
+    )
+    cfg = GenerateConfig()
+    s1 = api._interactions_chain_scope(api._http_options(cfg), cfg)
+
+    monkeypatch.setenv("GEMINI_API_KEY", "env-key-2")
+    s2 = api._interactions_chain_scope(api._http_options(cfg), cfg)
+    assert s1 != s2
+
+    agent_cfg = GenerateConfig(extra_body={"agent": "deep-research-pro"})
+    assert s2 != api._interactions_chain_scope(api._http_options(agent_cfg), agent_cfg)
+
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", "https://proxy.example.invalid")
+    assert s2 != api._interactions_chain_scope(api._http_options(cfg), cfg)
+
+    v1 = GoogleGenAIAPI(
+        "vertex/gemini-4-hydrogen",
+        base_url=None,
+        api_key=None,
+        interactions_api=True,
+        project="proj-a",
+        location="global",
+    )
+    v2 = GoogleGenAIAPI(
+        "vertex/gemini-4-hydrogen",
+        base_url=None,
+        api_key=None,
+        interactions_api=True,
+        project="proj-b",
+        location="global",
+    )
+    assert v1._interactions_chain_scope(
+        v1._http_options(cfg), cfg
+    ) != v2._interactions_chain_scope(v2._http_options(cfg), cfg)
+
+
 async def test_deferred_suppresses_auto_streaming(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3932,6 +4052,7 @@ async def test_rejection_billing_retries_timeout_and_non_sticky_routing() -> Non
         assert opts.timeout is None
         assert client._api_client._async_httpx_client is not None
         assert client._api_client._async_httpx_client.timeout.connect == 60.0
+        assert client._api_client._async_httpx_client.follow_redirects is False
 
 
 @pytest.mark.anyio

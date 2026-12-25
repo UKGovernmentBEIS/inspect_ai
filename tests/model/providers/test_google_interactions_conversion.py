@@ -6,7 +6,6 @@ import base64
 import json
 import logging
 from dataclasses import dataclass
-from types import SimpleNamespace
 from typing import Any, Literal
 
 import google.genai.interactions as inter
@@ -1278,20 +1277,11 @@ def test_generation_config_response_format_and_guardrails(
     validated_fmt = inter.TextResponseFormat.model_validate(resp_fmt)
     assert validated_fmt.mime_type == "application/json"
 
-    # Combined text JSON schema + image output modality (with options) -> list[ResponseFormat]
+    # Combined text JSON schema + image output modality -> list[ResponseFormat]
     _, combined_fmt = interactions_generation_config(
         GenerateConfig(
             response_schema=schema,
-            modalities=[
-                ImageOutput.model_construct(
-                    options={
-                        "google": {
-                            "aspect_ratio": "16:9",
-                            "image_size": "2K",
-                        }
-                    }
-                )
-            ],
+            modalities=[ImageOutput()],
         ),
         tools=[],
         tool_choice="auto",
@@ -1299,11 +1289,7 @@ def test_generation_config_response_format_and_guardrails(
     )
     assert isinstance(combined_fmt, list)
     assert [f["type"] for f in combined_fmt] == ["text", "image"]
-    assert combined_fmt[1] == {
-        "type": "image",
-        "aspect_ratio": "16:9",
-        "image_size": "2K",
-    }
+    assert combined_fmt[1] == {"type": "image"}
     inter.ImageResponseFormat.model_validate(combined_fmt[1])
 
     # Plain ImageOutput includes both text and image modalities (matching google.py)
@@ -3393,23 +3379,13 @@ def test_chain_scope_redacts_and_hashes_url_userinfo_and_validates_state(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Scope is a SHA-256 digest of redacted URL; empty chain state & system edits fail."""
-    from types import SimpleNamespace
-
-    def _fake_client(base_url: str) -> Any:
-        return SimpleNamespace(
-            vertexai=False,
-            _api_client=SimpleNamespace(
-                _http_options=SimpleNamespace(base_url=base_url),
-                project=None,
-                location=None,
-            ),
-        )
-
     scope_a = build_chain_scope(
-        _fake_client("https://alice:s3cr3t@proxy.example.com/api"), "gemini-4-hydrogen"
+        "gemini-4-hydrogen",
+        base_url="https://alice:s3cr3t@proxy.example.com/api",
     )
     scope_b = build_chain_scope(
-        _fake_client("https://bob:other@proxy.example.com/api"), "gemini-4-hydrogen"
+        "gemini-4-hydrogen",
+        base_url="https://bob:other@proxy.example.com/api",
     )
     assert len(scope_a) == 64
     assert "s3cr3t" not in scope_a
@@ -3862,35 +3838,36 @@ def test_chain_scope_binds_api_key_version_and_quota_project_and_digest_edge_cas
     class _Key(str, Enum):
         ALPHA = "val_a"
 
-    def _client(
-        *,
-        api_key: str | None = None,
-        api_version: str | None = "v1beta",
-        quota_project: str | None = None,
-    ) -> SimpleNamespace:
-        headers = {"x-goog-user-project": quota_project} if quota_project else {}
-        return SimpleNamespace(
-            vertexai=False,
-            _api_client=SimpleNamespace(
-                api_key=api_key,
-                project=None,
-                location=None,
-                _http_options=SimpleNamespace(
-                    base_url="https://generativelanguage.googleapis.com",
-                    api_version=api_version,
-                    headers=headers,
-                ),
-            ),
-        )
-
-    base = build_chain_scope(_client(api_key="key-a"), "gemini-4-hydrogen")
-    assert base != build_chain_scope(_client(api_key="key-b"), "gemini-4-hydrogen")
+    base_url = "https://generativelanguage.googleapis.com"
+    base = build_chain_scope(
+        "gemini-4-hydrogen",
+        base_url=base_url,
+        api_version="v1beta",
+        api_key="key-a",
+    )
     assert base != build_chain_scope(
-        _client(api_key="key-a", api_version="v1alpha"), "gemini-4-hydrogen"
+        "gemini-4-hydrogen",
+        base_url=base_url,
+        api_version="v1beta",
+        api_key="key-b",
+    )
+    assert base != build_chain_scope(
+        "gemini-4-hydrogen",
+        base_url=base_url,
+        api_version="v1alpha",
+        api_key="key-a",
     )
     assert build_chain_scope(
-        _client(quota_project="proj-a"), "gemini-4-hydrogen"
-    ) != build_chain_scope(_client(quota_project="proj-b"), "gemini-4-hydrogen")
+        "gemini-4-hydrogen",
+        base_url=base_url,
+        api_version="v1beta",
+        quota_project="proj-a",
+    ) != build_chain_scope(
+        "gemini-4-hydrogen",
+        base_url=base_url,
+        api_version="v1beta",
+        quota_project="proj-b",
+    )
 
     # Lone surrogate does not raise, Enum dict keys match string value, colliding set {1, "1"} hashes cleanly.
     surrogate_hash = compute_messages_chain_hash([ChatMessageUser(content="a\ud800b")])

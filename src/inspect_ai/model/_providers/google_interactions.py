@@ -18,12 +18,22 @@ import functools
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from logging import getLogger
-from types import ModuleType
 from typing import Any, NamedTuple
 
 import anyio
 import httpx
 from google.genai import Client
+from google.genai._interactions_errors import (  # noqa: PLC2701  # google-genai does not publicly export the error classes raised by client.aio.interactions; needed to classify retries, auth failures, and refusals
+    APIConnectionError,
+    APIResponseValidationError,
+    APIStatusError,
+    APITimeoutError,
+    AuthenticationError,
+    BadRequestError,
+    GeminiNextGenAPIClientError,
+    InternalServerError,
+    RateLimitError,
+)
 from google.genai.types import SafetySetting, SafetySettingDict
 from tenacity import (
     retry,
@@ -206,16 +216,6 @@ class _ExtraBodySplit(NamedTuple):
 
 
 @functools.cache
-def _sdk_interactions_errors() -> ModuleType | None:
-    try:
-        import google.genai._interactions_errors as mod  # noqa: PLC2701  # google-genai does not publicly export the error classes raised by client.aio.interactions; needed to classify retries, auth failures, and refusals
-
-        return mod
-    except ImportError:
-        return None
-
-
-@functools.cache
 def _sdk_continuation_error_type() -> type[BaseException] | None:
     try:
         from google.genai.errors import ContinuationInterruptedError
@@ -223,19 +223,6 @@ def _sdk_continuation_error_type() -> type[BaseException] | None:
         return ContinuationInterruptedError
     except ImportError:
         return None
-
-
-def _is_sdk_error(ex: BaseException, *class_names: str) -> bool:
-    mod = _sdk_interactions_errors()
-    if mod is None:
-        return False
-    types = tuple(
-        cls
-        for name in class_names
-        if isinstance((cls := getattr(mod, name, None)), type)
-        and issubclass(cls, BaseException)
-    )
-    return bool(types) and isinstance(ex, types)
 
 
 def _unwrap_continuation_error(ex: BaseException) -> UnwrappedContinuationError:
@@ -279,29 +266,29 @@ def _build_trio_hook_adapters() -> dict[type[Any], Callable[[Any], Any]] | None:
 
     class _AnyIOBeforeRequestAdapter:
         def __init__(self, sync_hook: Any) -> None:
-            self._sync_hook = sync_hook
+            self.sync_hook = sync_hook
 
         async def before_request(
             self, hook_ctx: Any, request: httpx.Request
         ) -> httpx.Request | Exception:
             return await anyio.to_thread.run_sync(
-                self._sync_hook.before_request, hook_ctx, request
+                self.sync_hook.before_request, hook_ctx, request
             )
 
     class _AnyIOAfterSuccessAdapter:
         def __init__(self, sync_hook: Any) -> None:
-            self._sync_hook = sync_hook
+            self.sync_hook = sync_hook
 
         async def after_success(
             self, hook_ctx: Any, response: httpx.Response
         ) -> httpx.Response | Exception:
             return await anyio.to_thread.run_sync(
-                self._sync_hook.after_success, hook_ctx, response
+                self.sync_hook.after_success, hook_ctx, response
             )
 
     class _AnyIOAfterErrorAdapter:
         def __init__(self, sync_hook: Any) -> None:
-            self._sync_hook = sync_hook
+            self.sync_hook = sync_hook
 
         async def after_error(
             self,
@@ -310,18 +297,18 @@ def _build_trio_hook_adapters() -> dict[type[Any], Callable[[Any], Any]] | None:
             error: Exception | None,
         ) -> tuple[httpx.Response | None, Exception | None] | Exception:
             return await anyio.to_thread.run_sync(
-                self._sync_hook.after_error, hook_ctx, response, error
+                self.sync_hook.after_error, hook_ctx, response, error
             )
 
     class _AnyIOAfterParseErrorAdapter:
         def __init__(self, sync_hook: Any) -> None:
-            self._sync_hook = sync_hook
+            self.sync_hook = sync_hook
 
         async def after_parse_error(
             self, hook_ctx: Any, response: httpx.Response, error: Exception
         ) -> Exception:
             return await anyio.to_thread.run_sync(
-                self._sync_hook.after_parse_error, hook_ctx, response, error
+                self.sync_hook.after_parse_error, hook_ctx, response, error
             )
 
     return {
@@ -346,11 +333,12 @@ def _ensure_trio_interactions_hooks(interactions_resource: Any) -> None:
         return
 
     sdk_config = getattr(interactions_resource, "sdk_configuration", None)
-    async_hooks = (
-        getattr(sdk_config, "__dict__", {}).get("_async_hooks")
-        if sdk_config is not None
-        else None
-    )
+    if sdk_config is None:
+        return
+    try:
+        async_hooks = sdk_config._async_hooks  # noqa: SLF001  # google-genai exposes no public accessor for its Interactions AsyncSDKHooks; needed to swap asyncio.to_thread adapters under Trio
+    except AttributeError:
+        return
     if async_hooks is None:
         return
 
@@ -367,9 +355,8 @@ def _ensure_trio_interactions_hooks(interactions_resource: Any) -> None:
             async_hooks,
             attr_name,
             [
-                factory(sync_hook)
+                factory(hook._sync_hook)  # noqa: SLF001  # google-genai exposes no public accessor for the wrapped sync hook on SyncToAsync*Adapter; needed to run it via anyio.to_thread under Trio
                 if (factory := adapters.get(type(hook))) is not None
-                and (sync_hook := getattr(hook, "_sync_hook", None)) is not None
                 else hook
                 for hook in hooks
             ],
@@ -431,9 +418,9 @@ def is_interactions_auth_failure(ex: BaseException) -> bool:
             "unauthenticated",
             "401",
         )
-    if _is_sdk_error(root, "AuthenticationError"):
+    if isinstance(root, AuthenticationError):
         return True
-    if _is_sdk_error(root, "APIStatusError"):
+    if isinstance(root, APIStatusError):
         return getattr(root, "status_code", None) == 401
     return False
 
@@ -454,7 +441,7 @@ def should_retry_interactions_error(ex: BaseException) -> RetryDecision | None:
             return RetryDecision.rate_limit(retry_after=ex.retry_after)
         return RetryDecision.transient(retry_after=ex.retry_after)
 
-    if _is_sdk_error(ex, "APIStatusError"):
+    if isinstance(ex, APIStatusError):
         status = getattr(ex, "status_code", None)
         if not isinstance(status, int) or not is_retryable_http_status(status):
             return RetryDecision.no()
@@ -471,10 +458,10 @@ def should_retry_interactions_error(ex: BaseException) -> RetryDecision | None:
             return RetryDecision.rate_limit(retry_after=retry_after)
         return RetryDecision.transient(retry_after=retry_after)
 
-    if _is_sdk_error(ex, "APITimeoutError", "APIConnectionError"):
+    if isinstance(ex, (APITimeoutError, APIConnectionError)):
         return RetryDecision.transient()
 
-    if _is_sdk_error(ex, "GeminiNextGenAPIClientError"):
+    if isinstance(ex, GeminiNextGenAPIClientError):
         return RetryDecision.no()
 
     if isinstance(ex, _HTTPX_RETRYABLE_ERRORS):
@@ -744,16 +731,14 @@ def _is_zero_quota_sdk_error(ex: BaseException) -> bool:
 def _is_retryable_poll_error(ex: BaseException) -> bool:
     if isinstance(ex, _HTTPX_RETRYABLE_ERRORS):
         return True
-    if _is_sdk_error(ex, "RateLimitError"):
+    if isinstance(ex, RateLimitError):
         return not _is_zero_quota_sdk_error(ex)
-    if _is_sdk_error(
+    if isinstance(
         ex,
-        "APIConnectionError",
-        "APITimeoutError",
-        "InternalServerError",
+        (APIConnectionError, APITimeoutError, InternalServerError),
     ):
         return True
-    if _is_sdk_error(ex, "APIStatusError"):
+    if isinstance(ex, APIStatusError):
         status = getattr(ex, "status_code", None)
         if status == 429 and _is_zero_quota_sdk_error(ex):
             return False
@@ -1207,6 +1192,8 @@ async def generate_interactions(
     service_tier: str | None,
     streaming: bool | None,
     refresh_oauth: Callable[[], Awaitable[None]] | None = None,
+    chain_scope: str | None = None,
+    async_httpx_client: Any = None,
 ) -> tuple[ModelOutput | Exception, ModelCall]:
     """Generate a `ModelOutput` using Google's Gemini Interactions API."""
     extra_body: dict[str, Any] = (
@@ -1297,7 +1284,13 @@ async def generate_interactions(
         )
 
     target_name = agent_name or model_name
-    chain_scope = build_chain_scope(client, target_name)
+    chain_scope = (
+        chain_scope
+        if chain_scope is not None
+        else build_chain_scope(
+            target_name, vertex=bool(getattr(client, "vertexai", False))
+        )
+    )
 
     candidate_prev_id: str | None = None
     resumed_from_index: int | None = None
@@ -1437,10 +1430,7 @@ async def generate_interactions(
         # them as HTTP retries or dropping Hop 1 SSE body read duration.
         req_hook_list: list[Any] | None = None
         resp_hook_list: list[Any] | None = None
-        async_httpx = getattr(
-            getattr(client, "_api_client", None), "_async_httpx_client", None
-        )
-        event_hooks = getattr(async_httpx, "event_hooks", None)
+        event_hooks = getattr(async_httpx_client, "event_hooks", None)
 
         async def _before_leg_hook(request: Any) -> None:
             nonlocal accumulated_time, seen_2xx_post
@@ -1606,7 +1596,7 @@ async def generate_interactions(
             root = unwrapped.root
             elapsed = _finish_request_time()
 
-            if _is_sdk_error(root, "BadRequestError"):
+            if isinstance(root, BadRequestError):
                 _record_redacted_error(
                     model_call,
                     _error_payload_for_model_call(root, 400),
@@ -1657,7 +1647,7 @@ async def generate_interactions(
                     model_call,
                 )
 
-            if _is_sdk_error(root, "RateLimitError"):
+            if isinstance(root, RateLimitError):
                 raw_msg = str(getattr(root, "message", root) or "")
                 zero_quota = is_zero_quota_error(
                     f"{raw_msg} {getattr(root, 'body', '') or ''}"
@@ -1675,7 +1665,7 @@ async def generate_interactions(
                 raise
 
             if (
-                _is_sdk_error(root, "APIStatusError", "APIResponseValidationError")
+                isinstance(root, (APIStatusError, APIResponseValidationError))
                 and getattr(root, "body", None) is not None
             ):
                 err_payload: Any = getattr(root, "body")

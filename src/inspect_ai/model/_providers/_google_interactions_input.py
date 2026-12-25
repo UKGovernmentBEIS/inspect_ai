@@ -7,7 +7,7 @@ import json
 from collections.abc import Mapping, Sequence
 from enum import Enum
 from logging import getLogger
-from typing import Any, Literal, NamedTuple, cast
+from typing import Any, Literal, NamedTuple
 
 from google.genai.types import (
     HarmBlockThreshold,
@@ -41,7 +41,6 @@ from inspect_ai.model._compaction.edit import TOOL_RESULT_REMOVED, is_result_cle
 from inspect_ai.model._generate_config import (
     GenerateConfig,
     has_image_output,
-    image_output_config,
 )
 from inspect_ai.model._providers._google_computer_use import (
     computer_result_actions,
@@ -89,16 +88,6 @@ _IMAGE_DETAIL_TO_RESOLUTION: dict[str, str] = {
     "low": "low",
     "high": "high",
     "original": "ultra_high",
-}
-
-_IMAGE_FORMAT_OPTION_KEYS: dict[str, str] = {
-    "aspect_ratio": "aspect_ratio",
-    "aspectRatio": "aspect_ratio",
-    "image_size": "image_size",
-    "imageSize": "image_size",
-    "mime_type": "mime_type",
-    "mimeType": "mime_type",
-    "delivery": "delivery",
 }
 
 _FOREIGN_INTERNAL_KEYS: frozenset[str] = frozenset(
@@ -1091,19 +1080,7 @@ def _build_image_response_format(config: GenerateConfig) -> dict[str, Any] | Non
         raise PrerequisiteError(
             f"Unsupported modalities for Google: {config.modalities}"
         )
-    img_format: dict[str, Any] = {"type": "image"}
-    img_cfg = image_output_config(config.modalities)
-    if img_cfg is not None and isinstance(img_cfg.options, Mapping):
-        raw_opts = cast(Mapping[str, Any], img_cfg.options)
-        google_opts = raw_opts.get("google")
-        src: Mapping[str, Any] = (
-            google_opts if isinstance(google_opts, Mapping) else raw_opts
-        )
-        for raw_key, wire_key in _IMAGE_FORMAT_OPTION_KEYS.items():
-            val = src.get(raw_key)
-            if isinstance(val, str) and val:
-                img_format[wire_key] = val
-    return img_format
+    return {"type": "image"}
 
 
 def interactions_generation_config(
