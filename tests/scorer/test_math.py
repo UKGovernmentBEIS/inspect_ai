@@ -439,6 +439,13 @@ def test_reported_subclasses_escape_never_reaches_parse_expr(
         ("33.5 percent", "0.335"),
         ("33.5 percentage", "0.335"),
         ("33.5 pct", "0.335"),
+        # Decimal percentages whose binary float rounds below the target must
+        # still compare through the numeric tolerance path (5.5% only matched
+        # by accident through SymPy's .equals()).
+        ("5.6%", "0.056"),
+        (r"5.6\%", "0.056"),
+        ("5.6 percent", "0.056"),
+        ("0.7%", "0.007"),
         (r"\frac{1}{2}\%", "0.005"),
         (r"\frac{1}{2}\text{ percent}", "0.005"),
     ],

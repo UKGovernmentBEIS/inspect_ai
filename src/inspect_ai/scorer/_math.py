@@ -1085,8 +1085,11 @@ def _numeric_equivalent(left: Any, right: Any, sympy: Any) -> bool:
     if _is_exact_number(left, sympy) and _is_exact_number(right, sympy):
         return False
     try:
-        left_value = complex(sympy.N(left, 30))
-        right_value = complex(sympy.N(right, 30))
+        # Percentage answers are built with UnevaluatedExpr(1/100), which
+        # blocks N()/complex() until evaluated (e.g. 5.6% vs 0.056). Resolve
+        # unevaluated nodes before the bounded numeric comparison.
+        left_value = complex(sympy.N(left.doit(), 30))
+        right_value = complex(sympy.N(right.doit(), 30))
         if not all(
             stdlib_math.isfinite(value)
             for value in (
