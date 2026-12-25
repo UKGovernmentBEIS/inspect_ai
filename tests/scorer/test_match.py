@@ -92,6 +92,31 @@ async def test_numeric_text_target_does_not_split_number(
     assert result.text == expected
 
 
+@pytest.mark.parametrize(
+    "value,target,location,expected",
+    [
+        ("invalid", "valid", "end", False),
+        ("So the answer is invalid.", "valid", "end", False),
+        ("valid", "valid", "end", True),
+        ("So the answer is valid.", "valid", "end", True),
+        ("validly", "valid", "begin", False),
+        ("valid argument", "valid", "begin", True),
+        ("The argument is invalid.", "valid", "any", False),
+        ("The argument is valid.", "valid", "any", True),
+        ("disagree", "agree", "end", False),
+        ("agree", "agree", "exact", True),
+    ],
+)
+def test_match_str_respects_word_boundaries(
+    value: str,
+    target: str,
+    location: Literal["begin", "end", "any", "exact"],
+    expected: bool,
+) -> None:
+    _, matched = match_str(value=value, target=target, location=location)
+    assert matched is expected
+
+
 @pytest.mark.anyio
 async def test_numeric_end_no_digit_suffix_match():
     # "25" ends with "5" as a string, but 25 != 5 as a number

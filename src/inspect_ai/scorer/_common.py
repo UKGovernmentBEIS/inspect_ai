@@ -121,14 +121,31 @@ def match_str(
         return answer, _match_text_at_number_boundary(v, t, location)
 
     # comparisons
+    return answer, _match_text_at_word_boundary(v, t, location)
+
+
+def _match_text_at_word_boundary(
+    value: str, target: str, location: Literal["begin", "end", "any", "exact"]
+) -> bool:
+    """Match text without splitting an alphanumeric word on either boundary.
+
+    A plain suffix/prefix/substring check accepts "invalid" for target "valid"
+    or "disagree" for target "agree". Require a non-word boundary on any side
+    where the target starts or ends with a word character.
+    """
+    if location == "exact":
+        return value == target
+    if not target:
+        return True
+    before = r"(?<!\w)" if (target[0].isalnum() or target[0] == "_") else ""
+    after = r"(?!\w)" if (target[-1].isalnum() or target[-1] == "_") else ""
+    pattern = before + re.escape(target) + after
     if location == "begin":
-        return answer, v.startswith(t)
+        return re.match(pattern, value) is not None
     elif location == "end":
-        return answer, v.endswith(t)
-    elif location == "exact":
-        return answer, v == t
+        return re.search(pattern + r"\Z", value) is not None
     else:
-        return answer, t in v
+        return re.search(pattern, value) is not None
 
 
 # Sentence/enclosing punctuation only, including the full-width forms of
