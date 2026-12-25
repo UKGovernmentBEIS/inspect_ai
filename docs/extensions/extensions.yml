@@ -467,6 +467,12 @@
   author: "[infinity0823](https://github.com/plasticmemories-0823)"
   categories: ["Tooling"]
 
+- name: "[evalgate](https://github.com/mojopoly/evalgate#with-inspect-ai)"
+  description: |
+    CI gate for LLM features over Inspect logs. Fails a run on mean absolute error against hand labels, on any flagged span you marked never flag, or on mean cost per sample over a cap. Loads its JSON fixtures as an Inspect dataset.
+  author: "[Cyrus Eslamian](https://github.com/mojopoly)"
+  categories: ["Analysis"]
+
 - name: "[inspect-receipts (ZAP1)](https://github.com/Zk-nd3r/inspect-receipts)"
   description: |
     Writes a local ZAP1 receipt when an evaluation task ends. Use inspect-receipts-verify to check the receipt against the evaluation log.
