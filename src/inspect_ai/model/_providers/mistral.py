@@ -374,17 +374,36 @@ class MistralAPI(ModelAPI):
 
             # return model output (w/ tool calls if they exist)
             choices = await completion_choices_from_response(completion, tools)
+
+            # prompt_tokens includes cached tokens, so move them to
+            # input_tokens_cache_read and leave input_tokens as the
+            # full-rate count, as model_usage_from_openai() does. Read
+            # the details defensively, as the Groq provider does: SDK
+            # versions that do not declare them leave them absent or as
+            # a plain dict.
+            prompt_tokens_details = getattr(
+                completion.usage, "prompt_tokens_details", None
+            )
+            if isinstance(prompt_tokens_details, dict):
+                cached_tokens = prompt_tokens_details.get("cached_tokens")
+            else:
+                cached_tokens = getattr(prompt_tokens_details, "cached_tokens", None)
+            if not isinstance(cached_tokens, int):
+                cached_tokens = None
+
             return ModelOutput(
                 model=completion.model,
                 choices=choices,
                 usage=ModelUsage(
-                    input_tokens=completion.usage.prompt_tokens or 0,
+                    input_tokens=(completion.usage.prompt_tokens or 0)
+                    - (cached_tokens or 0),
                     output_tokens=(
                         completion.usage.completion_tokens
                         if completion.usage.completion_tokens
                         else (completion.usage.total_tokens or 0)
                         - (completion.usage.prompt_tokens or 0)
                     ),
+                    input_tokens_cache_read=cached_tokens,
                     total_tokens=completion.usage.total_tokens or 0,
                 ),
                 response_id=completion.id,
