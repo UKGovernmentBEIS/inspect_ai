@@ -3,7 +3,7 @@
 ## [0.3.299](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.298...0.3.299) (2026-12-25)
 
 
-### ⚠ BREAKING CHANGES
+### Breaking Changes
 
 * `eval_retry()` and `inspect score` (without `--scorer`) now refuse a log whose saved MCP config has redacted credentials; run the eval again with the credentials, use an eval set, or pass the scorer again. `TASK_IDENTIFIER_VERSION` is now 6, so an eval-set directory written earlier by a task with such a config no longer matches, as #6875 accepted for `GenerateConfig` arguments. Tasks without one keep their version 5 identifier. Two tasks in one eval set that differ only in a redacted MCP credential are now the same task.
 * `web_search("google")` and the implicit Google CSE fallback are removed. Anyone using the external `"google"` provider should switch to `"tavily"` (`TAVILY_API_KEY`) or `"exa"` (`EXA_API_KEY`). On Gemini models, the internal `"gemini"` provider (grounding) remains available. The `GOOGLE_CSE_ID` and `GOOGLE_CSE_API_KEY` environment variables are no longer read. No other provider, tool option, or log format changes.
