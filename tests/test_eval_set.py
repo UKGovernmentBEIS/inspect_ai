@@ -5457,6 +5457,49 @@ def test_eval_set_run_missing_a_requested_task_is_cancelled(
             )
 
 
+def test_eval_set_cancelled_run_raises_instead_of_reporting_success(
+    tmp_path: Path,
+) -> None:
+    """A cancelled eval-set run stops as an interrupt, not success=True.
+
+    Regression test for #4859: the cancelled task's log is on disk and the
+    inner eval() returns it, so eval_set sees the cancellation rather than
+    reporting success with no results.
+    """
+    from inspect_ai._util.background import background_task_group
+
+    @solver
+    def cancel_run() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            tg = background_task_group()
+            assert tg is not None
+            tg.cancel_scope.cancel()
+            await anyio.sleep_forever()
+            return state
+
+        return solve
+
+    log_dir = str(tmp_path)
+    with pytest.raises(KeyboardInterrupt):
+        eval_set(
+            Task(
+                dataset=[Sample(input="x", target="x", id="s1")],
+                solver=cancel_run(),
+                scorer=includes(),
+                name="cancelled_eval_set_task",
+            ),
+            log_dir=log_dir,
+            model="mockllm/model",
+            display="none",
+            retry_attempts=1,
+            retry_wait=0.01,
+            ctl_server=False,
+        )
+
+    (log_info,) = list_eval_logs(log_dir)
+    assert read_eval_log(log_info.name).status == "cancelled"
+
+
 def _cancel_queued_through_ctl(target: str, ran: list[str], name: str) -> Task:
     """A task that cancels the queued task ``target`` through the control channel."""
     from test_helpers.ctl import ctl_task_directive, ctl_tasks

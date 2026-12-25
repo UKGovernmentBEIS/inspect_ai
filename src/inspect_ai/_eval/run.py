@@ -812,15 +812,12 @@ async def _run_task(
                     task_cancel.close(
                         ended_in_error=result is not None and result.status == "error"
                     )
-                    # published before the TaskSource is notified, so a run
-                    # cancellation landing there still ends a fed record with
-                    # it (its handle's result()); an ordinary record keeps the
-                    # run's existing return on cancellation
-                    if (
-                        result is not None
-                        and options.record is not None
-                        and options.record.channel is not None
-                    ):
+                    # published before the TaskSource is notified and before
+                    # the attempt's task group is joined, so a run
+                    # cancellation landing in either place still ends the
+                    # record with the log the attempt produced (a fed task's
+                    # handle result, or the cancelled log eval() returns)
+                    if result is not None and options.record is not None:
                         options.record.log = result
                     if abandoned:
                         run_returned = True
@@ -1342,13 +1339,11 @@ async def dispatch_tasks(
                             run = await _run_task(options, task_cancel, task_scope)
                         await settle(run)
                     except BaseException:
-                        # a log a fed attempt wrote before the exception (a run
-                        # cancellation after its final write) is its handle's
-                        # result
-                        if (
-                            record.channel is not None
-                            and options.logger.finished_log is not None
-                        ):
+                        # keep a log the attempt wrote before the exception (a
+                        # run cancellation after its final write) so the
+                        # dispatcher returns it (for a fed task, as its
+                        # handle's result)
+                        if options.logger.finished_log is not None:
                             record.log = options.logger.finished_log
                         with anyio.CancelScope(shield=True):
                             if not options.logger.finished:
