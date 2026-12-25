@@ -1085,6 +1085,23 @@ def _numeric_equivalent(left: Any, right: Any, sympy: Any) -> bool:
     if _is_exact_number(left, sympy) and _is_exact_number(right, sympy):
         return False
     try:
+        if left.is_number and right.is_number:
+            marker = sympy.UnevaluatedExpr(sympy.Rational(1, 100))
+
+            def scaled(value: Any) -> Any:
+                if value.is_Mul and len(value.args) == 2 and value.args[1] == marker:
+                    return sympy.Mul(
+                        scaled(value.args[0]), marker.args[0], evaluate=False
+                    )
+                return value
+
+            left, right = scaled(left), scaled(right)
+            if (
+                not (left.has(sympy.Float) or right.has(sympy.Float))
+                and _is_exact_number(left, sympy)
+                and _is_exact_number(right, sympy)
+            ):
+                return left.equals(right) is True
         left_value = complex(sympy.N(left, 30))
         right_value = complex(sympy.N(right, 30))
         if not all(

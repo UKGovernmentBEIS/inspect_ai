@@ -441,11 +441,47 @@ def test_reported_subclasses_escape_never_reaches_parse_expr(
         ("33.5 pct", "0.335"),
         (r"\frac{1}{2}\%", "0.005"),
         (r"\frac{1}{2}\text{ percent}", "0.005"),
+        # A percentage equals its decimal or fraction value whatever the digits,
+        # and whichever side is written as the percentage.
+        (r"\boxed{10\%}", "0.1"),
+        (r"\boxed{29\%}", "0.29"),
+        (r"\boxed{5.6\%}", r"5.6\%"),
+        (r"\boxed{5.6\%}", "0.056"),
+        ("5.6%", "0.056"),
+        (r"\boxed{0.056}", r"5.6\%"),
+        (r"\boxed{5.67\%}", "0.0567"),
+        (r"\boxed{0.0567}", r"5.67\%"),
+        (r"\boxed{57.5\%}", "0.575"),
+        (r"\boxed{0.7\%}", "0.007"),
+        (r"\boxed{0.007}", r"0.7\%"),
+        (r"\boxed{0.7\%}", "7/1000"),
+        (r"\boxed{\frac{7}{1000}}", r"0.7\%"),
     ],
 )
 def test_percentage_suffixes_are_normalized(answer: str, target: str) -> None:
     result = _score_answer(answer, (target,))
     assert result.status == "correct"
+
+
+@pytest.mark.parametrize(
+    ("answer", "target"),
+    [
+        (r"\boxed{5.6\%}", "5.6"),
+        (r"\boxed{5.6}", r"5.6\%"),
+        (r"\boxed{5.6\%}", "0.057"),
+        (r"\boxed{5.6\%}", "0.0561"),
+        (r"\boxed{5.6\%}", "0.056000001"),
+        (r"\boxed{1\%}", "10000000001/1000000000000"),
+        (r"\boxed{\frac{10000000001}{1000000000000}}", r"1\%"),
+        (r"\boxed{\sqrt{2}\%}", "141421356237/10000000000000"),
+        # A list, set or matrix answer is a mismatch, not an error.
+        ("(1,2)+1", r"5.6\%"),
+        (r"\{1,2\}\%", r"5.6\%"),
+        (r"\begin{pmatrix}1&2\\3&4\end{pmatrix}^2\%", r"5.6\%"),
+    ],
+)
+def test_percentage_mismatches_stay_incorrect(answer: str, target: str) -> None:
+    assert _score_answer(answer, (target,)).status == "incorrect"
 
 
 def test_percentage_is_removed_before_latex_parser(
