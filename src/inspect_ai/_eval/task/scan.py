@@ -6,7 +6,7 @@ See `design/eval-set-scanners.md` for the full design.
 import contextlib
 import hashlib
 import inspect
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -787,6 +787,25 @@ def scan_context(
         yield
     finally:
         run_coroutine(scan_finalize(scan_id=scan_id, log_dir=log_dir, scanner=scanner))
+
+
+@contextlib.asynccontextmanager
+async def scan_context_async(
+    scanner: "Scanners | None",
+    *,
+    scan_id: str,
+    log_dir: str,
+) -> AsyncIterator[None]:
+    """Async sibling of `scan_context` that awaits scan init/finalize directly."""
+    if scanner is None:
+        yield
+        return
+    verify_scout_prerequisites()
+    await scan_init(scanner, scan_id=scan_id, log_dir=log_dir)
+    try:
+        yield
+    finally:
+        await scan_finalize(scan_id=scan_id, log_dir=log_dir, scanner=scanner)
 
 
 def print_scan_status(log_dir: str, scanner: "Scanners | None" = None) -> None:

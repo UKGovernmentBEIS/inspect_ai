@@ -47,7 +47,7 @@ from typing_extensions import Unpack
 
 from inspect_ai._display.core.active import active_display as active_task_display
 from inspect_ai._display.core.active import display as task_display
-from inspect_ai._eval.task.scan import Scanners, scan_context
+from inspect_ai._eval.task.scan import Scanners, scan_context_async
 from inspect_ai._sentinel._config import (
     SentinelEndpointConfig,
     SentinelEndpoints,
@@ -1173,7 +1173,7 @@ async def _eval_async_inner(
         # to avoid double init/finalize.
         scan_id = scan_id or eval_set_id or run_id
         if scanner is not None and eval_set_id is None:
-            scan_cm: contextlib.AbstractContextManager[None] = scan_context(
+            scan_cm: contextlib.AbstractAsyncContextManager[None] = scan_context_async(
                 scanner, scan_id=scan_id, log_dir=log_dir
             )
         else:
@@ -1232,7 +1232,7 @@ async def _eval_async_inner(
                 )
             )
             print_ctl_pointer(control_socket)
-            with scan_cm:
+            async with scan_cm:
                 # The one place eval_run is invoked: the seed and every task
                 # added during the run (via `enqueue_task` or a `TaskSource`)
                 # run under this run_id, through one dispatcher.
