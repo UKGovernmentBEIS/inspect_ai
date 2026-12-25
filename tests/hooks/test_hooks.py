@@ -723,6 +723,36 @@ async def test_hook_limit_stops_the_request(
     assert provider_calls.headers == []
 
 
+@pytest.mark.parametrize("operation", ["count", "compact"])
+async def test_cancelling_while_a_hook_waits_frees_the_slot(
+    header_hooks: RequestHeaderHooks, provider_calls: ProviderCalls, operation: str
+) -> None:
+    # with max_connections set, token counts have 10 slots, as compaction does
+    model = get_model("mockllm/model", config=GenerateConfig(max_connections=1))
+    messages: list[ChatMessage] = [ChatMessageUser(content="hi")]
+
+    async def request() -> None:
+        if operation == "count":
+            await model.count_tokens(messages)
+        else:
+            await model.compact(messages, [])
+
+    with anyio.fail_after(10):
+        header_hooks.wait = anyio.sleep_forever
+        async with anyio.create_task_group() as tasks:
+            for _ in range(11):
+                tasks.start_soon(request)
+            await anyio.wait_all_tasks_blocked()
+            assert len(header_hooks.counts + header_hooks.generates) == 10
+            tasks.cancel_scope.cancel()
+        assert provider_calls.headers == []
+
+        header_hooks.wait = None
+        await request()
+
+    assert [kind for kind, _ in provider_calls.headers] == [operation]
+
+
 def test_model_retry_hook(mock_hooks: MockHooks) -> None:
     import anyio
 
