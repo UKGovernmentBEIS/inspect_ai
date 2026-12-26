@@ -92,7 +92,7 @@ def test_installed_package_task_implicit_sandbox_resolves_to_module_dir(
     # the task still runs in the launch directory ...
     assert getattr(task, TASK_FILE_ATTR, None) is None
     assert getattr(task, TASK_RUN_DIR_ATTR, None) is None
-    assert task_run_dir(task) == caller_dir.as_posix()
+    assert Path(task_run_dir(task)) == caller_dir
     # ... but its implicit sandbox config is found next to its module
     assert getattr(task, TASK_MODULE_DIR_ATTR) == package_dir.as_posix()
     assert task_sandbox_dir(task) == package_dir.as_posix()
