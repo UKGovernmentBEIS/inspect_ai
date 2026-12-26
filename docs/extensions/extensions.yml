@@ -244,6 +244,12 @@
   categories: ["Sandboxes"]
 
 
+- name: "[Platinum Sandbox](https://www.platinum.dev/docs/frameworks/inspect-ai)"
+  description: |
+    Runs each Inspect sample in its own Platinum cloud microVM (Cloud Hypervisor), from a template, an image or a one-service compose file, with optional network isolation. Install `platinum-sdk[inspect-ai]`.
+  author: "[Platinum](https://www.platinum.dev)"
+  categories: ["Sandboxes"]
+
 - name: "[Policy Sandbox](https://github.com/Dedulus/inspect-policy-sandbox)"
   description: |
     Sandbox wrapper that allows fine grained control
