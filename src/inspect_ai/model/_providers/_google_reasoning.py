@@ -138,7 +138,8 @@ def gemini_supports_minimal_thinking(family: str) -> bool:
 
 
 def _is_gemini_helium(family: str) -> bool:
-    return "gemini-helium" in _model_segment(family)
+    name = _model_segment(family).lower()
+    return "gemini-helium" in name or "gemini-4-helium" in name
 
 
 def _keeps_thinking_at_zero_budget(family: str) -> bool:

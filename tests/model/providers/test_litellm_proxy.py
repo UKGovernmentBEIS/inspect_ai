@@ -3159,6 +3159,7 @@ def _budget(tokens: int) -> dict[str, Any]:
         ("gemini-3.7-flash", "minimal", "low", None),
         ("gemini-3.7-flash", "none", "none", None),
         ("gemini/gemini-helium", "minimal", "minimal", None),
+        ("gemini/gemini-4-helium", "minimal", "minimal", None),
         # LiteLLM rejects xhigh, which only Hydrogen, Neon and Helium accept natively
         ("gemini/gemini-4-hydrogen", "xhigh", "high", None),
         ("gemini/gemini-4-hydrogen", "max", "high", None),
@@ -3172,6 +3173,7 @@ def _budget(tokens: int) -> dict[str, Any]:
         ("gemini/gemini-4-hydrogen", "none", None, None),
         ("gemini/gemini-4-neon", "none", None, None),
         ("gemini/gemini-helium", "none", None, None),
+        ("gemini/gemini-4-helium", "none", None, None),
         # codenames are the current frontier
         ("gemini/nimbus-preview", "xhigh", "high", None),
         ("gemini/gemini-4-example", "xhigh", "high", None),

@@ -85,9 +85,10 @@ def test_google_gemini_4_reasoning_effort_minimal(model: str) -> None:
 
 
 @skip_if_no_google
-def test_google_gemini_helium_reasoning_effort_minimal() -> None:
+@pytest.mark.parametrize("model", [GEMINI_HELIUM, "google/gemini-4-helium"])
+def test_google_gemini_helium_reasoning_effort_minimal(model: str) -> None:
     task = Task(dataset=[Sample(input="Solve 3*x^3-5*x=1")])
-    log = eval(task, model=GEMINI_HELIUM, reasoning_effort="minimal")[0]
+    log = eval(task, model=model, reasoning_effort="minimal")[0]
     assert log.status == "success"
     assert '"thinkingLevel": "MINIMAL"' in log.model_dump_json(indent=2)
 
@@ -112,7 +113,7 @@ def test_google_gemini_4_reasoning_effort_xhigh(model: str) -> None:
 
 
 @skip_if_no_google
-@pytest.mark.parametrize("model", GEMINI_XHIGH_MODELS)
+@pytest.mark.parametrize("model", [*GEMINI_XHIGH_MODELS, "google/gemini-4-helium"])
 def test_google_gemini_4_thinking_only_reasoning_effort_none(model: str) -> None:
     # these models ignore thinking_budget=0, so none leaves thinking on
     task = Task(dataset=[Sample(input="Solve 3*x^3-5*x=1")])
