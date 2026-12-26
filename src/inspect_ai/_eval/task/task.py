@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 from pydantic import BaseModel
 from typing_extensions import TypedDict, Unpack
 
+from inspect_ai._eval.task.constants import TASK_SANDBOX_FROM_CALLER_ATTR
 from inspect_ai._sentinel._config import (
     SentinelEndpoints,
     SentinelSpec,
@@ -546,6 +547,10 @@ def task_with(
         task.model_roles = resolve_model_roles(model_roles)
     if not isinstance(sandbox, NotGiven):
         task.sandbox = resolve_sandbox_environment(sandbox)
+        # a caller's relative sandbox config resolves against the launch
+        # directory, not an installed package's module directory (see
+        # task_declared_sandbox_dir())
+        setattr(task, TASK_SANDBOX_FROM_CALLER_ATTR, True)
     if not isinstance(checkpoint, NotGiven):
         task.checkpoint = normalize_checkpoint(checkpoint)
     if not isinstance(approval, NotGiven):
