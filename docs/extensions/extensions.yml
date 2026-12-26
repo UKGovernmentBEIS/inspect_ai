@@ -299,6 +299,12 @@
   author: "[Capsulate](https://github.com/capsulatedev)"
   categories: ["Sandboxes"]
 
+- name: "[Runcrate Sandbox](https://github.com/runcrateai/inspect-runcrate)"
+  description: |
+    Runs each Inspect sample in its own Runcrate GPU or CPU virtual machine (inspect-runcrate), with automatic SSH key setup, binary file transfer, and cleanup on sample completion.
+  author: "[Runcrate](https://www.runcrate.ai)"
+  categories: ["Sandboxes"]
+
 
 - name: "[Inspect Costs Plugin](https://github.com/jasongwartz/inspect_costs_plugin/)"
   description: |
