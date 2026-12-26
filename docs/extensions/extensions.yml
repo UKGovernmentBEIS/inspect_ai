@@ -478,3 +478,9 @@
     Writes a local ZAP1 receipt when an evaluation task ends. Use inspect-receipts-verify to check the receipt against the evaluation log.
   author: "[Zk-nd3r](https://github.com/Zk-nd3r)"
   categories: ["Tooling"]
+
+- name: "[Inspect Ops MCP](https://github.com/balajeekalyan/inspect-ops-mcp)"
+  description: |
+    MCP server for launching, monitoring, comparing and debugging Inspect evals from Claude and other MCP clients. Compares two runs with paired per-sample differences, a confidence interval and a p-value, and asks for confirmation before expensive launches.
+  author: "[Balajee K](https://github.com/balajeekalyan)"
+  categories: ["Tooling"]
