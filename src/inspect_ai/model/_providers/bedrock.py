@@ -433,9 +433,8 @@ _BEDROCK_CONTENT_FILTER_MARKERS = (
     # "Output blocked by content filtering policy" or wrapped with
     # "The model returned the following errors: ...")
     "blocked by content filter",
-    # Amazon Bedrock / Nova / Titan platform content filter rejections
-    # (e.g. "This request has been blocked by our content filters.",
-    # "The generated content was blocked by our content filters.")
+    # Amazon Nova input content-filter deflection (documented ValidationException:
+    # "This request has been blocked by our content filters...")
     "blocked by our content filter",
 )
 
@@ -450,8 +449,7 @@ def bedrock_error_code(ex: "ClientError") -> str:
     member name, which is lowercase-first (`throttlingException`) — so the
     first letter is upper-cased to make both paths comparable.
     """
-    error = ex.response.get("Error") if isinstance(ex.response, dict) else None
-    code = str(error.get("Code", "") or "") if isinstance(error, dict) else ""
+    code = str(ex.response.get("Error", {}).get("Code", "") or "")
     return code[:1].upper() + code[1:]
 
 
@@ -466,10 +464,7 @@ def _bedrock_validation_error_output(
     """
     if bedrock_error_code(ex) != "ValidationException":
         return None
-    error = ex.response.get("Error") if isinstance(ex.response, dict) else None
-    raw_message = (
-        str(error.get("Message") or "").strip() if isinstance(error, dict) else ""
-    )
+    raw_message = str(ex.response.get("Error", {}).get("Message") or "")
     error_message = raw_message.lower()
     if any(marker in error_message for marker in _BEDROCK_MODEL_LENGTH_MARKERS):
         return ModelOutput.from_content(
@@ -478,11 +473,12 @@ def _bedrock_validation_error_output(
             stop_reason="model_length",
         )
     if any(marker in error_message for marker in _BEDROCK_CONTENT_FILTER_MARKERS):
+        content = raw_message.strip()
         return ModelOutput.from_content(
             model=model_name,
-            content=raw_message,
+            content=content,
             stop_reason="content_filter",
-            stop_details=StopDetails(type="refusal", explanation=raw_message),
+            stop_details=StopDetails(type="refusal", explanation=content),
         )
     return None
 
