@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import threading
 import time
 import urllib.parse
 import zipfile
@@ -17,6 +18,7 @@ from typing import IO, Any, AsyncIterator, ContextManager, Generator, TextIO, ca
 import anyio
 import fastapi.testclient
 import fsspec  # type: ignore
+import httpx
 import pytest
 from starlette.requests import Request
 from starlette.testclient import TestClient
@@ -1501,6 +1503,55 @@ def test_api_pending_sample_data_with_buffer(view_client: ViewTestClient) -> Non
     body = resp.json()
     assert len(body["events"]) == 1
     assert body["events"][0]["event"] == {"message": "hello"}
+
+
+async def test_pending_sample_data_uses_middleware_filesystem(
+    mock_s3: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = "s3://test-bucket/logs/pending.eval"
+    _create_multi_segment_sample_buffer(log, 3)
+    shared = AsyncFilesystem()
+    read_file = shared.read_file
+    request_thread = threading.get_ident()
+    reads: list[str] = []
+
+    async def read(path: str) -> bytes:
+        assert threading.get_ident() == request_thread
+        reads.append(path)
+        return await read_file(path)
+
+    monkeypatch.setattr(shared, "read_file", read)
+    app = fastapi_server.AsyncFilesystemMiddleware(
+        fastapi_server.view_server_app(), shared
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.get(
+                "/pending-sample-data",
+                params={"log": log, "id": "sample1", "epoch": 0, "last-event-id": 1},
+            )
+            response.raise_for_status()
+    finally:
+        await shared.close()
+
+    assert [event["id"] for event in response.json()["events"]] == [2, 3]
+    prefix = "s3://test-bucket/logs/.buffer/pending/"
+    assert sorted(reads) == [
+        prefix + name for name in ("manifest.json", "segment.1.zip", "segment.2.zip")
+    ]
+
+
+async def test_pending_sample_data_preserves_literal_s3_key(mock_s3: None) -> None:
+    log = "s3://test-bucket/logs#2/pending.eval"
+    _create_multi_segment_sample_buffer(log, 2)
+    store = inspect_ai.log._recorders.buffer.filestore.SampleBufferFilestore(
+        log, create=False
+    )
+    expected = store.get_sample_data("sample1", 0)
+    assert expected is not None
+    assert await store.get_sample_data_async("sample1", 0) == expected
 
 
 def test_api_pending_sample_data_preserves_non_finite_scores(
@@ -3582,7 +3633,7 @@ def http_log_servers(
     # Async HTTP filesystems are cached and keep the event loop they were
     # created on; each TestClient runs its own loop.
     monkeypatch.setattr(inspect_ai._view.common, "_async_connections", {})
-    fsspec.get_filesystem_class("http").clear_instance_cache()
+    _drop_http_filesystems()
     fname = "2025-01-01T00-00-00+00-00_task_taskid.eval"
     write_eval_log(tmp_path, fname)
     target = _LogHTTPServer(root=tmp_path)
@@ -3590,8 +3641,24 @@ def http_log_servers(
     try:
         yield target, redirector, fname
     finally:
+        _drop_http_filesystems()
         redirector.close()
         target.close()
+
+
+def _drop_http_filesystems() -> None:
+    """Close and forget the cached HTTP filesystems.
+
+    An asynchronous `HTTPFileSystem` does not close its aiohttp session when
+    it is dropped. The garbage collector then logs "Unclosed client session",
+    and the record can land in the transcript of a later test.
+    """
+    http = fsspec.get_filesystem_class("http")
+    for fs in inspect_ai._view.common._async_connections.values():
+        if isinstance(fs, http) and fs._session is not None:
+            http.close_session(None, fs._session)
+    inspect_ai._view.common._async_connections.clear()
+    http.clear_instance_cache()
 
 
 _HTTP_READ_ROUTES = [
@@ -3697,8 +3764,7 @@ def test_http_log_read_with_double_colon_is_not_a_chain(
         direct.raise_for_status()
         target_requests = len(target.requests)
         # cached HTTP filesystems keep the first client's event loop
-        inspect_ai._view.common._async_connections.clear()
-        fsspec.get_filesystem_class("http").clear_instance_cache()
+        _drop_http_filesystems()
         with _http_view_client(redirector.url) as client:
             redirected = client.get(_http_route(route, fname))
     finally:

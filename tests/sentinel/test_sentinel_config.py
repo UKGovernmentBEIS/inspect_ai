@@ -7,7 +7,7 @@ import sys
 import tomllib
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, get_type_hints
+from typing import TYPE_CHECKING, Any, Literal, get_type_hints
 
 import anyio
 import pytest
@@ -46,6 +46,7 @@ from inspect_ai.log import (
     SentinelEndpointConfig,
     SentinelEntry,
     SentinelStepCounts,
+    list_eval_logs,
     read_eval_log,
 )
 from inspect_ai.model import (
@@ -55,7 +56,7 @@ from inspect_ai.model import (
 )
 from inspect_ai.model._model import ModelName
 from inspect_ai.solver import Generate, Solver, TaskState, generate, solver, use_tools
-from inspect_ai.tool import Tool, tool
+from inspect_ai.tool import MCPServerConfigHTTP, Tool, tool
 from inspect_ai.util import resource
 
 # mypy checks the tests against inspect_sentinel's API; they run on the fake
@@ -390,6 +391,47 @@ def test_eval_retry_rebuilds_the_sentinel(tmp_path: Path) -> None:
         "block": {"name": "d2_rule", "params": {"reason": "retry"}}
     }
     assert active_root(retried) == "inspect_sentinel/concurrent"
+
+
+@monitor
+def d2_mcp_monitor(server: MCPServerConfigHTTP) -> Monitor:
+    async def observe(context: Context, step: BeforeToolCall) -> Observation | None:
+        return None
+
+    return observe
+
+
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+@pytest.mark.parametrize("credentials", ["header", "url", "none"])
+def test_eval_retry_refuses_a_sentinel_with_redacted_mcp_server_credentials(
+    tmp_path: Path, credentials: str, log_format: Literal["eval", "json"]
+) -> None:
+    server = MCPServerConfigHTTP(
+        name="vault",
+        type="http",
+        url="https://mcp.example.com/mcp"
+        + ("?token=secret" if credentials == "url" else ""),
+        headers={"Authorization": "Bearer secret"} if credentials == "header" else None,
+    )
+    log = eval(
+        d2_retry_task(str(tmp_path / "marker")),
+        model="mockllm/model",
+        sentinel={"watch": d2_mcp_monitor(server=server)},
+        log_dir=str(tmp_path),
+        log_format=log_format,
+    )[0]
+    assert log.status == "error"
+    if credentials == "none":
+        assert eval_retry(log, log_dir=str(tmp_path))[0].status == "success"
+    else:
+        saved = read_eval_log(log.location, header_only=True).eval.config.sentinel
+        assert saved is not None
+        assert "secret" not in json.dumps(saved.model_dump())
+        with pytest.raises(
+            PrerequisiteError, match="MCP servers are redacted \\(vault\\)"
+        ):
+            eval_retry(log, log_dir=str(tmp_path))
+        assert len(list_eval_logs(str(tmp_path))) == 1
 
 
 ENDPOINTS_CLASSIFIER = {"url": "https://classifier.test/?k=${KEY}", "timeout": 5}
@@ -1193,6 +1235,7 @@ def test_cli_sentinel_args_without_sentinel_fail(tmp_path: Path) -> None:
                 "model_roles",
                 "tamper_evident_store",
                 "sentinel_endpoints",
+                "max_transient_retries",
             ],
         ),
         (
@@ -1204,6 +1247,7 @@ def test_cli_sentinel_args_without_sentinel_fail(tmp_path: Path) -> None:
                 "model_roles",
                 "tamper_evident_store",
                 "sentinel_endpoints",
+                "max_transient_retries",
             ],
         ),
     ],
@@ -1213,8 +1257,8 @@ def test_newest_parameters_are_last(
 ) -> None:
     # the newest parameters stay last, in the order they were added, so they
     # do not shift the positions of the others: the sentinel, the sidecar
-    # client's setting, the retry credentials (for `eval_retry`), then the
-    # tamper-evident store
+    # client's setting, the retry credentials, the tamper-evident store,
+    # the sentinel endpoints, then the transient retry limit (for `eval_retry`)
     names = [
         p.name
         for p in inspect.signature(fn).parameters.values()

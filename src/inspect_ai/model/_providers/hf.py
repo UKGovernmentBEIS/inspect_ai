@@ -56,6 +56,7 @@ from .._model_output import (
     Logprobs,
     ModelOutput,
     ModelUsage,
+    StopReason,
     TopLogprob,
 )
 from .util import ChatAPIHandler, HFHandler
@@ -344,6 +345,8 @@ class HuggingFaceAPI(ModelAPI):
                 decoder=decoder,
                 batch_size=config.max_connections or self.max_connections(),
                 end_tokens=self._end_tokens(),
+                max_new_tokens=config.max_tokens,
+                stop_seqs=tuple(config.stop_seqs) if config.stop_seqs else (),
             )
         )
 
@@ -357,19 +360,17 @@ class HuggingFaceAPI(ModelAPI):
             )
 
         # construct choice
-        choice = ChatCompletionChoice(
-            message=ChatMessageAssistant(
-                content=response.output, model=self.model_name, source="generate"
-            ),
-            logprobs=(
-                Logprobs(content=final_logprobs) if final_logprobs is not None else None
-            ),
+        message = chat_completion_assistant_message(
+            response, tools, handler, self.model_name
         )
-
+        stop_reason: StopReason = (
+            "tool_calls"
+            if message.tool_calls and response.stop_reason == "stop"
+            else response.stop_reason
+        )
         choice = ChatCompletionChoice(
-            message=chat_completion_assistant_message(
-                response, tools, handler, self.model_name
-            ),
+            message=message,
+            stop_reason=stop_reason,
             logprobs=(
                 Logprobs(content=final_logprobs) if final_logprobs is not None else None
             ),
@@ -628,7 +629,7 @@ def resolve_generation_config(
     # transformers 4.x regenerates a config marked as derived from the model
     # config from the model's config.json on generate(), which would restore
     # the repository's legacy generation parameters
-    config._from_model_config = False
+    config._from_model_config = False  # noqa: SLF001  # transformers 4.x has no public option to stop generate() regenerating the config; without this the repository's legacy generation parameters return
     return config
 
 
@@ -763,6 +764,8 @@ class GenerateInput:
     batch_size: int
     end_tokens: EndTokens
     """EOS and padding ids, used to find where each sample's output ends."""
+    max_new_tokens: int | None = None
+    stop_seqs: tuple[str, ...] = ()
 
 
 @dataclass
@@ -774,6 +777,7 @@ class GenerateOutput:
     logprobs: torch.Tensor | None
     hidden_states: list[list[Any]] | None
     time: float
+    stop_reason: StopReason = "unknown"
 
 
 @dataclass
@@ -934,9 +938,22 @@ def _generate_batch(batch: list[_QueueItem]) -> None:
         # inputs are padded to the longest prompt and outputs to the longest
         # generation in the batch, so count each sample's own tokens
         input_lengths = attention_mask.sum(dim=1).tolist()
+        generated_rows = generated_tokens.tolist()
         output_lengths = [
-            _output_length(row, first_input.end_tokens)
-            for row in generated_tokens.tolist()
+            _output_length(row, first_input.end_tokens) for row in generated_rows
+        ]
+        stop_reasons = [
+            _stop_reason(
+                tokens=row,
+                output_tokens=output_length,
+                end_tokens=item.input.end_tokens,
+                max_new_tokens=item.input.max_new_tokens,
+                output=output,
+                stop_seqs=item.input.stop_seqs,
+            )
+            for item, row, output_length, output in zip(
+                batch, generated_rows, output_lengths, outputs
+            )
         ]
 
         # call back futures
@@ -965,6 +982,7 @@ def _generate_batch(batch: list[_QueueItem]) -> None:
                         hidden_states, sample_index=i
                     ),
                     time=total_time,
+                    stop_reason=stop_reasons[i],
                 )
             )
 
@@ -1003,6 +1021,38 @@ def _output_length(tokens: list[int], end_tokens: EndTokens) -> int:
             unpadded += 1
         length = min(length, unpadded)
     return length
+
+
+def _stop_reason(
+    tokens: list[int],
+    output_tokens: int,
+    end_tokens: EndTokens,
+    max_new_tokens: int | None,
+    output: str,
+    stop_seqs: tuple[str, ...],
+) -> StopReason:
+    """Determine why a sample stopped generating.
+
+    EOS takes precedence over `max_new_tokens` so an EOS emitted on the final
+    allowed token is reported as `"stop"`. A sequence that finished earlier
+    than its batch (leaving trailing padding) or matched a stop sequence is
+    also `"stop"`. A stop string that is a special token is stripped by
+    `skip_special_tokens=True` decoding, so it is only detected via the
+    early-stop length check. Otherwise reaching `max_new_tokens` is
+    `"max_tokens"`.
+    """
+    if output_tokens > 0 and tokens[output_tokens - 1] in end_tokens.eos_token_ids:
+        return "stop"
+    if output_tokens < len(tokens):
+        return "stop"
+    if stop_seqs and (
+        any(seq and seq in output for seq in stop_seqs)
+        or (max_new_tokens is not None and output_tokens < max_new_tokens)
+    ):
+        return "stop"
+    if max_new_tokens is not None and output_tokens >= max_new_tokens:
+        return "max_tokens"
+    return "unknown"
 
 
 def extract_logprobs(

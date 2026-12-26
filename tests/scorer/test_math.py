@@ -26,6 +26,10 @@ from inspect_ai.scorer._math import (
 )
 from inspect_ai.solver import generate
 
+# Budget for tests that check scoring results, not the time limit. The default
+# 2-second wall-clock budget can expire when the suite runs on a loaded host.
+LOAD_TOLERANT_TIMEOUT = 60.0
+
 CASES = json.loads(
     (Path(__file__).parent / "math_cases.json").read_text(encoding="utf-8")
 )
@@ -47,8 +51,7 @@ def _score_answer(
     ids=[f"{index}-{case['source']}" for index, case in enumerate(CASES)],
 )
 async def test_math_scorer_compatibility_cases(case: dict[str, str]) -> None:
-    # Checks parse/compare results; the default wall-clock budget flakes under load.
-    scorer = math(timeout=60)
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
     state = simple_task_state(model_output=case["output"])
     result = await scorer(state, Target([case["target"]]))
     assert result is not None
@@ -56,7 +59,7 @@ async def test_math_scorer_compatibility_cases(case: dict[str, str]) -> None:
 
 
 async def test_math_scorer_uses_last_boxed_answer() -> None:
-    scorer = math()
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
     state = simple_task_state(model_output=r"\boxed{10} and then \boxed{42}")
 
     result = await scorer(state, Target(["42"]))
@@ -71,7 +74,7 @@ async def test_math_scorer_uses_last_boxed_answer() -> None:
 async def test_final_boxed_answer_survives_a_flood_of_earlier_boxes() -> None:
     # The most recent \boxed{...} must win even after more boxes than any fixed
     # scan cap, so a genuine final answer can't be buried (also a gaming vector).
-    scorer = math()
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
     flood = " ".join(r"\boxed{9}" for _ in range(400))
     state = simple_task_state(model_output=f"{flood} \\boxed{{42}}")
     result = await scorer(state, Target(["42"]))
@@ -87,7 +90,7 @@ def test_assignment_target_matches_either_orientation(target: str) -> None:
 
 
 async def test_math_scorer_uses_valid_target_alternative() -> None:
-    scorer = math()
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
     state = simple_task_state(model_output=r"\boxed{42}")
     result = await scorer(
         state,
@@ -108,7 +111,7 @@ async def test_math_scorer_uses_valid_target_alternative() -> None:
     ],
 )
 async def test_unusable_targets_raise(targets: list[str]) -> None:
-    scorer = math()
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
     state = simple_task_state(model_output=r"\boxed{42}")
 
     with pytest.raises(ValueError, match="Could not parse any mathematical target:"):
@@ -116,7 +119,7 @@ async def test_unusable_targets_raise(targets: list[str]) -> None:
 
 
 async def test_model_complexity_rejection_is_incorrect() -> None:
-    scorer = math()
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
     state = simple_task_state(model_output=r"\boxed{2^{2^{2^{49}}}}")
     result = await scorer(state, Target(["1"]))
 
@@ -127,7 +130,7 @@ async def test_model_complexity_rejection_is_incorrect() -> None:
 
 
 async def test_model_output_over_length_limit_is_incorrect() -> None:
-    scorer = math()
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
     state = simple_task_state(
         model_output="1 " * (math_module._MAX_COMPLETION_CHARS // 2 + 1)
     )
@@ -162,7 +165,7 @@ async def test_parse_failure_records_invalid_response_format(output: str) -> Non
     answer when no candidate was extracted, per the custom-scorers guidance
     for extraction scorers.
     """
-    scorer = math()
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
     state = simple_task_state(model_output=output)
     result = await scorer(state, Target(["42"]))
 
@@ -175,7 +178,7 @@ async def test_parse_failure_records_invalid_response_format(output: str) -> Non
 
 async def test_parse_success_with_wrong_value_has_no_reason() -> None:
     """A parseable but wrong answer is plain INCORRECT with no reason tag."""
-    scorer = math()
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
     state = simple_task_state(model_output=r"The answer is \boxed{5}")
     result = await scorer(state, Target(["42"]))
 
@@ -232,7 +235,7 @@ async def test_fallback_rejected_candidate_keeps_extracted_answer(
     assert worker_result.answer == expected_answer
     assert worker_result.reason is None
 
-    scorer = math()
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
     state = simple_task_state(model_output=output)
     result = await scorer(state, Target(["42"]))
 
@@ -273,7 +276,7 @@ async def test_primary_rejected_candidate_records_invalid_response_format(
     assert worker_result.answer is None
     assert worker_result.reason is not None
 
-    scorer = math()
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
     state = simple_task_state(model_output=output)
     result = await scorer(state, Target(["42"]))
 
@@ -964,7 +967,7 @@ def test_security_payloads_do_not_execute_in_eval(
             for index in range(len(payloads))
         ],
         solver=generate(),
-        scorer=math(),
+        scorer=math(timeout=LOAD_TOLERANT_TIMEOUT),
     )
 
     log = eval(
@@ -1000,7 +1003,7 @@ def test_over_length_output_is_scored_in_eval(
         Task(
             dataset=[Sample(input=key, target="1") for key in completions],
             solver=generate(),
-            scorer=math(),
+            scorer=math(timeout=LOAD_TOLERANT_TIMEOUT),
         ),
         model=model,
         display="none",
@@ -1055,7 +1058,7 @@ def test_fallback_rejected_candidates_are_scored_in_eval(
         Task(
             dataset=[Sample(input=key, target="42") for key in completions],
             solver=generate(),
-            scorer=math(),
+            scorer=math(timeout=LOAD_TOLERANT_TIMEOUT),
         ),
         model=model,
         display="none",

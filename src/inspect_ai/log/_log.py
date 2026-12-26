@@ -1086,7 +1086,7 @@ class EvalScorer(BaseModel):
     """Scorer name"""
 
     score_name: str | None = Field(default=None)
-    """Name of this scorer's scores, if recorded: its key in a dict of scorers passed to `score()`, or the name generated for it when appended to a log that records names."""
+    """Name of this scorer's scores, if recorded: its key in a dict of scorers passed to `Task` or `score()`, or the name generated for it when appended to a log that records names."""
 
     options: dict[str, Any] | None = Field(default=None)
     """Scorer arguments"""
@@ -1379,7 +1379,11 @@ class EvalStats(BaseModel):
     """Evaluation start time. Empty string if eval interrupted before start time set."""
 
     completed_at: UtcDatetimeStr | Literal[""] = Field(default_factory=str)
-    """Evaluation completion time. Empty string if eval interrupted before completion."""
+    """Evaluation completion time. Recorded when the evaluation ends, including
+    when it succeeds, is cancelled, or fails; the viewer and throughput figures
+    rely on it. Empty string only if no completion time has been written yet
+    (for example, while the evaluation is still running or after an abrupt
+    termination before finalization)."""
 
     model_usage: dict[str, ModelUsage] = Field(default_factory=dict)
     """Model token usage for evaluation."""

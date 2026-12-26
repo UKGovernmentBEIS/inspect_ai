@@ -199,9 +199,11 @@ class ComputerUse:
     toolset_on_foundry: bool = False
     """Whether Foundry offers the toolset for the model.
 
-    The Claude API and Vertex offer it for every model that supports it, and
-    Bedrock for none.
+    The Claude API and Vertex offer it for every model that supports it.
     """
+
+    toolset_on_bedrock: bool = False
+    """Whether Bedrock offers the toolset for the model."""
 
 
 @dataclass(frozen=True)
@@ -227,9 +229,9 @@ class ThinkingBinding:
     """Whether Bedrock offers the beta for the model.
 
     AWS documents it for Fable 5.1 and 5.2, Mythos 5.2 and the 5.5 releases
-    (verified live on the 5.5 releases), and says the setting has no effect on
-    Mythos 5.1. The Claude API offers it for every model. Vertex and Foundry
-    offer it for none that has been verified.
+    (verified live on the 5.5 releases and Sonnet 5.6), and says the setting
+    has no effect on Mythos 5.1. The Claude API offers it for every model.
+    Vertex and Foundry offer it for none that has been verified.
     """
 
 
@@ -390,11 +392,12 @@ _CLAUDE_4_UNLISTED = replace(
     _CLAUDE_4_8, binding=ThinkingBinding(), unknown_release=True
 )
 
-# Claude 5. Fable, Mythos and Opus 5.5 always think and reject `disabled` with
-# a 400. A Claude 5 name with no row of its own is assumed to do the same.
+# Claude 5. Fable, Mythos, Opus 5.5 and the 5.6 releases always think and
+# reject `disabled` with a 400. A Claude 5 name with no row of its own is
+# assumed to do the same.
 # Claude 5 added server-side fallback; Sonnet 5 and Haiku 5.5 don't offer it.
-# Each release permits its own targets: Opus 4.8 for Fable, Opus 5 and Opus
-# 5.5, and Sonnet 5 for Sonnet 5.5, which rejects Opus 4.8. No target is
+# Each release permits its own targets: Opus 4.8 for Fable and Opus 5 to 5.6,
+# and Sonnet 5 for Sonnet 5.5 and 5.6, which reject Opus 4.8. No target is
 # assumed for Mythos, which is unverified, or for a Claude 5 line this table
 # doesn't list.
 # The toolset is GA for Fable and Mythos, so they use it where it is offered.
@@ -435,6 +438,14 @@ _SONNET_5_5 = replace(
     computer=_TOOLSET_ONLY,
     binding=ThinkingBinding(on_bedrock=True),
     forced_tool_choice=False,
+)
+# the 5.6 releases reject `computer_20251124` on every platform, and Bedrock
+# and Foundry offer them the toolset. Sonnet 5.6 also rejects `between_tools`:
+# thinking can't be turned off.
+_TOOLSET_5_6 = replace(_TOOLSET_ONLY, toolset_on_foundry=True, toolset_on_bedrock=True)
+_OPUS_5_6 = replace(_OPUS_5_5, computer=_TOOLSET_5_6)
+_SONNET_5_6 = replace(
+    _SONNET_5_5, thinking=AdaptiveOnly(off=None), computer=_TOOLSET_5_6
 )
 _HAIKU_5_5 = replace(
     _OPUS_5,
@@ -532,11 +543,15 @@ def named_claude_capabilities(name: str) -> ClaudeCapabilities:
             return _CLAUDE_4_8
         case ClaudeModel(major=4):
             return _CLAUDE_4_UNLISTED
-        case ClaudeModel(line="opus", major=5, minor=minor) if (minor or 0) >= 5:
+        case ClaudeModel(line="opus", major=5, minor=minor) if (minor or 0) >= 6:
+            return _OPUS_5_6
+        case ClaudeModel(line="opus", major=5, minor=5):
             return _OPUS_5_5
         case ClaudeModel(line="opus", major=5):
             return _OPUS_5
-        case ClaudeModel(line="sonnet", major=5, minor=minor) if (minor or 0) >= 5:
+        case ClaudeModel(line="sonnet", major=5, minor=minor) if (minor or 0) >= 6:
+            return _SONNET_5_6
+        case ClaudeModel(line="sonnet", major=5, minor=5):
             return _SONNET_5_5
         case ClaudeModel(line="sonnet", major=5):
             return _SONNET_5

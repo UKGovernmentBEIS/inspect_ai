@@ -779,7 +779,7 @@ def _parse_latex_expression(
     )
     from latex2sympy2_extended.latex2sympy2 import (  # type: ignore[import-untyped]
         ConversionConfig,
-        _Latex2Sympy,
+        _Latex2Sympy,  # noqa: PLC2701  # latex2sympy2_extended has no public hook for number parsing; the subclass overrides parse_number to read grouped numbers
     )
 
     normalized_candidate = re.sub(

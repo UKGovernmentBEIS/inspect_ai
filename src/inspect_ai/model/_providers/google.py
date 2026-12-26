@@ -5,8 +5,10 @@ import hashlib
 import json
 import os
 import ssl
+from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass, field
+from datetime import datetime
 from io import BytesIO
 from logging import getLogger
 from typing import Any, Literal, NamedTuple, Sequence, cast
@@ -16,8 +18,8 @@ import aiohttp
 import anyio
 from google.genai import Client
 from google.genai._extra_utils import (
-    StreamContinuation,
-    merge_continuation_responses,
+    StreamContinuation,  # noqa: PLC2701  # google-genai's continuation logic is not public; reusing StreamContinuation keeps continuation requests in step with the SDK's
+    merge_continuation_responses,  # noqa: PLC2701  # google-genai's continuation logic is not public; reusing it keeps merged continuation responses in step with the SDK's
 )
 from google.genai.errors import APIError, ClientError
 from google.genai.types import (
@@ -26,6 +28,7 @@ from google.genai.types import (
     ContentListUnion,
     ContentListUnionDict,
     ContentUnion,
+    CountTokensConfig,
     File,
     FinishReason,
     FunctionCall,
@@ -56,7 +59,7 @@ from google.genai.types import (
     ToolListUnion,
     ToolType,
 )
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue
 from shortuuid import uuid
 from typing_extensions import override
 
@@ -112,7 +115,11 @@ from inspect_ai.model._model_output import (
     sum_usage,
     usage_input_tokens,
 )
-from inspect_ai.model._providers._google_batch import GoogleBatcher, batch_request_dict
+from inspect_ai.model._providers._google_batch import (
+    GoogleBatcher,
+    batch_request_dict,
+    normalize_google_key,
+)
 from inspect_ai.model._providers._google_citations import (
     distribute_citations_to_text_parts,
     get_candidate_citations,
@@ -209,6 +216,14 @@ def _is_truthy(value: Any) -> bool:
 SAFETY_SETTINGS = "safety_settings"
 DEFAULT_GOOGLE_HTTP_TIMEOUT = 60 * 60
 
+# Per-document threshold for choosing inline over upload: documents whose
+# base64-encoded bytes (a third larger than the raw bytes) are at most this
+# size are sent inline; larger ones are uploaded through the Files API, which
+# only the Gemini Developer API provides (Vertex AI has none). This is not
+# Gemini's request limit: it measures a single document, so a request with
+# several inline parts can be larger.
+_MAX_INLINE_DOCUMENT_BYTES = 20 * 1024 * 1024
+
 
 # Key under ContentReasoning.internal that links a redacted reasoning block
 # to the function_call whose thought_signature it carries. Used to preserve
@@ -271,8 +286,53 @@ class _ContinuationChain:
     request_id: str | None = None
     """Request id the requests are sent with."""
 
+    record_sdk_responses: bool = False
+    """Whether to record HTTP status and headers from SDK responses and errors.
+
+    True on the `aiohttp` (`asyncio`) path where `HttpxHooks` sees no traffic,
+    and False when `httpx_async_client` or a custom httpx `transport` carries
+    requests.
+    """
+
     time: float = 0
     """Time spent on the requests that returned responses."""
+
+    def record_response(self, status: int, headers: Mapping[str, str] | None) -> bool:
+        """Record a response's HTTP status and headers when SDK recording is enabled."""
+        if (
+            not self.record_sdk_responses
+            or self.http_hooks is None
+            or self.request_id is None
+            or not isinstance(headers, Mapping)
+        ):
+            return False
+        self.http_hooks.record_response(self.request_id, status, headers)
+        return True
+
+    def record_sdk_response(self, response: GenerateContentResponse) -> bool:
+        """Record HTTP 200 status and headers attached to an SDK response.
+
+        `google.genai.types.HttpResponse` carries only headers and body;
+        non-200 responses raise `APIError` and go through `record_api_error`.
+        """
+        sdk_response = response.sdk_http_response
+        if sdk_response is None:
+            return False
+        return self.record_response(200, sdk_response.headers)
+
+    def record_api_error(self, ex: APIError) -> bool:
+        """Record HTTP status and headers attached to an SDK `APIError`."""
+        headers = getattr(ex.response, "headers", None)
+        if not isinstance(headers, Mapping):
+            return False
+        for raw_status in (
+            getattr(ex.response, "status", None),
+            getattr(ex.response, "status_code", None),
+            ex.code,
+        ):
+            if isinstance(raw_status, int) and not isinstance(raw_status, bool):
+                return self.record_response(raw_status, headers)
+        return False
 
     def add(
         self, response: GenerateContentResponse, delivered: bool | None = None
@@ -840,6 +900,8 @@ class GoogleGenAIAPI(ModelAPI):
         tool_choice: ToolChoice,
         config: GenerateConfig,
     ) -> ModelOutput | tuple[ModelOutput | Exception, ModelCall]:
+        extra_body = _google_config_extra_body(config)
+
         await self._ensure_oauth_token()
 
         # http options
@@ -852,7 +914,7 @@ class GoogleGenAIAPI(ModelAPI):
         client = self.model_client(http_options)
         async with client.aio:
             # create hooks and allocate request
-            async_httpx_client = client._api_client._async_httpx_client
+            async_httpx_client = client._api_client._async_httpx_client  # noqa: SLF001  # dec-17-2026 baseline
             if async_httpx_client is not None:
                 http_hooks: HttpHooks = HttpxHooks(async_httpx_client, api=self)
             else:
@@ -889,7 +951,8 @@ class GoogleGenAIAPI(ModelAPI):
                 parameters = GenerateContentConfig(
                     http_options=HttpOptions(
                         headers={HttpHooks.REQUEST_ID_HEADER: request_id}
-                        | (config.extra_headers or {})
+                        | (config.extra_headers or {}),
+                        extra_body=extra_body,
                     ),
                     temperature=config.temperature,
                     top_p=config.top_p,
@@ -932,7 +995,15 @@ class GoogleGenAIAPI(ModelAPI):
                 # every request of the retry loop below (and every continuation
                 # of each) is billed; the first one is the request built from
                 # the input
-                chain = _ContinuationChain(http_hooks=http_hooks, request_id=request_id)
+                record_sdk_responses = (
+                    http_options.httpx_async_client is None
+                    and (http_options.async_client_args or {}).get("transport") is None
+                )
+                chain = _ContinuationChain(
+                    http_hooks=http_hooks,
+                    request_id=request_id,
+                    record_sdk_responses=record_sdk_responses,
+                )
 
                 try:
                     # google sometimes requires retries for malformed function calls
@@ -1063,11 +1134,16 @@ class GoogleGenAIAPI(ModelAPI):
                     batch_request_dict(leg_parameters, contents)
                 )
             else:
-                response = await client.aio.models.generate_content(
-                    model=self.service_model_name(),
-                    contents=contents,  # type: ignore[arg-type]
-                    config=leg_parameters,
-                )
+                try:
+                    response = await client.aio.models.generate_content(
+                        model=self.service_model_name(),
+                        contents=contents,  # type: ignore[arg-type]
+                        config=leg_parameters,
+                    )
+                except APIError as ex:
+                    chain.record_api_error(ex)
+                    raise
+                chain.record_sdk_response(response)
             legs.append(response)
             chain.add(response)
             continuation_token = _continuation_token(response, parameters)
@@ -1114,6 +1190,7 @@ class GoogleGenAIAPI(ModelAPI):
                 request_config.model_copy(update={"automatic_continuation": False}),
                 state,
                 leg,
+                chain,
             )
             try:
                 # several candidates are never continued (see
@@ -1162,8 +1239,10 @@ class GoogleGenAIAPI(ModelAPI):
         config: GenerateContentConfig,
         state: StreamContinuation,
         leg: _StreamedLeg,
+        chain: _ContinuationChain,
     ) -> Exception | None:
         """Stream one request into `leg`, returning the error that ended it (if any)."""
+        recorded_response = False
         try:
             stream = await client.aio.models.generate_content_stream(
                 model=self.service_model_name(),
@@ -1172,6 +1251,8 @@ class GoogleGenAIAPI(ModelAPI):
             )
             iterator = aiter(stream)
         except Exception as ex:
+            if isinstance(ex, APIError):
+                chain.record_api_error(ex)
             return ex
 
         report_model_stream_start()
@@ -1181,7 +1262,11 @@ class GoogleGenAIAPI(ModelAPI):
             except StopAsyncIteration:
                 return None
             except Exception as ex:
+                if not recorded_response and isinstance(ex, APIError):
+                    chain.record_api_error(ex)
                 return ex
+            if not recorded_response and chain.record_sdk_response(chunk):
+                recorded_response = True
             state.observe(chunk)
             await leg.add(chunk)
 
@@ -1202,6 +1287,7 @@ class GoogleGenAIAPI(ModelAPI):
         if self._count_tokens_unavailable:
             return await super().count_tokens(input, config)
 
+        extra_headers = config.extra_headers if config is not None else None
         await self._ensure_oauth_token()
         client = self.model_client(self._http_options(config))
         async with client.aio:
@@ -1224,9 +1310,16 @@ class GoogleGenAIAPI(ModelAPI):
             ]
             acknowledge_safety_decisions(count_contents)
             contents: list[ContentUnion] = list(count_contents)
+            count_config = (
+                CountTokensConfig(http_options=HttpOptions(headers=extra_headers))
+                if extra_headers
+                else None
+            )
             try:
                 response = await client.aio.models.count_tokens(
-                    model=self.service_model_name(), contents=contents
+                    model=self.service_model_name(),
+                    contents=contents,
+                    config=count_config,
                 )
             except APIError as ex:
                 # leave retryable and auth errors to Model.count_tokens' retry
@@ -1367,7 +1460,7 @@ class GoogleGenAIAPI(ModelAPI):
         # the endpoint it resolves, and sends nothing
         if self._resolved_endpoint is None:
             client = self.model_client()
-            self._resolved_endpoint = client._api_client._http_options.base_url
+            self._resolved_endpoint = client._api_client._http_options.base_url  # noqa: SLF001  # google-genai has no public accessor for the endpoint it resolves; the bridge compares endpoints to tell whether two models share a client
             client.close()
         return self._resolved_endpoint
 
@@ -1498,8 +1591,8 @@ class GoogleGenAIAPI(ModelAPI):
             **self.model_args,
         )
         if oauth:
-            assert client._api_client._http_options.headers is not None
-            del client._api_client._http_options.headers["x-goog-api-key"]
+            assert client._api_client._http_options.headers is not None  # noqa: SLF001  # google-genai cannot omit the API key header it adds; Google rejects the placeholder key next to OAuth, so OAuth calls would fail
+            del client._api_client._http_options.headers["x-goog-api-key"]  # noqa: SLF001  # google-genai cannot omit the API key header it adds; Google rejects the placeholder key next to OAuth, so OAuth calls would fail
         return client
 
     def handle_client_error(self, ex: ClientError) -> ModelOutput | Exception:
@@ -1567,6 +1660,12 @@ class GoogleGenAIAPI(ModelAPI):
                         f"Model {self.service_model_name()} does not "
                         "support minimal thinking; using low instead.",
                     )
+                elif config.reasoning_effort in ("xhigh", "max") and tier == "high":
+                    warn_once(
+                        logger,
+                        "Inspect maps xhigh and max to high for model "
+                        f"{self.service_model_name()}.",
+                    )
                 return ThinkingConfig(
                     include_thoughts=True,
                     thinking_level=ThinkingLevel(tier.upper()) if tier else None,
@@ -1594,6 +1693,23 @@ class GoogleGenAIAPI(ModelAPI):
             else:
                 return ThinkingConfig(include_thoughts=True)
         else:
+            if (
+                self.is_vertex()
+                and not self.is_gemini()
+                and (
+                    config.reasoning_effort is not None
+                    or config.reasoning_tokens is not None
+                )
+            ):
+                warn_once(
+                    logger,
+                    "Ignoring reasoning_effort and reasoning_tokens for "
+                    f"{self.service_model_name()}, which is not recognized as a "
+                    "Gemini model. If it is one, call "
+                    f'set_model_info("{self.canonical_name()}", '
+                    'ModelInfo(family="<gemini model name>")), and include any other '
+                    "model info it needs, such as context_length.",
+                )
             return None
 
     def _use_native_search(self, tool: ToolInfo) -> bool:
@@ -1746,6 +1862,75 @@ class GoogleGenAIAPI(ModelAPI):
             ),
             self.service_model_name(),
         )
+
+
+def _extra_body_json_default(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, BaseModel):
+        return value.model_dump(exclude_unset=True, mode="json", by_alias=True)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def _has_remote_mcp_tool(extra_body: Mapping[str, Any]) -> bool:
+    for key, value in extra_body.items():
+        if normalize_google_key(key) != "tools":
+            continue
+        entries = value if isinstance(value, list) else [value]
+        for entry in entries:
+            if isinstance(entry, Mapping) and any(
+                normalize_google_key(k) == "mcpservers" and v not in (None, [])
+                for k, v in entry.items()
+            ):
+                return True
+    return False
+
+
+def _google_config_extra_body(config: GenerateConfig) -> dict[str, Any] | None:
+    """`config.extra_body` normalized to JSON and checked for blocked fields.
+
+    Normalizing before passing to the SDK ensures the logged model call matches
+    what is checked and sent, and avoids mutating the caller's mapping. Remote
+    MCP server definitions in `tools` are rejected because they bypass Inspect's
+    tool approval policies and header redaction in logs.
+
+    Raises:
+        ValueError: If `extra_body` is not a mapping, is not JSON-serializable,
+            contains NaN or infinity, sets `continuation_token` or
+            `extra_headers`, or defines remote MCP servers in `tools`.
+    """
+    if config.extra_body is None:
+        return None
+    if not isinstance(config.extra_body, Mapping):
+        raise ValueError("extra_body must be a JSON object mapping.")
+    if not config.extra_body:
+        return None
+    try:
+        extra_body: dict[str, Any] = json.loads(
+            json.dumps(
+                config.extra_body, default=_extra_body_json_default, allow_nan=False
+            )
+        )
+    except (TypeError, ValueError) as ex:
+        raise ValueError(f"extra_body can't be serialized to JSON: {ex}") from ex
+    if any(normalize_google_key(k) == "continuationtoken" for k in extra_body):
+        raise ValueError(
+            "Inspect manages continuation_token internally; do not pass it in "
+            "extra_body."
+        )
+    if any(normalize_google_key(k) == "extraheaders" for k in extra_body):
+        raise ValueError(
+            "Pass extra HTTP headers via GenerateConfig.extra_headers, not extra_body."
+        )
+    if _has_remote_mcp_tool(extra_body):
+        raise ValueError(
+            "Inspect blocks remote MCP servers in extra_body['tools'] because "
+            "they bypass approval policies and auth header redaction in logs. "
+            "The Google provider does not support remote MCP execution in "
+            "Inspect; pass the server using mcp_server_http() with local "
+            'execution (the default, execution="local") instead.'
+        )
+    return extra_body
 
 
 def safety_settings_to_list(
@@ -2216,11 +2401,16 @@ async def chat_content_to_part(
     if isinstance(content, ContentImage):
         content_bytes, mime_type = inline_media_data(content.image, "image")
         return Part.from_bytes(mime_type=mime_type, data=content_bytes)
+    elif isinstance(content, ContentDocument):
+        media = _content_media_data(content)
+        if client.vertexai or _document_fits_inline(media.content_bytes):
+            return Part.from_bytes(mime_type=media.mime_type, data=media.content_bytes)
+        file = await _upload_file(client, media.content_bytes, media.mime_type)
     else:
         file = await file_for_content(client, content)
-        if file.uri is None:
-            raise RuntimeError(f"Failed to get URI for file: {file.display_name}")
-        return Part.from_uri(file_uri=file.uri, mime_type=file.mime_type)
+    if file.uri is None:
+        raise RuntimeError(f"Failed to get URI for file: {file.display_name}")
+    return Part.from_uri(file_uri=file.uri, mime_type=file.mime_type)
 
 
 async def extract_system_message_as_parts(
@@ -3075,7 +3265,7 @@ def _files_cache_key(client: Client, content_bytes: bytes, mime_type: str) -> st
     is never stored. Keys from the older format (the sha256 of the bytes alone)
     never match, so their entries are not reused.
     """
-    api_client = client._api_client
+    api_client = client._api_client  # noqa: SLF001  # google-genai has no public accessor for the client's endpoint, project, location or key; without them an upload could be reused across accounts
     headers = api_client._http_options.headers or {}
     scope = [
         "vertex" if client.vertexai else "gemini",
@@ -3091,14 +3281,26 @@ def _files_cache_key(client: Client, content_bytes: bytes, mime_type: str) -> st
     return f"v2:{digest}"
 
 
-async def file_for_content(
-    client: Client, content: ContentAudio | ContentVideo | ContentDocument
-) -> File:
-    # helper to write trace messages
-    def trace(message: str) -> None:
-        trace_message(logger, "Google Files", message)
+def _document_fits_inline(content_bytes: bytes) -> bool:
+    """Whether a document's base64-encoded bytes are within the inline threshold.
 
-    # get the file bytes and mime type
+    Documents that fit are sent inline: Vertex AI has no Files API, and a
+    generateContent proxy need not expose one either. Larger documents are
+    uploaded through the Files API, which only the Gemini Developer API has.
+    """
+    encoded_bytes = 4 * ((len(content_bytes) + 2) // 3)
+    return encoded_bytes <= _MAX_INLINE_DOCUMENT_BYTES
+
+
+class _MediaData(NamedTuple):
+    content_bytes: bytes
+    mime_type: str
+
+
+def _content_media_data(
+    content: ContentAudio | ContentVideo | ContentDocument,
+) -> _MediaData:
+    """Decode audio, video or document content to its bytes and MIME type."""
     if isinstance(content, ContentAudio):
         file = content.audio
     elif isinstance(content, ContentVideo):
@@ -3124,6 +3326,21 @@ async def file_for_content(
             else content.mime_type
         ),
     )
+    return _MediaData(content_bytes, mime_type)
+
+
+async def file_for_content(
+    client: Client, content: ContentAudio | ContentVideo | ContentDocument
+) -> File:
+    media = _content_media_data(content)
+    return await _upload_file(client, media.content_bytes, media.mime_type)
+
+
+async def _upload_file(client: Client, content_bytes: bytes, mime_type: str) -> File:
+    # helper to write trace messages
+    def trace(message: str) -> None:
+        trace_message(logger, "Google Files", message)
+
     cache_key = _files_cache_key(client, content_bytes, mime_type)
     # we cache uploads for re-use, open the db where we track that
     # (track up to 1 million previous uploads)

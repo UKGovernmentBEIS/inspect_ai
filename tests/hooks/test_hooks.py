@@ -1419,7 +1419,7 @@ async def test_successful_task_keeps_log_after_completion_failure(
         else ("error after writing its log")
     )
     (record,) = [r for r in caplog.records if logged in r.getMessage()]
-    assert record.exc_info is not None and record.exc_info[2] is not None
+    assert record.exc_info and record.exc_info[2] is not None
     for hooks_ in (first_hooks, mock_hooks):
         assert [start.eval_id for start in hooks_.task_start_events] == [
             log.eval.eval_id

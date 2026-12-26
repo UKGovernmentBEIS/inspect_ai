@@ -28,14 +28,16 @@ def serve(
 
     try:
         tokens = read_tokens(tokens_file)
+        app = create_app(FolderBackend(root), tokens, max_record_bytes)
     except (OSError, ValueError) as ex:
         raise PrerequisiteError(
             f"Cannot read the token file {tokens_file}: {ex}"
         ) from ex
 
     make_dirs_durable(root, mode=0o700)
+    prepare_root(root, tokens)
     uvicorn.run(
-        create_app(prepare_root(root, tokens), tokens, max_record_bytes),
+        app,
         host=host,
         port=port,
         ssl_keyfile=ssl_keyfile,

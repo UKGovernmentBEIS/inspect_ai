@@ -1,13 +1,15 @@
 import functools
 import logging
 import os
+import secrets
 import socket
 from subprocess import Popen
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlparse
 
 import anyio
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI
+from openai.types.chat import ChatCompletionContentPartParam, ChatCompletionMessageParam
 from tenacity.wait import WaitBaseT, wait_fixed
 from typing_extensions import override
 
@@ -16,8 +18,10 @@ from inspect_ai._util.content import (
     ContentImage,
     ContentReasoning,
     ContentText,
+    ContentVideo,
 )
 from inspect_ai._util.error import pip_dependency_error
+from inspect_ai._util.images import inline_media_data_uri
 from inspect_ai._util.local_server import (
     DEFAULT_RETRY_DELAY,
     configure_devices,
@@ -41,6 +45,7 @@ from inspect_ai.model._model_info import (
     set_model_info,
 )
 from inspect_ai.model._model_output import ModelOutput
+from inspect_ai.model._openai import openai_chat_message
 from inspect_ai.tool._tool_choice import ToolChoice
 from inspect_ai.tool._tool_info import ToolInfo
 
@@ -119,7 +124,8 @@ class VLLMAPI(OpenAICompatibleAPI):
         port (int | None): Port of an existing vLLM server on localhost.
             If not provided, a free port is chosen automatically.
         api_key (str | None): API key for the vLLM server. Defaults to
-            the ``VLLM_API_KEY`` env var, or ``"inspectai"`` if unset.
+            the ``VLLM_API_KEY`` env var. If neither is set, a server
+            Inspect starts gets a randomly generated key.
         config (GenerateConfig): Configuration for generation. Defaults
             to ``GenerateConfig()``.
         is_mistral (bool): Whether the model is a Mistral model. If
@@ -140,7 +146,7 @@ class VLLMAPI(OpenAICompatibleAPI):
             - ``timeout`` (int): Server startup timeout in seconds
               (default: 10 minutes).
             - ``host`` (str): Host to bind the server to (default:
-              ``"0.0.0.0"``).
+              ``"127.0.0.1"``).
             - ``configure_logging`` (bool): Enable fine-grained vLLM
               logging (default: ``False``).
             - ``device`` / ``devices`` (str): GPU device(s) to run the
@@ -178,6 +184,9 @@ class VLLMAPI(OpenAICompatibleAPI):
         if base_url and port:
             raise ValueError("base_url and port cannot both be provided.")
 
+        # whether a key was configured: only an unconfigured key is replaced
+        # with a random one when this process starts the server
+        self._api_key_configured = bool(api_key or os.environ.get("VLLM_API_KEY"))
         self.api_key = api_key or os.environ.get("VLLM_API_KEY", "inspectai")
         self.api_key_vars = ["VLLM_API_KEY"]
         self.model_name = model_name
@@ -241,6 +250,10 @@ class VLLMAPI(OpenAICompatibleAPI):
             external_url = self._init_base_url or os.environ.get("VLLM_BASE_URL")
             if not external_url:
                 self._apply_api_key_overrides()
+                # no key was configured or supplied by a hook: a server this
+                # process starts gets a random one, not a known default
+                if not self._api_key_configured and self.api_key == "inspectai":
+                    self.api_key = secrets.token_hex(32)
             server.api_key = self.api_key
             if external_url:
                 server.base_url = external_url
@@ -492,8 +505,10 @@ class VLLMAPI(OpenAICompatibleAPI):
         )
 
         timeout = server_args.pop("timeout", None)
-        host = server_args.pop("host", "0.0.0.0")
+        host: str = server_args.pop("host", "127.0.0.1")
 
+        # the key is a str here: __init__ and the override paths set only strs
+        api_key = cast(str, self.api_key)
         cmd = [
             "vllm",
             "serve",
@@ -501,7 +516,7 @@ class VLLMAPI(OpenAICompatibleAPI):
             "--host",
             host,
             "--api-key",
-            self.api_key,
+            api_key,
         ]
 
         base_url, process, found_port = start_local_server(
@@ -663,6 +678,15 @@ class VLLMAPI(OpenAICompatibleAPI):
 
     # -- generation ----------------------------------------------------------
 
+    @override
+    async def messages_to_openai(
+        self, input: list[ChatMessage]
+    ) -> list[ChatCompletionMessageParam]:
+        return [
+            await openai_chat_message(message, video_handler=_video_part)
+            for message in input
+        ]
+
     async def generate(
         self,
         input: list[ChatMessage],
@@ -713,6 +737,23 @@ class VLLMAPI(OpenAICompatibleAPI):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _video_part(content: ContentVideo) -> ChatCompletionContentPartParam:
+    url = inline_media_data_uri(
+        content.video,
+        "video",
+        mime_type_hint={
+            "mp4": "video/mp4",
+            "mpeg": "video/mpeg",
+            "mov": "video/quicktime",
+        }[content.format],
+    )
+    # vLLM extends the OpenAI SDK's chat content types with video_url.
+    return cast(
+        ChatCompletionContentPartParam,
+        {"type": "video_url", "video_url": {"url": url}},
+    )
 
 
 def _server_context_length(

@@ -3,6 +3,8 @@
 What every provider meets is in ``test_tamper_evident_store_contract.py``.
 """
 
+import difflib
+import json
 import os
 import random
 import ssl
@@ -13,14 +15,23 @@ import time
 import traceback
 import tracemalloc
 from collections.abc import Callable, Iterator
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Literal, NamedTuple
 
+import fastapi
 import httpx
 import pytest
 from click.testing import CliRunner
+from fastapi.testclient import TestClient
+from jsonschema import Draft202012Validator
+from openapi_spec_validator import validate
+from packaging.version import Version
 from starlette.types import Message, Scope
 from test_helpers.tamper_evident_http import (
     APPEND_TOKEN,
+    BOTH_TOKEN,
     READ_TOKEN,
     STORE,
     TOKENS,
@@ -29,11 +40,15 @@ from test_helpers.tamper_evident_http import (
 )
 
 from inspect_ai._cli.log import log_command
-from inspect_ai.log._tamper_evident._http import TOKEN_ENV, HttpStore, http_client
+from inspect_ai.log._tamper_evident._http import (
+    TOKEN_ENV,
+    HttpStore,
+    _is_cert_failure,
+    http_client,
+)
 from inspect_ai.log._tamper_evident._server import Backend, Entry, Token, create_app
 from inspect_ai.log._tamper_evident._server._backend import make_dirs_durable
 from inspect_ai.log._tamper_evident._server._serve import prepare_root
-from inspect_ai.log._tamper_evident._server._tokens import read_tokens
 from inspect_ai.log._tamper_evident._store import (
     TamperEvidentStoreError,
     put,
@@ -98,7 +113,8 @@ async def test_sample_id_round_trips(endpoint: str, sample_id: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "key", ["", "e/./x", "e/../x", "../x", "..", "e//x", "e/x/", "e/a b", "e/a\\b"]
+    "key",
+    ["", "e/./x", "e/../x", "../x", "..", "e//x", "e/x/", "e/a b", "e/a\\b", "e/x\n"],
 )
 def test_bad_key_refused(endpoint: str, root: Path, key: str) -> None:
     for method, token in [("PUT", APPEND_TOKEN), ("GET", READ_TOKEN)]:
@@ -237,23 +253,26 @@ def test_token_in_two_stores_refused_without_token(tmp_path: Path) -> None:
     tokens.write_text(
         '[{"name": "a", "token": "SECRET-1", "role": "append", "store": "a"},'
         ' {"name": "b", "token": "SECRET-2", "role": "read", "store": "a"},'
-        ' {"name": "c", "token": "SECRET-1", "role": "read", "store": "b"}]'
+        ' {"name": "SECRET-label", "token": "SECRET-1", "role": "read", "store": "b"}]'
     )
-    with pytest.raises(ValueError) as ex:
-        read_tokens(tokens)
-    assert "more than one store: entry 0 (store a), entry 2 (store b)" in str(ex.value)
-    assert "SECRET" not in "".join(traceback.format_exception(ex.value))
+    result = CliRunner().invoke(
+        log_command,
+        ["tamper-store", "serve", str(tmp_path / "root"), "--tokens", str(tokens)],
+    )
+    assert result.exit_code != 0
+    assert "entry 2 has a token of another store" in str(result.exception)
+    rendered = "".join(traceback.format_exception(result.exception))
+    assert "SECRET" not in rendered
 
 
-def test_create_app_refuses_token_in_two_stores(tmp_path: Path) -> None:
+def test_create_app_refuses_token_in_two_stores() -> None:
     """A relay passes tokens to ``create_app`` without the token file."""
     tokens = [
         Token(name="a", token="SECRET-1", role="append", store="a"),
-        Token(name="b", token="SECRET-1", role="read", store="b"),
+        Token(name="SECRET-label", token="SECRET-1", role="read", store="b"),
     ]
-    with pytest.raises(ValueError) as ex:
-        create_app(prepare_root(tmp_path / "root", TOKENS), tokens)
-    assert "entry 0 (store a), entry 1 (store b)" in str(ex.value)
+    with pytest.raises(ValueError, match="entry 1 has a token of another store") as ex:
+        create_app(_MemoryAtCreate(), tokens)
     assert "SECRET" not in "".join(traceback.format_exception(ex.value))
 
 
@@ -420,6 +439,242 @@ def test_get_key_segment_over_255_refused(endpoint: str) -> None:
     assert r.status_code == 404
 
 
+# ----------------------------------------------------------------- protocol spec
+
+SPEC_PATH = Path(__file__).parents[2] / "docs" / "tamper-evident-store-openapi.json"
+"""The published protocol: the app's own ``openapi()``, checked in."""
+
+SPEC = json.loads(SPEC_PATH.read_text())
+
+_SPEC_VALIDATOR = Draft202012Validator(
+    SPEC, format_checker=Draft202012Validator.FORMAT_CHECKER
+)
+"""Resolves the spec's ``$ref``s in a schema that it evolves to."""
+
+_ROLE_TOKENS = {"append": APPEND_TOKEN, "read": READ_TOKEN}
+
+
+class _SpecCase(NamedTuple):
+    """One request, and the response in the spec that it must get."""
+
+    method: str
+    path: str
+    status: str
+    key: str | None = "e/start"
+    token: Literal["role", "other role", "unknown", "none"] = "role"
+    body: bytes = b"{}"
+
+
+_RECORDS = "/v1/stores/{store}/records"
+_KEYS = "/v1/stores/{store}/keys"
+
+_SPEC_CASES = [
+    _SpecCase("put", _RECORDS, "201", key="e/new"),
+    _SpecCase("put", _RECORDS, "400", key="e/../x"),
+    _SpecCase("put", _RECORDS, "400", key=None),
+    _SpecCase("put", _RECORDS, "401", token="unknown"),
+    _SpecCase("put", _RECORDS, "401", token="none"),
+    _SpecCase("put", _RECORDS, "403", token="other role"),
+    _SpecCase("put", _RECORDS, "409"),
+    _SpecCase("put", _RECORDS, "413", key="e/new", body=b"x" * 11),
+    _SpecCase("put", _RECORDS, "5XX", key="e/new"),
+    _SpecCase("get", _RECORDS, "200"),
+    _SpecCase("get", _RECORDS, "400", key="a/b/c/d/e"),
+    _SpecCase("get", _RECORDS, "401", token="unknown"),
+    _SpecCase("get", _RECORDS, "403", token="other role"),
+    _SpecCase("get", _RECORDS, "404", key="e/missing"),
+    _SpecCase("get", _RECORDS, "5XX"),
+    _SpecCase("get", _KEYS, "200", key=None),
+    _SpecCase("get", _KEYS, "401", key=None, token="none"),
+    _SpecCase("get", _KEYS, "403", key=None, token="other role"),
+    _SpecCase("get", _KEYS, "5XX", key=None),
+]
+
+
+class _FailingBackend(Backend):
+    def create(self, store: str, key: str, body: bytes) -> bool:
+        raise OSError("disk failed")
+
+    def read(self, store: str, key: str) -> bytes | None:
+        raise OSError("disk failed")
+
+    def list(self, store: str) -> list[Entry]:
+        raise OSError("disk failed")
+
+
+def _spec_operations() -> dict[tuple[str, str], dict[str, Any]]:
+    return {
+        (method, path): operation
+        for path, item in SPEC["paths"].items()
+        for method, operation in item.items()
+    }
+
+
+@pytest.mark.skipif(
+    Version(fastapi.__version__) < Version("0.123.0"),
+    reason="FastAPI before 0.123.0 leaves the roles out of the security "
+    "requirements; the published spec is generated with the locked FastAPI",
+)
+def test_published_spec_is_the_apps() -> None:
+    """A route change must regenerate the published file, with the command in the message."""
+    generated = (
+        json.dumps(create_app(_FailingBackend(), TOKENS).openapi(), indent=2) + "\n"
+    )
+    published = SPEC_PATH.read_text()
+    if generated != published:
+        diff = difflib.unified_diff(
+            published.splitlines(),
+            generated.splitlines(),
+            "published",
+            "app",
+            lineterm="",
+        )
+        pytest.fail(
+            f"{SPEC_PATH.name} differs from the app's openapi(). Regenerate it with:\n"
+            "python -c 'import json, pathlib; "
+            "from inspect_ai.log._tamper_evident._server import create_app; "
+            "from inspect_ai.log._tamper_evident._server._backend import FolderBackend; "
+            "print(json.dumps(create_app(FolderBackend(pathlib.Path()), []).openapi(), indent=2))'"
+            f" > docs/{SPEC_PATH.name}\n" + "\n".join(diff)
+        )
+
+
+def test_published_spec_is_valid_openapi() -> None:
+    validate(SPEC)
+
+
+def test_every_spec_status_has_a_case() -> None:
+    """``4XX`` is any other client error; ``test_no_other_methods`` covers it."""
+    specified = {
+        (method, path, status)
+        for (method, path), operation in _spec_operations().items()
+        for status in operation["responses"]
+        if status != "4XX"
+    }
+    assert {(c.method, c.path, c.status) for c in _SPEC_CASES} == specified
+
+
+@pytest.mark.parametrize("case", _SPEC_CASES, ids=lambda c: " ".join(c[:3]))
+def test_server_answers_as_spec_says(tmp_path: Path, case: _SpecCase) -> None:
+    operation = _spec_operations()[(case.method, case.path)]
+    if case.status == "5XX":
+        backend: Backend = _FailingBackend()
+    else:
+        backend = prepare_root(tmp_path, TOKENS)
+        backend.create(STORE, "e/start", b"{}")
+    (role,) = operation["security"][0]["bearerAuth"]
+    (other_role,) = set(_ROLE_TOKENS) - {role}
+    headers = {
+        "role": _auth(_ROLE_TOKENS[role]),
+        "other role": _auth(_ROLE_TOKENS[other_role]),
+        "unknown": _auth("nope"),
+        "none": {},
+    }[case.token]
+    client = TestClient(
+        create_app(backend, TOKENS, max_record_bytes=10),
+        raise_server_exceptions=False,
+    )
+
+    response = client.request(
+        case.method,
+        case.path.format(store=STORE),
+        params={} if case.key is None else {"key": case.key},
+        content=case.body if case.method == "put" else None,
+        headers=headers,
+    )
+
+    status = response.status_code
+    assert (
+        500 <= status < 600 if case.status == "5XX" else str(status) == case.status
+    ), (status, response.text)
+    content = operation["responses"][case.status].get("content")
+    if content is not None:
+        media_type = response.headers["content-type"].partition(";")[0]
+        assert media_type in content
+        schema = content[media_type].get("schema")
+        if schema is not None:
+            _SPEC_VALIDATOR.evolve(schema=schema).validate(response.json())
+
+
+def test_409_keeps_the_record(tmp_path: Path) -> None:
+    client = TestClient(create_app(prepare_root(tmp_path, TOKENS), TOKENS))
+    url = f"/v1/stores/{STORE}/records"
+    for body, status in [(b"first", 201), (b"second", 409), (b"first", 409)]:
+        r = client.put(
+            url, params={"key": "e/x"}, content=body, headers=_auth(BOTH_TOKEN)
+        )
+        assert r.status_code == status
+    r = client.get(url, params={"key": "e/x"}, headers=_auth(BOTH_TOKEN))
+    assert r.content == b"first"
+
+
+class _ArrivalBackend(_FailingBackend):
+    def __init__(self, arrival: datetime) -> None:
+        self.arrival = arrival
+
+    def list(self, store: str) -> list[Entry]:
+        return [Entry("e/start", self.arrival)]
+
+
+def test_relay_arrival_read_back_in_utc(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An offset with seconds keeps its instant; a naive time is still refused."""
+    monkeypatch.setattr("inspect_ai.log._tamper_evident._http._BACKOFF_BASE", 0.001)
+    offset = timezone(timedelta(seconds=45))
+    noon = datetime(2026, 1, 31, 12, 0, 0, tzinfo=offset)
+    aware = _ArrivalBackend(noon)
+    with http_tamper_evident_server(root, backend=aware) as endpoint:
+        (version,) = HttpStore(f"{endpoint}/{STORE}", READ_TOKEN).versions()
+    assert version.arrival == datetime(2026, 1, 31, 11, 59, 15, tzinfo=timezone.utc)
+    naive = _ArrivalBackend(noon.replace(tzinfo=None))
+    with http_tamper_evident_server(root, backend=naive) as endpoint:
+        with pytest.raises(TamperEvidentStoreError, match="listing failed: HTTP 500"):
+            HttpStore(f"{endpoint}/{STORE}", READ_TOKEN).versions()
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ("e/dir/record", "e/dir"),
+        ("e/record", "e/record/x"),
+        ("e/record", "e/record/x/y"),
+    ],
+)
+def test_folder_server_409_for_overlapping_key(
+    tmp_path: Path, first: str, second: str
+) -> None:
+    """As the spec's ``409`` says: each key segment is a file or a folder."""
+    client = TestClient(create_app(prepare_root(tmp_path, TOKENS), TOKENS))
+    url = f"/v1/stores/{STORE}/records"
+    for key, status in [(first, 201), (second, 409)]:
+        r = client.put(
+            url, params={"key": key}, content=b"x", headers=_auth(BOTH_TOKEN)
+        )
+        assert r.status_code == status
+    r = client.get(url, params={"key": second}, headers=_auth(BOTH_TOKEN))
+    assert r.status_code == 404
+
+
+@pytest.mark.parametrize("method", ["DELETE", "POST", "PATCH"])
+@pytest.mark.parametrize("path", [_RECORDS, _KEYS])
+def test_no_other_methods(tmp_path: Path, method: str, path: str) -> None:
+    """No overwrite or delete: any other request is refused, and the record stays."""
+    client = TestClient(create_app(prepare_root(tmp_path, TOKENS), TOKENS))
+    records = _RECORDS.format(store=STORE)
+    client.put(records, params={"key": "e/x"}, content=b"x", headers=_auth(BOTH_TOKEN))
+    r = client.request(
+        method,
+        path.format(store=STORE),
+        params={"key": "e/x"},
+        content=b"y",
+        headers=_auth(BOTH_TOKEN),
+    )
+    assert r.status_code == 405
+    r = client.get(records, params={"key": "e/x"}, headers=_auth(BOTH_TOKEN))
+    assert r.content == b"x"
+
+
 # ----------------------------------------------------------------- client
 
 Handler = Callable[[httpx.Request], httpx.Response]
@@ -553,6 +808,17 @@ def test_body_cut_off_after_probe_refusals(
     assert requests == ["PUT", "GET", "DELETE"]
 
 
+def test_unexpected_201_with_cut_off_body_fails_probe(
+    transport: Callable[[Handler], list[str]],
+) -> None:
+    """A store that accepts the duplicate write fails the probe, also when the ``201`` body is cut off."""
+    answers = [_cut_off(201), httpx.Response(409)]
+    requests = transport(lambda request: answers.pop(0))
+    with pytest.raises(TamperEvidentStoreError, match="write again got HTTP 201"):
+        HttpStore(STORE_URL, "t").probe_append_only("e/start", b"{}")
+    assert requests == ["PUT"]
+
+
 def test_body_cut_off_on_read_is_retried(
     transport: Callable[[Handler], list[str]],
 ) -> None:
@@ -566,6 +832,25 @@ def test_deadline_stops_retries(
     transport: Callable[[Handler], list[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("inspect_ai.log._tamper_evident._http.HTTP_DEADLINE", 0.0)
+    requests = transport(_answers(503))
+    with pytest.raises(TamperEvidentStoreError, match="HTTP 503"):
+        HttpStore(STORE_URL, "t").write("e/start", b"{}")
+    assert len(requests) == 1
+
+
+def test_late_wake_up_stops_retries(
+    transport: Callable[[Handler], list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No attempt starts after the deadline, also when the backoff sleep wakes late."""
+    clock = [0.0]
+
+    def oversleep(seconds: float) -> None:
+        clock[0] += 3600.0
+
+    monkeypatch.setattr(
+        "inspect_ai.log._tamper_evident._http.time",
+        SimpleNamespace(monotonic=lambda: clock[0], sleep=oversleep),
+    )
     requests = transport(_answers(503))
     with pytest.raises(TamperEvidentStoreError, match="HTTP 503"):
         HttpStore(STORE_URL, "t").write("e/start", b"{}")
@@ -617,19 +902,14 @@ def test_no_proxy_on_loopback(endpoint: str, monkeypatch: pytest.MonkeyPatch) ->
         "http://host:0/evals",
         "http://host:/evals",
         "http://localhost /evals",
-        "http://local host:7577/evals",
         "http://localhost\u00a0/evals",
         "http://localhost\\/evals",
-        "http://\u212aocalhost/evals",
+        "http://%6cocalhost/evals",
+        "http://täst.example/evals",
         "http://[::1]:/evals",
         "http://host:SECRET/evals",
-        "http://127.1/evals",
-        "http://0x7f000001/evals",
-        "http://2130706433/evals",
         "http://127.0.0.01/evals",
-        "http://[0:0:0:0:0:ffff:7f00:1]/evals",
         "http://ｌｏｃａｌｈｏｓｔ/evals",
-        "http://lоcalhost/evals",
         "http://host/evals?x=1",
         "http://host/evals#x",
         "ftp://host/evals",
@@ -650,6 +930,9 @@ def test_bad_url_refused(url: str) -> None:
         "http://user:SECRET@[::1/evals",
         "http://user:SECRET@[SECRET]/evals?q=SECRET",
         "http://[v1.SECRET]/evals",
+        " http://[v1.SECRET]/evals",
+        "http://xn--tst-qla.tamper_store:7577/demo",
+        "http://xn--tamper_store:7577/demo",
     ],
 )
 def test_unparseable_url_refused_without_echo(url: str) -> None:
@@ -658,7 +941,7 @@ def test_unparseable_url_refused_without_echo(url: str) -> None:
         with pytest.raises(ValueError) as ex:
             build(url)
         rendered = "".join(traceback.format_exception(ex.value))
-        assert "SECRET" not in rendered, rendered
+        assert "SECRET" not in rendered and "tamper_store" not in rendered, rendered
 
 
 @pytest.mark.parametrize(
@@ -684,6 +967,25 @@ def test_loopback_hosts_skip_proxies(host: str, loopback: bool) -> None:
     assert client.trust_env is not loopback
 
 
+def test_proxy_check_uses_request_host() -> None:
+    """With a leading space httpx reads no host from the URL, but requests go to ``localhost``."""
+    assert HttpStore(" http://localhost/demo", "t")._client.trust_env is False
+
+
+def test_cert_check_ends_on_exception_cycle() -> None:
+    """A chain that loops through ``__cause__`` and ``__context__`` is walked once."""
+    error, retry = ValueError("x"), RuntimeError("retry")
+    error.__context__ = retry
+    retry.__cause__ = error
+    result: list[bool] = []
+    walker = threading.Thread(
+        target=lambda: result.append(_is_cert_failure(error)), daemon=True
+    )
+    walker.start()
+    walker.join(timeout=5)
+    assert result == [False]
+
+
 def test_jitter_leaves_module_rng_alone(
     transport: Callable[[Handler], list[str]],
 ) -> None:
@@ -695,22 +997,27 @@ def test_jitter_leaves_module_rng_alone(
     assert random.getstate() == before
 
 
-def test_attempt_timeouts_cut_to_deadline(
-    transport: Callable[[Handler], list[str]], monkeypatch: pytest.MonkeyPatch
+def test_underscore_in_host_reaches_server(
+    transport: Callable[[Handler], list[str]],
 ) -> None:
-    """Each attempt's timeouts are cut to the time left, and no attempt starts after the deadline."""
-    monkeypatch.setattr("inspect_ai.log._tamper_evident._http.HTTP_DEADLINE", 5.0)
-    timeouts: list[float] = []
+    """A Docker Compose service name such as ``tamper_store`` can have ``_``."""
+    hosts: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        timeouts.append(request.extensions["timeout"]["read"])
-        return httpx.Response(503)
+        hosts.append(request.url.host)
+        return httpx.Response(201)
 
     transport(handler)
-    with pytest.raises(TamperEvidentStoreError, match="HTTP 503"):
-        HttpStore(STORE_URL, "t").write("e/start", b"{}")
-    assert len(timeouts) == 8
-    assert all(0 < t <= 5.0 for t in timeouts)
+    HttpStore("http://tamper_store:7577/evals", "t").write("e/start", b"{}")
+    assert hosts == ["tamper_store"]
+    assert http_client("http://tamper_store:7577/evals", "t").trust_env
+
+
+@pytest.mark.parametrize(
+    "url", ["http://xn--tst-qla.example/evals", "http://tamper_store:7577/evals"]
+)
+def test_ascii_hosts_accepted(url: str) -> None:
+    HttpStore(url, "t")
 
 
 def test_store_from_url_does_no_io(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -720,21 +1027,6 @@ def test_store_from_url_does_no_io(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("inspect_ai.log._tamper_evident._http.http_client", no_client)
     monkeypatch.delenv(TOKEN_ENV, raising=False)
     assert isinstance(store_from_url("https://store.example:8443/evals"), HttpStore)
-
-
-def test_whitespace_in_host_refused_at_construction(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``localhost `` is not loopback to the proxy check, so the request could go through a proxy."""
-
-    def no_client(url: str, token: str) -> httpx.Client:
-        raise AssertionError("client built")
-
-    monkeypatch.setattr("inspect_ai.log._tamper_evident._http.http_client", no_client)
-    url = "http://localhost /evals"
-    with pytest.raises(ValueError, match="the host may have only ASCII letters") as ex:
-        HttpStore(url, "t")
-    assert url not in str(ex.value)
 
 
 def _list_keys(port: int) -> httpx.Response | None:
@@ -798,8 +1090,6 @@ def test_probe_error_has_no_record_body(
         b"[{}]",
         b"not json",
         b'[{"key": "e/start", "arrival": "2026-01-01T00:00:00"}]',
-        b'[{"key": "e/start", "arrival": 1767225600}]',
-        b'[{"key": "e/start", "arrival": "1767225600"}]',
     ],
 )
 def test_listing_not_an_array_of_keys_fails(

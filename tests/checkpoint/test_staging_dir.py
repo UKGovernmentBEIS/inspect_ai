@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
+from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.nofollow import UnsafePathError
 from inspect_ai.util._checkpoint import Manual
 from inspect_ai.util._checkpoint._layout._paths import sample_dir_segment
@@ -58,44 +59,71 @@ def cache_dir(tmp_path: Path) -> Iterator[Path]:
         yield tmp_path
 
 
-def test_eval_staging_dir_strips_eval_suffix(cache_dir: Path) -> None:
-    assert _eval_staging_dir("/logs/foo.eval") == str(cache_dir / "checkpoints/foo")
-
-
-def test_eval_staging_dir_handles_s3_uri(cache_dir: Path) -> None:
-    assert _eval_staging_dir("s3://bucket/path/foo.eval") == str(
-        cache_dir / "checkpoints/foo"
+def test_eval_staging_dir_strips_checkpoints_suffix(cache_dir: Path) -> None:
+    assert _eval_staging_dir("/logs/foo.checkpoints") == str(
+        cache_dir / "checkpoints/foo-60b5e5a34729"
     )
 
 
+def test_eval_staging_dir_handles_s3_uri(cache_dir: Path) -> None:
+    assert _eval_staging_dir("s3://bucket/path/foo.checkpoints") == str(
+        cache_dir / "checkpoints/foo-df6fc2485371"
+    )
+
+
+def test_eval_staging_dir_distinguishes_destinations(cache_dir: Path) -> None:
+    # Same basename, different destinations: staging must not collide.
+    assert _eval_staging_dir("s3://bucket/foo.checkpoints") != _eval_staging_dir(
+        "s3://other/foo.checkpoints"
+    )
+
+
+def test_eval_staging_dir_keyed_by_destination_not_log(cache_dir: Path) -> None:
+    # A `checkpoints_location` override moves the destination without
+    # moving the log; staging follows the destination. A log and its
+    # `-recovered` copy resolve to the same destination and share
+    # staging, as before.
+    from inspect_ai._util.log_layout import eval_checkpoints_dir
+
+    log = "s3://logs/foo.eval"
+    assert _eval_staging_dir(eval_checkpoints_dir(log, "s3://a")) != _eval_staging_dir(
+        eval_checkpoints_dir(log, "s3://b")
+    )
+    assert _eval_staging_dir(
+        eval_checkpoints_dir("s3://logs/foo-recovered.eval", None)
+    ) == _eval_staging_dir(eval_checkpoints_dir(log, None))
+
+
 def test_eval_staging_dir_passthrough_when_no_suffix(cache_dir: Path) -> None:
-    """Basename without the `.eval` suffix is used as-is."""
-    assert _eval_staging_dir("/logs/raw_name") == str(
-        cache_dir / "checkpoints/raw_name"
+    """Destination basename is kept (minus `.checkpoints`) for recognizability."""
+    assert _eval_staging_dir("/logs/raw_name.checkpoints") == str(
+        cache_dir / "checkpoints/raw_name-80e511dab613"
     )
 
 
 def test_sample_staging_dir_uses_sample_id_and_epoch(cache_dir: Path) -> None:
-    assert sample_staging_dir("/logs/foo.eval", "s7", 2) == str(
-        cache_dir / "checkpoints/foo/s7__2"
+    assert sample_staging_dir("/logs/foo.checkpoints", "s7", 2) == str(
+        cache_dir / "checkpoints/foo-60b5e5a34729/s7__2"
     )
 
 
 async def test_ensure_creates_dir_and_returns_path(cache_dir: Path) -> None:
-    sample_dir = await ensure_sample_staging_dir("/logs/foo.eval", "s1", 0)
+    sample_dir = await ensure_sample_staging_dir("/logs/foo.checkpoints", "s1", 0)
     assert Path(sample_dir).is_dir()
-    assert sample_dir == str(cache_dir / "checkpoints/foo/s1__0")
+    assert sample_dir == str(cache_dir / "checkpoints/foo-60b5e5a34729/s1__0")
 
 
 async def test_hostile_sample_id_stays_inside_eval_staging_dir(cache_dir: Path) -> None:
     """A dataset id with `..` cannot relocate the staging tree."""
     sample_id = "../../escape"
-    sample_dir = Path(await ensure_sample_staging_dir("/logs/foo.eval", sample_id, 0))
+    sample_dir = Path(
+        await ensure_sample_staging_dir("/logs/foo.checkpoints", sample_id, 0)
+    )
     assert sample_dir.is_dir()
-    assert sample_dir.parent == cache_dir / "checkpoints/foo"
+    assert sample_dir.parent == cache_dir / "checkpoints/foo-60b5e5a34729"
     assert sample_dir.name == f"{sample_dir_segment(sample_id)}__0"
     assert not (cache_dir / "escape__0").exists()
-    assert sample_staging_dir("/logs/foo.eval", sample_id, 0) == str(sample_dir)
+    assert sample_staging_dir("/logs/foo.checkpoints", sample_id, 0) == str(sample_dir)
 
 
 @pytest.fixture
@@ -116,7 +144,7 @@ def _symlink(link: Path, target: Path) -> None:
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX modes")
 async def test_ensure_creates_private_dir(cache_dir: Path) -> None:
-    sample_dir = Path(await ensure_sample_staging_dir("/logs/foo.eval", "s1", 0))
+    sample_dir = Path(await ensure_sample_staging_dir("/logs/foo.checkpoints", "s1", 0))
     assert stat.S_IMODE(sample_dir.stat().st_mode) == 0o700
     context = Path(await ensure_context_dir(str(sample_dir), private=True))
     assert stat.S_IMODE(context.stat().st_mode) == 0o700
@@ -125,18 +153,18 @@ async def test_ensure_creates_private_dir(cache_dir: Path) -> None:
 async def test_ensure_refuses_link_at_sample_dir(
     cache_dir: Path, outside: Path
 ) -> None:
-    _symlink(Path(sample_staging_dir("/logs/foo.eval", "s1", 0)), outside)
+    _symlink(Path(sample_staging_dir("/logs/foo.checkpoints", "s1", 0)), outside)
     with pytest.raises(UnsafePathError, match="it is a link"):
-        await ensure_sample_staging_dir("/logs/foo.eval", "s1", 0)
+        await ensure_sample_staging_dir("/logs/foo.checkpoints", "s1", 0)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX modes")
 async def test_ensure_refuses_sample_dir_open_to_others(cache_dir: Path) -> None:
-    sample_dir = Path(sample_staging_dir("/logs/foo.eval", "s1", 0))
+    sample_dir = Path(sample_staging_dir("/logs/foo.checkpoints", "s1", 0))
     sample_dir.mkdir(parents=True, mode=0o755)
     sample_dir.chmod(0o755)
     with pytest.raises(UnsafePathError, match="expected 0700"):
-        await ensure_sample_staging_dir("/logs/foo.eval", "s1", 0)
+        await ensure_sample_staging_dir("/logs/foo.checkpoints", "s1", 0)
 
 
 @pytest.mark.parametrize("private", [True, False])
@@ -195,7 +223,9 @@ async def test_hydrate_refuses_link_at_storage_dir_in_staging(
 ) -> None:
     """Hydrate creates the staging context dir 0700 and refuses a planted storage link."""
     log_location = "s3://test-bucket/logs/foo.eval"
-    sample_root = Path(sample_staging_dir(log_location, "s1", 0))
+    sample_root = Path(
+        sample_staging_dir("s3://test-bucket/logs/foo.checkpoints", "s1", 0)
+    )
     sample_root.mkdir(parents=True, mode=0o700)
     # restic/sandboxes/default: the link goes below restic/, which also
     # holds the restic config and the strategy pin
@@ -216,30 +246,31 @@ async def test_hydrate_refuses_link_at_storage_dir_in_staging(
         ),
         pytest.raises(UnsafePathError, match="it is a link"),
     ):
-        await hydrate(
-            config=ResolvedCheckpointConfig(trigger=Manual()),
-            log_location=log_location,
-            sample_id="s1",
-            epoch=0,
-            resume_checkpoint=None,
-        )
+        async with AsyncFilesystem():
+            await hydrate(
+                config=ResolvedCheckpointConfig(trigger=Manual()),
+                log_location=log_location,
+                sample_id="s1",
+                epoch=0,
+                resume_checkpoint=None,
+            )
 
     assert stat.S_IMODE(Path(context_dir(str(sample_root))).stat().st_mode) == 0o700
     assert sorted(p.name for p in outside.iterdir()) == ["kept"]
 
 
 async def test_clear_removes_sample_dir(cache_dir: Path) -> None:
-    sample_dir = Path(await ensure_sample_staging_dir("/logs/foo.eval", "s1", 0))
+    sample_dir = Path(await ensure_sample_staging_dir("/logs/foo.checkpoints", "s1", 0))
     (sample_dir / "file").write_text("x")
-    await clear_sample_staging_dir("/logs/foo.eval", "s1", 0)
+    await clear_sample_staging_dir("/logs/foo.checkpoints", "s1", 0)
     assert not sample_dir.exists()
-    await clear_sample_staging_dir("/logs/foo.eval", "s1", 0)
+    await clear_sample_staging_dir("/logs/foo.checkpoints", "s1", 0)
 
 
 async def test_clear_refuses_link_at_sample_dir(cache_dir: Path, outside: Path) -> None:
-    sample_dir = Path(sample_staging_dir("/logs/foo.eval", "s1", 0))
+    sample_dir = Path(sample_staging_dir("/logs/foo.checkpoints", "s1", 0))
     _symlink(sample_dir, outside)
     with pytest.raises(UnsafePathError, match="Refusing to clear"):
-        await clear_sample_staging_dir("/logs/foo.eval", "s1", 0)
+        await clear_sample_staging_dir("/logs/foo.checkpoints", "s1", 0)
     assert sample_dir.is_symlink()
     assert (outside / "kept").read_text() == "kept"

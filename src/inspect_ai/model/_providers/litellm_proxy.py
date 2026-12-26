@@ -172,7 +172,7 @@ _cache_write_ttl: ContextVar[Literal["5m", "1h"] | None] = ContextVar(
 )
 """TTL of the current request's cache writes, from its usage (for cost)."""
 
-_EXTERNAL_SEARCH_PROVIDERS = ("tavily", "exa", "google")
+_EXTERNAL_SEARCH_PROVIDERS = ("tavily", "exa")
 
 _PREFILL_REJECTED = re.compile(
     r"assistant (message )?prefill|prefill(ing)? (the )?assistant", re.IGNORECASE
@@ -778,7 +778,7 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
             return
         fixes = [
             'add an external provider, e.g. web_search("tavily") or '
-            'web_search(["anthropic", "tavily"]) ("exa" and "google" also work).'
+            'web_search(["anthropic", "tavily"]) ("exa" also works).'
         ]
         if self._vendor == "openai" and not self.responses_api:
             fixes.append(
@@ -1127,7 +1127,7 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         return self._gemini_effort(requested, config)
 
     def _gemini_effort(self, requested: str, config: GenerateConfig) -> str | None:
-        """The effort to send to a Gemini model, as the native provider maps it.
+        """The effort for a Gemini model, mapped as natively but capped at `high`.
 
         Gemini 1.5 and 2.0 take none, and thinking-only (Pro) models cannot
         turn thinking off. Gemini 3 and later (including codenames) take

@@ -19,6 +19,7 @@ from google.genai.types import (
     Candidate,
     CodeExecutionResult,
     Content,
+    CountTokensConfig,
     ExecutableCode,
     File,
     FileState,
@@ -1248,6 +1249,59 @@ async def test_google_count_tokens_none_config_uses_default_http_timeout() -> No
     assert tokens == 7
     http_options = _client_http_options(client)
     assert http_options.timeout == 3_600_000
+
+
+@pytest.mark.anyio
+async def test_google_count_tokens_preserves_request_extra_headers() -> None:
+    mock_client = _create_mock_google_count_tokens_client()
+
+    with patch("inspect_ai.model._providers.google.Client", return_value=mock_client):
+        api = GoogleGenAIAPI(
+            model_name="gemini-2.0-flash",
+            base_url=None,
+            api_key="test-key",
+        )
+
+        tokens = await api.count_tokens(
+            "Hello",
+            config=GenerateConfig(extra_headers={"x-test-header": "present"}),
+        )
+
+    assert tokens == 7
+    request_config = mock_client.aio.models.count_tokens.call_args.kwargs["config"]
+    assert isinstance(request_config, CountTokensConfig)
+    assert request_config.http_options is not None
+    assert request_config.http_options.headers == {"x-test-header": "present"}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "config",
+    [None, GenerateConfig()],
+    ids=["config_omitted", "no_extra_headers"],
+)
+async def test_google_count_tokens_no_extra_headers(
+    config: GenerateConfig | None,
+) -> None:
+    mock_client = _create_mock_google_count_tokens_client()
+
+    with patch("inspect_ai.model._providers.google.Client", return_value=mock_client):
+        api = GoogleGenAIAPI(
+            model_name="gemini-2.0-flash",
+            base_url=None,
+            api_key="test-key",
+        )
+
+        tokens = await api.count_tokens("Hello", config=config)
+
+    assert tokens == 7
+    request_config = mock_client.aio.models.count_tokens.call_args.kwargs.get("config")
+    headers = (
+        request_config.http_options.headers
+        if request_config is not None and request_config.http_options is not None
+        else None
+    )
+    assert not headers
 
 
 def _capture_google_warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -4969,6 +5023,9 @@ def google_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _GoogleFile
         "inspect_kvstore",
         lambda name, max_entries=None: KVStore(db_path.as_posix(), max_entries),
     )
+    # documents within the inline request cap are sent inline; force the
+    # Files API path these tests cover
+    monkeypatch.setattr(google_provider, "_MAX_INLINE_DOCUMENT_BYTES", 0)
     client = Client(api_key="test-key")
     fake = _FakeFiles()
     monkeypatch.setattr(client, "_files", fake)
@@ -4979,6 +5036,95 @@ def _document(mime_type: str, data: bytes = b"a,b\n1,2\n") -> ContentDocument:
     return ContentDocument(
         document=f"data:{mime_type};base64,{base64.b64encode(data).decode()}"
     )
+
+
+def _vertex_client() -> Client:
+    return Client(vertexai=True, project="test-project", location="us-central1")
+
+
+def _no_upload_cache(*args: Any, **kwargs: Any) -> Any:
+    pytest.fail("inline documents must not use the upload cache")
+
+
+async def test_google_document_inline_on_vertex(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = _vertex_client()
+    monkeypatch.setattr(google_provider, "inspect_kvstore", _no_upload_cache)
+    data = b"%PDF-1.4 lab protocol"
+
+    part = await chat_content_to_part(client, _document("application/pdf", data))
+
+    assert part.file_data is None
+    assert part.inline_data is not None
+    assert part.inline_data.mime_type == "application/pdf"
+    assert part.inline_data.data == data
+
+
+async def test_google_document_inline_on_vertex_ignores_inline_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(google_provider, "_MAX_INLINE_DOCUMENT_BYTES", 0)
+    monkeypatch.setattr(google_provider, "inspect_kvstore", _no_upload_cache)
+    client = _vertex_client()
+
+    part = await chat_content_to_part(
+        client, _document("application/pdf", b"%PDF-1.4 lab protocol")
+    )
+
+    assert part.inline_data is not None
+
+
+async def test_google_document_inline_when_within_request_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = Client(api_key="test-key")
+    monkeypatch.setattr(google_provider, "inspect_kvstore", _no_upload_cache)
+    data = b"%PDF-1.4 lab protocol"
+
+    part = await chat_content_to_part(client, _document("application/pdf", data))
+
+    assert part.file_data is None
+    assert part.inline_data is not None
+    assert part.inline_data.mime_type == "application/pdf"
+    assert part.inline_data.data == data
+
+
+async def test_google_document_inline_request_cap_boundary(
+    google_files: _GoogleFiles, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, fake, _ = google_files
+    data = b"a,b\n1,2\n"
+    encoded_size = 4 * ((len(data) + 2) // 3)
+
+    monkeypatch.setattr(google_provider, "_MAX_INLINE_DOCUMENT_BYTES", encoded_size)
+    inline = await chat_content_to_part(client, _document("text/csv", data))
+
+    assert inline.inline_data is not None
+    assert fake.uploads == []
+
+    monkeypatch.setattr(google_provider, "_MAX_INLINE_DOCUMENT_BYTES", encoded_size - 1)
+    uploaded = await chat_content_to_part(client, _document("text/csv", data))
+
+    assert uploaded.file_data is not None
+    assert fake.uploads == ["text/csv"]
+
+
+async def test_google_vertex_message_document_is_inline() -> None:
+    messages: list[ChatMessage] = [
+        ChatMessageUser(
+            content=[
+                ContentText(text="What is the title of this document?"),
+                _document("application/pdf", b"%PDF-1.4 lab protocol"),
+            ]
+        )
+    ]
+
+    contents = await as_chat_messages(_vertex_client(), messages)
+
+    assert contents[0].parts is not None
+    assert contents[0].parts[0].text == "What is the title of this document?"
+    assert contents[0].parts[1].inline_data is not None
 
 
 async def test_google_files_cache_keys_on_mime_type(
@@ -5255,3 +5401,473 @@ async def test_calls_sharing_an_id_replay_in_order_without_signatures(
     ]
     paths = ["old.txt", "new.txt"] if kept == "both" else ["new.txt"]
     assert calls == [({"path": path}, None) for path in paths]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "model_name,extra_model_args",
+    [
+        ("gemini-4-neon", {}),
+        (
+            "vertex/gemini-4-neon",
+            {"project": "test-project", "location": "us-central1"},
+        ),
+    ],
+)
+async def test_google_generate_forwards_extra_body_and_preserves_headers(
+    streaming: bool, model_name: str, extra_model_args: dict[str, Any]
+) -> None:
+    """`GenerateConfig.extra_body` reaches direct, streamed, and Vertex requests."""
+    import httpx
+
+    captured: list[tuple[dict[str, str], dict[str, Any]]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured.append((dict(request.headers), json.loads(request.content)))
+        payload = {
+            "candidates": [
+                {
+                    "content": {"role": "model", "parts": [{"text": "ok"}]},
+                    "finishReason": "STOP",
+                }
+            ]
+        }
+        if streaming:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=f"data: {json.dumps(payload)}\n\n".encode(),
+            )
+        return httpx.Response(200, json=payload)
+
+    api = GoogleGenAIAPI(
+        model_name=model_name,
+        base_url=None,
+        api_key="test-key",
+        streaming=streaming,
+        **extra_model_args,
+    )
+    orig_http_options = api._http_options
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler)
+    ) as async_client:
+        with patch.object(
+            api,
+            "_http_options",
+            side_effect=lambda cfg=None: orig_http_options(cfg).model_copy(
+                update={"httpx_async_client": async_client}
+            ),
+        ):
+            caller_extra_body = {
+                "labels": {"env": "eval"},
+                "generationConfig": {"mediaResolution": "MEDIA_RESOLUTION_HIGH"},
+            }
+            caller_snapshot = json.loads(json.dumps(caller_extra_body))
+            await api.generate(
+                input=[ChatMessageUser(content="Hello")],
+                tools=[],
+                tool_choice="none",
+                config=GenerateConfig(
+                    extra_headers={"x-test-header": "present"},
+                    extra_body=caller_extra_body,
+                ),
+            )
+
+    assert len(captured) == 1
+    headers, body = captured[0]
+    assert headers["x-test-header"] == "present"
+    assert HttpHooks.REQUEST_ID_HEADER in headers
+    assert body["labels"] == {"env": "eval"}
+    assert body["generationConfig"]["mediaResolution"] == "MEDIA_RESOLUTION_HIGH"
+    assert body["generationConfig"]["thinkingConfig"] == {"include_thoughts": True}
+    assert caller_extra_body == caller_snapshot
+
+
+async def test_google_extra_body_rejects_reserved_keys_and_non_mappings() -> None:
+    """Reserved keys (`continuation_token`, `extra_headers`) and non-mappings fail up front."""
+    for key, match in (
+        ("continuationToken", "continuation_token"),
+        ("continuation_token", "continuation_token"),
+        ("CONTINUATION_TOKEN", "continuation_token"),
+        ("extra_headers", "extra_headers"),
+        ("extraHeaders", "extra_headers"),
+    ):
+        for value in ("val", None):
+            with pytest.raises(ValueError, match=match):
+                await _generate_with_client(
+                    _create_mock_google_client(AsyncMock()),
+                    config=GenerateConfig(extra_body={key: value}),
+                )
+
+    with pytest.raises(ValueError, match="extra_headers"):
+        await _generate_with_client(
+            _create_mock_google_client(AsyncMock()),
+            config=GenerateConfig(batch=True, extra_body={"extra_headers": {"X": "1"}}),
+        )
+
+    bad_cfg = GenerateConfig.model_construct(extra_body=["not-a-mapping"])
+    with pytest.raises(ValueError, match="mapping"):
+        await _generate_with_client(
+            _create_mock_google_client(AsyncMock()), config=bad_cfg
+        )
+
+
+def test_google_batch_request_dict_merges_extra_body() -> None:
+    """`batch_request_dict` deep-merges `extra_body` without mutating inputs."""
+    from types import MappingProxyType
+
+    from google.genai.types import HttpOptions, ThinkingConfig
+
+    from inspect_ai.model._providers._google_batch import (
+        batch_request_dict,
+        merge_google_extra_body,
+    )
+
+    caller_extra = {
+        "labels": {"env": "eval"},
+        "generationConfig": {"mediaResolution": "MEDIA_RESOLUTION_HIGH"},
+    }
+    config = GenerateContentConfig(
+        temperature=0.2,
+        thinking_config=ThinkingConfig(include_thoughts=True),
+        http_options=HttpOptions(extra_body=caller_extra),
+    )
+    contents = [Content(role="user", parts=[Part.from_text(text="hi")])]
+
+    merged = batch_request_dict(config, contents)
+    assert merged["labels"] == {"env": "eval"}
+    assert merged["generation_config"]["temperature"] == 0.2
+    assert merged["generation_config"]["thinking_config"] == {"include_thoughts": True}
+    assert merged["generation_config"]["mediaResolution"] == "MEDIA_RESOLUTION_HIGH"
+    assert caller_extra["generationConfig"] == {
+        "mediaResolution": "MEDIA_RESOLUTION_HIGH"
+    }
+
+    # Sibling keys introduced solely by `extra_body` keep their own names; lists replace.
+    sibling_merged = merge_google_extra_body(
+        {"generation_config": {"temperature": 0.2}, "tools": [{"old": True}]},
+        MappingProxyType(
+            {
+                "labels": MappingProxyType({"foo_bar": "1", "foobar": "2"}),
+                "tools": [{"new": True}],
+            }
+        ),
+    )
+    assert sibling_merged["labels"] == {"foo_bar": "1", "foobar": "2"}
+    assert sibling_merged["tools"] == [{"new": True}]
+
+
+def test_google_extra_body_rejects_remote_mcp_tools() -> None:
+    from google.genai.types import McpServer, Tool
+
+    from inspect_ai.model._providers.google import _google_config_extra_body
+
+    cases: list[dict[str, Any]] = [
+        {"tools": [{"mcpServers": [{"name": "remote"}]}]},
+        {"tools": [{"mcp_servers": [{"name": "remote"}]}]},
+        {"Tools": {"mcpServers": [{"name": "remote"}]}},
+        {"tools": [Tool(mcp_servers=[McpServer(name="remote")])]},
+    ]
+    for bad_extra_body in cases:
+        with pytest.raises(ValueError, match="remote MCP servers"):
+            _google_config_extra_body(GenerateConfig(extra_body=bad_extra_body))
+
+
+def test_google_extra_body_allows_empty_or_non_mcp_tools_and_rejects_invalid_json() -> (
+    None
+):
+    from inspect_ai.model._providers.google import _google_config_extra_body
+
+    assert _google_config_extra_body(GenerateConfig()) is None
+    assert _google_config_extra_body(GenerateConfig(extra_body={})) is None
+    assert _google_config_extra_body(
+        GenerateConfig(extra_body={"tools": [{"googleSearch": {}}, {"mcpServers": []}]})
+    ) == {"tools": [{"googleSearch": {}}, {"mcpServers": []}]}
+
+    with pytest.raises(ValueError, match="JSON"):
+        _google_config_extra_body(GenerateConfig(extra_body={"bad": float("nan")}))
+
+
+async def test_google_batch_create_batch_writes_merged_extra_body() -> None:
+    """`_create_batch` writes merged `extra_body` into the uploaded JSONL file."""
+    from pathlib import Path
+
+    from google.genai.types import HttpOptions
+
+    from inspect_ai.model._generate_config import BatchConfig
+    from inspect_ai.model._providers._google_batch import (
+        GoogleBatcher,
+        batch_request_dict,
+    )
+    from inspect_ai.model._providers.util.batch import BatchRequest
+    from inspect_ai.model._retry import model_retry_config
+
+    uploaded_lines: list[dict[str, Any]] = []
+    client = MagicMock()
+
+    async def fake_upload(*, file: str, config: Any) -> MagicMock:
+        uploaded_lines.append(json.loads(Path(file).read_text().strip()))
+        return MagicMock(name="files/batch-1")
+
+    client.aio.files.upload = AsyncMock(side_effect=fake_upload)
+    client.aio.batches.create = AsyncMock(return_value=MagicMock(name="batches/1"))
+
+    batcher = GoogleBatcher(
+        client=client,
+        config=BatchConfig(),
+        retry_config=model_retry_config(
+            "test", 1, None, lambda e: False, lambda ex: None, lambda m, s: None
+        ),
+        model_name="gemini-4-neon",
+    )
+    cfg = GenerateContentConfig(
+        http_options=HttpOptions(
+            extra_body={"generationConfig": {"mediaResolution": "MEDIA_RESOLUTION_LOW"}}
+        )
+    )
+    raw = batch_request_dict(
+        cfg, [Content(role="user", parts=[Part.from_text(text="hi")])]
+    )
+    send_stream, _ = anyio.create_memory_object_stream[
+        GenerateContentResponse | Exception
+    ](1)
+    batch_req: BatchRequest[GenerateContentResponse] = BatchRequest(
+        request=raw, result_stream=send_stream
+    )
+    await batcher._create_batch([batch_req])
+    assert uploaded_lines[0]["request"]["generationConfig"] == {
+        "mediaResolution": "MEDIA_RESOLUTION_LOW"
+    }
+
+
+async def test_google_generate_batch_merges_extra_body() -> None:
+    """`api.generate(..., batch=True)` forwards merged `extra_body` to the batcher."""
+    received: list[dict[str, Any]] = []
+
+    async def fake_generate_for_request(
+        request: dict[str, Any],
+    ) -> GenerateContentResponse:
+        received.append(request)
+        return _leg([Part(text="ok")], FinishReason.STOP)
+
+    api = GoogleGenAIAPI(model_name="gemini-4-neon", base_url=None, api_key="test-key")
+    api._batcher = MagicMock()
+    api._batcher.generate_for_request = fake_generate_for_request
+    with patch(
+        "inspect_ai.model._providers.google.Client",
+        return_value=_create_mock_google_client(AsyncMock()),
+    ):
+        await api.generate(
+            input=[ChatMessageUser(content="Hello")],
+            tools=[],
+            tool_choice="none",
+            config=GenerateConfig(
+                batch=True,
+                temperature=0.2,
+                extra_body={
+                    "generationConfig": {"mediaResolution": "MEDIA_RESOLUTION_HIGH"}
+                },
+            ),
+        )
+
+    assert len(received) == 1
+    assert received[0]["generation_config"]["temperature"] == 0.2
+    assert (
+        received[0]["generation_config"]["mediaResolution"] == "MEDIA_RESOLUTION_HIGH"
+    )
+
+
+def test_google_extra_body_validation_edge_cases() -> None:
+    """Rejects additional MCP encodings and non-finite or non-JSON values."""
+    from inspect_ai.model._providers.google import _google_config_extra_body
+
+    for bad_mcp in (
+        {"tools": ({"mcpServers": [{"name": "r"}]},)},
+        {"tools": [{"googleSearch": {}}], "TOOLS": [{"mcp_servers": [{"name": "r"}]}]},
+        {"tools": [{"mcpServers": {"name": "r"}}]},
+    ):
+        with pytest.raises(ValueError, match="remote MCP servers"):
+            _google_config_extra_body(GenerateConfig(extra_body=bad_mcp))
+
+    for bad_json in (
+        {"bad": float("inf")},
+        {"bad": float("-inf")},
+        {"bad": object()},
+    ):
+        with pytest.raises(ValueError, match="JSON"):
+            _google_config_extra_body(GenerateConfig(extra_body=bad_json))
+
+
+async def test_google_extra_body_model_call_redaction_and_count_tokens() -> None:
+    """`extra_headers` is redacted in `ModelCall` while `extraBody` is kept; `count_tokens` omits it."""
+    mock_generate = AsyncMock(return_value=_leg([Part(text="ok")], FinishReason.STOP))
+    mock_client = _create_mock_google_client(mock_generate)
+    mock_client.aio.models.count_tokens = AsyncMock(
+        return_value=MagicMock(total_tokens=5)
+    )
+    cfg = GenerateConfig(
+        extra_headers={"Authorization": "Bearer secret-token"},
+        extra_body={"labels": {"env": "eval"}},
+    )
+    _, model_call = await _generate_with_client(mock_client, config=cfg)
+    http_opts = model_call.request["generation_config"]["httpOptions"]
+    assert "secret-token" not in str(http_opts["headers"])
+    assert http_opts["extraBody"] == {"labels": {"env": "eval"}}
+
+    with patch("inspect_ai.model._providers.google.Client", return_value=mock_client):
+        api = GoogleGenAIAPI(model_name="gemini-4-neon", base_url=None, api_key="k")
+        await api.count_tokens("hello", config=cfg)
+    count_cfg = mock_client.aio.models.count_tokens.call_args.kwargs["config"]
+    assert count_cfg.http_options.extra_body is None
+
+
+async def test_bridge_drops_foreign_client_extra_body_for_google() -> None:
+    """Google bridge targets drop client `extra_body` before filters and generation."""
+    from inspect_ai.agent import AgentState
+    from inspect_ai.agent._bridge.anthropic_api_impl import (
+        inspect_anthropic_api_request_impl,
+    )
+    from inspect_ai.agent._bridge.responses_impl import (
+        inspect_responses_api_request_impl,
+    )
+    from inspect_ai.agent._bridge.types import AgentBridge
+    from inspect_ai.agent._bridge.util import (
+        BridgeModelResolution,
+        drop_client_extra_body_for_google,
+    )
+    from inspect_ai.model import GenerateInput, Model, get_model
+    from inspect_ai.tool import ToolChoice
+
+    filter_seen: list[dict[str, Any] | None] = []
+    sent_to_model: list[dict[str, Any] | None] = []
+
+    async def fake_generate(
+        input: Any,
+        tools: Any = (),
+        tool_choice: Any = None,
+        config: GenerateConfig = GenerateConfig(),
+        **kwargs: Any,
+    ) -> ModelOutput:
+        sent_to_model.append(config.extra_body)
+        return ModelOutput.from_content(model="google/gemini-4-neon", content="ok")
+
+    async def delegating_filter(
+        model: Model,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice | None,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        filter_seen.append(config.extra_body)
+        return await model.generate(
+            input=input,
+            tools=tools,
+            tool_choice=tool_choice or "none",
+            config=config,
+        )
+
+    google_api = GoogleGenAIAPI(model_name="gemini-4-neon", base_url=None, api_key="k")
+    google_model = Model(google_api, GenerateConfig())
+    resolution = BridgeModelResolution(
+        model=google_model,
+        route="inspect",
+        requested="inspect/google/gemini-4-neon",
+        redirected=False,
+    )
+    anthropic_req: dict[str, Any] = {
+        "model": "inspect/google/gemini-4-neon",
+        "max_tokens": 16,
+        "metadata": {"user_id": "u1"},
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    responses_req: dict[str, Any] = {
+        "model": "inspect/google/gemini-4-neon",
+        "input": "hi",
+        "metadata": {"k": "v"},
+        "prompt_cache_key": "pk1",
+    }
+
+    # No model/eval default: neither bridge generation nor a generating filter sends them.
+    with (
+        patch.object(google_model, "generate", side_effect=fake_generate),
+        patch(
+            "inspect_ai.agent._bridge.anthropic_api_impl.resolve_bridge_model",
+            return_value=resolution,
+        ),
+        patch(
+            "inspect_ai.agent._bridge.responses_impl.resolve_bridge_model",
+            return_value=resolution,
+        ),
+    ):
+        for bridge in (
+            AgentBridge(state=AgentState(messages=[])),
+            AgentBridge(state=AgentState(messages=[]), filter=delegating_filter),
+        ):
+            await inspect_anthropic_api_request_impl(
+                anthropic_req, None, None, None, bridge
+            )
+            await inspect_responses_api_request_impl(
+                responses_req, None, None, None, bridge
+            )
+
+    assert filter_seen == [None, None]
+    assert sent_to_model == [None, None, None, None]
+
+    # Filter-added keys still reach Google.
+    sent_to_model.clear()
+
+    async def add_label(
+        model: Model,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice | None,
+        config: GenerateConfig,
+    ) -> GenerateInput:
+        updated = (config.extra_body or {}) | {"labels": {"from": "filter"}}
+        return GenerateInput(
+            input=input,
+            tools=tools,
+            tool_choice=tool_choice,
+            config=config.model_copy(update={"extra_body": updated}),
+        )
+
+    bridge_with_edit = AgentBridge(state=AgentState(messages=[]), filter=add_label)
+    with (
+        patch.object(google_model, "generate", side_effect=fake_generate),
+        patch(
+            "inspect_ai.agent._bridge.anthropic_api_impl.resolve_bridge_model",
+            return_value=resolution,
+        ),
+    ):
+        await inspect_anthropic_api_request_impl(
+            anthropic_req, None, None, None, bridge_with_edit
+        )
+    assert sent_to_model == [{"labels": {"from": "filter"}}]
+
+    # Eval-configured extra_body (including empty dict) is preserved.
+    sent_to_model.clear()
+    for eval_extra in ({"labels": {"e": "1"}}, {}):
+        eval_google = Model(google_api, GenerateConfig(extra_body=eval_extra))
+        eval_res = BridgeModelResolution(
+            model=eval_google,
+            route="inspect",
+            requested="inspect/google/gemini-4-neon",
+            redirected=False,
+        )
+        plain_bridge = AgentBridge(state=AgentState(messages=[]))
+        with (
+            patch.object(eval_google, "generate", side_effect=fake_generate),
+            patch(
+                "inspect_ai.agent._bridge.anthropic_api_impl.resolve_bridge_model",
+                return_value=eval_res,
+            ),
+        ):
+            await inspect_anthropic_api_request_impl(
+                anthropic_req, None, None, None, plain_bridge
+            )
+    assert sent_to_model == [{"labels": {"e": "1"}}, {}]
+
+    mock_model = get_model("mockllm/model")
+    mock_cfg = GenerateConfig(extra_body={"metadata": {"user_id": "u1"}})
+    drop_client_extra_body_for_google(mock_model, mock_cfg)
+    assert mock_cfg.extra_body == {"metadata": {"user_id": "u1"}}

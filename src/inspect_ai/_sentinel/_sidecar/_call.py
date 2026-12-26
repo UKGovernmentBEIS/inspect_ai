@@ -29,14 +29,15 @@ logger = getLogger(__name__)
 INSPECT_CONTEXT = "x-inspect-context"
 """The header that names the sample an agent call is for, which is signed as each try of the call is sent."""
 
-INSPECT_HEADERS = frozenset({INSPECT_CONTEXT})
-"""Headers Inspect adds to a call's `GenerateConfig.extra_headers` itself, by lowercase name.
+INSPECT_HEADERS = frozenset({INSPECT_CONTEXT, "x-irid"})
+"""Headers of a call's `GenerateConfig.extra_headers` that are Inspect's own, by lowercase name.
 
-They are in the recorded `ModelEvent.config` but not in the config the caller
-gave, so they don't tell one client from another (the agent bridge's response
-filter provenance check). A header Inspect adds to a call's config belongs
-here. Headers a provider adds to the request it sends (e.g. `x-irid`) are not
-in the recorded config.
+The recorded `ModelEvent.config` of a call through a sidecar differs in them
+from the config the caller gave: Inspect adds `x-inspect-context`, and leaves
+out an `x-irid`, so that the request goes under the id Inspect gives it
+(`SidecarCall.config`). So they don't tell one client from another (the agent
+bridge's response filter provenance check). A header Inspect adds to a call's
+config, or takes out of it, belongs here.
 """
 
 
@@ -51,9 +52,48 @@ class SidecarCall(NamedTuple):
     """The attempt's registration of the call's sample at the sidecar, which each request of the call makes sure of as it is sent."""
 
     def config(self, config: GenerateConfig) -> GenerateConfig:
-        """The call's config, with its `x-inspect-context` header."""
-        headers = {**(config.extra_headers or {}), INSPECT_CONTEXT: self.header}
-        return config.model_copy(update={"extra_headers": headers})
+        """The call's config, with its `x-inspect-context` header, and without an `x-irid` of its own.
+
+        A provider may send a config's headers over the `x-irid` Inspect gives the request. The sidecar would then keep what it decides under an id Inspect neither registers the sample for, records nor asks about.
+        """
+        from inspect_ai.model._providers.util.hooks import HttpHooks
+
+        headers = {
+            name: value
+            for name, value in (config.extra_headers or {}).items()
+            if name.lower() != HttpHooks.REQUEST_ID_HEADER
+        }
+        return config.model_copy(
+            update={"extra_headers": {**headers, INSPECT_CONTEXT: self.header}}
+        )
+
+
+def without_reused_context(config: GenerateConfig) -> GenerateConfig:
+    """A model's resolved config, without an `x-inspect-context` that names an eval whose task found a sidecar.
+
+    Such a header came with a config taken from an agent call's `ModelEvent`, as a scorer may reuse. It is removed before any provider is called, for `generate`, `count_tokens` and `compact` alike, whatever transport the provider sends by: one that sends without Inspect's HTTP hooks, or without an `x-irid`, would otherwise send it unsigned to an endpoint that may have a sidecar. An agent call through a sidecar gets its own header afterwards (`SidecarCall.config`). A header that names an eval whose task found no sidecar is the caller's own, and is kept.
+    """
+    headers = config.extra_headers
+    if not headers:
+        return config
+    kept = {
+        name: value
+        for name, value in headers.items()
+        if not (name.lower() == INSPECT_CONTEXT and _names_a_sidecar_eval(value))
+    }
+    if len(kept) == len(headers):
+        return config
+    return config.model_copy(update={"extra_headers": kept})
+
+
+def _names_a_sidecar_eval(header: str) -> bool:
+    try:
+        context = json.loads(header)
+    except ValueError:
+        return False
+    eval_id = context.get("eval_id") if isinstance(context, dict) else None
+    sidecars = task_sidecars(eval_id) if isinstance(eval_id, str) else None
+    return sidecars is not None and sidecars.found_any
 
 
 async def sidecar_call(model: "Model") -> SidecarCall | None:
@@ -92,6 +132,7 @@ async def sidecar_call(model: "Model") -> SidecarCall | None:
         ),
         active.sample_uuid,
         attempt_number(active),
+        attempt_id=active.id,
     )
     # signed as each try is sent, so the eval log records it unsigned
     header = json.dumps(
@@ -164,9 +205,13 @@ async def ensure_registration(request_id: str) -> None:
 def sign_context(headers: MutableMapping[str, str], url: str) -> None:
     """Sign a model request's `x-inspect-context` as the request is sent, with the time and the token of the eval it names for the sidecar at the request's origin.
 
-    It runs on every try of the request, the SDK's retries and Inspect's alike, so a retry after a long backoff is signed afresh. The signature covers the request's `x-irid`. A header that names no eval with a sidecar at the request's origin, or is sent without an `x-irid`, is left as it is, and the sidecar refuses it as unreadable.
+    It runs on every try of the request, the SDK's retries and Inspect's alike, so a retry after a long backoff is signed afresh. The signature covers the request's `x-irid`. A header that names no eval with a sidecar at the request's origin, or is sent without an `x-irid`, is left as it is, and the sidecar refuses it as unreadable. So is any header that names an eval whose task found no sidecar: it is the caller's own.
+
+    Only a request of the current agent call through the sidecar is signed. Any other request that names an eval with a sidecar got the header with a config taken from an agent call's `ModelEvent`, as a scorer may reuse. Signed, the sidecar would take it for the agent's: judge and count it, or refuse it once the attempt is closed. So the header is removed. `Model` removes it from such a config before any provider is called (`without_reused_context`), so this removes it only from a request that gets the header some other way.
     """
     from inspect_ai.model._providers.util.hooks import HttpHooks
+
+    from ._received import current_receiving
 
     # the id the sidecar keeps what it decides of the request under, which
     # the signature binds the context to
@@ -182,7 +227,14 @@ def sign_context(headers: MutableMapping[str, str], url: str) -> None:
         return
     eval_id = context.get("eval_id")
     sidecars = task_sidecars(eval_id) if isinstance(eval_id, str) else None
-    access = sidecars.access(_origin(url)) if sidecars is not None else None
+    if sidecars is None or not sidecars.found_any:
+        return
+    received = current_receiving()
+    if received is None or received.request_id != irid:
+        # wherever it is sent: a grader's endpoint may have a sidecar too
+        del headers[INSPECT_CONTEXT]
+        return
+    access = sidecars.access(_origin(url))
     if access is None:
         return
     timestamp = now()
