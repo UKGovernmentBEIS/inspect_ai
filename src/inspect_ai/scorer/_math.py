@@ -1308,8 +1308,10 @@ def math(*, timeout: float = _DEFAULT_TIMEOUT_SECONDS) -> Scorer:
     including the last non-empty line and the last number anywhere in the text.
     A prose answer can therefore score `CORRECT` when the target appears later
     in the output, with `Score.answer` recording the matched candidate. For
-    strict evals, prompt the model to put its final answer in `\boxed{...}` or
-    on its own final line.
+    strict evals, prompt the model to give its final answer as a number or
+    expression in `\boxed{...}` or on its own final line. An answer in words,
+    such as `\boxed{no solution exists}`, can still fall back to a number
+    mentioned elsewhere.
 
     Args:
         timeout: Active-work budget in seconds for each parsing phase (target
