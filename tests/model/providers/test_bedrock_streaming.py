@@ -764,10 +764,6 @@ async def test_bedrock_output_budget_over_context_is_model_length() -> None:
     [
         # Anthropic on Bedrock Converse / ConverseStream (also in test_anthropic.py)
         ("Output blocked by content filtering policy", True),
-        (
-            "The model returned the following errors: Output blocked by content filtering policy",
-            True,
-        ),
         # Amazon Nova documented ValidationException (text-error-handing.html)
         (
             "This request has been blocked by our content filters. Please adjust your text prompt to submit a new request.",

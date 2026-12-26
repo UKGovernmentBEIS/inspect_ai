@@ -430,8 +430,7 @@ _BEDROCK_MODEL_LENGTH_MARKERS = (
 
 _BEDROCK_CONTENT_FILTER_MARKERS = (
     # Anthropic on Bedrock Converse / ConverseStream (e.g.
-    # "Output blocked by content filtering policy" or wrapped with
-    # "The model returned the following errors: ...")
+    # "Output blocked by content filtering policy")
     "blocked by content filter",
     # Amazon Nova input content-filter deflection (documented ValidationException:
     # "This request has been blocked by our content filters...")
