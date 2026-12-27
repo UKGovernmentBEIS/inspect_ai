@@ -44,7 +44,9 @@ Inspect includes both text matching scorers as well as model graded scorers. Bel
 
 When the primary extracted answer from `math()` is prose that does not match the target, `math()` tries other expression-valued candidates from the completion, including the last non-empty line and the last number anywhere in the output. This makes answers like `42 because geometry proves it` score correctly, but it also means a target number mentioned later in prose can be scored `CORRECT` even when the stated answer is different — or is given in words, such as `\boxed{no solution exists}`.
 
-For example, with target `42`, the completion `Answer: 41 (the other candidate, 42, fails the check).` scores `CORRECT` and records `Score.answer` as `42`, not `41`. For strict evals, prompt the model to give its final answer as a number or expression in `\boxed{...}` or on its own final line. An answer in words, such as `\boxed{no solution exists}`, can still fall back to a number mentioned elsewhere.
+For example, with target `42`, the completion `Answer: 41 (the other candidate, 42, fails the check).` scores `CORRECT` and records `Score.answer` as `42`, not `41`.
+
+For strict evals, recommend boxing the final answer as a number or parseable expression in `\boxed{...}`. A bare final line alone can be ambiguous: for example, with target `42`, `I tried $42$ first.` followed by `41` alone on the last line scores `CORRECT` and records `42`, while ending with `\boxed{41}` scores `INCORRECT` and records `41`. Earlier inline math can therefore take precedence over a bare final line. An answer in words, such as `\boxed{no solution exists}`, can still fall back to a number mentioned elsewhere.
 
 ## When the output doesn't match
 
