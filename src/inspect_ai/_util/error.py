@@ -62,6 +62,27 @@ def module_max_version_error(feature: str, package: str, max_version: str) -> Ex
 
 
 def exception_message(ex: BaseException) -> str:
+    """Message for an exception, unwrapping tenacity's ``RetryError``.
+
+    When retries exhaust, the recorded error is the ``RetryError`` wrapper,
+    whose repr (``RetryError(<Future ... raised ClientError>)``) hides the
+    provider error that actually failed the call. Report the underlying
+    exception instead, mirroring ``_retry_exception`` in ``_util/retry.py``.
+    Nested retry layers can wrap a ``RetryError`` in another, so unwrap
+    until a non-``RetryError`` remains. A ``RetryError`` with no cause
+    falls back to its final failed attempt, then to its own repr.
+    """
+    from tenacity import RetryError
+
+    seen: set[int] = set()
+    while isinstance(ex, RetryError) and id(ex) not in seen:
+        seen.add(id(ex))
+        cause = ex.__cause__
+        if cause is None and ex.last_attempt.done() and not ex.last_attempt.cancelled():
+            cause = ex.last_attempt.exception()
+        if cause is None:
+            break
+        ex = cause
     return getattr(ex, "message", repr(ex))
 
 

@@ -4,6 +4,9 @@ import sys
 from pathlib import Path
 
 import pytest
+from tenacity import Future, RetryError
+
+from inspect_ai._util.error import PrerequisiteError, exception_message
 
 # Extension tests install a startup hook into this interpreter's environment.
 ISOLATE_EXTENSIONS = (
@@ -129,3 +132,35 @@ def test_successful_quiet_eval_stays_silent(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stderr
     assert result.stdout == result.stderr == ""
+
+
+def _retry_error(cause: BaseException, *, chain: bool = True) -> RetryError:
+    attempt: Future = Future(1)
+    attempt.set_exception(cause)
+    error = RetryError(attempt)
+    if chain:
+        error.__cause__ = cause
+    return error
+
+
+def test_exception_message_plain_error_unchanged() -> None:
+    assert exception_message(ValueError("boom")) == "ValueError('boom')"
+    assert exception_message(PrerequisiteError("install x")) == "install x"
+
+
+def test_exception_message_unwraps_retry_error() -> None:
+    error = _retry_error(ValueError("429 RESOURCE_EXHAUSTED: quota exceeded"))
+    message = exception_message(error)
+    assert "429 RESOURCE_EXHAUSTED" in message
+    assert "RetryError" not in message
+
+
+def test_exception_message_unwraps_nested_retry_error() -> None:
+    inner = _retry_error(ValueError("429 RESOURCE_EXHAUSTED"))
+    outer = _retry_error(inner)
+    assert "429 RESOURCE_EXHAUSTED" in exception_message(outer)
+
+
+def test_exception_message_retry_error_without_cause() -> None:
+    error = _retry_error(ValueError("429 RESOURCE_EXHAUSTED"), chain=False)
+    assert "429 RESOURCE_EXHAUSTED" in exception_message(error)
