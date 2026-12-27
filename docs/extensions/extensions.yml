@@ -520,6 +520,12 @@
   author: "[Open Recursion](https://github.com/DeepNeuron/open-recursion)"
   categories: ["Analysis"]
 
+- name: "[PopNow Model API](https://github.com/popnow-ai/inspect-popnow)"
+  description: |
+    Model API provider (`popnow/<publisher>/<model>/chat`) and multimodal tools for PopNow's OpenAI-compatible inference and media API (`inspect-popnow`).
+  author: "[PopNow](https://popnow.ai)"
+  categories: ["Tooling"]
+
 - name: "[SparkRay Model API](https://github.com/sparkray-ai/inspect-sparkray)"
   description: |
     Model API provider (sparkray/<model>) and read-only catalog and USD quoting tools for SparkRay's OpenAI-compatible inference endpoint and multimodal API, with direct USD pay-as-you-go metering.
