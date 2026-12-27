@@ -2,7 +2,7 @@ import base64
 import json
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import httpx2
 import openai
@@ -1362,14 +1362,35 @@ def test_chat_completions_effort_the_model_does_not_take(
 
 
 @pytest.mark.parametrize("model_name", ["gpt-oss-120b", "bedrock/gpt-oss-120b"])
-def test_chat_completions_sends_effort_to_gpt_oss(model_name: str) -> None:
+@pytest.mark.parametrize(
+    "effort,expected,warns",
+    [
+        (None, None, False),
+        ("none", None, True),
+        ("minimal", "low", False),
+        ("low", "low", False),
+        ("medium", "medium", False),
+        ("high", "high", False),
+        ("xhigh", "high", False),
+        ("max", "high", False),
+    ],
+)
+def test_chat_completions_gpt_oss_reasoning_effort(
+    model_name: str,
+    effort: str | None,
+    expected: str | None,
+    warns: bool,
+) -> None:
     from unittest.mock import patch
 
     with patch("inspect_ai.model._providers.openai_completions.warn_once") as mock_warn:
-        params = _chat_completions_params(model_name, reasoning_effort="high")
+        params = _chat_completions_params(model_name, reasoning_effort=effort)
 
-    assert params["reasoning_effort"] == "high"
-    assert not mock_warn.called
+    assert params.get("reasoning_effort") == expected
+    assert ("reasoning_effort" in params) is (expected is not None)
+    assert mock_warn.called is warns
+    if warns:
+        assert "server default applies" in mock_warn.call_args.args[1]
 
 
 def test_chat_completions_drops_effort_for_older_gpt_with_warning() -> None:
@@ -1382,7 +1403,24 @@ def test_chat_completions_drops_effort_for_older_gpt_with_warning() -> None:
     assert any("reasoning_effort" in call.args[1] for call in mock_warn.call_args_list)
 
 
-async def test_openai_gpt_oss_chat_completions_sends_reasoning_effort() -> None:
+@pytest.mark.parametrize(
+    "effort,expected,warns",
+    [
+        (None, None, False),
+        ("none", None, True),
+        ("minimal", "low", False),
+        ("high", "high", False),
+        ("xhigh", "high", False),
+        ("max", "high", False),
+    ],
+)
+async def test_openai_gpt_oss_chat_completions_reasoning_effort(
+    effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None,
+    expected: str | None,
+    warns: bool,
+) -> None:
+    from unittest.mock import patch
+
     bodies: list[dict[str, Any]] = []
 
     async def handler(request: httpx2.Request) -> httpx2.Response:
@@ -1406,20 +1444,27 @@ async def test_openai_gpt_oss_chat_completions_sends_reasoning_effort() -> None:
             request=request,
         )
 
-    async with get_model(
-        "openai/gpt-oss-120b",
-        api_key="test",
-        base_url="http://test/v1",
-        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
-        memoize=False,
-    ) as model:
-        await model.generate(
-            [ChatMessageUser(content="hi")],
-            config=GenerateConfig(reasoning_effort="high"),
-        )
+    with patch("inspect_ai.model._providers.openai_completions.warn_once") as mock_warn:
+        async with get_model(
+            "openai/gpt-oss-120b",
+            api_key="test",
+            base_url="http://test/v1",
+            http_client=DefaultAsyncHttpxClient(
+                transport=httpx2.MockTransport(handler)
+            ),
+            memoize=False,
+        ) as model:
+            await model.generate(
+                [ChatMessageUser(content="hi")],
+                config=GenerateConfig(reasoning_effort=effort),
+            )
 
     assert len(bodies) == 1
-    assert bodies[0]["reasoning_effort"] == "high"
+    assert bodies[0].get("reasoning_effort") == expected
+    assert ("reasoning_effort" in bodies[0]) is (expected is not None)
+    assert mock_warn.called is warns
+    if warns:
+        assert "server default applies" in mock_warn.call_args.args[1]
 
 
 @pytest.mark.parametrize(
