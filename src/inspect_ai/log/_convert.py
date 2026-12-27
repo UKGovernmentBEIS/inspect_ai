@@ -91,12 +91,13 @@ def convert_eval_logs(
     if not fs.exists(path):
         raise PrerequisiteError(f"Error: path '{path}' does not exist.")
 
-    # normalise output dir and ensure it exists
+    # normalise output dir
     output_dir = resolve_local_path(output_dir)
     output_fs = filesystem(output_dir)
     if output_dir.endswith(fs.sep):
         output_dir = output_dir[:-1]
-    output_fs.mkdir(output_dir, exist_ok=True)
+    if not output_fs.is_s3():
+        output_fs.mkdir(output_dir, exist_ok=True)
 
     # convert a single file (input file is relative to the 'path')
     def convert_file(input_file: str, output_file: str | None = None) -> None:
@@ -115,11 +116,13 @@ def convert_eval_logs(
             target_dir = output_dir
             output_file_basename = os.path.basename(input_name)
 
-        output_fs.mkdir(target_dir, exist_ok=True)
-
         # compute full output file and enforce overwrite
         if output_file is None:
             output_file = f"{output_dir}{output_fs.sep}{output_file_basename}.{to}"
+        in_place = stream and _is_same_log_file(input_file, output_file)
+        if output_fs.is_s3() and not in_place:
+            s3_bucket_and_key(output_file)
+        output_fs.mkdir(target_dir, exist_ok=True)
         if exists(output_file) and not overwrite:
             raise FileExistsError(
                 f"Output file {output_file} already exists (use --overwrite to overwrite existing files)"
@@ -127,7 +130,7 @@ def convert_eval_logs(
 
         # do a full read/write (normalized deprecated constructs and adds sample summaries)
         if stream:
-            if _is_same_log_file(input_file, output_file):
+            if in_place:
                 _stream_convert_file_in_place(
                     input_file, output_file, resolve_attachments, stream
                 )
@@ -265,15 +268,12 @@ def _is_same_log_file(input_file: str, output_file: str) -> bool:
 def _remote_paths(url: str, fs: Any) -> set[str]:
     """The paths a remote URL may name, compared with `_comparable_path()`.
 
-    One is the path fsspec reads and writes. For S3 there is also the bucket
-    and key from `s3_bucket_and_key()`, which inspect's own S3 I/O uses and
-    which leaves out a query or fragment that fsspec keeps (so
-    `s3://bucket/x#` and `s3://bucket/x` are one object to that I/O). URLs
-    that share any path count as the same file.
+    Compare the fsspec path and, for S3, the path without query or fragment.
     """
     paths = {_comparable_path(fs._strip_protocol(url))}
     if is_s3_filename(url):
-        paths.add(_comparable_path("/".join(s3_bucket_and_key(url))))
+        bucket, key = s3_bucket_and_key(url, for_comparison=True)
+        paths.add(_comparable_path(f"{bucket}/{key}"))
     return paths
 
 

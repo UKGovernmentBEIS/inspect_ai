@@ -2622,7 +2622,12 @@ def s3_exists(s3: Any, bucket: str, key: str) -> bool:
         raise
 
 
-def s3_bucket_and_key(filename: str) -> tuple[str, str]:
+def s3_bucket_and_key(
+    filename: str, *, for_comparison: bool = False
+) -> tuple[str, str]:
+    """Only path comparisons may inspect the key that URL parsing would truncate."""
+    if not for_comparison and ("#" in filename or "?" in filename):
+        raise ValueError(f"S3 locations cannot contain '#' or '?': {filename}")
     parsed = urlparse(filename)
     bucket = parsed.netloc
     key = parsed.path.lstrip("/")

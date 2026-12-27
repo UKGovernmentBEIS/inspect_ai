@@ -4,14 +4,20 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
+import boto3
 import pytest
 from test_helpers.utils import skip_if_trio
 
+from inspect_ai import Task, eval, eval_set
 from inspect_ai._util.error import WriteConflictError
+from inspect_ai.dataset import Sample
 from inspect_ai.log import (
+    EvalLog,
     WriteEvalLogResult,
+    convert_eval_logs,
     read_eval_log,
     read_eval_log_async,
+    recover_eval_log,
     write_eval_log,
     write_eval_log_async,
 )
@@ -24,6 +30,122 @@ def sample_log():
     log = read_eval_log(log_file)
     log.location = None
     return log
+
+
+@pytest.mark.parametrize("delimiter", ["#", "?"])
+@pytest.mark.parametrize("header_only", [False, True])
+def test_s3_ambiguous_read(
+    sample_log: EvalLog, mock_s3: None, delimiter: str, header_only: bool
+) -> None:
+    write_eval_log(sample_log, "s3://test-bucket/run.eval")
+    boto3.client("s3").copy_object(
+        Bucket="test-bucket", Key="run", CopySource="test-bucket/run.eval"
+    )
+    location = f"s3://test-bucket/run{delimiter}1.eval"
+    with pytest.raises(ValueError) as error:
+        read_eval_log(location, header_only=header_only)
+    assert location in str(error.value)
+
+
+@pytest.mark.parametrize("delimiter", ["#", "?"])
+@pytest.mark.parametrize("operation", ["eval", "eval_set", "eval_file", "json_file"])
+def test_s3_ambiguous_write(
+    sample_log: EvalLog, mock_s3: None, delimiter: str, operation: str
+) -> None:
+    s3 = boto3.client("s3")
+    prefix = f"{operation}/"
+    location = f"s3://test-bucket/{prefix}run{delimiter}1"
+    if operation.endswith("_file"):
+        location += "." + operation.removesuffix("_file")
+        s3.put_object(Bucket="test-bucket", Key=prefix + "run", Body=b"keep")
+
+    def objects() -> dict[str, str]:
+        result = s3.list_objects_v2(Bucket="test-bucket")
+        return {obj["Key"]: obj["ETag"] for obj in result.get("Contents", [])}
+
+    before = objects()
+    with pytest.raises(ValueError) as error:
+        if operation.endswith("_file"):
+            write_eval_log(sample_log, location)
+        else:
+            task = Task(dataset=[Sample(input="hi")], solver=[])
+            run = eval if operation == "eval" else eval_set
+            run(task, model="mockllm/model", log_dir=location)
+    assert location in str(error.value)
+    assert objects() == before
+
+
+@pytest.mark.parametrize("scheme", ["s3", "s3a", "convert", "recover"])
+def test_s3_ambiguous_write_does_not_create_bucket(
+    scheme: str,
+    tmp_path: Path,
+    sample_log: EvalLog,
+    mock_s3: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.setattr("s3fs.S3FileSystem.cachable", False)
+    s3 = boto3.client("s3")
+    bucket = f"new-{scheme}"
+    source = tmp_path / "run#1.json"
+    if scheme == "convert":
+        write_eval_log(sample_log, str(source))
+    elif scheme == "recover":
+        source = tmp_path / "crashed.eval"
+        sample_log.status = "started"
+        write_eval_log(sample_log, str(source))
+    with pytest.raises(ValueError, match="run#1"):
+        if scheme == "convert":
+            convert_eval_logs(str(source), "eval", f"s3://{bucket}")
+        elif scheme == "recover":
+            recover_eval_log(
+                str(source), output=f"s3://{bucket}/run#1.eval", allow_no_buffer=True
+            )
+        else:
+            write_eval_log(sample_log, f"{scheme}://{bucket}/run#1.eval")
+    assert bucket not in {b["Name"] for b in s3.list_buckets()["Buckets"]}
+
+
+def test_s3_ambiguous_buffer_cleanup(mock_s3: None) -> None:
+    s3 = boto3.client("s3")
+    prefix = "cleanup/.buffer/"
+    preserve = ("a#1", "a?1", r"a#1\z", r"a?1\z")
+    for name in (*preserve, "z"):
+        s3.put_object(
+            Bucket="test-bucket", Key=f"{prefix}{name}/manifest.json", Body=b"{}"
+        )
+
+    task = Task(dataset=[Sample(input="hi")], solver=[])
+    eval(task, model="mockllm/model", log_dir="s3://test-bucket/cleanup")
+
+    result = s3.list_objects_v2(Bucket="test-bucket", Prefix=prefix)
+    assert {obj["Key"] for obj in result.get("Contents", [])} == {
+        f"{prefix}{name}/manifest.json" for name in preserve
+    }
+
+
+@pytest.mark.parametrize("name", ["ordinary", "with space", "100%23"])
+def test_s3_literal_key(sample_log: EvalLog, mock_s3: None, name: str) -> None:
+    location = f"s3://test-bucket/{name}.eval"
+    write_eval_log(sample_log, location)
+    boto3.client("s3").head_object(Bucket="test-bucket", Key=f"{name}.eval")
+    assert read_eval_log(location).eval.task == sample_log.eval.task
+
+
+def test_s3_versioned_header(mock_s3: None) -> None:
+    s3 = boto3.client("s3")
+    bucket = "versioned-logs"
+    s3.create_bucket(
+        Bucket=bucket, CreateBucketConfiguration={"LocationConstraint": "us-west-1"}
+    )
+    s3.put_bucket_versioning(
+        Bucket=bucket, VersioningConfiguration={"Status": "Enabled"}
+    )
+    data = Path("tests/log/test_eval_log/log_formats.json").read_bytes()
+    version = s3.put_object(Bucket=bucket, Key="run.json", Body=data)["VersionId"]
+    s3.put_object(Bucket=bucket, Key="run.json", Body=b"invalid")
+    location = f"s3://{bucket}/run.json?versionId={version}"
+    assert read_eval_log(location, format="json", header_only=True).eval.task
 
 
 @pytest.fixture
