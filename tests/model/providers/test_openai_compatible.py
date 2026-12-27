@@ -1117,6 +1117,50 @@ async def test_chat_completion_stream_refuses_usage_back_to_zero() -> None:
         await openai_chat_completion_stream_final(fake_stream)
 
 
+async def test_chat_completion_stream_allows_transient_zero_usage() -> None:
+    """A mid-stream zero-usage chunk followed by non-zero totals (e.g. Cloudflare) succeeds."""
+    fake_stream: Any = _FakeChunkStream(
+        [
+            _chunk(
+                dict(
+                    choices=[dict(index=0, delta=dict(role="assistant"))],
+                    usage=dict(prompt_tokens=41, completion_tokens=0, total_tokens=41),
+                )
+            ),
+            _chunk(
+                dict(
+                    choices=[dict(index=0, delta=dict(content="yes"))],
+                    usage=dict(prompt_tokens=0, completion_tokens=1, total_tokens=1),
+                )
+            ),
+            _chunk(
+                dict(
+                    choices=[dict(index=0, delta=dict(), finish_reason="stop")],
+                    usage=dict(prompt_tokens=0, completion_tokens=1, total_tokens=1),
+                )
+            ),
+            _chunk(
+                dict(
+                    choices=[],
+                    usage=dict(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+                )
+            ),
+            _chunk(
+                dict(
+                    choices=[],
+                    usage=dict(prompt_tokens=41, completion_tokens=2, total_tokens=43),
+                )
+            ),
+        ]
+    )
+    completion = await openai_chat_completion_stream_final(fake_stream)
+    assert completion.choices[0].message.content == "yes"
+    assert completion.usage is not None
+    assert completion.usage.prompt_tokens == 41
+    assert completion.usage.completion_tokens == 2
+    assert completion.usage.total_tokens == 43
+
+
 class _ScriptedChunkStream(_FakeChunkStream):
     """Yields its chunks, sets `sent`, then waits for `proceed` before raising `error`."""
 
