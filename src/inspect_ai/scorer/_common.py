@@ -149,14 +149,30 @@ def _splits_word_or_number(edge: str, neighbour: str) -> bool:
     # number. A digit next to a letter is not a split: "60kg" still
     # matches a target of "60", and "5km" still matches "km", as both
     # are correct answers with the unit written against the number.
-    # An underscore joins the characters on either side, so it blocks
-    # next to a letter, a digit or another underscore.
-    if edge == "_" or neighbour == "_":
-        other = neighbour if edge == "_" else edge
-        return other == "_" or other.isdigit() or _is_cased_letter(other)
+    # An underscore in the target joins the characters on either side,
+    # so it blocks next to a letter, a digit or another underscore. An
+    # underscore in the value is handled by the boundary checks below,
+    # which tell a standalone emphasis wrapper ("_valid_") apart from
+    # an underscore inside a word ("my_valid", "valid_2").
+    if edge == "_":
+        return neighbour == "_" or neighbour.isdigit() or _is_cased_letter(neighbour)
+    if neighbour == "_":
+        return False
     if _is_cased_letter(edge) and _is_cased_letter(neighbour):
         return True
     return edge.isdigit() and neighbour.isdigit()
+
+
+def _is_underscore_wrapper(run_length: int, outside: str) -> bool:
+    # Whether a run of underscores next to a match is emphasis around
+    # a standalone label, as in "_valid_" or "__valid__". The character
+    # on the far side of the run decides: in "my_valid" and "valid_2"
+    # it is a letter or digit, so the underscore joins a longer word
+    # and is no wrapper. An empty outside means the run sits at the
+    # start or end of the value.
+    if not 1 <= run_length <= 2:
+        return False
+    return not (outside.isdigit() or _is_cased_letter(outside))
 
 
 def _match_text_at_boundary(
@@ -173,8 +189,9 @@ def _match_text_at_boundary(
     or ends with a digit, the neighbour may not be a digit or continue a
     decimal. A digit next to a letter does not block the match, so
     "60kg" still matches a target of "60" and "5km" still matches "km".
-    An underscore joins the characters on either side and blocks next
-    to a letter, a digit or another underscore.
+    An underscore inside a word joins its two sides, so "my_valid" and
+    "valid_2" do not match "valid", while a standalone label wrapped in
+    one or two underscores as emphasis, "_valid_" or "__valid__", does.
 
     Only cased letters count towards a word boundary, so a target in a
     script written without spaces can still be found inside a longer
@@ -207,6 +224,12 @@ def _has_boundary_before(value: str, target: str, start: int) -> bool:
         return True
     first = target[0]
     previous = value[start - 1]
+    if previous == "_" and first != "_":
+        run_start = start - 1
+        while run_start > 0 and value[run_start - 1] == "_":
+            run_start -= 1
+        outside = value[run_start - 1] if run_start > 0 else ""
+        return _is_underscore_wrapper(start - run_start, outside)
     if _splits_word_or_number(first, previous):
         return False
     if first.isdigit():
@@ -219,6 +242,12 @@ def _has_boundary_after(value: str, target: str, end: int) -> bool:
         return True
     last = target[-1]
     following = value[end]
+    if following == "_" and last != "_":
+        run_end = end + 1
+        while run_end < len(value) and value[run_end] == "_":
+            run_end += 1
+        outside = value[run_end] if run_end < len(value) else ""
+        return _is_underscore_wrapper(run_end - end, outside)
     if _splits_word_or_number(last, following):
         return False
     if last.isdigit():

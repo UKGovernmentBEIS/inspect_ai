@@ -15,9 +15,20 @@ def match(
     """Scorer which matches text or a number.
 
     Args:
-       location: Location to match at. "any" matches anywhere in the
+       location: Location to match at. "begin" matches at the start of
+          the output, "end" at the end, and "any" anywhere in the
           output; "exact" requires the output be exactly
-          equal to the target (module whitespace, etc.)
+          equal to the target (module whitespace, etc.). For "begin",
+          "end" and "any", a text match may not split a word or a
+          number: "invalid" does not match a target of "valid", and
+          "160%" does not match "60%", while a standalone label wrapped
+          in one or two underscores as emphasis, "_valid_" or
+          "__valid__", still matches "valid" (an underscore inside a
+          word, as in "my_valid" or "valid_2", does not). A digit next
+          to a letter does not split a word or a number, so "60kg"
+          still matches "60". Use `includes()` for plain substring
+          matching anywhere in the output, with no word or number
+          boundary.
        ignore_case: Do case insensitive comparison.
        numeric: Is this a numeric match? When True, currency symbols
           (`$`, `€`, `£`), thousands separators (`,`), and formatting

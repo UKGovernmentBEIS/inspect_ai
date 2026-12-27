@@ -765,6 +765,23 @@ async def test_numeric_near_miss_scores_incorrect_with_unchanged_answer() -> Non
         ("The weight is 60.5kg", "60", "any", False),
         ("The distance is 5kms", "km", "any", False),
         ("valid_2", "valid", "begin", False),
+        ("valid_2", "valid", "any", False),
+        ("my_valid", "valid", "any", False),
+        # a standalone label wrapped in underscores as emphasis still
+        # matches, at every location
+        ("_valid_ because the premises hold", "valid", "begin", True),
+        ("__valid__ because the premises hold", "valid", "begin", True),
+        ("Answer: _valid_.", "valid", "end", True),
+        ("Answer: __valid__.", "valid", "end", True),
+        ("the answer is _valid_ overall", "valid", "any", True),
+        ("the answer is __valid__ overall", "valid", "any", True),
+        # but an underscore joining a longer word is no wrapper
+        ("my__valid", "valid", "end", False),
+        ("my__valid", "valid", "any", False),
+        ("valid__2", "valid", "begin", False),
+        ("valid__2", "valid", "any", False),
+        ("Answer: _valid_2.", "valid", "end", False),
+        ("the answer is my_valid overall", "valid", "any", False),
         # a target in a script written without spaces can still be
         # found inside a longer string
         ("答案是巴黎", "巴黎", "end", True),
@@ -792,3 +809,36 @@ async def test_suffix_label_scores_incorrect() -> None:
 
     assert result is not None
     assert result.text == INCORRECT
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "location,model_output",
+    [
+        ("begin", "_valid_ because the premises hold"),
+        ("begin", "__valid__ because the premises hold"),
+        ("end", "Answer: _valid_."),
+        ("end", "Answer: __valid__."),
+        ("any", "the answer is _valid_ overall"),
+        ("any", "the answer is __valid__ overall"),
+    ],
+)
+async def test_underscore_wrapped_label_scores_correct(
+    location: Literal["begin", "end", "any"], model_output: str
+) -> None:
+    scorer = match(location=location)
+    state = simple_task_state(model_output=model_output)
+    result = await scorer(state, Target(["valid"]))
+
+    assert result is not None
+    assert result.text == CORRECT
+
+
+@pytest.mark.anyio
+async def test_underscore_wrapped_percent_scores_correct() -> None:
+    scorer = match(numeric=True)
+    state = simple_task_state(model_output="Answer: _60%_.")
+    result = await scorer(state, Target(["60", "60%"]))
+
+    assert result is not None
+    assert result.text == CORRECT
