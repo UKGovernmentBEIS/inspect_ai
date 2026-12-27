@@ -179,7 +179,7 @@ This would produce metrics named `category_physics`, `category_chemistry`, etc. 
 
 If the grouped metric returns a dictionary, such as the `lower` and `upper` bounds of `ci()`, each entry is reported as its own metric named `{group}-{key}` (e.g. `physics-lower`, `physics-upper`, `all-lower`; with `name_template`, the template applies to the group part, e.g. `category_physics-lower`). `all="groups"` raises an error for these metrics, since there is no single value per group to average.
 
-The grouped metric receives the same scores as the metric it wraps. If that metric is declared with `scores="unreduced"`, such as `frequency()`, each group is computed over every scored sample epoch (see [Metrics and Reducers](#metrics-and-reducers)).
+The grouped metric receives the same scores as the metric it wraps. If that metric is declared with `scores="unreduced"`, such as `frequency()`, each group is computed over every scored sample epoch (see [Metrics and Reducers](#metrics-and-reducers)). Its results are then listed after those of the scorer's reduced metrics, so when the scorer has both, the default headline is the first reduced metric. Declare a `headline_metric` to choose another.
 
 ## Per-Key Aggregation
 
@@ -451,4 +451,4 @@ By default `scores="auto"` so metrics receive reduced scores unless epoch reduce
 
 For example, `frequency()` declares `scores="unreduced"` because it reports the distribution of categorical outcomes across all scored observations.
 
-`grouped()` and `aggregate()` take the mode of the metric they wrap, so `grouped(frequency(), "category")` receives raw sample-epoch scores and `grouped(accuracy(), "category")` receives reduced scores. A custom metric that wraps another metric has its own mode, the one its `@metric` decorator declares.
+`grouped()` and `aggregate()` take the mode of the metric they wrap, so `grouped(frequency(), "category")` receives raw sample-epoch scores and `grouped(accuracy(), "category")` receives reduced scores. A custom metric that calls another metric itself receives the scores its own `@metric` decorator declares.

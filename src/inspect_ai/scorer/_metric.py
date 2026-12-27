@@ -626,8 +626,8 @@ WRAPPED_METRIC_SCORES = "__metric_scores_wrapped__"
 def metric_scores(metric: Metric) -> MetricScores:
     """Read the ``scores`` mode for a metric instance.
 
-    This is the mode its `@metric` decorator declares. Where that is omitted,
-    a metric that wraps another (see `wrap_metric_scores()`) has the mode of
+    This is the mode its `@metric` decorator declares. Where that is omitted
+    or ``"auto"``, a metric that wraps another (see `wrap_metric_scores()`) has the mode of
     the metric it wraps.
     """
     mode = registry_info(metric).metadata.get(METRIC_SCORES)
@@ -642,8 +642,9 @@ def wrap_metric_scores(metric: Metric, wrapped: Metric) -> Metric:
     A metric that passes the scores it receives on to another metric (e.g.
     `grouped()`) has no mode of its own: the wrapped metric decides whether
     it needs reduced scores. A wrapped metric that was not created by
-    `@metric` reads as ``"auto"``. A mode declared by the `@metric` decorator
-    that tags `metric` takes precedence.
+    `@metric` reads as ``"auto"``. ``"reduced"`` or ``"unreduced"`` declared by
+    the `@metric` decorator that tags `metric` takes precedence; ``"auto"`` is
+    not recorded, so it does not.
 
     Args:
       metric: Metric that calls `wrapped` on the scores it receives.

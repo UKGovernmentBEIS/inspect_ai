@@ -652,7 +652,18 @@ def test_declared_scores_mode_takes_precedence_over_wrapped() -> None:
     def frequency_by_cat() -> Metric:
         return grouped(frequency(), "cat")
 
+    @metric(scores="reduced")
+    def reduced_frequency_by_cat() -> Metric:
+        return grouped(frequency(), "cat")
+
+    # "auto" is not recorded, so it is the same as declaring no mode
+    @metric(scores="auto")
+    def auto_frequency_by_cat() -> Metric:
+        return grouped(frequency(), "cat")
+
     assert metric_scores(unreduced_by_cat()) == "unreduced"
+    assert metric_scores(reduced_frequency_by_cat()) == "reduced"
+    assert metric_scores(auto_frequency_by_cat()) == "unreduced"
     assert metric_scores(frequency_by_cat()) == "unreduced"
 
 
@@ -718,6 +729,12 @@ def test_grouped_unreduced_metric_single_epoch() -> None:
             display="none",
         )[0]
         assert log.status == "success"
+
+        # the reduced row comes first, labeled, and supplies the headline
+        assert log.results is not None
+        assert [s.reducer for s in log.results.scores] == ["mean", None]
+        assert log.results.headline is not None
+        assert log.results.headline.metric == "accuracy"
 
         score = _score_by_reducer(log, "_grouped_frequency_scorer", None)
         assert score.scored_samples == 3
