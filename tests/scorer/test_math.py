@@ -456,6 +456,8 @@ def test_reported_subclasses_escape_never_reaches_parse_expr(
         (r"\boxed{0.007}", r"0.7\%"),
         (r"\boxed{0.7\%}", "7/1000"),
         (r"\boxed{\frac{7}{1000}}", r"0.7\%"),
+        ("0%", "0"),
+        ("0", "0%"),
     ],
 )
 def test_percentage_suffixes_are_normalized(answer: str, target: str) -> None:
@@ -473,6 +475,8 @@ def test_percentage_suffixes_are_normalized(answer: str, target: str) -> None:
         (r"\boxed{5.6\%}", "0.056000001"),
         (r"\boxed{1\%}", "10000000001/1000000000000"),
         (r"\boxed{\frac{10000000001}{1000000000000}}", r"1\%"),
+        ("0%", "1/1000000000000"),
+        ("1/1000000000000", "0%"),
         (r"\boxed{\sqrt{2}\%}", "141421356237/10000000000000"),
         # A list, set or matrix answer is a mismatch, not an error.
         ("(1,2)+1", r"5.6\%"),
