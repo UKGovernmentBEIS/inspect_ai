@@ -87,6 +87,8 @@ description: List, read, write, and analyse logs.
 ### HeadlineMetric
 ### ResolvedHeadlineMetric
 ### headline_metric
+### EffectiveEpochReducer
+### effective_epoch_reducer
 ### EvalSampleReductions
 ### EvalStats
 ### EvalError
