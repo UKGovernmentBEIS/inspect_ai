@@ -508,3 +508,8 @@
     Scorer for numeric answers with units. If the target is 87.97 N·m, it accepts 0.088 kN·m and marks 87.97 kN·m as incorrect. Replies it can't settle, such as two different answers, are counted in a separate `unclear` metric.
   author: "[Tuna Şahin](https://github.com/tunassahin)"
   categories: ["Analysis"]
+
+- name: "[Inspect Trace Audit](https://github.com/kaustubhneemkar/inspect-trace-audit)"
+  description: Compare model refusals with trace annotations and log per-sample flags to JSONL.
+  author: "[kaustubhneemkar](https://github.com/kaustubhneemkar)"
+  categories: ["Analysis"]
