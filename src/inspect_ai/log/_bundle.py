@@ -331,6 +331,18 @@ def copy_log_files(
         raise PrerequisiteError(f"The log directory {log_dir} doesn't exist.")
 
 
+def _output_path(output_dir: str, relative_path: str, sep: str) -> str:
+    """Join a local relative path onto an output directory that may be remote.
+
+    `os.path.join` would use backslashes on Windows, which object stores such
+    as S3 keep as part of the key.
+    """
+    if relative_path == ".":
+        return output_dir
+    prefix = output_dir if output_dir.endswith(sep) else f"{output_dir}{sep}"
+    return f"{prefix}{relative_path.replace(os.sep, sep)}"
+
+
 def move_output(
     from_dir: str,
     to_dir: str,
@@ -357,7 +369,7 @@ def move_output(
             relative_dir = os.path.relpath(root, from_dir)
 
             # make sure the directory exists
-            dir_path = os.path.join(to_dir, relative_dir)
+            dir_path = _output_path(to_dir, relative_dir, output_fs.sep)
             if not output_fs.exists(dir_path):
                 output_fs.mkdir(dir_path)
             tick()
@@ -373,7 +385,7 @@ def move_output(
                 )
 
                 src = os.path.join(root, working_file)
-                dest = os.path.join(to_dir, target_path)
+                dest = _output_path(to_dir, target_path, output_fs.sep)
                 output_fs.put_file(src, dest)
                 tick()
 
@@ -413,7 +425,7 @@ def _copy_viewer_to_log_dir(from_dir: str, to_dir: str, output_fs: Any) -> None:
 
         # ensure target subdirectory exists
         if relative_dir != ".":
-            dir_path = os.path.join(to_dir, relative_dir)
+            dir_path = _output_path(to_dir, relative_dir, output_fs.sep)
             if not output_fs.exists(dir_path):
                 output_fs.mkdir(dir_path)
 
@@ -421,7 +433,7 @@ def _copy_viewer_to_log_dir(from_dir: str, to_dir: str, output_fs: Any) -> None:
         for file in files:
             src = os.path.join(root, file)
             target = os.path.join(relative_dir, file) if relative_dir != "." else file
-            dest = os.path.join(to_dir, target)
+            dest = _output_path(to_dir, target, output_fs.sep)
             output_fs.put_file(src, dest)
 
 
