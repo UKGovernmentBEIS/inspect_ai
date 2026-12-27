@@ -37,19 +37,24 @@ content-addressed and checkpoint files overwrite cleanly).
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import stat
 from logging import getLogger
 from pathlib import Path
 
+import anyio
+
 from inspect_ai._util.asyncfiles import get_async_filesystem
 from inspect_ai._util.nofollow import Directory, UnsafePathError, is_link, is_temp_name
 from inspect_ai._util.trace import trace_action
+from inspect_ai.util._restic import resolve_restic, restic_env
 
 from ._async_fs import async_mkdir
 from ._layout.sample_checkpoints_dir import checkpoint_file_id
-from ._layout.schemas import Checkpoint
-from ._layout.staging_dir import RESTIC_CONFIG_SUBPATH
+from ._layout.schemas import Checkpoint, ResticConfig
+from ._layout.staging_dir import RESTIC_CONFIG_SUBPATH, is_remote_destination
 
 logger = getLogger(__name__)
 
@@ -102,7 +107,66 @@ async def _host_egress(staging: Directory, destination_dir: str) -> None:
             await async_mkdir(_parent_of(dst))
             with staging.open_file(rel) as f:
                 await async_fs.write_file_streaming(dst, f)
-    _write_manifest(staging, shipped | set(ordered))
+    uploaded = set(ordered)
+    _write_manifest(staging, shipped | uploaded)
+    if is_remote_destination(destination_dir):
+        await _prune_uploaded_packs(staging, uploaded)
+
+
+async def _prune_uploaded_packs(staging: Directory, uploaded: set[str]) -> None:
+    """Keep tree packs for later backups and diffs. Resume downloads a full repo."""
+    indexes: dict[str, list[str]] = {}
+    for rel in uploaded:
+        match = re.fullmatch(
+            r"(restic/(?:host|sandboxes/[^/]+))/index/([0-9a-f]{64})", rel
+        )
+        if match:
+            indexes.setdefault(match[1], []).append(match[2])
+
+    for repo, ids in indexes.items():
+        try:
+            candidates = await _data_packs(staging, repo, ids)
+        except Exception:
+            logger.debug(
+                "Keeping staged packs for %s: cannot classify indexes",
+                repo,
+            )
+            continue
+
+        for rel in candidates & uploaded:
+            path = staging.path / rel
+            try:
+                with Directory(path.parent) as directory:
+                    directory.unlink(path.name)
+            except OSError:
+                logger.debug("Could not remove staged pack %s", rel, exc_info=True)
+
+
+async def _data_packs(staging: Directory, repo: str, indexes: list[str]) -> set[str]:
+    """Classify the whole batch before deleting anything in this repo."""
+    with staging.open_file(RESTIC_CONFIG_SUBPATH) as f:
+        password = ResticConfig.model_validate_json(f.read()).restic_password
+    restic = await resolve_restic()
+    repo_path = str(staging.path / repo)
+    candidates: set[str] = set()
+    seen: set[str] = set()
+    for index_id in indexes:
+        result = await anyio.run_process(
+            [str(restic), "-r", repo_path, "cat", "index", index_id],
+            env=restic_env(password),
+        )
+        packs = json.loads(result.stdout)["packs"]
+        if not isinstance(packs, list):
+            raise ValueError("Invalid restic index")
+        for pack in packs:
+            name = pack["id"]
+            blobs = pack["blobs"]
+            if not re.fullmatch("[0-9a-f]{64}", name) or name in seen:
+                raise ValueError("Invalid or duplicate pack id")
+            seen.add(name)
+            if blobs and all(blob["type"] == "data" for blob in blobs):
+                candidates.add(f"{repo}/data/{name[:2]}/{name}")
+    return candidates
 
 
 def seed_manifest(staging_dir: str, files: list[str]) -> None:

@@ -29,6 +29,7 @@ from logging import getLogger
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
+import anyio
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from inspect_ai._sentinel._stats import restore_sentinel_stats
@@ -304,6 +305,12 @@ class _EnteredCheckpointer:
         self._config = config
         self._sample_checkpoints_dir = hydration.sample_checkpoints_dir
         self._sample_staging_dir = hydration.sample_staging_dir
+        # Overlapping fires can reuse an ID or prune packs queued for upload.
+        self._checkpoint_lock = (
+            anyio.Lock()
+            if self._sample_staging_dir is not None
+            else contextlib.nullcontext()
+        )
         self._sample_root = hydration.sample_root
         self._context_dir = hydration.context_dir
         self._host_restic = hydration.host_restic
@@ -477,7 +484,8 @@ class _EnteredCheckpointer:
         will land in it).
         """
         try:
-            await self._fire_once(trigger, metadata=metadata, final=final)
+            async with self._checkpoint_lock:
+                await self._fire_once(trigger, metadata=metadata, final=final)
         except Exception as err:
             self._consecutive_failures += 1
             self._record_fire_failure(trigger, err)
