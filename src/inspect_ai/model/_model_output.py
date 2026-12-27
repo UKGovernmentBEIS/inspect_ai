@@ -332,8 +332,11 @@ class ModelOutput(BaseModel):
     error: str | None = Field(default=None)
     """Error message for a content moderation refusal, a rejected oversized prompt, or output that failed the requested schema.
 
-    In-band truncations (such as normal `max_tokens` completions or provider
-    in-band context-window stop reasons) leave this `None`.
+    On `stop_reason="model_length"`, this is set only for provider-identified
+    input context-window rejections. Request-size-in-bytes rejections (such as
+    Anthropic HTTP 413 and Google `"size exceeds the limit"`), output-parameter
+    validation errors, and in-band `max_tokens` or context-window stops leave
+    this `None`.
     """
 
     response_id: str | None = Field(default=None)
@@ -434,7 +437,7 @@ class ModelOutput(BaseModel):
            model: Model name.
            content: Text content from generation.
            stop_reason: Stop reason for generation.
-           error: Error message for converted provider rejections (e.g. refusal or rejected context overflow).
+           error: Error message for a refusal, input context-window rejection, or schema enforcement failure.
            stop_details: Additional detail about the stop reason (e.g. refusal).
         """
         return ModelOutput(

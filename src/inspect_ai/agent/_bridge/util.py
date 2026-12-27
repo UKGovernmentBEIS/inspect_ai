@@ -1703,16 +1703,18 @@ async def _bridge_generate_impl(
             if model._resolve_config(config).fail_on_refusal:
                 raise ModelRefusalError(output, str(model), model.role)
 
-        # A provider-rejected oversized prompt is converted to a `model_length`
-        # output with `error` set for Inspect's native agents, whereas sandbox
-        # scaffolds speak a provider dialect where `model_length` renders as an
-        # output-token limit (`max_tokens` / `length` / `MAX_TOKENS`) and stops
-        # scaffolds such as Claude Code from compacting. Surface rejected
-        # requests as a 400 context-length error on sandbox bridges; in-process
-        # bridges and genuine output truncations (including in-band
-        # context-window stops from Bedrock/Grok, which leave `error` unset)
-        # continue to return normally. If a response filter cleared the reply
-        # text, fall back to a generic message rather than raw `output.error`.
+        # A provider-identified input context-window rejection is converted to a
+        # `model_length` output with `error` set for Inspect's native agents,
+        # whereas sandbox scaffolds speak a provider dialect where `model_length`
+        # renders as an output-token limit (`max_tokens` / `length` / `MAX_TOKENS`)
+        # and stops scaffolds such as Claude Code from compacting. Surface input
+        # context-window rejections as a 400 context-length error on sandbox
+        # bridges; in-process bridges and other `model_length` results that leave
+        # `error` unset (request-size-in-bytes rejections such as Anthropic HTTP
+        # 413 and Google `"size exceeds the limit"`, output-parameter validation
+        # errors, and in-band `max_tokens` or context-window stops) continue to
+        # return normally. If a response filter cleared the reply text, fall back
+        # to a generic message rather than raw `output.error`.
         if (
             bridge.forward_context_overflow
             and output.stop_reason == "model_length"

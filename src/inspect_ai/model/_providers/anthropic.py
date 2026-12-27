@@ -1328,7 +1328,6 @@ class AnthropicAPI(ModelAPI):
                         model=self.service_model_name(),
                         content=ex.message,
                         stop_reason="model_length",
-                        error=ex.message,
                     )
                     chain.report_error(too_large)
                     return too_large, model_call or ModelCall(request={})

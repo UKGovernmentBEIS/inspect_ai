@@ -13,7 +13,7 @@ from .._chat_message import ChatMessage
 from .._generate_config import GenerateConfig
 from .._model import RetryDecision
 from .._model_output import ChatCompletionChoice, ModelOutput
-from .._openai import fill_empty_assistant_content, openai_error_body_message
+from .._openai import fill_empty_assistant_content
 from .openai_compatible import OpenAICompatibleAPI
 
 logger = getLogger(__name__)
@@ -191,12 +191,11 @@ class MoonshotAPI(OpenAICompatibleAPI):
         # invalid_request_error (no code field), e.g. "Invalid request: Your
         # request exceeded model token limit: 262144 (requested: 425573)"
         if ex.status_code == 400 and "exceeded model token limit" in ex.message:
-            content = openai_error_body_message(ex)
             return ModelOutput.from_content(
                 model=self.model_name,
-                content=content,
+                content=ex.message,
                 stop_reason="model_length",
-                error=content,
+                error=ex.message,
             )
         return super().handle_bad_request(ex)
 
