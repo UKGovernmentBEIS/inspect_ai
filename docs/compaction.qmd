@@ -119,6 +119,8 @@ Here are all options available for `CompactionNative`:
 
 Summary compaction uses a model to generate a concise summary of the conversation history, then replaces the conversation with this summary. This approach preserves the semantic content of the conversation while significantly reducing token count. System messages and input messages are preserved, while the conversation history is replaced with a summary message. When compaction triggers multiple times, it builds incrementally—detecting any existing summary and only summarizing content from that point forward.
 
+Inspect reserves `summary: True` in message metadata for compaction summaries. If a dataset message uses this value, compaction may replace it. Other values, including `False`, `None`, and strings, do not mark a summary.
+
 For example, here we add summary compaction to a `react()` agent:
 
 ``` python
