@@ -93,9 +93,11 @@ from inspect_ai._util.platform import platform_init
 from inspect_ai._util.redact import is_redacted_url, redacted_names
 from inspect_ai._util.registry import (
     RegistryInfo,
+    is_registry_object,
     registry_find,
     registry_info,
     registry_unqualified_name,
+    set_registry_info,
 )
 from inspect_ai._util.retry import report_http_retry
 from inspect_ai._util.rich import format_traceback
@@ -425,6 +427,27 @@ class _ModelClientRequests:
                 self._available = self._drained = None
 
 
+_constructing_modelapi: ContextVar[tuple[type["ModelAPI"], RegistryInfo] | None] = (
+    ContextVar("_constructing_modelapi", default=None)
+)
+
+
+@contextlib.contextmanager
+def constructing_modelapi(
+    model_type: type["ModelAPI"], info: RegistryInfo
+) -> Iterator[None]:
+    """Let `ModelAPI.__init__` tag a `model_type` instance with its registry info.
+
+    `@modelapi` tags the instance once it is constructed, but a provider can
+    call `model_family()`, which needs the provider's name, before then.
+    """
+    token = _constructing_modelapi.set((model_type, info))
+    try:
+        yield
+    finally:
+        _constructing_modelapi.reset(token)
+
+
 class ModelAPI(abc.ABC):
     """Model API provider.
 
@@ -465,6 +488,11 @@ class ModelAPI(abc.ABC):
               may contain keys for this provider (used for override)
            config (GenerateConfig): Model configuration.
         """
+        constructing = _constructing_modelapi.get()
+        if constructing is not None and isinstance(self, constructing[0]):
+            # only this instance: `__init__` may construct others
+            _constructing_modelapi.set(None)
+            set_registry_info(self, constructing[1])
         self.model_name = model_name
         self.base_url = base_url
         self.api_key = api_key
@@ -569,12 +597,22 @@ class ModelAPI(abc.ABC):
         """Model name used only for capability and request-shape detection.
 
         Returns :attr:`ModelInfo.family` if one has been registered for this
-        model via :func:`set_model_info` under the configured or canonical
-        model name, otherwise falls back to the model name sent to the provider
-        service. The returned name must not be used as the wire model
-        identifier.
+        model via :func:`set_model_info` under the full `provider/model` name,
+        the configured name or the canonical name, otherwise falls back to the
+        model name sent to the provider service. The returned name must not be
+        used as the wire model identifier.
         """
-        from inspect_ai.model._model_info import _get_model_info_direct
+        from inspect_ai.model._model_info import (
+            _get_custom_model_info,
+            _get_model_info_direct,
+        )
+
+        # not `qualified_model_name`, which is unset while `__init__` runs
+        if is_registry_object(self, "modelapi"):
+            full_name = f"{registry_unqualified_name(self)}/{self.model_name}"
+            info = _get_custom_model_info(full_name)
+            if info is not None and info.family:
+                return info.family
 
         for name in (self.model_name, self.canonical_name()):
             info = _get_model_info_direct(name)

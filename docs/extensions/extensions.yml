@@ -509,6 +509,11 @@
   author: "[Tuna Şahin](https://github.com/tunassahin)"
   categories: ["Analysis"]
 
+- name: "[Inspect Trace Audit](https://github.com/kaustubhneemkar/inspect-trace-audit)"
+  description: Compare model refusals with trace annotations and log per-sample flags to JSONL.
+  author: "[kaustubhneemkar](https://github.com/kaustubhneemkar)"
+  categories: ["Analysis"]
+
 - name: "[SparkRay Model API](https://github.com/sparkray-ai/inspect-sparkray)"
   description: |
     Model API provider (sparkray/<model>) and read-only catalog and USD quoting tools for SparkRay's OpenAI-compatible inference endpoint and multimodal API, with direct USD pay-as-you-go metering.
