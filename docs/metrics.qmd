@@ -379,6 +379,22 @@ If you disable reducers with `Epochs(n, [])` or `--no-epochs-reducer`, legacy `s
 
 An epoch whose score has the reason `excluded` and a `NaN` value is left out before the reducer runs, so the sample reduces as if that epoch had not run. If every epoch of a sample is excluded, the reducer is not called and the sample's reduced score is unscored. Other `NaN` scores still reach the reducer.
 
+### Reading the effective reducer
+
+A stored `score.reducer` of `None` can mean that Inspect used the default mean or that the metric received raw epoch scores. To report the reduction for a particular result, use `effective_epoch_reducer()`:
+
+``` python
+from inspect_ai.log import effective_epoch_reducer, headline_metric, read_eval_log
+
+log = read_eval_log(path, header_only=True)
+headline = headline_metric(log)
+if headline is not None:
+    reduction = effective_epoch_reducer(log, headline.score)
+    print(reduction.name or reduction.kind, reduction.epochs)
+```
+
+The helper returns `kind="reduced"` with the reducer name (including an implicit `"mean"`), `"unreduced"` for raw scores, or `"unknown"` when the log lacks enough information. For example, a JSON header can omit the reduction records for a custom metric. Reading the full log can resolve that ambiguity. The epoch count is the configured number, even when some samples completed fewer epochs. The stored fields are unchanged.
+
 ### Built-in Reducers
 
 Inspect includes several built in reducers which are summarised below.
