@@ -97,14 +97,14 @@ def match_str(
         if location == "exact":
             # exact stays actually exact: no punctuation trimming or box
             # unwrapping, so "(42)" and "\boxed{42}" do not match "42"
-            v = strip_numeric_punctuation(v)
+            v = strip_numeric_punctuation(_protect_compound_numeric_tokens(v))
             answer = normalize_number(v, trim_punctuation=False)
             return answer, _numbers_equal(v, t, trim_punctuation=False)
         unwrapped = _unwrap_boxed(v)
         v = unwrapped.text
         if location == "end":
             v = v[_end_scan_start(v, unwrapped.last_box_start) :]
-        v = strip_numeric_punctuation(v)
+        v = strip_numeric_punctuation(_protect_compound_numeric_tokens(v))
         words = [word for word in re.split(r"\s+", v) if word]
         if location == "any":
             # match if any number in the value equals t
@@ -158,14 +158,27 @@ _BOX_TOKEN = re.compile(
 _LATEX_MATH_DELIMITER = re.compile(r"\\[()\[\]]")
 _ESCAPED_PERCENT = re.compile(r"(?<!\\)\\%")
 _LEFT_RIGHT_DELIMITER = re.compile(r"(?i)\\(?:left|right)(?![A-Za-z])")
-_THIN_SPACE_GROUPING = re.compile(r"(?<=\d)\\,(?=\d{3}(?!\d))")
+_UNARY_SIGN_LATEX_SPACE = re.compile(
+    r"(?i)(^|[\r\n:=：＝([{（［｛「『【\"'$,£€*_<>][ \t]*+|[A-Za-z][ \t]++)"
+    r"([+\-\u2212\uff0d\u2013])"
+    r"(?:[ \t]*+\\(?:quad|qquad|[,;! ]))+[ \t]*+"
+)
+_LEADING_UNARY_SPACE = re.compile(
+    r"^([$,£€*_(\[{]*+[+\-\u2212\uff0d\u2013])[ \t]++(?=[$,£€*_\d.])"
+)
+_PERCENT_LEADING_SPACE = re.compile(r"(?<=\d)([*_)\]}]*+)[ \t]++(?=[%％])")
+_THIN_SPACE_GROUPING = re.compile(r"(?<![.\d])\d{1,3}(?:\\,\d{3})++(?!(?:\\,)?\d)")
 _LATEX_SPACE_COMMAND = re.compile(r"(?i)\\(?:quad|qquad|[,;! ])")
+_DIGIT_COMMA_RUN = re.compile(r"(?P<dec>\.\d*)?\d+(?:,\d+)+")
+_VALID_THOUSANDS_GROUPING = re.compile(r"\d{1,3}(?:,\d{3})+")
+_INFIX_MULTIPLY = re.compile(r"(?<=[\d)])\*+(?=[\d(])")
 _REMAINING_LATEX_COMMAND = re.compile(r"\\[A-Za-z]+")
 _STANDALONE_EQUALS = re.compile(r"(?<![<>!])=(?!=)")
 _BOX_LEADING_OPERATOR = re.compile(r"^[<>~≤≥≈＜＞～]|^!=")
 _BOX_BINARY_OPERATOR = re.compile(
-    r"[\^±]|(?<=\S)[ \t]*+\+|(?<![A-Za-z])/(?![A-Za-z])|(?<=\S)[ \t]++-[ \t]++(?=\S)"
+    r"[\^±\*×÷]|(?<=\S)[ \t]*+\+|(?<![A-Za-z])/(?![A-Za-z])|(?<=\S)[ \t]++-[ \t]++(?=\S)"
 )
+_OUTER_EMPHASIS = re.compile(r"^(?:\*\*|\*|_)(.*)(?:\*\*|\*|_)$")
 
 _FORMATTING_WRAPPER_CHARS = "$,£€*_"
 _UNARY_SIGN_CHARS = "-+\u2212\uff0d\u2013"
@@ -199,25 +212,34 @@ _STRONG_ANSWER_MARKER = re.compile(
     + r"(?:(?:the|my|our)[ \t]++)?+final[ \t]++answer[ \t]++is[*_]*+[ \t]*+[:=：＝]"
     + r")[*_ \t]*+"
 )
-_FINAL_ANSWER_IS_MARKER = re.compile(
+_PROSE_ANSWER_IS_MARKER = re.compile(
     r"(?i)"
     + _SENTENCE_START
     + r"(?:(?:therefore|thus|so|hence)\b[, \t]*+)?+"
-    + r"(?:(?:the|my|our)[ \t]++)?+final[ \t]++answer[ \t]++is\b[*_ \t]*+"
+    + r"(?:(?:the|my|our)[ \t]++)?+(?:final[ \t]++answer|answer|result)[ \t]++is\b[*_ \t]*+"
 )
-_WEAK_ANSWER_IS_MARKER = re.compile(
+_ABSTENTION_ANSWER_MARKER = re.compile(
     r"(?i)"
     + _SENTENCE_START
     + r"(?:(?:therefore|thus|so|hence)\b[, \t]*+)?+"
-    + r"(?:(?:the|my|our)[ \t]++)?+(?:answer|result)[ \t]++is\b[*_ \t]*+"
+    + r"(?:(?:the|my|our)[ \t]++)?+"
+    + r"(?:final[ \t]++answer|answer|result)[ \t]++"
+    + r"(?:(?:cannot|can't|could[ \t]++not)[ \t]++be[ \t]++"
+    + r"(?:determined|computed|calculated|found|known|solved|established)"
+    + r"|does[ \t]++not[ \t]++exist"
+    + r"|is[ \t]++not[ \t]++(?:determinable|determined|defined|possible|known|available|given))\b"
 )
-_ANSWER_VALUE_SIGNAL = re.compile(
-    r"(?i)\d|\\[A-Za-z]|[<>~≤≥≈±^/]"
-    r"|\b(?:unknown|undefined|undetermined|indeterminate|determinable|determined"
-    r"|impossible|none|null|nan|inf(?:init[ey])?|n/?a|dne"
-    r"|no[ \t]++(?:solution|answer|real|valid)"
-    r"|not[ \t]++(?:exist|defined|possible|available|given|known)"
-    r"|cannot|can't|unable)\b"
+_CLAUSE_TERMINATOR = re.compile(r"[\r\n]|[.!?;。！？；](?!\d)")
+_CLAUSE_VALUE_OR_ABSTENTION = re.compile(
+    r"(?i)\d|\\[A-Za-z]"
+    r"|^[ \t\"'([{$*_]*+[<>~≤≥≈＜＞～]"
+    r"|\b(?:unknown|undefined|undetermined|indeterminate|indeterminable"
+    r"|unanswerable|impossible|none|null|nan|inf(?:init[ey])?|n/a|na|dne"
+    r"|no[ \t]++(?:unique[ \t]++|real[ \t]++|valid[ \t]++)?(?:solution|answer|value|root|number)"
+    r"|not[ \t]++(?:uniquely[ \t]++)?(?:determinable|determined|defined|possible|available|given|known|computable|solvable|applicable|exist(?:ing)?)"
+    r"|(?:does|do|did)[ \t]++not[ \t]++exist"
+    r"|(?:cannot|can't|could[ \t]++not|unable[ \t]++to)[ \t]++(?:be[ \t]++)?(?:determined?|computed?|calculated?|found|known|solved?|answered?|established?|evaluated?|ascertained?)"
+    r"|insufficient[ \t]++(?:information|data))\b"
 )
 
 
@@ -226,17 +248,40 @@ class _UnwrappedBoxes(NamedTuple):
     last_box_start: int
 
 
-class _BoxStackFrame(NamedTuple):
-    literal_open: str
-    parts: list[str]
-    kind: Literal["box", "style", "brace"]
+class _BoxStackFrame:
+    __slots__ = ("kind", "literal_open", "out_idx", "out_pos", "has_child_box")
+
+    def __init__(
+        self,
+        kind: Literal["box", "style", "brace"],
+        literal_open: str,
+        out_idx: int,
+        out_pos: int,
+    ) -> None:
+        self.kind = kind
+        self.literal_open = literal_open
+        self.out_idx = out_idx
+        self.out_pos = out_pos
+        self.has_child_box = False
 
 
-def _tail_carries_answer_signal(tail: str) -> bool:
-    clause = tail.splitlines()[0] if tail else ""
-    if _ANSWER_VALUE_SIGNAL.search(clause):
+def _protect_compound_numeric_tokens(s: str) -> str:
+    def _replace_comma_run(m: re.Match[str]) -> str:
+        raw = m.group(0)
+        if m.group("dec") is None and _VALID_THOUSANDS_GROUPING.fullmatch(raw):
+            return raw
+        return raw.replace(",", ";")
+
+    s = _DIGIT_COMMA_RUN.sub(_replace_comma_run, s)
+    return _INFIX_MULTIPLY.sub("×", s)
+
+
+def _clause_has_value_or_abstention(clause: str) -> bool:
+    if not clause:
+        return False
+    if _CLAUSE_VALUE_OR_ABSTENTION.search(clause):
         return True
-    cleaned = strip_numeric_punctuation(clause)
+    cleaned = strip_numeric_punctuation(_protect_compound_numeric_tokens(clause))
     return any(_is_number(word) for word in re.split(r"\s+", cleaned) if word)
 
 
@@ -244,17 +289,21 @@ def _end_scan_start(v: str, last_box_start: int) -> int:
     strong_end = 0
     for marker in _STRONG_ANSWER_MARKER.finditer(v):
         strong_end = marker.end()
-    bound = max(last_box_start, strong_end)
+    abstention_end = 0
+    for marker in _ABSTENTION_ANSWER_MARKER.finditer(v):
+        abstention_end = marker.end()
+    bound = max(last_box_start, strong_end, abstention_end)
 
-    for marker in _FINAL_ANSWER_IS_MARKER.finditer(v):
-        end = marker.end()
-        if end > bound and (bound == 0 or _tail_carries_answer_signal(v[end:])):
-            bound = end
-
-    for marker in _WEAK_ANSWER_IS_MARKER.finditer(v):
-        end = marker.end()
-        if end > bound and _tail_carries_answer_signal(v[end:]):
-            bound = end
+    prose_matches = list(_PROSE_ANSWER_IS_MARKER.finditer(v, bound))
+    for idx in range(len(prose_matches) - 1, -1, -1):
+        start = prose_matches[idx].end()
+        max_end = (
+            prose_matches[idx + 1].start() if idx + 1 < len(prose_matches) else len(v)
+        )
+        term = _CLAUSE_TERMINATOR.search(v, start, max_end)
+        clause_end = term.start() if term is not None else max_end
+        if _clause_has_value_or_abstention(v[start:clause_end]):
+            return start
 
     return bound
 
@@ -305,7 +354,9 @@ def _needs_trailing_space(text: str, pos: int) -> bool:
 def _normalize_box_inner(inner: str) -> str:
     r"""Normalize the content of a closed answer box (`\boxed{...}`, `\fbox{...}`)."""
     cleaned = _LEFT_RIGHT_DELIMITER.sub("", inner)
-    cleaned = _THIN_SPACE_GROUPING.sub(",", cleaned)
+    cleaned = _THIN_SPACE_GROUPING.sub(
+        lambda m: m.group(0).replace(r"\,", ","), cleaned
+    )
     cleaned = _LATEX_SPACE_COMMAND.sub(" ", cleaned).strip()
     if not cleaned:
         return ""
@@ -314,25 +365,37 @@ def _normalize_box_inner(inner: str) -> str:
     if not rhs:
         return re.sub(r"\s+", "", cleaned)
 
-    stripped_rhs = strip_numeric_punctuation(rhs)
+    while (emph := _OUTER_EMPHASIS.match(rhs)) is not None:
+        inner_emph = emph.group(1).strip()
+        if not inner_emph:
+            break
+        rhs = inner_emph
+    rhs = _LEADING_UNARY_SPACE.sub(r"\1", rhs)
+    rhs = _PERCENT_LEADING_SPACE.sub(r"\1", rhs)
+
+    rhs_protected = _protect_compound_numeric_tokens(rhs)
+    stripped_rhs = strip_numeric_punctuation(rhs_protected)
     words = [w for w in re.split(r"\s+", stripped_rhs) if w]
     if len(words) == 1 and _is_number(words[0]):
-        return rhs
+        return rhs_protected
 
     num_count = sum(1 for w in words if _is_number(w))
     if (
-        _REMAINING_LATEX_COMMAND.search(rhs)
-        or _BOX_LEADING_OPERATOR.search(rhs)
-        or _BOX_BINARY_OPERATOR.search(rhs)
+        _REMAINING_LATEX_COMMAND.search(rhs_protected)
+        or _BOX_LEADING_OPERATOR.search(rhs_protected)
+        or _BOX_BINARY_OPERATOR.search(rhs_protected)
         or num_count > 1
     ):
         # Collapse compound expressions (e.g. `\frac{ 18 }{ 7 }`, `18 / 7`,
-        # `2 \pi`, `(3, 18)`) into a single non-numeric token so operand
-        # fragments are not graded as standalone answers.
-        collapsed = re.sub(r",\s+", ";", rhs)
-        return re.sub(r"\s+", "", collapsed)
+        # `3 * 6`, `2 \pi`, `(3, 18)`) into a single non-numeric token so
+        # operand fragments are not graded as standalone answers.
+        collapsed = rhs_protected.replace("*", "×").replace(",", ";").replace("_", ":")
+        collapsed = re.sub(r"\s+", "", collapsed)
+        if _is_number(strip_numeric_punctuation(collapsed)):
+            return "~" + collapsed
+        return collapsed
 
-    return rhs
+    return rhs_protected
 
 
 def _unwrap_boxed(text: str) -> _UnwrappedBoxes:
@@ -345,121 +408,150 @@ def _unwrap_boxed(text: str) -> _UnwrappedBoxes:
     """
     text = _LATEX_MATH_DELIMITER.sub(" ", text)
     text = _ESCAPED_PERCENT.sub("%", text)
+    text = _UNARY_SIGN_LATEX_SPACE.sub(r"\1\2", text)
+    text = _THIN_SPACE_GROUPING.sub(lambda m: m.group(0).replace(r"\,", ","), text)
+    text = _LATEX_SPACE_COMMAND.sub(" ", text)
     if "{" not in text:
-        return _UnwrappedBoxes(text=text, last_box_start=0)
+        return _UnwrappedBoxes(
+            text=_PERCENT_LEADING_SPACE.sub(r"\1", text), last_box_start=0
+        )
 
-    root: list[str] = []
-    root_len = 0
+    out: list[str] = []
+    out_chars = 0
     stack: list[_BoxStackFrame] = []
-    top_frame_start: int | None = None
-    top_frame_has_box = False
-    last_box_start: int | None = None
+    last_box_pos: int | None = None
+    last_box_idx: int | None = None
+    ubox_stack_pos: int | None = None
     pos = 0
 
     for m in _BOX_TOKEN.finditer(text):
         if m.start() > pos:
             seg = text[pos : m.start()]
-            if stack:
-                stack[-1].parts.append(seg)
-            else:
-                root.append(seg)
-                root_len += len(seg)
+            out.append(seg)
+            out_chars += len(seg)
 
         if m.group("esc") is not None:
             tok = m.group("esc")
-            if stack:
-                stack[-1].parts.append(tok)
-            else:
-                root.append(tok)
-                root_len += len(tok)
+            out.append(tok)
+            out_chars += len(tok)
         elif m.group("brace") is not None:
             tok = m.group("brace")
             if tok == "{":
                 if stack:
-                    stack.append(
-                        _BoxStackFrame(literal_open="{", parts=[], kind="brace")
-                    )
-                else:
-                    root.append("{")
-                    root_len += 1
+                    stack.append(_BoxStackFrame("brace", "{", len(out), out_chars))
+                out.append("{")
+                out_chars += 1
             elif stack:
                 frame = stack.pop()
-                inner = "".join(frame.parts)
                 if frame.kind == "brace":
-                    piece = f"{{{inner}}}"
+                    out.append("}")
+                    out_chars += 1
+                    if stack and frame.has_child_box:
+                        stack[-1].has_child_box = True
                 elif frame.kind == "style":
-                    piece = inner.strip()
+                    if (
+                        out_chars > frame.out_pos
+                        and not out[-1].endswith((" ", "\t", "\r", "\n"))
+                        and _needs_trailing_space(text, m.end())
+                    ):
+                        out.append(" ")
+                        out_chars += 1
+                    if stack and frame.has_child_box:
+                        stack[-1].has_child_box = True
                 else:
-                    piece = _normalize_box_inner(inner)
-
-                need_space = (
-                    frame.kind != "brace"
-                    and bool(piece)
-                    and _needs_trailing_space(text, m.end())
-                )
-                if stack:
-                    if piece:
-                        stack[-1].parts.append(piece)
-                    if need_space:
-                        stack[-1].parts.append(" ")
-                else:
-                    if top_frame_has_box:
-                        assert top_frame_start is not None
-                        last_box_start = top_frame_start
-                    if piece:
-                        root.append(piece)
-                        root_len += len(piece)
-                    if need_space:
-                        root.append(" ")
-                        root_len += 1
-                    top_frame_start = None
-                    top_frame_has_box = False
+                    if not frame.has_child_box:
+                        inner = "".join(out[frame.out_idx :])
+                        piece = _normalize_box_inner(inner)
+                        del out[frame.out_idx :]
+                        out_chars = frame.out_pos
+                        last_box_pos = frame.out_pos
+                        last_box_idx = frame.out_idx
+                        ubox_stack_pos = None
+                        if piece:
+                            out.append(piece)
+                            out_chars += len(piece)
+                            if _needs_trailing_space(text, m.end()):
+                                out.append(" ")
+                                out_chars += 1
+                    elif (
+                        out_chars > frame.out_pos
+                        and not out[-1].endswith((" ", "\t", "\r", "\n"))
+                        and _needs_trailing_space(text, m.end())
+                    ):
+                        out.append(" ")
+                        out_chars += 1
+                    if stack:
+                        stack[-1].has_child_box = True
             else:
-                root.append("}")
-                root_len += 1
+                out.append("}")
+                out_chars += 1
         else:
             is_box = m.group("box") is not None
             kind: Literal["box", "style"] = "box" if is_box else "style"
-            target_chunks = stack[-1].parts if stack else root
-            if _needs_leading_space(target_chunks):
-                target_chunks.append(" ")
-                if not stack:
-                    root_len += 1
-            if not stack:
-                top_frame_start = root_len
-                top_frame_has_box = is_box
-            elif is_box:
-                top_frame_has_box = True
-            stack.append(_BoxStackFrame(literal_open=m.group(0), parts=[], kind=kind))
+            if _needs_leading_space(out):
+                out.append(" ")
+                out_chars += 1
+            stack.append(_BoxStackFrame(kind, m.group(0), len(out), out_chars))
         pos = m.end()
 
     if pos < len(text):
         seg = text[pos:]
-        if stack:
-            stack[-1].parts.append(seg)
-        else:
-            root.append(seg)
-            root_len += len(seg)
+        out.append(seg)
+        out_chars += len(seg)
 
-    if stack and top_frame_has_box:
-        assert top_frame_start is not None
-        last_box_start = top_frame_start
+    if stack:
+        for stack_pos in range(len(stack) - 1, -1, -1):
+            ubox = stack[stack_pos]
+            if ubox.kind == "box":
+                if last_box_pos is None or ubox.out_pos >= last_box_pos:
+                    last_box_pos = ubox.out_pos
+                    last_box_idx = ubox.out_idx
+                    ubox_stack_pos = stack_pos
+                break
 
-    # Emit any unclosed frames verbatim in O(n) without re-joining levels.
-    for frame in stack:
-        if frame.literal_open:
-            root.append(frame.literal_open)
-        root.extend(frame.parts)
+        inserts: dict[int, list[str]] = {}
+        extra_before_last = 0
+        for stack_pos, frame in enumerate(stack):
+            if frame.kind in ("box", "style"):
+                inserts.setdefault(frame.out_idx, []).append(frame.literal_open)
+                if last_box_idx is not None and (
+                    frame.out_idx < last_box_idx
+                    or (
+                        ubox_stack_pos is not None
+                        and frame.out_idx == last_box_idx
+                        and stack_pos < ubox_stack_pos
+                    )
+                ):
+                    extra_before_last += len(frame.literal_open)
 
-    unwrapped = "".join(root)
-    if last_box_start is None:
-        return _UnwrappedBoxes(text=unwrapped, last_box_start=0)
+        if inserts:
+            rebuilt: list[str] = []
+            for idx, chunk in enumerate(out):
+                if idx in inserts:
+                    rebuilt.extend(inserts[idx])
+                rebuilt.append(chunk)
+            if len(out) in inserts:
+                rebuilt.extend(inserts[len(out)])
+            out = rebuilt
+            if last_box_pos is not None:
+                last_box_pos += extra_before_last
+
+    unwrapped = "".join(out)
+    if last_box_pos is None:
+        return _UnwrappedBoxes(
+            text=_PERCENT_LEADING_SPACE.sub(r"\1", unwrapped), last_box_start=0
+        )
     while (
-        last_box_start > 0
-        and unwrapped[last_box_start - 1] in _BOX_ATTACHED_PREFIX_CHARS
+        last_box_pos > 0 and unwrapped[last_box_pos - 1] in _BOX_ATTACHED_PREFIX_CHARS
     ):
-        last_box_start -= 1
-    return _UnwrappedBoxes(text=unwrapped, last_box_start=last_box_start)
+        last_box_pos -= 1
+    if last_box_pos > 0:
+        head = _PERCENT_LEADING_SPACE.sub(r"\1", unwrapped[:last_box_pos])
+        tail = _PERCENT_LEADING_SPACE.sub(r"\1", unwrapped[last_box_pos:])
+        return _UnwrappedBoxes(text=head + tail, last_box_start=len(head))
+    return _UnwrappedBoxes(
+        text=_PERCENT_LEADING_SPACE.sub(r"\1", unwrapped), last_box_start=0
+    )
 
 
 def _match_text_at_number_boundary(

@@ -820,6 +820,62 @@ def test_numeric_boxed_issue_repro_table(
         ("ANSWER: \\boxed{18 + \\sqrt{2}}", "18", INCORRECT, ""),
         ("ANSWER: \\boxed{2 \\pi}", "2", INCORRECT, ""),
         ("ANSWER: \\boxed{(3, 18)}", "18", INCORRECT, ""),
+        ("ANSWER: \\boxed{3 * 6}", "36", INCORRECT, ""),
+        ("ANSWER: \\boxed{3 * 6}", "3", INCORRECT, ""),
+        ("ANSWER: \\boxed{3 * 6}", "6", INCORRECT, ""),
+        ("ANSWER: \\boxed{3*6}", "36", INCORRECT, ""),
+        ("ANSWER: \\boxed{3 \\times 6}", "36", INCORRECT, ""),
+        ("ANSWER: \\boxed{3 \\cdot 6}", "6", INCORRECT, ""),
+        ("ANSWER: \\boxed{(3,18)}", "318", INCORRECT, ""),
+        ("ANSWER: \\boxed{(3,18)}", "18", INCORRECT, ""),
+        ("ANSWER: \\boxed{(3,18)}", "3", INCORRECT, ""),
+        ("ANSWER: \\boxed{3,18}", "318", INCORRECT, ""),
+        ("ANSWER: \\boxed{(1, 234)}", "1234", INCORRECT, ""),
+        ("ANSWER: \\boxed{(1, 234)}", "234", INCORRECT, ""),
+        # Valid thousands separators remain supported
+        ("ANSWER: \\boxed{1,234}", "1234", CORRECT, "1234"),
+        ("ANSWER: \\boxed{(1,234)}", "1234", CORRECT, "1234"),
+        ("ANSWER: \\boxed{\\$1,234,567.89}", "1234567.89", CORRECT, "1.2346e+06"),
+        ("ANSWER: \\boxed{1\\,234\\,567}", "1234567", CORRECT, "1.2346e+06"),
+        # Signs and percent suffixes preserved through LaTeX spacing/escaping
+        ("ANSWER: \\boxed{-\\,42}", "42", INCORRECT, "-42"),
+        ("ANSWER: \\boxed{-\\,42}", "-42", CORRECT, "-42"),
+        ("ANSWER: \\boxed{- 42}", "42", INCORRECT, "-42"),
+        ("ANSWER: \\boxed{- 42}", "-42", CORRECT, "-42"),
+        ("ANSWER: \\boxed{-\\quad 42}", "-42", CORRECT, "-42"),
+        ("ANSWER: -\\,\\boxed{42}", "-42", CORRECT, "-42"),
+        ("ANSWER: -\\,\\boxed{42}", "42", INCORRECT, "-42"),
+        ("ANSWER: $-\\,42$", "-42", CORRECT, "-42"),
+        ("ANSWER: \\boxed{60 \\%}", "60", INCORRECT, ""),
+        ("ANSWER: \\boxed{60\\,\\%}", "60", INCORRECT, ""),
+        ("ANSWER: \\boxed{60} \\%", "60", INCORRECT, ""),
+        ("ANSWER: \\boxed{60\\text{ \\%}}", "60", INCORRECT, ""),
+        ("ANSWER: 60 \\%", "60", INCORRECT, ""),
+        # Styled text stops at inner answer box
+        ("\\textbf{18 then \\boxed{unknown}}", "18", INCORRECT, ""),
+        ("\\textbf{18 then \\boxed{}}", "18", INCORRECT, ""),
+        ("\\textbf{18 then \\boxed{42}}", "18", INCORRECT, "42"),
+        ("\\textbf{18 then \\boxed{42}}", "42", CORRECT, "42"),
+        ("\\textbf{18 then -\\boxed{42}}", "-42", CORRECT, "-42"),
+        ("\\textbf{18 then -\\boxed{42}}", "42", INCORRECT, "-42"),
+        # Prose markers require a value or abstention
+        ("18. The final answer is reasonable.", "18", CORRECT, "18"),
+        (
+            "ANSWER: 18. The answer is determined by substitution.",
+            "18",
+            CORRECT,
+            "18",
+        ),
+        ("18. The final answer is uniquely determinable.", "18", CORRECT, "18"),
+        ("18. The answer is unknown", "18", INCORRECT, ""),
+        ("18. The answer is cannot be determined", "18", INCORRECT, ""),
+        ("18. The answer cannot be determined", "18", INCORRECT, ""),
+        (
+            "18. The final answer cannot be determined from the given information.",
+            "18",
+            INCORRECT,
+            "",
+        ),
         # Unparseable or truncated final answers after markers or inside boxes do not fall back
         ("Step 1: 9 * 2 = 18.\nANSWER: unknown", "18", INCORRECT, ""),
         ("Step 1: 9 * 2 = 18.\nFinal answer is: not determinable", "18", INCORRECT, ""),
@@ -886,6 +942,11 @@ async def test_numeric_boxed_and_marker_end_cases(
     ("location", "completion", "expected"),
     [
         ("end", "Step 1: 3/5 = 0.6. ANSWER: \\boxed{60\\%}", CORRECT),
+        ("end", "Step 1: 3/5 = 0.6. ANSWER: \\boxed{60 \\%}", CORRECT),
+        ("end", "Step 1: 3/5 = 0.6. ANSWER: \\boxed{60\\,\\%}", CORRECT),
+        ("end", "Step 1: 3/5 = 0.6. ANSWER: \\boxed{60} \\%", CORRECT),
+        ("end", "Step 1: 3/5 = 0.6. ANSWER: \\boxed{60\\text{ \\%}}", CORRECT),
+        ("end", "Step 1: 3/5 = 0.6. ANSWER: 60 \\%", CORRECT),
         ("end", "Step 1: 3/5 = 0.6. ANSWER: \\boxed{60}%", CORRECT),
         ("end", "Step 1: 3/5 = 0.6. ANSWER: $\\boxed{60\\%}$", CORRECT),
         ("end", "Step 1: 3/5 = 0.6. \\[\\boxed{60\\%}\\]", CORRECT),
@@ -941,8 +1002,35 @@ def test_numeric_boxed_other_locations(
 
 
 def test_numeric_boxed_linear_time_on_deep_and_unclosed_inputs() -> None:
+    import time
+
     # Guard against quadratic backtracking or recursion on adversarial inputs.
     assert _numeric_match(r"\boxed{" * 5_000 + "42" + "}" * 5_000, "42")
     assert _numeric_match(r"\boxed{" * 10_000 + " 42", "42")
     assert _numeric_match("42 " + r"\boxed{}" * 20_000 + r" \boxed{42}", "42")
     assert _numeric_match("ANSWER: 42." + " " * 100_000 + "done", "42")
+
+    # Repeated verification lines and nested boxes with text at each level stay linear.
+    t0 = time.perf_counter()
+    assert _numeric_match(
+        "ANSWER: 18.\n" + "The answer is reasonable.\n" * 10_000, "18"
+    )
+    assert _numeric_match(
+        "18. " + "The final answer is determined by substitution. " * 10_000, "18"
+    )
+    assert _numeric_match(
+        "".join(r"\boxed{step + " for _ in range(5_000)) + r"\boxed{42}" + "}" * 5_000,
+        "42",
+    )
+    assert not _numeric_match(
+        "".join(r"\boxed{step + " for _ in range(5_000)) + "42" + "}" * 5_000,
+        "42",
+    )
+    assert not _numeric_match(
+        "".join(r"\textbf{18 then " for _ in range(3_000))
+        + r"\boxed{unknown}"
+        + "}" * 3_000,
+        "18",
+    )
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 2.0, f"scaling checks took too long: {elapsed:.2f}s"
