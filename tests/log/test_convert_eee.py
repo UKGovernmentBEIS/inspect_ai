@@ -386,16 +386,38 @@ def test_eee_is_correct_reads_the_row_s_own_field(
     [
         [aggregate("quality", perplexity_per_seq())],
         [grouped(aggregate("quality", perplexity_per_seq()), "n")],
-        [aggregate("quality", grouped(perplexity_per_seq(), "n"))],
         [aggregate("quality", perplexity_per_token())],
         [grouped(aggregate("quality", perplexity_per_token()), "n")],
-        [aggregate("quality", grouped(perplexity_per_token(), "n"))],
     ],
 )
 def test_eee_lower_is_better_under_aggregate(
     tmp_path: pathlib.Path, metrics: list[Any]
 ) -> None:
     log = run_log(tmp_path, scorers=[dict_number([1, 1])], metrics=metrics)
+    aggregate_log, _ = read_files(
+        write_eee(log.location, str(tmp_path / "eee"), OPTIONS)
+    )
+    assert {
+        r["metric_config"]["lower_is_better"]
+        for r in aggregate_log["evaluation_results"]
+    } == {True}
+
+
+@pytest.mark.parametrize("metric_name", ["perplexity_per_seq", "perplexity_per_token"])
+def test_eee_lower_is_better_under_aggregate_legacy_grouped(
+    tmp_path: pathlib.Path, metric_name: str
+) -> None:
+    log = read_eval_log(
+        run_log(
+            tmp_path,
+            scorers=[dict_number([1, 1])],
+            metrics=[aggregate("quality", grouped(mean(), "n"))],
+        ).location
+    )
+    assert log.results
+    for eval_metric in log.results.scores[0].metrics.values():
+        eval_metric.params["agg"]["params"]["metric"]["name"] = metric_name
+    write_eval_log(log, log.location)
     aggregate_log, _ = read_files(
         write_eee(log.location, str(tmp_path / "eee"), OPTIONS)
     )
@@ -575,7 +597,6 @@ def perplexity() -> Any:
     "metrics,lower_is_better",
     [
         ([perplexity_per_seq()], [True]),
-        ([grouped(perplexity_per_seq(), "subset")], [True, True]),
         # a group labelled as a perplexity metric is not one
         ([grouped(mean(), "subset")], [False, False]),
     ],
@@ -604,6 +625,38 @@ def test_eee_lower_is_better(
         r["metric_config"]["lower_is_better"]
         for r in aggregate_log["evaluation_results"]
     ] == lower_is_better
+
+
+def test_eee_lower_is_better_legacy_grouped(tmp_path: pathlib.Path) -> None:
+    log = read_eval_log(
+        eval(
+            Task(
+                dataset=[
+                    Sample(
+                        input="Say 1",
+                        target="1",
+                        metadata={"subset": "wiki"},
+                    )
+                ],
+                scorer=perplexity(),
+                metrics=[grouped(mean(), "subset")],
+            ),
+            model="mockllm/model",
+            log_dir=str(tmp_path / "logs"),
+            display="none",
+        )[0].location
+    )
+    assert log.results
+    for eval_metric in log.results.scores[0].metrics.values():
+        eval_metric.params["metric"]["name"] = "perplexity_per_seq"
+    write_eval_log(log, log.location)
+    aggregate_log, _ = read_files(
+        write_eee(log.location, str(tmp_path / "eee"), OPTIONS)
+    )
+    assert [
+        r["metric_config"]["lower_is_better"]
+        for r in aggregate_log["evaluation_results"]
+    ] == [True, True]
 
 
 @pytest.mark.parametrize(

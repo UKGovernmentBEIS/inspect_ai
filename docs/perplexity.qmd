@@ -16,7 +16,13 @@ Both scorers provide two built-in metrics:
 -   `perplexity_per_token()`: standard corpus-level perplexity weighted by token count. Longer samples contribute proportionally more.
 -   `perplexity_per_seq()`: equal weight per scored sample epoch regardless of length (geometric mean of per-sequence perplexities).
 
-Both metrics declare `scores="unreduced"`, so multi-epoch runs aggregate token counts and log probabilities across all scored sample epochs rather than reducing each sample to its first epoch's metadata. When combined with a reduced metric such as `mean()`, Inspect emits separate reduced and unreduced score entries and makes the reduced metric the default headline even on a single epoch; pass `headline_metric=HeadlineMetric(metric="perplexity_per_token")` to keep perplexity as the headline.
+Both metrics declare `scores="unreduced"`, so multi-epoch runs aggregate token counts and log probabilities across all scored sample epochs rather than reducing each sample to its first epoch's metadata. Standalone `perplexity()` and `target_perplexity()` runs emit `reducer=None` and no `reductions` entry in the eval log, even with a single epoch. Because they declare `scores="unreduced"`, neither metric can be wrapped with [`grouped()`](metrics.qmd#metric-grouping).
+
+When combined with a reduced metric such as `mean()` while epoch reduction is active (including default single-epoch or multi-epoch runs, unlike `Epochs(..., [])`), Inspect emits separate reduced and unreduced score entries and makes the reduced metric the default headline.
+
+To select a perplexity metric as the [headline metric](metrics.qmd#headline-metric), omit `reducer` from `HeadlineMetric` (for example, replace `HeadlineMetric(metric="perplexity_per_token", reducer="mean")` with `HeadlineMetric(metric="perplexity_per_token")`). Because perplexity scores have `reducer=None`, pinning a reducer no longer matches and falls back to the default headline (such as `mean` loss in mixed runs, or `perplexity_per_token` when targeting `perplexity_per_seq` in standalone runs).
+
+In [`evals_df()`](dataframe.qmd#evals), unreduced perplexity metrics do not produce reducer-specific columns (such as `score_perplexity_mean_perplexity_per_token` from multi-reducer runs); read `score_perplexity_perplexity_per_token` and `score_perplexity_perplexity_per_seq` (or `score_target_perplexity_perplexity_per_token` and `score_target_perplexity_perplexity_per_seq` for `target_perplexity()`) instead.
 
 ## Model Provider
 
