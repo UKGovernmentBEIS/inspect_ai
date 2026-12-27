@@ -679,6 +679,40 @@ def test_dataset_empty_string_files_not_resolved(tmp_path: Path) -> None:
     assert sample.sandbox is not None and sample.sandbox.config == ""
 
 
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+@pytest.mark.parametrize("role", ["system", "user", "assistant", "tool"])
+def test_json_dataset_message_metadata(tmp_path: Path, suffix: str, role: str) -> None:
+    nested = {"labels": {"difficulty": "hard"}}
+    record = {
+        "input": [
+            {"role": role, "content": "a", "metadata": nested},
+            {"role": role, "content": "b", "metadata": {}},
+            {"role": role, "content": "c", "metadata": None},
+            {"role": role, "content": "d"},
+        ],
+        "metadata": {"split": "test"},
+    }
+    path = tmp_path / f"messages{suffix}"
+    path.write_text(json_module.dumps([record] if suffix == ".json" else record))
+
+    sample = json_dataset(str(path))[0]
+    assert isinstance(sample.input, list)
+    assert [message.metadata for message in sample.input] == [nested, {}, None, None]
+    assert sample.metadata == {"split": "test"}
+
+
+@pytest.mark.parametrize("metadata", ["invalid", []])
+def test_json_dataset_invalid_message_metadata(
+    tmp_path: Path, metadata: object
+) -> None:
+    message = {"role": "user", "content": "question", "metadata": metadata}
+    path = tmp_path / "messages.jsonl"
+    path.write_text(json_module.dumps({"input": [message]}))
+
+    with pytest.raises(ValidationError, match="metadata"):
+        json_dataset(str(path))
+
+
 def test_dataset_auto_id() -> None:
     dataset = json_dataset(dataset_path("dataset.jsonl"))
     assert all(sample.id is None for sample in dataset)
