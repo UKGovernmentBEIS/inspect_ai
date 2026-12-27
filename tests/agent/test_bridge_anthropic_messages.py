@@ -242,6 +242,7 @@ async def test_responses_reasoning_survives_anthropic_tool_turn(
         content=[reasoning],
         tool_calls=[ToolCall(id="call_1", function="forecast", arguments={})],
     )
+    reply = ChatMessageAssistant.model_validate_json(reply.model_dump_json())
     blocks = [
         cast(ContentBlockParam, block.model_dump(mode="json", exclude_none=True))
         for block in await assistant_message_blocks(reply)
@@ -280,6 +281,32 @@ async def test_anthropic_redacted_thinking_round_trip() -> None:
     assert isinstance(message, ChatMessageAssistant)
     blocks = await assistant_message_blocks(message)
     assert blocks[0].model_dump(exclude_none=True) == block
+
+
+@pytest.mark.parametrize(
+    ("replay", "payload"), [("reasoning", "opaque-payload"), ("signature", "rs_123")]
+)
+@pytest.mark.parametrize("summary", ["", "Checking the forecast."])
+def test_redacted_replay_excludes_summaries(
+    replay: Literal["reasoning", "signature"], payload: str, summary: str
+) -> None:
+    reasoning = ContentReasoning.from_redacted(
+        reasoning="opaque-payload", signature="rs_123", replay=replay
+    )
+    assert reasoning.redacted_replay == payload
+    reasoning.summary = summary
+    assert reasoning.redacted_replay is None
+
+
+async def test_unmarked_redacted_history_keeps_signature() -> None:
+    init_sample_anthropic_assistant_internal()
+    reasoning = ContentReasoning.model_validate_json(
+        '{"type":"reasoning","reasoning":"opaque-payload",'
+        '"signature":"rs_123","redacted":true}'
+    )
+    assert await message_block_params(reasoning) == [
+        {"type": "redacted_thinking", "data": "rs_123"}
+    ]
 
 
 @pytest.mark.parametrize("placeholder", ["[REDACTED]", "***"])

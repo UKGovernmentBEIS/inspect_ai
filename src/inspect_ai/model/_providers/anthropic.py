@@ -181,7 +181,6 @@ from inspect_ai.model._internal import (
     content_internal_tag,
     parse_content_with_internal_blocks,
 )
-from inspect_ai.model._reasoning import RESPONSES_ENCRYPTED_REASONING
 from inspect_ai.model._retry import batch_admin_retry_config
 from inspect_ai.tool import ToolCall, ToolChoice, ToolFunction, ToolInfo
 from inspect_ai.tool._mcp._config import MCPServerConfigHTTP
@@ -6134,16 +6133,9 @@ async def message_block_params(
                         signature=content.reasoning,
                     )
                 ]
-            elif content.redacted and content.signature is not None:
-                from_responses = (
-                    isinstance(content.internal, dict)
-                    and content.internal.get(RESPONSES_ENCRYPTED_REASONING) is True
-                )
+            elif (payload := content.redacted_replay) is not None:
                 return [
-                    RedactedThinkingBlockParam(
-                        type="redacted_thinking",
-                        data=content.reasoning if from_responses else content.signature,
-                    )
+                    RedactedThinkingBlockParam(type="redacted_thinking", data=payload)
                 ]
 
         # if it's not in there then this is reasoning that is coming from another
