@@ -502,3 +502,9 @@
     MCP server for launching, monitoring, comparing and debugging Inspect evals from Claude and other MCP clients. Compares two runs with paired per-sample differences, a confidence interval and a p-value, and asks for confirmation before expensive launches.
   author: "[Balajee K](https://github.com/balajeekalyan)"
   categories: ["Tooling"]
+
+- name: "[grader-check](https://github.com/tunassahin/grader-check)"
+  description: |
+    Scorer for numeric answers with units. If the target is 87.97 N·m, it accepts 0.088 kN·m and marks 87.97 kN·m as incorrect. Replies it can't settle, such as two different answers, are counted in a separate `unclear` metric.
+  author: "[Tuna Şahin](https://github.com/tunassahin)"
+  categories: ["Analysis"]
