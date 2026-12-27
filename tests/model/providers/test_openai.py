@@ -1361,6 +1361,67 @@ def test_chat_completions_effort_the_model_does_not_take(
     assert mock_warn.called is (expected is None)
 
 
+@pytest.mark.parametrize("model_name", ["gpt-oss-120b", "bedrock/gpt-oss-120b"])
+def test_chat_completions_sends_effort_to_gpt_oss(model_name: str) -> None:
+    from unittest.mock import patch
+
+    with patch("inspect_ai.model._providers.openai_completions.warn_once") as mock_warn:
+        params = _chat_completions_params(model_name, reasoning_effort="high")
+
+    assert params["reasoning_effort"] == "high"
+    assert not mock_warn.called
+
+
+def test_chat_completions_drops_effort_for_older_gpt_with_warning() -> None:
+    from unittest.mock import patch
+
+    with patch("inspect_ai.model._providers.openai_completions.warn_once") as mock_warn:
+        params = _chat_completions_params("gpt-4.1", reasoning_effort="high")
+
+    assert "reasoning_effort" not in params
+    assert any("reasoning_effort" in call.args[1] for call in mock_warn.call_args_list)
+
+
+async def test_openai_gpt_oss_chat_completions_sends_reasoning_effort() -> None:
+    bodies: list[dict[str, Any]] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        assert request.url.path == "/v1/chat/completions"
+        bodies.append(json.loads(request.content))
+        return httpx2.Response(
+            200,
+            json={
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-oss-120b",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+            request=request,
+        )
+
+    async with get_model(
+        "openai/gpt-oss-120b",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
+        memoize=False,
+    ) as model:
+        await model.generate(
+            [ChatMessageUser(content="hi")],
+            config=GenerateConfig(reasoning_effort="high"),
+        )
+
+    assert len(bodies) == 1
+    assert bodies[0]["reasoning_effort"] == "high"
+
+
 @pytest.mark.parametrize(
     "model_name,effort",
     [

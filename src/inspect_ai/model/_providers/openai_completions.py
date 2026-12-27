@@ -227,11 +227,17 @@ def completion_params_completions(
     if "parallel_tool_calls" in params.keys() and openai_api.is_o_series():
         del params["parallel_tool_calls"]
 
-    # remove reasoning_effort if not supported
+    # remove reasoning_effort if not supported (gpt-oss takes it)
     if "reasoning_effort" in params.keys() and (
-        openai_api.is_gpt() and not openai_api.is_gpt_5()
+        openai_api.is_gpt()
+        and not openai_api.is_gpt_5()
+        and not openai_api.is_gpt_oss()
     ):
         del params["reasoning_effort"]
+        warn_once(
+            logger,
+            f"Model '{openai_api.service_model_name()}' does not support 'reasoning_effort'; ignoring it.",
+        )
 
     effort = params.pop("reasoning_effort", None)
     if effort is not None:
