@@ -747,13 +747,24 @@ async def test_numeric_near_miss_scores_incorrect_with_unchanged_answer() -> Non
         ("Это неверно", "верно", "end", False),
         ("Это неверно", "верно", "any", False),
         ("неверно", "верно", "any", False),
-        ("верно2", "верно", "begin", False),
         ("мой_верно", "верно", "end", False),
         # a standalone Cyrillic label still matches
         ("верно", "верно", "end", True),
         ("Это верно", "верно", "end", True),
         ("Это верно.", "верно", "end", True),
         ("верно, потому что посылки верны", "верно", "begin", True),
+        # a digit next to a letter does not split a word or a number,
+        # so a unit written against the number still matches
+        ("The weight is 60kg", "60", "any", True),
+        ("60kg", "60", "begin", True),
+        ("The distance is 5km", "km", "end", True),
+        ("5km", "km", "any", True),
+        ("верно2", "верно", "begin", True),
+        # splitting a number or a word still does not match
+        ("The weight is 160kg", "60", "any", False),
+        ("The weight is 60.5kg", "60", "any", False),
+        ("The distance is 5kms", "km", "any", False),
+        ("valid_2", "valid", "begin", False),
         # a target in a script written without spaces can still be
         # found inside a longer string
         ("答案是巴黎", "巴黎", "end", True),

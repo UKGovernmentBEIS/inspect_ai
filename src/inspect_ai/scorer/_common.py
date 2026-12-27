@@ -144,8 +144,19 @@ def _is_cased_letter(char: str) -> bool:
     return char.isalpha() and char.lower() != char.upper()
 
 
-def _is_word_continuation(char: str) -> bool:
-    return char == "_" or char.isdigit() or _is_cased_letter(char)
+def _splits_word_or_number(edge: str, neighbour: str) -> bool:
+    # A match is blocked only where it would split two letters or a
+    # number. A digit next to a letter is not a split: "60kg" still
+    # matches a target of "60", and "5km" still matches "km", as both
+    # are correct answers with the unit written against the number.
+    # An underscore joins the characters on either side, so it blocks
+    # next to a letter, a digit or another underscore.
+    if edge == "_" or neighbour == "_":
+        other = neighbour if edge == "_" else edge
+        return other == "_" or other.isdigit() or _is_cased_letter(other)
+    if _is_cased_letter(edge) and _is_cased_letter(neighbour):
+        return True
+    return edge.isdigit() and neighbour.isdigit()
 
 
 def _match_text_at_boundary(
@@ -156,10 +167,14 @@ def _match_text_at_boundary(
     A plain suffix, prefix or substring test grades the wrong label as
     correct when one label is the tail of another: "invalid" ends with
     "valid", and "disagree" contains "agree". It likewise accepts "160%"
-    for a target of "60%". So on each side where the target begins or ends
-    with a cased letter or underscore, the match may not be immediately
-    continued by a cased letter, digit or underscore, and where it begins
-    or ends with a digit it may not continue a digit run or decimal either.
+    for a target of "60%". So a match may not split two cased letters or
+    a number: where the target begins or ends with a cased letter, the
+    neighbouring character may not be a cased letter, and where it begins
+    or ends with a digit, the neighbour may not be a digit or continue a
+    decimal. A digit next to a letter does not block the match, so
+    "60kg" still matches a target of "60" and "5km" still matches "km".
+    An underscore joins the characters on either side and blocks next
+    to a letter, a digit or another underscore.
 
     Only cased letters count towards a word boundary, so a target in a
     script written without spaces can still be found inside a longer
@@ -192,12 +207,10 @@ def _has_boundary_before(value: str, target: str, start: int) -> bool:
         return True
     first = target[0]
     previous = value[start - 1]
+    if _splits_word_or_number(first, previous):
+        return False
     if first.isdigit():
-        if previous.isdecimal():
-            return False
         return not (previous in ".," and start >= 2 and value[start - 2].isdecimal())
-    if _is_cased_letter(first) or first == "_":
-        return not _is_word_continuation(previous)
     return True
 
 
@@ -206,14 +219,12 @@ def _has_boundary_after(value: str, target: str, end: int) -> bool:
         return True
     last = target[-1]
     following = value[end]
+    if _splits_word_or_number(last, following):
+        return False
     if last.isdigit():
-        if _is_word_continuation(following):
-            return False
         return not (
             following in ".," and end + 1 < len(value) and value[end + 1].isdecimal()
         )
-    if _is_cased_letter(last) or last == "_":
-        return not _is_word_continuation(following)
     return True
 
 
