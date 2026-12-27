@@ -514,6 +514,12 @@
   author: "[kaustubhneemkar](https://github.com/kaustubhneemkar)"
   categories: ["Analysis"]
 
+- name: "[Evidence Audit](https://github.com/DeepNeuron/open-recursion/tree/main/integrations/inspect_ai)"
+  description: |
+    Compares two Inspect logs against a separate answer key. Shows which exact-match scores change and whether the winner changes. Withholds the ranking if either run lacks a usable score for any planned sample and epoch.
+  author: "[Open Recursion](https://github.com/DeepNeuron/open-recursion)"
+  categories: ["Analysis"]
+
 - name: "[SparkRay Model API](https://github.com/sparkray-ai/inspect-sparkray)"
   description: |
     Model API provider (sparkray/<model>) and read-only catalog and USD quoting tools for SparkRay's OpenAI-compatible inference endpoint and multimodal API, with direct USD pay-as-you-go metering.
