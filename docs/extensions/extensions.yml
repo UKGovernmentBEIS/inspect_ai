@@ -509,6 +509,11 @@
   author: "[Tuna Şahin](https://github.com/tunassahin)"
   categories: ["Analysis"]
 
+- name: "[Inspect Trace Audit](https://github.com/kaustubhneemkar/inspect-trace-audit)"
+  description: Compare model refusals with trace annotations and log per-sample flags to JSONL.
+  author: "[kaustubhneemkar](https://github.com/kaustubhneemkar)"
+  categories: ["Analysis"]
+
 - name: "[Evidence Audit](https://github.com/DeepNeuron/open-recursion/tree/main/integrations/inspect_ai)"
   description: |
     Compares two Inspect logs against a separate answer key. Shows which exact-match scores change and whether the winner changes. Withholds the ranking if either run lacks a usable score for any planned sample and epoch.
