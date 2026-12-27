@@ -213,8 +213,17 @@ def _is_currency_symbol(c: str) -> bool:
     return unicodedata.category(c) == "Sc"
 
 
-def _skip_back(value: str, start: int, chars: str) -> int:
-    while start and value[start - 1] in chars:
+def _skip_back(
+    value: str, start: int, *, whitespace: Literal["all", "inline"] | None = None
+) -> int:
+    """Skip emphasis and the same Unicode whitespace as the amount patterns."""
+    while start:
+        char = value[start - 1]
+        if char not in "*_":
+            if whitespace is None or not char.isspace():
+                break
+            if whitespace == "inline" and char in "\r\n":
+                break
         start -= 1
     return start
 
@@ -228,13 +237,13 @@ def _allows_amount_prefix(value: str, start: int, bare_only: bool) -> bool:
     one. With `bare_only` (the answer left out the target's `$`, `€` or
     `£`), any currency in front of the amount also blocks the match.
     """
-    pos = _skip_back(value, start, "*_" + string.whitespace)
+    pos = _skip_back(value, start, whitespace="all")
     has_symbol = pos > 0 and _is_currency_symbol(value[pos - 1])
     if has_symbol:
         pos -= 1
         if pos and value[pos - 1] == "\\":
             pos -= 1
-    letters_end = _skip_back(value, pos, "*_ \t\u00a0") if has_symbol else pos
+    letters_end = _skip_back(value, pos, whitespace="inline") if has_symbol else pos
     letters = _LETTER_PREFIX.search(value, max(0, letters_end - 4), letters_end)
     if letters:
         # region letters on a dollar sign ("US$") or a known code ("USD")
@@ -244,7 +253,7 @@ def _allows_amount_prefix(value: str, start: int, bare_only: bool) -> bool:
         pos = letters.start()
     else:
         is_code = False
-    pos = _skip_back(value, pos, "*_")
+    pos = _skip_back(value, pos)
     # Any letters count for the sign: a minus right before a word is never
     # a hyphen ("x-5"), so "-XYZ 5" is a negative amount.
     signed = (
