@@ -519,3 +519,9 @@
     Compares two Inspect logs against a separate answer key. Shows which exact-match scores change and whether the winner changes. Withholds the ranking if either run lacks a usable score for any planned sample and epoch.
   author: "[Open Recursion](https://github.com/DeepNeuron/open-recursion)"
   categories: ["Analysis"]
+
+- name: "[PopNow Model API](https://github.com/popnow-ai/inspect-popnow)"
+  description: |
+    Model API provider (`popnow/<publisher>/<model>/chat`) and multimodal tools for PopNow's OpenAI-compatible inference and media API (`inspect-popnow`).
+  author: "[PopNow](https://popnow.ai)"
+  categories: ["Tooling"]
