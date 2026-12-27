@@ -35,6 +35,7 @@ from ._edit import (
     invalidate_samples,
     uninvalidate_samples,
 )
+from ._epoch import EffectiveEpochReducer, effective_epoch_reducer
 from ._file import (
     EvalLogInfo,
     WriteEvalLogResult,
@@ -160,6 +161,8 @@ __all__ = [
     "HeadlineMetric",
     "ResolvedHeadlineMetric",
     "headline_metric",
+    "EffectiveEpochReducer",
+    "effective_epoch_reducer",
     "Transcript",
     "TranscriptHistory",
     "TranscriptHistoryUnavailableError",
