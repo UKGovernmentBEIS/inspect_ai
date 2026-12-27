@@ -721,3 +721,46 @@ async def test_numeric_near_miss_scores_incorrect_with_unchanged_answer() -> Non
     assert result is not None
     assert result.text == INCORRECT
     assert result.answer == "1.875e+05"
+
+
+@pytest.mark.parametrize(
+    "value,target,location,expected",
+    [
+        # one label is the tail of the other, so a plain endswith or
+        # substring test grades the wrong label as correct
+        ("invalid", "valid", "end", False),
+        ("So the answer is invalid.", "valid", "end", False),
+        ("untrue", "true", "end", False),
+        ("disagree", "agree", "any", False),
+        ("validity", "valid", "begin", False),
+        ("validity", "valid", "any", False),
+        ("my_valid", "valid", "end", False),
+        # the label itself still matches, including with punctuation
+        ("valid", "valid", "end", True),
+        ("Answer: valid.", "valid", "end", True),
+        ("So the answer is valid.", "valid", "end", True),
+        ("valid, because the premises hold", "valid", "begin", True),
+        ("the argument is valid overall", "valid", "any", True),
+        ("invalid", "invalid", "end", True),
+        # exact is unchanged
+        ("invalid", "valid", "exact", False),
+        ("valid", "valid", "exact", True),
+    ],
+)
+def test_text_match_does_not_split_a_word(
+    value: str,
+    target: str,
+    location: Literal["begin", "end", "any", "exact"],
+    expected: bool,
+) -> None:
+    assert match_str(value, target, location=location)[1] is expected
+
+
+@pytest.mark.anyio
+async def test_suffix_label_scores_incorrect() -> None:
+    scorer = match()
+    state = simple_task_state(model_output="invalid")
+    result = await scorer(state, Target(["valid"]))
+
+    assert result is not None
+    assert result.text == INCORRECT

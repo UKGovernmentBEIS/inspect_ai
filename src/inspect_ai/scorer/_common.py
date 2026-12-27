@@ -117,18 +117,13 @@ def match_str(
         v = strip_punctuation(v)
         t = strip_punctuation(t)
 
-    if numeric and t:
-        return answer, _match_text_at_number_boundary(v, t, location)
-
-    # comparisons
-    if location == "begin":
-        return answer, v.startswith(t)
-    elif location == "end":
-        return answer, v.endswith(t)
-    elif location == "exact":
+    if location == "exact":
         return answer, v == t
-    else:
-        return answer, t in v
+    if not t:
+        # Preserve the long-standing behaviour for a target that normalizes
+        # to empty (for example "."): it is contained in any value.
+        return answer, True
+    return answer, _match_text_at_boundary(v, t, location)
 
 
 # Sentence/enclosing punctuation only, including the full-width forms of
@@ -142,19 +137,35 @@ def match_str(
 _NUMERIC_PUNCTUATION_TRIM = "!?:;()[]{}'\"`！？：；（）［］｛｝＇＂｀。「」『』【】"
 
 
-def _match_text_at_number_boundary(
+def _match_text_at_boundary(
     value: str, target: str, location: Literal["begin", "end", "any", "exact"]
 ) -> bool:
-    """Match a non-numeric target under `numeric=True` without splitting a number.
+    """Match a text target without splitting a word or a number.
 
-    A target such as "60%" is compared as text, but a plain suffix, prefix or
-    substring test would accept "160%" (or "5%" in "25"), so the match may not
-    continue a digit run or decimal on the side where the target has a digit.
+    A plain suffix, prefix or substring test grades the wrong label as
+    correct when one label is the tail of another: "invalid" ends with
+    "valid", and "disagree" contains "agree". It likewise accepts "160%"
+    for a target of "60%". So on each side where the target begins or ends
+    with a letter, digit or underscore, the match may not be immediately
+    continued by another such character, and where it begins or ends with
+    a digit it may not continue a digit run or decimal either.
+
+    The continuation check is limited to ASCII word characters so that a
+    target in a script written without spaces can still be found inside a
+    longer string, where a word boundary is not defined by spacing.
     """
     if location == "exact":
         return value == target
-    before = r"(?<!\d)(?<!\d[.,])" if target[0].isdigit() else ""
-    after = r"(?![.,]?\d)" if target[-1].isdigit() else ""
+    before = ""
+    if target[0].isdigit():
+        before = r"(?<!\d)(?<!\d[.,])"
+    elif target[0].isalnum() or target[0] == "_":
+        before = r"(?<![A-Za-z0-9_])"
+    after = ""
+    if target[-1].isdigit():
+        after = r"(?![.,]?\d)(?![A-Za-z_])"
+    elif target[-1].isalnum() or target[-1] == "_":
+        after = r"(?![A-Za-z0-9_])"
     pattern = before + re.escape(target) + after
     if location == "begin":
         return re.match(pattern, value) is not None
