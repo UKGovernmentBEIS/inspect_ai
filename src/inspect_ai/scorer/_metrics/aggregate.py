@@ -47,6 +47,11 @@ def aggregate(
     would raise on). This matches the `Score.unscored()` / NaN sentinel used
     elsewhere in the framework.
 
+    The aggregated metric receives the scores `agg` declares with
+    `@metric(scores=...)`: for a `scores="unreduced"` metric (e.g.
+    `frequency()`), every epoch's scores, so a missing key is handled
+    per epoch.
+
     Args:
        key: Field to extract from each sample's dict-valued `Score.value`.
        agg: Metric to apply to the extracted values.

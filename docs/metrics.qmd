@@ -451,4 +451,4 @@ By default `scores="auto"` so metrics receive reduced scores unless epoch reduce
 
 For example, `frequency()` declares `scores="unreduced"` because it reports the distribution of categorical outcomes across all scored observations.
 
-`grouped()` and `aggregate()` take the mode of the metric they wrap, so `grouped(frequency(), "category")` receives raw sample-epoch scores and `grouped(accuracy(), "category")` receives reduced scores. A custom metric that calls another metric itself receives the scores its own `@metric` decorator declares.
+`grouped()` and `aggregate()` take the mode of the metric they wrap, so `grouped(frequency(), "category")` receives raw sample-epoch scores and `grouped(accuracy(), "category")` receives reduced scores. A custom metric that calls another metric itself receives the scores its own `@metric` decorator declares. A custom `@metric` function that returns `grouped(...)` or `aggregate(...)` takes the wrapped metric's mode unless it declares `scores="reduced"` or `scores="unreduced"`.
