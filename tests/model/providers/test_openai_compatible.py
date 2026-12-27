@@ -1518,3 +1518,14 @@ def test_openrouter_resolve_stream_declines_reasoning() -> None:
         assert thinking.resolve_stream(GenerateConfig()) is False
         # reasoning explicitly disabled wins over effort/tokens
         assert openrouter_api(reasoning_enabled=False).resolve_stream(effort) is True
+
+
+def test_openai_compatible_does_not_forward_top_k() -> None:
+    api = OpenAICompatibleAPI(
+        model_name="openai-api/custom/my-model",
+        api_key="test",
+        base_url="https://example.com/v1",
+    )
+    params = api.completion_params(GenerateConfig(top_k=50), tools=False)
+    assert "top_k" not in params
+    assert "extra_body" not in params

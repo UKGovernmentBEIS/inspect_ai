@@ -399,6 +399,15 @@ class SGLangAPI(OpenAICompatibleAPI):
         # a restarted server may be serving a different max_model_len
         self._reset_context_window_discovery()
 
+    @override
+    def completion_params(self, config: GenerateConfig, tools: bool) -> dict[str, Any]:
+        params = super().completion_params(config, tools)
+        if config.top_k is not None:
+            extra_body: dict[str, Any] = dict(params.get("extra_body") or {})
+            extra_body.setdefault("top_k", config.top_k)
+            params["extra_body"] = extra_body
+        return params
+
     async def generate(
         self,
         input: list[ChatMessage],

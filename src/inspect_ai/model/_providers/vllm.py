@@ -679,6 +679,15 @@ class VLLMAPI(OpenAICompatibleAPI):
     # -- generation ----------------------------------------------------------
 
     @override
+    def completion_params(self, config: GenerateConfig, tools: bool) -> dict[str, Any]:
+        params = super().completion_params(config, tools)
+        if config.top_k is not None:
+            extra_body: dict[str, Any] = dict(params.get("extra_body") or {})
+            extra_body.setdefault("top_k", config.top_k)
+            params["extra_body"] = extra_body
+        return params
+
+    @override
     async def messages_to_openai(
         self, input: list[ChatMessage]
     ) -> list[ChatCompletionMessageParam]:

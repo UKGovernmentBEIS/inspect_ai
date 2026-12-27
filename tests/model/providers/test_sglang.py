@@ -12,7 +12,7 @@ import httpx2
 import pytest
 from openai import DefaultAsyncHttpxClient
 
-from inspect_ai.model import get_model, get_model_info
+from inspect_ai.model import GenerateConfig, get_model, get_model_info
 from inspect_ai.model._model_data.model_data import ModelInfo
 from inspect_ai.model._model_info import _get_model_info_direct, set_model_info
 from inspect_ai.model._providers.openai_compatible import OpenAICompatibleAPI
@@ -71,7 +71,12 @@ def _stub_sglang_server(
     *,
     include_v1_suffix: bool = True,
 ) -> Iterator[tuple[str, dict[str, Any]]]:
-    records: dict[str, Any] = {"models": 0, "completions": 0, "paths": []}
+    records: dict[str, Any] = {
+        "models": 0,
+        "completions": 0,
+        "paths": [],
+        "requests": [],
+    }
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, payload: dict[str, Any], status: int = 200) -> None:
@@ -95,7 +100,9 @@ def _stub_sglang_server(
 
         def do_POST(self) -> None:
             records["paths"].append(self.path)
-            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if body:
+                records["requests"].append(json.loads(body))
             if not self.path.endswith("/chat/completions"):
                 self._send({"error": f"unexpected path {self.path}"}, status=404)
                 return
@@ -660,3 +667,61 @@ def test_sglang_started_server_key_survives_an_api_key_hook(
     assert api.api_key == key
     api._apply_api_key_overrides()
     assert api.api_key == key
+
+
+def test_sglang_completion_params_top_k() -> None:
+    api = SGLangAPI(
+        model_name="org/model",
+        base_url="http://localhost:30000/v1",
+        api_key="stub",
+    )
+
+    params = api.completion_params(GenerateConfig(top_k=50), tools=False)
+    assert params["extra_body"] == {"top_k": 50}
+
+    # explicit extra_body["top_k"] takes precedence over config.top_k
+    params_override = api.completion_params(
+        GenerateConfig(top_k=50, extra_body={"top_k": 20, "min_p": 0.05}),
+        tools=False,
+    )
+    assert params_override["extra_body"] == {"top_k": 20, "min_p": 0.05}
+
+    # top_k=None does not add top_k or extra_body
+    params_none = api.completion_params(GenerateConfig(top_k=None), tools=False)
+    assert "extra_body" not in params_none
+
+    params_none_with_extra = api.completion_params(
+        GenerateConfig(top_k=None, extra_body={"min_p": 0.05}),
+        tools=False,
+    )
+    assert params_none_with_extra["extra_body"] == {"min_p": 0.05}
+
+
+@pytest.mark.anyio
+async def test_sglang_top_k_forwarded_in_http_request(
+    isolated_model_registry: None,
+) -> None:
+    name = "acme/sglang-top-k"
+    with _stub_sglang_server(name, max_model_len=4096) as (base_url, records):
+        model = get_model(
+            f"sglang/{name}", base_url=base_url, api_key="stub", memoize=False
+        )
+        try:
+            await model.generate(
+                "hello",
+                config=GenerateConfig(top_k=50, top_p=0.9, temperature=0.7),
+            )
+            await model.generate(
+                "hello",
+                config=GenerateConfig(top_k=50, extra_body={"top_k": 20}),
+            )
+            await model.generate("hello", config=GenerateConfig(top_k=None))
+        finally:
+            await model.api.aclose()
+
+        req_forwarded, req_override, req_none = records["requests"]
+        assert req_forwarded["top_k"] == 50
+        assert req_forwarded["top_p"] == 0.9
+        assert req_forwarded["temperature"] == 0.7
+        assert req_override["top_k"] == 20
+        assert "top_k" not in req_none

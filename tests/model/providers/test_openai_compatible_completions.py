@@ -140,6 +140,49 @@ def test_missing_service_prefix_raises() -> None:
         )
 
 
+async def test_openai_compatible_completions_does_not_forward_top_k() -> None:
+    import json
+
+    import httpx2
+    from openai import DefaultAsyncHttpxClient
+
+    captured_bodies: list[dict[str, object]] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        captured_bodies.append(json.loads(request.content))
+        return httpx2.Response(
+            200,
+            json={
+                "id": "cmpl-response",
+                "object": "text_completion",
+                "created": 0,
+                "model": "some-model",
+                "choices": [{"index": 0, "text": "hi", "finish_reason": "stop"}],
+            },
+            request=request,
+        )
+
+    model = get_model(
+        "openai-api-completions/mysvc/some-model",
+        api_key="test-key",
+        base_url="http://test/v1",
+        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
+        memoize=False,
+    )
+    try:
+        await model.api.generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(max_tokens=1, top_k=50),
+        )
+    finally:
+        await model.api.aclose()
+
+    assert len(captured_bodies) == 1
+    assert "top_k" not in captured_bodies[0]
+
+
 @pytest.mark.anyio
 @skip_if_github_action
 @skip_if_no_vllm

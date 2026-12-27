@@ -15,6 +15,7 @@ implementation in :mod:`.openai_compatible_completions` (also used by the
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from typing_extensions import override
 
@@ -69,4 +70,8 @@ class VLLMCompletionsAPI(VLLMAPI):
         # resolve before server startup so bad input fails without GPU work
         prompt = resolve_completions_prompt(input, "vllm-completions")
         await self._ensure_server_started()
+        if config.top_k is not None:
+            extra_body: dict[str, Any] = dict(config.extra_body or {})
+            extra_body.setdefault("top_k", config.top_k)
+            config = config.model_copy(update={"extra_body": extra_body})
         return await generate_raw_completions(self, prompt, config)
