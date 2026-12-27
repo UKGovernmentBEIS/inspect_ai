@@ -1,5 +1,6 @@
 import os
 import sys
+from contextlib import ExitStack
 from typing import Callable, TextIO
 
 import anyio
@@ -100,6 +101,31 @@ def test_textual_input_screen_shows_prompt_inside_capture(
     assert "before the screen" in capture.get()
     assert "after the screen" in capture.get()
     assert ("prompt" in capture.get()) != changed
+
+
+def test_input_screens_closed_out_of_order_keep_the_callers_capture(
+    fresh_display: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from inspect_ai._display.core.display import TaskScreen
+
+    monkeypatch.setattr(display_rich, "_reconfigure_in_place", True)
+    console = rich.get_console()
+    screen = TaskScreen()
+    with console.capture() as capture:
+        console.print("before the screens")
+        with ExitStack() as last, ExitStack() as first:
+            first.enter_context(screen.input_screen(record_event=False))
+            last.enter_context(screen.input_screen(record_event=False))
+            first.close()
+            console.print("prompt")
+            assert "prompt" in capsys.readouterr().out
+        console.print("after the screens")
+
+    captured = capture.get()
+    assert "before the screens" in captured and "after the screens" in captured
+    assert "prompt" not in captured
 
 
 @pytest.mark.parametrize("record_event", [True, False])
@@ -448,6 +474,115 @@ async def test_rich_input_screen_closed_during_setup_draws_after_setup(
     _assert_output_kept(output, "TASK TOP" if transient else "Task running")
 
 
+async def test_rich_input_screen_stops_the_task_display_while_it_is_up(
+    fresh_display: None,
+) -> None:
+    display = RichDisplay()
+    async with display.task_screen([], parallel=False) as screen:
+        assert display.live is not None and display.live.is_started
+        with screen.input_screen(transient=True, record_event=False):
+            assert not display.live.is_started
+        assert display.live.is_started
+        assert display.live.vertical_overflow == "ellipsis"
+
+
+@pytest.mark.parametrize("outer_closes_first", [False, True])
+@pytest.mark.parametrize("changed", [False, True])
+async def test_rich_overlapping_input_screens_keep_the_task_display_down(
+    fresh_display: None,
+    monkeypatch: pytest.MonkeyPatch,
+    changed: bool,
+    outer_closes_first: bool,
+) -> None:
+    from inspect_ai.event import InputEvent
+    from inspect_ai.log._transcript import Transcript, init_transcript, transcript
+
+    monkeypatch.setattr(display_rich, "_reconfigure_in_place", changed)
+    answers = iter(["outer answer", "inner answer"])
+    monkeypatch.setattr("builtins.input", lambda *args: next(answers))
+    console_input = Console.input
+    init_transcript(Transcript())
+    display = RichDisplay()
+    async with display.task_screen([], parallel=False) as screen:
+        live = display.live
+        assert live is not None
+        console = live.console
+        console.record = True
+        console.print("caller")
+        with ExitStack() as last, ExitStack() as first:
+            outer, inner = (first, last) if outer_closes_first else (last, first)
+            outer.enter_context(screen.input_screen(transient=True))
+            console.input("outer prompt")
+            inner.enter_context(screen.input_screen(transient=True))
+            assert not live.is_started
+            console.input("inner prompt")
+            first.close()
+            assert not live.is_started
+            assert console.record
+            console.print("last line")
+        assert live.is_started
+        assert console.record == changed
+        if changed:
+            recorded = console.export_text()
+            assert "caller" in recorded and "outer answer" in recorded
+            assert "inner" not in recorded
+
+    assert Console.input is console_input
+    inputs = [
+        event.input
+        for event in transcript().history.resident_events
+        if isinstance(event, InputEvent)
+    ]
+    [outer_input, inner_input] = inputs if outer_closes_first else reversed(inputs)
+    assert outer_input.count("outer answer") == 1 and "inner" not in outer_input
+    assert inner_input.count("inner answer") == 1 and "outer" not in inner_input
+    assert ("last line" in inner_input) == outer_closes_first
+    assert ("last line" in outer_input) != outer_closes_first
+    assert ("caller" in outer_input) != changed
+
+
+@pytest.mark.parametrize("outer_closes_first", [False, True])
+async def test_rich_overlapping_input_screens_restore_the_console_width(
+    fresh_display: None, outer_closes_first: bool
+) -> None:
+    display = RichDisplay()
+    async with display.task_screen([], parallel=False) as screen:
+        console = rich.get_console()
+        full_width = console.width
+        with ExitStack() as last, ExitStack() as first:
+            outer, inner = (first, last) if outer_closes_first else (last, first)
+            outer.enter_context(screen.input_screen(width=80, record_event=False))
+            assert console.width == 80
+            inner.enter_context(screen.input_screen(width=60, record_event=False))
+            assert console.width == 60
+            first.close()
+            assert console.width == (60 if outer_closes_first else 80)
+        assert console.width == full_width
+
+
+@pytest.mark.parametrize("transient", [True, False])
+async def test_rich_setup_that_ends_during_an_input_screen_starts_nothing(
+    fresh_display: None, transient: bool
+) -> None:
+    display = RichDisplay()
+    async with display.task_screen([], parallel=False) as screen:
+        assert display.live is not None and display.screen is not None
+        if not transient:
+            with screen.input_screen(transient=False, record_event=False):
+                pass
+            assert display.screen.status_started
+        with ExitStack() as stack:
+            with display.suspend_task_app():
+                stack.enter_context(
+                    screen.input_screen(transient=transient, record_event=False)
+                )
+            assert not display.live.is_started
+            assert not display.screen.status_started
+        assert display.live.is_started == transient
+        assert display.screen.status_started == (not transient)
+        assert display.live.vertical_overflow == "ellipsis"
+
+
 class _OutputWidget:
     """Stands in for the ipywidgets Output that a notebook Live renders into."""
 
@@ -474,11 +609,10 @@ class _OutputWidget:
         self.closed = True
 
 
-@pytest.mark.anyio
-async def test_rich_setup_keeps_the_notebook_output_widget(
+@pytest.fixture
+def notebook_display(
     fresh_display: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """In a notebook, setup leaves the task display's output widget open."""
+) -> RichDisplay:
     import types
 
     ipywidgets = types.ModuleType("ipywidgets")
@@ -489,6 +623,32 @@ async def test_rich_setup_keeps_the_notebook_output_widget(
 
     display = RichDisplay()
     monkeypatch.setattr(rich, "_console", Console(force_jupyter=True))
+    return display
+
+
+async def test_rich_input_screen_keeps_the_notebook_output_widget(
+    notebook_display: RichDisplay,
+) -> None:
+    async with notebook_display.task_screen([], parallel=False) as screen:
+        live = notebook_display.live
+        assert live is not None
+        live.update("TASK", refresh=True)
+        with screen.input_screen(transient=True, record_event=False):
+            assert live.is_started
+        live.update("TASK 2", refresh=True)
+
+    [widget] = _OutputWidget.created
+    assert not widget.closed
+    assert widget.uses_after_close == 0
+    assert widget.uses >= 3
+
+
+@pytest.mark.anyio
+async def test_rich_setup_keeps_the_notebook_output_widget(
+    notebook_display: RichDisplay,
+) -> None:
+    """In a notebook, setup leaves the task display's output widget open."""
+    display = notebook_display
     async with display.task_screen([], parallel=False):
         assert display.live is not None
         display.live.update("TASK", refresh=True)

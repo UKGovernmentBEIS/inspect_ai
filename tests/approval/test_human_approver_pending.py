@@ -8,9 +8,9 @@ own event only once the approval resolves. Kept around the dispatch in
 long as somebody is looking at the prompt.
 """
 
-import asyncio
 from typing import Any
 
+import anyio
 import pytest
 
 from inspect_ai.approval._approval import Approval
@@ -53,7 +53,7 @@ async def test_an_in_proc_approval_marks_the_sample_as_waiting(
 
     _no_acp(monkeypatch)
     seen: list[tuple[PendingInteraction, ...]] = []
-    held = asyncio.Event()
+    held = anyio.Event()
 
     async def panel(*args: object, **kwargs: object) -> Approval:
         if surface == "console":
@@ -62,7 +62,7 @@ async def test_an_in_proc_approval_marks_the_sample_as_waiting(
         await held.wait()
         return Approval(decision="approve")
 
-    def console(*args: object, **kwargs: object) -> Approval:
+    async def console(*args: object, **kwargs: object) -> Approval:
         seen.append(sample.pending_interactions)
         return Approval(decision="approve")
 
@@ -78,6 +78,42 @@ async def test_an_in_proc_approval_marks_the_sample_as_waiting(
     ((pending,),) = seen
     assert (pending.kind, pending.subject) == ("approval", "bash")
     # ...and cleared once the answer is in
+    assert sample.pending_interactions == ()
+
+
+async def test_cancelled_console_approval_clears_the_pending_interaction(
+    monkeypatch: pytest.MonkeyPatch, sample: _PendingSample
+) -> None:
+    from inspect_ai._display.core.active import clear_task_screen, init_task_screen
+    from inspect_ai._display.core.display import TaskScreen
+    from inspect_ai.approval._human import approver as approver_module
+    from inspect_ai.approval._human import console as console_module
+
+    waiting = anyio.Event()
+
+    async def panel(*args: object, **kwargs: object) -> Approval:
+        raise NotImplementedError
+
+    async def read() -> str:
+        waiting.set()
+        await anyio.sleep_forever()
+        pytest.fail("The console should have been cancelled")
+
+    _no_acp(monkeypatch)
+    monkeypatch.setattr(approver_module, "panel_approval", panel)
+    monkeypatch.setattr(console_module, "_read_stdin_line", read)
+    call = ToolCall(id="t1", function="bash", arguments={})
+    init_task_screen(TaskScreen())
+    try:
+        async with anyio.create_task_group() as group:
+            group.start_soon(human_approver(), "Run it?", call, ToolCallView(), [])
+            await waiting.wait()
+            [pending] = sample.pending_interactions
+            assert (pending.kind, pending.subject) == ("approval", "bash")
+            group.cancel_scope.cancel()
+    finally:
+        clear_task_screen()
+
     assert sample.pending_interactions == ()
 
 
@@ -119,12 +155,11 @@ async def test_an_approval_outside_a_sample_is_not_recorded_anywhere(
     async def panel(*args: object, **kwargs: object) -> Approval:
         raise NotImplementedError
 
+    async def console(*args: object, **kwargs: object) -> Approval:
+        return Approval(decision="approve")
+
     monkeypatch.setattr(approver_module, "panel_approval", panel)
-    monkeypatch.setattr(
-        approver_module,
-        "console_approval",
-        lambda *a, **k: Approval(decision="approve"),
-    )
+    monkeypatch.setattr(approver_module, "console_approval", console)
 
     result = await human_approver()(
         "run it?", ToolCall(id="t1", function="bash", arguments={}), ToolCallView(), []

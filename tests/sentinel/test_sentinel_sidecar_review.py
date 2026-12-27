@@ -12,9 +12,12 @@ the same way. The first tests check that a call with no sidecar is unchanged.
 
 import asyncio
 import contextlib
+import io
 import json
 import math
+import os
 import re
+import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
@@ -24,6 +27,7 @@ import anyio
 import httpx2
 import pytest
 from markdown_it import MarkdownIt
+from rich.console import Console
 from tenacity import wait_none
 from test_helpers.stand_in_sidecar import (
     _MODEL_ROUTES,
@@ -63,6 +67,7 @@ from inspect_ai.approval import Approval
 from inspect_ai.approval._approval import ApprovalDecision
 from inspect_ai.approval._human import acp as acp_module
 from inspect_ai.approval._human import approver as approver_module
+from inspect_ai.approval._human import console as console_module
 from inspect_ai.dataset import Sample
 from inspect_ai.event import InfoEvent, LoggerEvent, ModelEvent, SentinelEvent
 from inspect_ai.log import EvalLog, EvalSample
@@ -3122,6 +3127,35 @@ def test_a_prompt_nobody_answers_is_withdrawn_once_the_sidecar_closes_its_questi
     assert _called(stand_in, "answer_question") == []
     sample = _sample(log)
     assert [w for w in _warned(sample) if "wasn't used" in w] == []
+    [logged] = _reviews_logged(sample)
+    assert logged["review"]["resolution"] == "timed_out"
+
+
+def test_the_console_prompt_is_withdrawn_when_the_sidecar_closes_its_question(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def no_panel(*args: object, **kwargs: object) -> Approval:
+        raise NotImplementedError
+
+    Person("approve").install(monkeypatch)
+    monkeypatch.setattr(approver_module, "panel_approval", no_panel)
+    console = Console(file=io.StringIO(), record=True)
+    monkeypatch.setattr(
+        console_module, "input_screen", lambda **kw: contextlib.nullcontext(console)
+    )
+    stand_in = ReviewingSidecar(
+        pauses=["tool_call"], turns=[_OSLO, Turn()], closes_while_shown=True
+    )
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd) as stream, os.fdopen(write_fd, "wb"):
+        monkeypatch.setattr(sys, "stdin", stream)
+        monkeypatch.setattr(
+            console_module, "_threaded_stdin", console_module._ThreadedStdinReader()
+        )
+        sample = _sample(_run(stand_in))
+
+    assert console.export_text().count("Approval withdrawn.") == 1
+    assert _called(stand_in, "answer_question") == []
     [logged] = _reviews_logged(sample)
     assert logged["review"]["resolution"] == "timed_out"
 

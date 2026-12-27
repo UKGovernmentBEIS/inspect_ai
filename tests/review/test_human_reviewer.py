@@ -1,5 +1,8 @@
 """The human reviewer collects a review on the human approval surfaces."""
 
+import io
+import sys
+
 import pytest
 
 from inspect_ai._util.registry import registry_lookup
@@ -28,7 +31,7 @@ class Surface:
         async def panel(*args: object, **kwargs: object) -> Approval:
             raise NotImplementedError
 
-        def console(
+        async def console(
             message: str, view: ToolCallView, choices: list[str], *args: object
         ) -> Approval:
             self.views.append(view)
@@ -223,10 +226,9 @@ async def test_console_reviewer_waits_for_explicit_termination(
     async def no_panel(*args: object, **kwargs: object) -> Approval:
         raise NotImplementedError
 
-    answers = iter(["", "t"])  # the operator hits Enter, then types t
     monkeypatch.setattr(acp_module, "request_human_approval_via_acp", no_acp)
     monkeypatch.setattr(human_module, "panel_approval", no_panel)
-    monkeypatch.setattr("builtins.input", lambda *args: next(answers))
+    monkeypatch.setattr(sys, "stdin", io.StringIO("\nt\n"))
     init_task_screen(TaskScreen())
     try:
         decided = await review(human_reviewer(choices=["terminate"]))

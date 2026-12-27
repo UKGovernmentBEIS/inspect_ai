@@ -210,6 +210,11 @@ class RichTaskScreen(TaskScreen):
         self.suspended = False
         self.resume_live = False
         self.resume_status = False
+        # input screens open now (all on the event loop's thread)
+        self._input_screen_depth = 0
+        # widths those screens asked for, and the console's width without them
+        self._input_screen_widths: list[int] = []
+        self._full_width = live.console.width
 
     def __exit__(self, *excinfo: Any) -> None:
         self._stop_status()
@@ -255,12 +260,50 @@ class RichTaskScreen(TaskScreen):
             yield
         finally:
             self.suspended = False
+            self.live.vertical_overflow = overflow
             if self.resume_live:
-                self.live.vertical_overflow = overflow
                 self.live.start()
                 self.live.update(renderable, refresh=True)
             if self.resume_status:
                 self._start_status()
+
+    def _clear_for_input(self) -> None:
+        self.live.update("", refresh=True)
+        self._stop_status()
+        if self.suspended:
+            # If setup ends first, only the input screen should resume rendering.
+            self.resume_live = False
+            self.resume_status = False
+        elif self.live.is_started and not self.live.console.is_jupyter:
+            # An async prompt yields to the display loop while awaiting input.
+            overflow = self.live.vertical_overflow
+            self.live.stop()
+            self.live.vertical_overflow = overflow
+
+    def _resume_after_input(self, transient: bool) -> None:
+        # disable cursor while not collecting input (on the same output as
+        # the live display, which shows it again when it stops)
+        self.live.console.show_cursor(False)
+
+        # while suspended, start nothing until the suspension ends
+        if self.suspended:
+            self.resume_live = transient
+            self.resume_status = not transient
+
+        # if transient then disable live updates entirely
+        elif transient is False and self.live.is_started:
+            self.live.stop()
+
+        # otherwise make sure they are enabled
+        elif transient is True and not self.live.is_started:
+            self.live.start()
+
+        # if not transient then display mini-status
+        if not transient and not self.suspended:
+            self._start_status()
+
+    def _apply_input_width(self) -> None:
+        self.live.console.width = min([self._full_width, *self._input_screen_widths])
 
     @override
     @contextlib.contextmanager
@@ -275,20 +318,23 @@ class RichTaskScreen(TaskScreen):
         if transient is None:
             transient = display_type() != "conversation"
 
-        # clear live task status and transient status
-        self.live.update("", refresh=True)
-        self._stop_status()
-
+        # An async prompt yields while it waits, so another input screen can open
+        # meanwhile. The task display stays down until the last of them closes.
+        self._input_screen_depth += 1
         try:
+            if self._input_screen_depth == 1:
+                self._clear_for_input()
+
             with input_screen_capture_suspended(self.live.console):
                 # show cursor for input
                 self.live.console.show_cursor(True)
 
                 # set width
-                old_width: int | None = None
                 if width:
-                    old_width = self.live.console.width
-                    self.live.console.width = min(old_width, width)
+                    if not self._input_screen_widths:
+                        self._full_width = self.live.console.width
+                    self._input_screen_widths.append(width)
+                    self._apply_input_width()
 
                 try:
                     # record console activity for event
@@ -310,30 +356,14 @@ class RichTaskScreen(TaskScreen):
                     self.live.console.print("")
 
                     # reset width
-                    if old_width:
-                        self.live.console.width = old_width
+                    if width:
+                        self._input_screen_widths.remove(width)
+                        self._apply_input_width()
 
         finally:
-            # disable cursor while not collecting input (on the same output as
-            # the live display, which shows it again when it stops)
-            self.live.console.show_cursor(False)
-
-            # while suspended, start nothing until the suspension ends
-            if self.suspended:
-                self.resume_live = transient
-                self.resume_status = not transient
-
-            # if transient then disable live updates entirely
-            elif transient is False and self.live.is_started:
-                self.live.stop()
-
-            # otherwise make sure they are enabled
-            elif transient is True and not self.live.is_started:
-                self.live.start()
-
-            # if not transient then display mini-status
-            if not transient and not self.suspended:
-                self._start_status()
+            self._input_screen_depth -= 1
+            if self._input_screen_depth == 0:
+                self._resume_after_input(transient)
 
 
 class RichTaskDisplay(TaskDisplay):
