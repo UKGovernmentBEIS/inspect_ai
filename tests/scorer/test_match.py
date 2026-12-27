@@ -742,6 +742,23 @@ async def test_numeric_near_miss_scores_incorrect_with_unchanged_answer() -> Non
         ("valid, because the premises hold", "valid", "begin", True),
         ("the argument is valid overall", "valid", "any", True),
         ("invalid", "invalid", "end", True),
+        # the same suffix trap in a cased script beyond Latin: the
+        # Cyrillic word for incorrect ends with the word for correct
+        ("Это неверно", "верно", "end", False),
+        ("Это неверно", "верно", "any", False),
+        ("неверно", "верно", "any", False),
+        ("верно2", "верно", "begin", False),
+        ("мой_верно", "верно", "end", False),
+        # a standalone Cyrillic label still matches
+        ("верно", "верно", "end", True),
+        ("Это верно", "верно", "end", True),
+        ("Это верно.", "верно", "end", True),
+        ("верно, потому что посылки верны", "верно", "begin", True),
+        # a target in a script written without spaces can still be
+        # found inside a longer string
+        ("答案是巴黎", "巴黎", "end", True),
+        ("答案是巴黎", "巴黎", "any", True),
+        ("巴黎是首都", "巴黎", "begin", True),
         # exact is unchanged
         ("invalid", "valid", "exact", False),
         ("valid", "valid", "exact", True),

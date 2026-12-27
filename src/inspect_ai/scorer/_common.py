@@ -137,6 +137,17 @@ def match_str(
 _NUMERIC_PUNCTUATION_TRIM = "!?:;()[]{}'\"`！？：；（）［］｛｝＇＂｀。「」『』【】"
 
 
+def _is_cased_letter(char: str) -> bool:
+    # Letters in scripts with an upper and lower case distinction, such as
+    # Latin, Greek and Cyrillic. Letters without case, such as Chinese
+    # characters, return False.
+    return char.isalpha() and char.lower() != char.upper()
+
+
+def _is_word_continuation(char: str) -> bool:
+    return char == "_" or char.isdigit() or _is_cased_letter(char)
+
+
 def _match_text_at_boundary(
     value: str, target: str, location: Literal["begin", "end", "any", "exact"]
 ) -> bool:
@@ -146,33 +157,64 @@ def _match_text_at_boundary(
     correct when one label is the tail of another: "invalid" ends with
     "valid", and "disagree" contains "agree". It likewise accepts "160%"
     for a target of "60%". So on each side where the target begins or ends
-    with a letter, digit or underscore, the match may not be immediately
-    continued by another such character, and where it begins or ends with
-    a digit it may not continue a digit run or decimal either.
+    with a cased letter or underscore, the match may not be immediately
+    continued by a cased letter, digit or underscore, and where it begins
+    or ends with a digit it may not continue a digit run or decimal either.
 
-    The continuation check is limited to ASCII word characters so that a
-    target in a script written without spaces can still be found inside a
-    longer string, where a word boundary is not defined by spacing.
+    Only cased letters count towards a word boundary, so a target in a
+    script written without spaces can still be found inside a longer
+    string, where a word boundary is not defined by spacing. The same rule
+    covers labels in cased scripts beyond Latin: "неверно" does not match
+    a target of "верно", while a standalone "верно" still does.
     """
     if location == "exact":
         return value == target
-    before = ""
-    if target[0].isdigit():
-        before = r"(?<!\d)(?<!\d[.,])"
-    elif target[0].isalnum() or target[0] == "_":
-        before = r"(?<![A-Za-z0-9_])"
-    after = ""
-    if target[-1].isdigit():
-        after = r"(?![.,]?\d)(?![A-Za-z_])"
-    elif target[-1].isalnum() or target[-1] == "_":
-        after = r"(?![A-Za-z0-9_])"
-    pattern = before + re.escape(target) + after
     if location == "begin":
-        return re.match(pattern, value) is not None
+        starts = [0] if value.startswith(target) else []
     elif location == "end":
-        return re.search(pattern + r"\Z", value) is not None
+        start = len(value) - len(target)
+        starts = [start] if start >= 0 and value.endswith(target) else []
     else:
-        return re.search(pattern, value) is not None
+        starts = []
+        start = value.find(target)
+        while start != -1:
+            starts.append(start)
+            start = value.find(target, start + 1)
+    return any(
+        _has_boundary_before(value, target, start)
+        and _has_boundary_after(value, target, start + len(target))
+        for start in starts
+    )
+
+
+def _has_boundary_before(value: str, target: str, start: int) -> bool:
+    if start == 0:
+        return True
+    first = target[0]
+    previous = value[start - 1]
+    if first.isdigit():
+        if previous.isdecimal():
+            return False
+        return not (previous in ".," and start >= 2 and value[start - 2].isdecimal())
+    if _is_cased_letter(first) or first == "_":
+        return not _is_word_continuation(previous)
+    return True
+
+
+def _has_boundary_after(value: str, target: str, end: int) -> bool:
+    if end == len(value):
+        return True
+    last = target[-1]
+    following = value[end]
+    if last.isdigit():
+        if _is_word_continuation(following):
+            return False
+        return not (
+            following in ".," and end + 1 < len(value) and value[end + 1].isdecimal()
+        )
+    if _is_cased_letter(last) or last == "_":
+        return not _is_word_continuation(following)
+    return True
 
 
 def _clean_numeric_word(s: str) -> str:
