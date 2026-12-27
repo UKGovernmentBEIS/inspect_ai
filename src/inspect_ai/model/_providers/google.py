@@ -1634,6 +1634,16 @@ class GoogleGenAIAPI(ModelAPI):
             # user is attempting to turn off reasoning, this only works for some models
             # so we warn for those models where it can't be done.
             if config.reasoning_tokens == 0 or config.reasoning_effort == "none":
+                if self.model_family().rsplit("/", 1)[-1] == "gemini-3.5-flash-lite":
+                    warn_once(
+                        logger,
+                        f"Model {self.service_model_name()} does not support "
+                        "a zero thinking budget. Using minimal thinking instead.",
+                    )
+                    return ThinkingConfig(
+                        include_thoughts=False,
+                        thinking_level=ThinkingLevel.MINIMAL,
+                    )
                 if self.is_gemini_thinking_only():
                     # When reasoning_tokens is set to 0 and it's a thinking only model we don't
                     # bother trying to shut down thinking as this is not possible:
