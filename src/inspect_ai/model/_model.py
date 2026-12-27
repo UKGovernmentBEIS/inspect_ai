@@ -58,6 +58,7 @@ from inspect_ai._sentinel._sidecar._judging import (
 )
 from inspect_ai._sentinel._sidecar._lookup import (
     SAMPLE_FAILURES,
+    UnfinishedCallError,
     request_result,
     unjudged_reply,
 )
@@ -1365,6 +1366,7 @@ class Model:
                         prepared.input,
                         config.timeout,
                         connection,
+                        _bridged(),
                     )
                     if through_sidecar is not None
                     else contextlib.nullcontext()
@@ -1417,15 +1419,20 @@ class Model:
                                 receiving, str(self), ex, _bridged()
                             )
                         except Exception as failed:
-                            if isinstance(failed, SAMPLE_FAILURES):
+                            if isinstance(failed, UnfinishedCallError):
+                                # a call Inspect can't finish still has what
+                                # the sidecar decided of the request it failed
+                                # at recorded: a refusal of a continued reply,
+                                # or what a person approved of a later request
+                                record = receiving.judgment is not None
+                            elif isinstance(failed, SAMPLE_FAILURES):
                                 # the sample fails on a call the sidecar
                                 # couldn't judge, and the log says which
                                 # stages it didn't
                                 record = receiving.stopped_by is None
                             else:
-                                # a refusal that failed the call, as one of a
-                                # continued reply does, still has its
-                                # decisions recorded
+                                # any other error: a refusal's decisions
+                                # are recorded
                                 decided = receiving.judgment
                                 record = (
                                     decided is not None and decided.outcome == "reject"
@@ -1531,7 +1538,6 @@ class Model:
                 if continued_reply_changed(receiving, judgment, _bridged()):
                     from inspect_ai._sentinel._sidecar._review import (
                         CONTINUED_REPLY_CHANGED,
-                        UnfinishedCallError,
                     )
 
                     record_sidecar_reports(
@@ -1559,10 +1565,13 @@ class Model:
             if receiving is not None and through_sidecar is not None:
                 from inspect_ai._sentinel._sidecar._events import (
                     record_cancelled_call,
+                    record_earlier_requests,
                 )
                 from inspect_ai._sentinel._sidecar._review import log_reviews
 
                 record_cancelled_call(receiving, through_sidecar.sidecar, generate_id)
+                # of a call that ended before its reports were written
+                record_earlier_requests(receiving, through_sidecar.sidecar, generate_id)
                 log_reviews(receiving)
             if attempts is not None:
                 judged_for = count_judging_as_waiting(
@@ -2331,7 +2340,7 @@ class Model:
                         if attempt_timeout is not None
                         else contextlib.nullcontext()
                     )
-                    with timeout_cm, idle_cm, sending(timeout_cm):
+                    with timeout_cm, idle_cm, sending(timeout_cm, idle_scope):
                         sent = await self.api.generate(
                             input=input,
                             tools=call_tools,

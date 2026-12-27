@@ -64,6 +64,7 @@ from pydantic import JsonValue
 from shortuuid import uuid
 from typing_extensions import override
 
+from inspect_ai._sentinel._sidecar._act import judged_before_next_request
 from inspect_ai._sentinel._sidecar._http import SidecarHttpClient
 from inspect_ai._sentinel._sidecar._received import (
     current_receiving,
@@ -1088,6 +1089,9 @@ class GoogleGenAIAPI(ModelAPI):
                             # returned output, so its deltas must not be discarded
                             if tool_calling_attempts < MAX_TOOL_CALLING_ATTEMPTS:
                                 await report_model_stream_restart()
+                                # a sentinel sidecar is asked about the
+                                # malformed reply before the retry replaces it
+                                await judged_before_next_request(continues=False)
 
                             # apply retry context
                             retry_contents, retry_tool_config = (
@@ -1186,7 +1190,11 @@ class GoogleGenAIAPI(ModelAPI):
         legs: list[GenerateContentResponse] = []
         leg_parameters = parameters
         while True:
-            # for a sentinel sidecar, which judges each request on its own
+            # for a sentinel sidecar, which judges each request on its own:
+            # it is asked about the request just answered before the next
+            # one continues its reply
+            if legs:
+                await judged_before_next_request(continues=True)
             report_continued(bool(legs))
             if self._batcher:
                 response = await self._batcher.generate_for_request(
@@ -1239,8 +1247,15 @@ class GoogleGenAIAPI(ModelAPI):
             parameters.model_copy(update={"automatic_continuation": None})
         )
         legs: list[GenerateContentResponse] = []
+        sent = False
+        error: Exception | None = None
         while True:
-            # for a sentinel sidecar, which judges each request on its own
+            # for a sentinel sidecar, which judges each request on its own:
+            # it is asked about the request just sent before the next one
+            # continues its reply, or resumes it after the error it ended on
+            if sent:
+                await judged_before_next_request(continues=True, failed=error)
+            sent = True
             report_continued(bool(legs))
             request_config = state.start_hop()
             assert isinstance(request_config, GenerateContentConfig)

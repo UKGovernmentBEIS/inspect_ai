@@ -29,22 +29,43 @@ def record_sidecar_reports(
     Each report in its judgment is an event: one per monitor and protocol report, with the times the sidecar measured, or, from a sidecar that sends only what Inspect acts on, one per step's decision. Each stage the call reached that the sidecar didn't judge is an `unjudged` event at the empty path, with the sidecar's reason, whether or not the call has a judgment. Each question a step asked a person is a typed record in `remote.human_reviews`: on the step's root event, or its last where the sidecar sent no root record, or on the `unjudged` event of a step that wasn't judged. `log_reviews` logs its whole record.
 
     Each step is tied to Inspect's own ids, as an in-process sentinel's: a tool stage's to the call's id, and both generate stages to the generate's id, the `uuid` of its first `ModelEvent`.
-    """
-    from inspect_ai.log._transcript import transcript
 
+    Where the provider's code made more than one request in the call's send, what the sidecar said of each earlier request is written first, in order (`ReceivedCall.earlier`), each question once.
+    """
     received.reported = True
-    conversation = current_conversation()
-    judgment = looked.judgment
+    carried: set[str] = set()
+    earlier, received.earlier = received.earlier, []
+    for request in earlier:
+        _write_reports(
+            received, request.request_id, request.looked, sidecar, generate_id, carried
+        )
     request_id = received.request_id
     cancelled = received.cancelled
     if (
         cancelled is not None
-        and judgment is None
+        and looked.judgment is None
         and (looked is cancelled.looked or request_id == cancelled.request_id)
     ):
         # what the call came to: the answer Inspect acted on came before it
         # cancelled the call, with a stage still open
         request_id, looked = cancelled
+    _write_reports(received, request_id, looked, sidecar, generate_id, carried)
+
+
+def _write_reports(
+    received: ReceivedCall,
+    request_id: str | None,
+    looked: "Looked",
+    sidecar: Sidecar,
+    generate_id: str,
+    carried: set[str],
+) -> None:
+    # the events of one answer of the sidecar's about a request of the call;
+    # `carried` holds the questions an event already carries
+    from inspect_ai.log._transcript import transcript
+
+    conversation = current_conversation()
+    judgment = looked.judgment
     call: dict[str, Any] = {
         "proxy_url": sidecar.proxy_url,
         "request_id": request_id,
@@ -59,7 +80,6 @@ def record_sidecar_reports(
         for step in (judgment.steps if judgment is not None else [])
         for id in step.reviews or []
     }
-    carried: set[str] = set()
 
     def typed_reviews(ids: list[str]) -> list[dict[str, Any]] | None:
         # each question once, though an answer lists it twice
@@ -310,6 +330,30 @@ def record_cancelled_call(
             logger.warning(
                 f"What the sentinel sidecar at {sidecar.proxy_url} said of a cancelled call couldn't be logged ({type(ex).__name__})."
             )
+
+
+def record_earlier_requests(
+    received: ReceivedCall, sidecar: Sidecar, generate_id: str
+) -> None:
+    """Write what the sidecar said of the call's earlier requests, for a call that ended before its reports were written, as one that fails because the sidecar changed a reply the provider's code went on to continue."""
+    earlier, received.earlier = received.earlier, []
+    carried: set[str] = set()
+    # Written as the call ends on the error that ended it, which one in
+    # writing the log never replaces.
+    try:
+        for request in earlier:
+            _write_reports(
+                received,
+                request.request_id,
+                request.looked,
+                sidecar,
+                generate_id,
+                carried,
+            )
+    except Exception as ex:
+        logger.warning(
+            f"What the sentinel sidecar at {sidecar.proxy_url} said of a call's earlier requests couldn't be logged ({type(ex).__name__})."
+        )
 
 
 async def record_reports_past_limit(

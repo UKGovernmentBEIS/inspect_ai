@@ -22,18 +22,22 @@ from inspect_ai.tool._tool_call import ToolCall
 
 from ._lookup import (
     Answer,
+    UnfinishedCallError,
     fetch_usage,
     lost_sample,
     record_unasked_usage,
     request_result,
     settle_usage,
     unjudged_error,
+    unjudged_reply,
     unknown_to_required,
 )
 from ._received import (
+    EarlierRequest,
     Judgment,
     ReceivedCall,
     WithheldTurn,
+    asking_between_requests,
     current_receiving,
     record_send,
 )
@@ -328,7 +332,7 @@ def _refusal(received: ReceivedCall, model: str, bridged: bool) -> ModelOutput |
         # The sidecar refused only the latest request's turn, and the earlier
         # requests' calls would be lost. The call fails, and Inspect cleans
         # up after it where it stops retrying.
-        from ._review import CONTINUED_REPLY_CHANGED, UnfinishedCallError
+        from ._review import CONTINUED_REPLY_CHANGED
 
         received.stop(UnfinishedCallError(CONTINUED_REPLY_CHANGED))
         return None
@@ -381,10 +385,77 @@ def continued_reply_changed(
     """
     if bridged or not received.reply_continued or judgment.outcome != "proceed":
         return False
+    return _changes_turn(judgment)
+
+
+def _changes_turn(judgment: Judgment) -> bool:
+    # whether a turn the sidecar let go ahead is other than the model wrote it
     return judgment.proposed is not None or any(
         step.stage == "tool_call" and step.decision.get("action") == "modify"
         for step in judgment.steps
     )
+
+
+async def judged_before_next_request(
+    continues: bool, failed: Exception | None = None
+) -> None:
+    """Ask the sidecar what it decided of the request of the current agent call that just returned, before the provider's code sends a further request of the call.
+
+    Google's provider awaits it before each request of a send after the first: before it continues a reply that stopped short, and before it asks again after a malformed function call. The sidecar judges each request on its own, and says what it decided of a call's latest request only. So it is asked here, before the next request takes that place, and its answer is kept: the call's reports are written with it, in order (`record_sidecar_reports`), and the time it spent judging the request is counted as waiting with the last request's (`count_judging_as_waiting`). A reply that wasn't judged is treated as one the agent is handed (`unjudged_reply`). The timeouts the requests are sent under stop while the sidecar is asked (`asking_between_requests`). It does nothing outside a call through a sidecar.
+
+    Args:
+        continues: Whether the next request continues the reply of the one asked about, so that the reply is part of the turn the agent is handed. A decision that changes that reply then fails the call, as one on the last request of a continued reply does (`continued_reply_changed`), unless the agent is bridged. A reply the next request replaces, as after a malformed function call, is dropped, so a decision on it changes nothing the agent is handed.
+        failed: The error the request ended on, where the provider's code would go on from the part of its reply that came, as google-genai resumes a stream that dropped. The sidecar refuses a turn it has begun to release with an error in the stream. So unless the sidecar let the request's turn go ahead, the error is raised again and nothing is kept: the call ends on it, and the sidecar's refusal is acted on, as where there is nothing to go on from.
+
+    Raises:
+        UnfinishedCallError: If the sidecar changed or refused a reply that the next request continues.
+        SidecarNotJudgedError: If the judgment is unavailable and the task requires a sidecar.
+        Exception: `failed`, if the sidecar didn't let the turn of the request that ended on it go ahead. Or what asking the sidecar raised (`request_result`), which the call then fails on.
+    """
+    received = current_receiving()
+    if received is None:
+        return
+    try:
+        with asking_between_requests(received):
+            looked = await request_result(received, replied=True)
+        # the next request is asked about afresh
+        received.looked = None
+        received.judgment = None
+        judgment = looked.judgment if looked.state == "decided" else None
+        let_go_ahead = judgment is not None and judgment.outcome == "proceed"
+        if failed is None or let_go_ahead:
+            # Kept for the call's reports. A request's judging time is its
+            # own. A paused call's is a total over its sends, whose growth
+            # `record_judging_time` has added to a send already.
+            judging = (
+                looked.judging_time or 0.0
+                if received.reviewed_request_id is None
+                else 0.0
+            )
+            received.earlier.append(
+                EarlierRequest(received.request_id, looked, judging)
+            )
+            received.earlier_judging += judging
+            if judgment is None:
+                unjudged_reply(looked, received.mode, received.request_id)
+            elif continues and not received.bridged:
+                # A reply that came back was let go ahead, so any other
+                # outcome here is one this Inspect can't apply to part of a
+                # reply.
+                if not let_go_ahead or _changes_turn(judgment):
+                    from ._review import CONTINUED_REPLY_CHANGED
+
+                    raise UnfinishedCallError(CONTINUED_REPLY_CHANGED)
+    except Exception as ex:
+        # The call fails on this error, whatever the provider's code makes of
+        # it, and is not retried: the requests already answered were billed,
+        # and count.
+        received.stop(ex)
+        raise
+    if failed is not None and not let_go_ahead:
+        # the request's own error, which the call's error handling asks the
+        # sidecar about as it does of any
+        raise failed
 
 
 def act_on_judgment(

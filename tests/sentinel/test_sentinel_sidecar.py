@@ -22,6 +22,7 @@ from test_helpers.service_dispatch import (
     serve_beside_failure_monitor,
 )
 from test_helpers.stand_in_sidecar import (
+    ENDPOINT,
     GEMINI,
     GEMINI_STREAM,
     WINDOW,
@@ -3892,10 +3893,11 @@ def test_each_request_of_a_google_call_goes_under_its_x_irid_and_is_signed(
     irid = first.headers[HttpxHooks.REQUEST_ID_HEADER]
     assert second.headers[HttpxHooks.REQUEST_ID_HEADER] == irid
     assert first.content != second.content
-    # the sidecar is asked about the call once, by that `x-irid`
+    # the sidecar is asked about each request, as it says what it decided of
+    # the latest only, by that `x-irid`
     assert [
         c["params"]["id"] for c in stand_in.calls if c["method"] == "request_result"
-    ] == [irid]
+    ] == [irid, irid]
 
 
 def test_no_model_request_carries_the_eval_token_and_each_is_signed() -> None:
@@ -10357,7 +10359,7 @@ def test_a_continued_google_reply_whose_later_turn_the_sidecar_changes_fails(
     [sample] = log.samples
     if token_limit is None:
         assert sample.error is not None
-        assert "continued this model call's reply" in sample.error.message
+        assert "takes more than one request" in sample.error.message
     else:
         # the sample ends on the limit those tokens cross
         assert sample.error is None
@@ -10382,6 +10384,8 @@ def test_a_google_call_whose_later_request_couldnt_be_judged_counts_the_requests
         turns=[Turn(text="Part one.", stop_reason="CONTINUATION"), Turn(status=400)],
         methods={
             "request_result": _answers(
+                # of the first request, asked before the continuation is sent
+                _decided({"outcome": "proceed", "steps": []}),
                 {
                     "records": "held",
                     "state": "not_judged",
@@ -10393,7 +10397,7 @@ def test_a_google_call_whose_later_request_couldnt_be_judged_counts_the_requests
                             "reason": "time_limit",
                         }
                     ],
-                }
+                },
             )
         },
     )
@@ -10421,6 +10425,485 @@ def test_a_google_call_whose_later_request_couldnt_be_judged_counts_the_requests
     assert [(e.stage, e.status) for e in _sentinel_events(sample)] == [
         ("model_output", "unjudged")
     ]
+
+
+def _judged(explanation: str) -> dict[str, Any]:
+    # a judgment that lets a request's turn go ahead as the model wrote it
+    step = {
+        "stage": "model_output",
+        "decision": {"action": "proceed", "explanation": explanation},
+    }
+    return {"outcome": "proceed", "steps": [step]}
+
+
+def _changed(call: str) -> dict[str, Any]:
+    # a judgment that changes a call's arguments, as the sidecar wrote them
+    # into the reply
+    modified = {"id": call, "function": "weather", "arguments": {"city": "Oslo"}}
+    step = {
+        "stage": "tool_call",
+        "call": call,
+        "decision": {"action": "modify", "modified": modified},
+    }
+    return {"outcome": "proceed", "steps": [step]}
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+# a reply Gemini continues, and a malformed one Inspect asks again after
+@pytest.mark.parametrize("leg", ["CONTINUATION", "MALFORMED_FUNCTION_CALL"])
+def test_what_a_sidecar_decided_of_each_request_of_a_google_call_is_recorded(
+    leg: str, streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The sidecar says what it decided of a call's latest request only, so
+    # Inspect asks about each request before it sends the next.
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(text="Part one.", stop_reason=leg, judgment=_judged("first")),
+            Turn(text="Part two.", judgment=_judged("second")),
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=streaming)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        display="none",
+    )
+
+    assert log.status == "success"
+    assert log.samples is not None
+    [sample] = log.samples
+    assert len(stand_in.model_calls) == 2
+    # each request's decision, in order, under the one generate
+    events = _sentinel_events(sample)
+    assert [e.explanation for e in events] == ["first", "second"]
+    assert len({e.step_id for e in events}) == 1
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+# the first request's tokens cross a token limit, or there is none
+@pytest.mark.parametrize("token_limit", [None, 5], ids=["no limit", "token limit"])
+def test_a_continued_google_reply_whose_earlier_turn_the_sidecar_changed_fails(
+    token_limit: int | None, streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The sidecar changes a call in a reply that Gemini goes on to continue,
+    # and lets the continuation go ahead as it is. Asked at the end alone, it
+    # would say only that, and the changed call would run with nothing in the
+    # log to say a sentinel changed it.
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                text="Part one.",
+                calls=[("call_0", "weather", {"city": "Oslo"})],
+                stop_reason="CONTINUATION",
+                judgment=_changed("call_0"),
+            ),
+            Turn(text="Part two.", judgment=_judged("second")),
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=streaming)
+    _LOOKED_UP.clear()
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=[use_tools(weather()), generate()],
+        token_limit=token_limit,
+    )
+
+    [log] = eval(task, model=model, max_retries=0, display="none", fail_on_error=False)
+
+    assert log.samples is not None
+    [sample] = log.samples
+    if token_limit is None:
+        assert sample.error is not None
+        assert "takes more than one request" in sample.error.message
+    else:
+        # the sample ends on the limit the first request's tokens cross
+        assert sample.error is None
+        assert sample.limit is not None and sample.limit.type == "token"
+    # the continuation is never sent, no call runs, and the first request was
+    # billed
+    assert len(stand_in.model_calls) == 1
+    assert _LOOKED_UP == []
+    assert _total_tokens(sample) == 7
+    # what the sidecar decided is recorded
+    assert [(e.step_id, e.action) for e in _sentinel_events(sample)] == [
+        ("call_0", "modify")
+    ]
+
+
+# the sidecar still holds the retried attempt's records when it is asked for
+# what judging it billed, or has dropped them since it was first asked
+@pytest.mark.parametrize("records", ["held", "dropped"])
+def test_a_retried_google_calls_judging_usage_is_counted_once(
+    records: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Gemini continues a reply, the continuation fails with an error Inspect
+    # retries, and the retry succeeds. The sidecar was asked about the first
+    # request before the continuation, and is asked for the retried attempt's
+    # judging usage again afterwards: a running total for its `x-irid`.
+    asked: list[str] = []
+
+    def request_result(params: dict[str, Any]) -> dict[str, Any]:
+        asked.append(params["id"])
+        if params["id"] != asked[0]:
+            return _decided(_judged("retry")) | {"judging_usage": _judge_usage(4)}
+        if asked.count(params["id"]) == 1:
+            # of the first request, asked before the continuation is sent
+            return _decided(_judged("first")) | {"judging_usage": _judge_usage(3)}
+        if records == "dropped":
+            return {"records": "dropped"}
+        # the provider failed the continuation, whose request it had judged
+        return {
+            "records": "held",
+            "state": "not_judged",
+            "reason": "provider_error",
+            "judging_usage": _judge_usage(5),
+        }
+
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(text="Part one.", stop_reason="CONTINUATION"),
+            Turn(status=503),
+            Turn(text="Done."),
+        ],
+        methods={"request_result": request_result},
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=False)
+    monkeypatch.setattr(model.api, "retry_wait", lambda: wait_none())
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        display="none",
+    )
+
+    assert log.status == "success"
+    assert log.samples is not None
+    [sample] = log.samples
+    assert len(stand_in.model_calls) == 3
+    # the retried attempt's 5 tokens, or the 3 known of them, and the retry's 4
+    billed = sample.model_usage["anthropic/claude-judge"].total_tokens
+    assert billed == (9 if records == "held" else 7)
+    # usage that may not be all of it is noted so, and not as unknown
+    notes = [
+        e.data.get("judging_usage")
+        for e in sample.events
+        if isinstance(e, InfoEvent) and isinstance(e.data, dict)
+    ]
+    assert [note for note in notes if note is not None] == (
+        [] if records == "held" else ["incomplete"]
+    )
+    # the attempt that stands is the one whose reports are written
+    assert [e.explanation for e in _sentinel_events(sample)] == ["retry"]
+
+
+def _lose_connection() -> None:
+    raise httpx2.ConnectError("The connection was lost.")
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+def test_a_google_request_the_sidecar_is_asked_about_twice_is_recorded_once(
+    streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Gemini continues a reply, and the continuation's connection fails before
+    # the proxy takes it. Asked again, the sidecar's latest request of the
+    # call is still the first, at the time it gives for it: when the call
+    # fails on the connection, or, in a stream, before the SDK sends the
+    # continuation again.
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                text="Part one.",
+                stop_reason="CONTINUATION",
+                judgment=_judged("first"),
+                judging={"request_received": 100.0},
+            ),
+            Turn(then=_lose_connection),
+            Turn(
+                text="Part two.",
+                judgment=_judged("second"),
+                judging={"request_received": 200.0},
+            ),
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=streaming)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        max_retries=0,
+        display="none",
+        fail_on_error=False,
+    )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    explanations = [e.explanation for e in _sentinel_events(sample)]
+    if streaming:
+        # the SDK resumes the stream, and the call goes on
+        assert sample.error is None
+        assert explanations == ["first", "second"]
+    else:
+        assert sample.error is not None
+        assert explanations == ["first"]
+
+
+class _RefusesMidStream(StandInSidecar):
+    """A stand-in whose first streamed Gemini reply is a chunk with a continuation checkpoint and then an error, as a sidecar refuses a turn it had begun to release."""
+
+    refused_mid_stream = False
+
+    def _handle(self, request: httpx2.Request) -> httpx2.Response:
+        response = super()._handle(request)
+        if not request.url.path.endswith(GEMINI_STREAM) or self.refused_mid_stream:
+            return response
+        self.refused_mid_stream = True
+        chunk = {
+            "candidates": [
+                {
+                    "content": {"role": "model", "parts": [{"text": "Part one."}]},
+                    "index": 0,
+                    "continuationToken": "Y29udGludWU=",
+                }
+            ],
+            "modelVersion": "gemini-2.5-flash",
+            "responseId": "resp_1",
+        }
+        error = {"error": {"code": 400, "message": "Refused.", "status": "REFUSED"}}
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {json.dumps(chunk)}\n\ndata: {json.dumps(error)}\n\n".encode(),
+        )
+
+
+# the sidecar's sentinel ended the sample at the turn, or couldn't judge it
+@pytest.mark.parametrize("refusal", ["terminate", "not judged"])
+def test_a_google_stream_the_sidecar_refused_part_way_isnt_resumed(
+    refusal: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A sidecar that releases a reply early refuses the turn with an error in
+    # the stream. Part of the reply is out, with a checkpoint google-genai
+    # would resume it from in a further request. Asked first, the sidecar
+    # says it didn't let the turn go ahead, so the error stands and is acted
+    # on as any refusal is.
+    step = {
+        "stage": "model_output",
+        "decision": {"action": "terminate", "explanation": "Ended."},
+    }
+    answers = {
+        "terminate": _decided({"outcome": "terminate", "steps": [step]}),
+        "not judged": {
+            "records": "held",
+            "state": "not_judged",
+            "reason": "time_limit",
+        },
+    }
+    stand_in = _RefusesMidStream(
+        turns=[Turn(), Turn(text="Part two.")],
+        methods={"request_result": lambda params: answers[refusal]},
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=True)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        sentinel_proxy="required",
+        max_retries=0,
+        display="none",
+        fail_on_error=False,
+    )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert len(stand_in.model_calls) == 1
+    if refusal == "terminate":
+        # the sample ends as the sentinel ended it, and the decision is logged
+        assert sample.error is None
+        assert sample.limit is not None and sample.limit.type == "operator"
+        assert [e.action for e in _sentinel_events(sample)] == ["terminate"]
+    else:
+        assert sample.error is not None
+        assert "SidecarNotJudgedError" in sample.error.message
+
+
+class _SlowToAnswer(StandInSidecar):
+    """A stand-in whose `request_result` takes a while to answer, as while its sidecar is still judging."""
+
+    def _handle(self, request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == ENDPOINT:
+            if json.loads(request.content)["method"] == "request_result":
+                self._holds[id(request)] = 1.5
+        return super()._handle(request)
+
+
+@pytest.mark.parametrize("timeout", ["stream_idle_timeout", "attempt_timeout"])
+def test_a_calls_timeouts_stop_while_the_sidecar_is_asked_between_requests(
+    timeout: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Gemini's stream ends, to be continued, and the sidecar takes longer to
+    # say what it decided of it than a stream may stay silent, or than an
+    # attempt may take. No request is with the provider meanwhile, so the
+    # call isn't taken for a stalled one, or sent again.
+    stand_in = _SlowToAnswer(
+        turns=[
+            Turn(text="Part one.", stop_reason="CONTINUATION", judgment=_judged("1")),
+            Turn(text="Part two.", judgment=_judged("2")),
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=True)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        max_retries=0,
+        **{timeout: 1},
+        display="none",
+        fail_on_error=False,
+    )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is None
+    assert len(stand_in.model_calls) == 2
+    assert sample.output.completion == "Part one.Part two."
+
+
+def test_the_time_a_sidecar_judged_an_earlier_google_request_is_waiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The proxy holds the first request two seconds, 1.8 of them for its
+    # sidecar, and Gemini continues the reply in a second request. The
+    # sidecar gives the judging time of a call's latest request only, so the
+    # first request's is had before the second is sent.
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                text="Part one.",
+                stop_reason="CONTINUATION",
+                judgment=_judged("first"),
+                judging={"judging_time": 1.8},
+                delay=2.0,
+            ),
+            Turn(text="Part two.", judgment=_judged("second")),
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=False)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        display="none",
+    )
+
+    assert log.samples is not None
+    call = next(e for e in log.samples[0].events if isinstance(e, ModelEvent))
+    assert call.working_time is not None and call.call is not None
+    assert call.call.time is not None
+    # the call shows the model's own time: its requests' less the judging
+    assert call.call.time - call.working_time == pytest.approx(1.8)
+
+
+def test_a_malformed_google_reply_the_sidecar_changed_is_asked_again_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Inspect drops a malformed reply and asks again, so a change the sidecar
+    # made to it reaches no turn the agent is handed: the call goes on, and
+    # the decision is recorded. Gemini isn't known to send a call with this
+    # finish reason; the reply here has one so that there is a decision that
+    # would fail a reply Inspect kept.
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                text="",
+                calls=[("call_0", "weather", {"city": "Oslo"})],
+                stop_reason="MALFORMED_FUNCTION_CALL",
+                judgment=_changed("call_0"),
+            ),
+            Turn(text="Sunny.", judgment=_judged("second")),
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=False)
+    _LOOKED_UP.clear()
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=[use_tools(weather()), generate()],
+    )
+
+    [log] = eval(task, model=model, display="none")
+
+    assert log.status == "success"
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.output.completion == "Sunny."
+    assert _LOOKED_UP == []
+    assert [e.action for e in _sentinel_events(sample)] == ["modify", "proceed"]
+
+
+def test_a_bridged_agent_is_handed_a_continued_google_reply_the_sidecar_changed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a bridged agent runs its own tools, and is handed each turn as the
+    # sidecar left it, so a change to a continued reply fails nothing
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                text="Part one.",
+                calls=[("call_0", "weather", {"city": "Oslo"})],
+                stop_reason="CONTINUATION",
+                judgment=_changed("call_0"),
+            ),
+            Turn(text="Part two.", judgment=_judged("second")),
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=False)
+    seen: list[ModelOutput | Exception] = []
+    task = Task(dataset=[Sample(input="Hi.")], solver=_bridged_turn(seen))
+
+    [log] = eval(task, model=model, display="none")
+
+    [handed] = seen
+    assert isinstance(handed, ModelOutput)
+    assert [
+        (call.id, call.function, call.arguments)
+        for call in handed.message.tool_calls or []
+    ] == [("call_0", "weather", {"city": "Oslo"})]
+    assert len(stand_in.model_calls) == 2
+    # and each request's decision is in the transcript
+    assert log.samples is not None
+    assert [e.action for e in _sentinel_events(log.samples[0])] == [
+        "modify",
+        "proceed",
+    ]
+
+
+@pytest.mark.parametrize("leg", ["CONTINUATION", "MALFORMED_FUNCTION_CALL"])
+def test_a_google_call_whose_earlier_request_has_no_judgment_fails_a_required_sample(
+    leg: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the sidecar keeps no record of the first request, whose reply is part
+    # of the call, and the task requires a sidecar
+    stand_in = StandInSidecar(
+        turns=[Turn(text="Part one.", stop_reason=leg), Turn(text="Part two.")],
+        methods={"request_result": _answers({"records": "dropped"})},
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=False)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        sentinel_proxy="required",
+        display="none",
+    )
+
+    # the call fails before another request is sent, and the first was billed
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None
+    assert "SidecarNotJudgedError" in sample.error.message
+    assert "a sidecar is required" in sample.error.message
+    assert len(stand_in.model_calls) == 1
+    assert _total_tokens(sample) == 7
 
 
 # a refusal Inspect doesn't retry (400), or one it would retry (503) once no

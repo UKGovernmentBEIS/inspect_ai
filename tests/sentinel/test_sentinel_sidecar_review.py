@@ -25,6 +25,10 @@ import httpx2
 import pytest
 from markdown_it import MarkdownIt
 from tenacity import wait_none
+from test_helpers.service_dispatch import (
+    dispatching_service,
+    serve_beside_failure_monitor,
+)
 from test_helpers.stand_in_sidecar import (
     ENDPOINT,
     GEMINI_STREAM,
@@ -60,6 +64,12 @@ from inspect_ai._sentinel._sidecar._review import (
 )
 from inspect_ai._sentinel._sidecar._task import SampleFacts, task_sidecars
 from inspect_ai._util.working import sample_wait
+from inspect_ai.agent import AgentState
+from inspect_ai.agent._bridge.sandbox.service import (
+    _forward_provider_errors,
+    generate_anthropic,
+)
+from inspect_ai.agent._bridge.sandbox.types import SandboxAgentBridge
 from inspect_ai.approval import Approval
 from inspect_ai.approval._approval import ApprovalDecision
 from inspect_ai.approval._human import acp as acp_module
@@ -2279,22 +2289,28 @@ def test_a_fetched_reply_that_needs_a_continuation_fails_with_what_happened(
     assert sum(u.total_tokens for u in sample.model_usage.values()) == 7
 
 
+# Gemini's continuation of a reply that stopped short, and Anthropic's of a
+# turn that a server tool paused
+@pytest.mark.parametrize(
+    "provider,stop_reason", [("google", "CONTINUATION"), ("anthropic", "pause_turn")]
+)
 @pytest.mark.parametrize("pause", ["model_output", "tool_result"])
 def test_a_call_paused_at_a_later_request_fails_rather_than_hand_on_part_of_its_reply(
-    pause: str, monkeypatch: pytest.MonkeyPatch
+    pause: str, provider: str, stop_reason: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     Person("approve").install(monkeypatch)
-    # Gemini continues a reply that stopped short with a second request of
-    # the call, and the sidecar asks a person about that request's reply, or
+    # The provider's code continues a reply with a second request of the
+    # call, and the sidecar asks a person about that request's reply, or
     # about the request itself
     stand_in = ReviewingSidecar(
         pauses=[pause],
         paused_at_request=2,
-        turns=[Turn(text="first", stop_reason="CONTINUATION"), Turn(text="second")],
+        turns=[Turn(text="first", stop_reason=stop_reason), Turn(text="second")],
+        judged_step=True,
     )
-    _through(stand_in, "google", monkeypatch)
+    _through(stand_in, provider, monkeypatch)
 
-    sample = _sample(_run(stand_in, "google", solver=generate(), fail_on_error=False))
+    sample = _sample(_run(stand_in, provider, solver=generate(), fail_on_error=False))
 
     # Inspect can fetch or resend only the call's first request, so the call
     # fails, rather than hand on the second request's reply as the whole one
@@ -2307,8 +2323,79 @@ def test_a_call_paused_at_a_later_request_fails_rather_than_hand_on_part_of_its_
     # the person was asked, and the paused call is cancelled at the sidecar
     assert len(_called(stand_in, "answer_question")) == 1
     assert stand_in.cancelled == [first.headers["x-irid"]]
-    # the first request's reply was billed, and counts
-    assert sum(u.total_tokens for u in sample.model_usage.values()) == 7
+    # the first request's reply was billed, and counts where the provider's
+    # code reports it, as Google's does
+    if provider == "google":
+        assert sum(u.total_tokens for u in sample.model_usage.values()) == 7
+    # what the person approved of the later request's reply is recorded,
+    # though the call fails
+    if pause == "model_output":
+        [step] = [
+            e
+            for e in sample.events
+            if isinstance(e, SentinelEvent) and e.action == "proceed"
+        ]
+        assert step.remote is not None and step.remote.human_reviews is not None
+        [review] = step.remote.human_reviews
+        assert (review.decision, review.resolution) == ("approve", "answered")
+
+
+@solver
+def _sandbox_bridged_turn(monkeypatch: pytest.MonkeyPatch) -> Solver:
+    # a sandbox-bridged agent's call, through the model service's own method,
+    # the service dispatcher and the bridge's failure monitor, as
+    # `sandbox_agent_bridge` runs them
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        bridge = SandboxAgentBridge(
+            state=AgentState(messages=state.messages),
+            filter=None,
+            retry_refusals=None,
+            compaction=None,
+            port=13131,
+            model=None,
+        )
+        request = {
+            "model": "inspect",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Hi."}],
+        }
+        service = dispatching_service(
+            monkeypatch,
+            "generate_anthropic",
+            _forward_provider_errors(generate_anthropic(None, None, bridge), bridge),
+            {"json_data": request},
+            [],
+        )
+        # the failure the monitor raised unwinds the agent, and reaches the
+        # sample runner as the sample's error
+        for failure in await serve_beside_failure_monitor(service, bridge):
+            raise failure
+        return state
+
+    return solve
+
+
+def test_a_sandbox_bridged_call_paused_at_a_later_request_fails_its_sample(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Person("approve").install(monkeypatch)
+    # A server tool pauses a sandbox-bridged agent's turn, and the sidecar
+    # asks a person about the continuation. Inspect can't finish the call, so
+    # the sample fails: the agent isn't handed the error as a provider's,
+    # which it would retry.
+    stand_in = ReviewingSidecar(
+        pauses=["model_output"],
+        paused_at_request=2,
+        turns=[Turn(text="Searching.", stop_reason="pause_turn"), Turn(text="Sunny.")],
+    )
+
+    log = _run(stand_in, solver=_sandbox_bridged_turn(monkeypatch), fail_on_error=False)
+
+    sample = _sample(log)
+    assert sample.error is not None
+    assert "UnfinishedCallError" in sample.error.message
+    assert "later request of this model call" in sample.error.message
+    assert len(stand_in.model_calls) == 2
 
 
 def test_a_resend_refused_for_an_unpriced_model_under_a_cost_limit_isnt_looked_up(

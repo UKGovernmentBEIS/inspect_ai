@@ -68,6 +68,7 @@ from ._lookup import (
     SAMPLE_FAILURES,
     Answer,
     Looked,
+    UnfinishedCallError,
     after_cancel,
     ask_request_result,
     epoch_seconds,
@@ -145,10 +146,6 @@ because the sidecar has nothing to say about them.
 _TOOL_CALL = TypeAdapter(ToolCall)
 
 
-class UnfinishedCallError(RuntimeError):
-    """A model call that a sentinel in a sidecar paused for a person, which Inspect can't finish after the person answered."""
-
-
 _LATER_REQUEST_PAUSED = (
     "A sentinel in the sidecar asked a person about a later request of this "
     "model call, such as a continuation of a reply that stopped short. "
@@ -163,10 +160,11 @@ _LATER_REQUEST_AFTER_ANSWER = (
 )
 
 CONTINUED_REPLY_CHANGED = (
-    "The provider continued this model call's reply in a further request, "
-    "and a sentinel in the sidecar changed or refused the turn of that "
-    "request. The sidecar judges each request on its own, so its decision "
-    "can't be applied to the whole reply, and the call fails."
+    "The provider's reply to this model call takes more than one request, as "
+    "when it continues a reply that stopped short, and a sentinel in the "
+    "sidecar changed or refused the turn of one of them. The sidecar judges "
+    "each request on its own, so its decision can't be applied to the whole "
+    "reply, and the call fails."
 )
 
 R = TypeVar("R")
