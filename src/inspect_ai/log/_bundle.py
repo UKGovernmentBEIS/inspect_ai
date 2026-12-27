@@ -331,6 +331,25 @@ def copy_log_files(
         raise PrerequisiteError(f"The log directory {log_dir} doesn't exist.")
 
 
+def _output_key(to_dir: str, relative_path: str, sep: str) -> str:
+    """Join a relative path onto an output target using the target's separator.
+
+    `os.path.relpath` returns the separator of the host, which is a backslash on
+    Windows. Object stores keep that as an ordinary character in the key, so the
+    uploaded object never matches the path the viewer asks for (#7606). The
+    relative path is re-separated for the target filesystem instead.
+    """
+    if relative_path in ("", "."):
+        return to_dir
+    relative_path = relative_path.replace("\\", sep).replace("/", sep)
+    base = (
+        to_dir[: -len(sep)]
+        if to_dir.endswith(sep) and len(to_dir) > len(sep)
+        else to_dir
+    )
+    return f"{base}{sep}{relative_path}"
+
+
 def move_output(
     from_dir: str,
     to_dir: str,
@@ -357,7 +376,7 @@ def move_output(
             relative_dir = os.path.relpath(root, from_dir)
 
             # make sure the directory exists
-            dir_path = os.path.join(to_dir, relative_dir)
+            dir_path = _output_key(to_dir, relative_dir, output_fs.sep)
             if not output_fs.exists(dir_path):
                 output_fs.mkdir(dir_path)
             tick()
@@ -373,7 +392,7 @@ def move_output(
                 )
 
                 src = os.path.join(root, working_file)
-                dest = os.path.join(to_dir, target_path)
+                dest = _output_key(to_dir, target_path, output_fs.sep)
                 output_fs.put_file(src, dest)
                 tick()
 
@@ -413,7 +432,7 @@ def _copy_viewer_to_log_dir(from_dir: str, to_dir: str, output_fs: Any) -> None:
 
         # ensure target subdirectory exists
         if relative_dir != ".":
-            dir_path = os.path.join(to_dir, relative_dir)
+            dir_path = _output_key(to_dir, relative_dir, output_fs.sep)
             if not output_fs.exists(dir_path):
                 output_fs.mkdir(dir_path)
 
@@ -421,7 +440,7 @@ def _copy_viewer_to_log_dir(from_dir: str, to_dir: str, output_fs: Any) -> None:
         for file in files:
             src = os.path.join(root, file)
             target = os.path.join(relative_dir, file) if relative_dir != "." else file
-            dest = os.path.join(to_dir, target)
+            dest = _output_key(to_dir, target, output_fs.sep)
             output_fs.put_file(src, dest)
 
 

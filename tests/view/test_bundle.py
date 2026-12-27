@@ -466,3 +466,37 @@ def test_shipped_viewer_csp_matches_its_index_html() -> None:
     charset = bundled.find(b"<meta charset")
     assert charset != -1
     assert bundled.index(b">", charset) < 1024
+
+
+def test_move_output_uses_the_target_separator_for_relative_paths(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A relative path from os.path.relpath must not carry the host separator.
+
+    On Windows relpath returns backslashes, and the bundle used them verbatim in
+    the object keys it uploaded, so every object was stored under a name the
+    viewer never requested (#7606). Simulated here so the check runs on every
+    platform.
+    """
+    from inspect_ai.log._bundle import move_output
+
+    from_dir = tmp_path / "bundle"
+    (from_dir / "assets" / "sub").mkdir(parents=True)
+    (from_dir / "assets" / "sub" / "index.js").write_text("js")
+    (from_dir / "index.html").write_text("html")
+
+    real_relpath = os.path.relpath
+
+    def windows_relpath(path: str, start: str | None = None) -> str:
+        return real_relpath(path, start).replace("/", "\\")
+
+    monkeypatch.setattr(os.path, "relpath", windows_relpath)
+
+    output_dir = tmp_path / "out"
+
+    move_output(str(from_dir), str(output_dir), lambda _: None)
+
+    produced = sorted(str(p.relative_to(output_dir)) for p in output_dir.rglob("*"))
+    assert produced, "move_output wrote nothing"
+    assert [path for path in produced if "\\" in path] == []
+    assert (output_dir / "assets" / "sub" / "index.js").exists()
