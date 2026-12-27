@@ -91,6 +91,7 @@ from ._recover import (
     recover_eval_log,
     recoverable_eval_logs,
 )
+from ._reducer import EffectiveEpochReducer, effective_epoch_reducer
 from ._resolve import resolve_sample_events_data
 from ._retry import retryable_eval_logs
 from ._score import edit_score
@@ -160,6 +161,8 @@ __all__ = [
     "HeadlineMetric",
     "ResolvedHeadlineMetric",
     "headline_metric",
+    "EffectiveEpochReducer",
+    "effective_epoch_reducer",
     "Transcript",
     "TranscriptHistory",
     "TranscriptHistoryUnavailableError",

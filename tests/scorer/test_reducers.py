@@ -19,13 +19,24 @@ from inspect_ai._eval.task.results import (
 from inspect_ai._util.registry import registry_info
 from inspect_ai.dataset import Sample
 from inspect_ai.log import (
+    EffectiveEpochReducer,
+    EvalConfig,
+    EvalDataset,
+    EvalLog,
+    EvalMetric,
+    EvalResults,
+    EvalScore,
+    EvalSpec,
     ProvenanceData,
     edit_score,
+    effective_epoch_reducer,
+    headline_metric,
     read_eval_log,
     recompute_metrics,
     write_eval_log,
 )
 from inspect_ai.scorer import (
+    Metric,
     SampleScore,
     Score,
     ScoreEdit,
@@ -43,10 +54,13 @@ from inspect_ai.scorer import (
     majority_score,
     match,
     max_score,
+    mean,
     mean_score,
     median_score,
+    metric,
     min_score,
     mode_score,
+    precomputed_scores,
     score_reducer,
     scorer,
     value_to_float,
@@ -1461,3 +1475,196 @@ def test_recompute_drops_excluded_epoch() -> None:
 
 def _is_nan(x: Any) -> bool:
     return isinstance(x, float) and np.isnan(x)
+
+
+@pytest.mark.parametrize("log_ext", ["eval", "json"])
+@pytest.mark.parametrize(
+    (
+        "epochs_reducer",
+        "expected_config_reducer",
+        "expected_score_reducer",
+        "expected_effective",
+    ),
+    [
+        (None, None, None, "mean"),
+        ([], [], None, None),
+        (["mean"], ["mean"], "mean", "mean"),
+    ],
+    ids=["omitted", "disabled", "explicit_mean"],
+)
+def test_effective_epoch_reducer_precomputed_header_only(
+    tmp_path: Path,
+    log_ext: str,
+    epochs_reducer: list[str] | None,
+    expected_config_reducer: list[str] | None,
+    expected_score_reducer: str | None,
+    expected_effective: str | None,
+) -> None:
+    scores_path = tmp_path / "scores.json"
+    scores_path.write_text('[{"id": "s1", "value": 1.0}]')
+
+    task = Task(dataset=[Sample(id="s1", input="hi", target="hello")])
+    log = eval(task, model="mockllm/model", epochs=5)[0]
+    log = score(
+        log,
+        precomputed_scores(str(scores_path), metrics=[mean()]),
+        epochs_reducer=epochs_reducer,
+    )
+
+    log_path = tmp_path / f"scored.{log_ext}"
+    write_eval_log(log, log_path)
+    header = read_eval_log(log_path, header_only=True)
+
+    # Stored fields are preserved across round-trip without rewriting defaults.
+    assert header.eval.config.epochs_reducer == expected_config_reducer
+    resolved = headline_metric(header)
+    assert resolved is not None
+    assert resolved.score.reducer == expected_score_reducer
+
+    assert effective_epoch_reducer(header, resolved.score) == EffectiveEpochReducer(
+        reducer=expected_effective, epochs=5
+    )
+
+
+@pytest.mark.parametrize("epochs", [None, 1, 5])
+def test_effective_epoch_reducer_epoch_counts(
+    tmp_path: Path, epochs: int | None
+) -> None:
+    task = Task(dataset=[Sample(id="s1", input="hi", target="hello")], scorer=match())
+    log = eval(task, model="mockllm/model", epochs=epochs)[0]
+    log_path = tmp_path / "run.eval"
+    write_eval_log(log, log_path)
+    header = read_eval_log(log_path, header_only=True)
+
+    resolved = headline_metric(header)
+    assert resolved is not None
+    assert effective_epoch_reducer(header, resolved.score) == EffectiveEpochReducer(
+        reducer="mean", epochs=epochs or 1
+    )
+
+
+def test_effective_epoch_reducer_multiple_reducers(tmp_path: Path) -> None:
+    task = Task(dataset=[Sample(id="s1", input="hi", target="hello")], scorer=match())
+    log = eval(
+        task,
+        model="mockllm/model",
+        epochs=Epochs(4, [mode_score(), max_score()]),
+    )[0]
+    log_path = tmp_path / "multi.eval"
+    write_eval_log(log, log_path)
+    header = read_eval_log(log_path, header_only=True)
+
+    assert header.results is not None
+    assert [effective_epoch_reducer(header, s) for s in header.results.scores] == [
+        EffectiveEpochReducer(reducer="mode", epochs=4),
+        EffectiveEpochReducer(reducer="max", epochs=4),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("epochs_reducer", "expected_reduced"),
+    [
+        (None, "mean"),
+        ("max", "max"),
+    ],
+    ids=["omitted", "explicit_max"],
+)
+def test_effective_epoch_reducer_mixed_metrics(
+    tmp_path: Path, epochs_reducer: str | None, expected_reduced: str
+) -> None:
+    @metric(scores="unreduced")
+    def unreduced_mean() -> Metric:
+        def compute(scores: list[SampleScore]) -> float:
+            return float(np.mean([s.score.as_float() for s in scores]))
+
+        return compute
+
+    @scorer(metrics=[mean(), unreduced_mean()])
+    def mixed_scorer() -> Scorer:
+        async def assess(state: TaskState, target: Target) -> Score:
+            return Score(value=float(state.epoch))
+
+        return assess
+
+    task = Task(
+        dataset=[Sample(id="s1", input="hi", target="hello")], scorer=mixed_scorer()
+    )
+    log = eval(
+        task,
+        model="mockllm/model",
+        epochs=Epochs(3, epochs_reducer) if epochs_reducer is not None else 3,
+    )[0]
+    log_path = tmp_path / "mixed.eval"
+    write_eval_log(log, log_path)
+    header = read_eval_log(log_path, header_only=True)
+
+    assert header.results is not None
+    assert len(header.results.scores) == 2
+    by_stored_reducer = {s.reducer: s for s in header.results.scores}
+    assert effective_epoch_reducer(
+        header, by_stored_reducer[expected_reduced]
+    ) == EffectiveEpochReducer(reducer=expected_reduced, epochs=3)
+    assert effective_epoch_reducer(
+        header, by_stored_reducer[None]
+    ) == EffectiveEpochReducer(reducer=None, epochs=3)
+
+
+def test_effective_epoch_reducer_all_unreduced_metrics(tmp_path: Path) -> None:
+    @metric(scores="unreduced")
+    def only_unreduced() -> Metric:
+        def compute(scores: list[SampleScore]) -> float:
+            return float(np.mean([s.score.as_float() for s in scores]))
+
+        return compute
+
+    @scorer(metrics=[only_unreduced()])
+    def unreduced_only_scorer() -> Scorer:
+        async def assess(state: TaskState, target: Target) -> Score:
+            return Score(value=float(state.epoch))
+
+        return assess
+
+    task = Task(
+        dataset=[Sample(id="s1", input="hi", target="hello")],
+        scorer=unreduced_only_scorer(),
+    )
+    log = eval(task, model="mockllm/model", epochs=3)[0]
+    log_path = tmp_path / "unreduced_only.eval"
+    write_eval_log(log, log_path)
+    header = read_eval_log(log_path, header_only=True)
+
+    resolved = headline_metric(header)
+    assert resolved is not None
+    assert resolved.score.reducer is None
+    assert effective_epoch_reducer(header, resolved.score) == EffectiveEpochReducer(
+        reducer=None, epochs=3
+    )
+
+
+def test_effective_epoch_reducer_unregistered_unreduced_metric() -> None:
+    score_entry = EvalScore(
+        name="custom",
+        scorer="custom",
+        reducer=None,
+        scored_samples=10,
+        unscored_samples=0,
+        metrics={
+            "unregistered_metric": EvalMetric(name="unregistered_metric", value=0.5)
+        },
+    )
+    log = EvalLog(
+        eval=EvalSpec(
+            created="2026-01-01T00:00:00Z",
+            task="t",
+            model="mockllm/model",
+            dataset=EvalDataset(samples=2),
+            config=EvalConfig(epochs=5),
+        ),
+        results=EvalResults(
+            total_samples=10, completed_samples=10, scores=[score_entry]
+        ),
+    )
+
+    assert effective_epoch_reducer(log, score_entry) == EffectiveEpochReducer(
+        reducer=None, epochs=5
+    )
