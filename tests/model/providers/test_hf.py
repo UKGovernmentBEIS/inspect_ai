@@ -1983,9 +1983,9 @@ def test_hf_tool_call_maps_empty_list_arguments_to_first_parameter() -> None:
     assert tool_call.arguments == {"cities": []}
 
 
-@pytest.mark.parametrize("arguments", ["", []])
-def test_hf_tool_call_ignores_empty_string_or_list_for_tool_without_parameters(
-    arguments: str | list[str],
+@pytest.mark.parametrize("arguments", ["", [], False, 0])
+def test_hf_tool_call_rejects_falsy_bare_arguments_for_tool_without_parameters(
+    arguments: object,
 ) -> None:
     from inspect_ai.model._providers.util.hf_handler import parse_tool_call_content
 
@@ -1994,8 +1994,9 @@ def test_hf_tool_call_ignores_empty_string_or_list_for_tool_without_parameters(
         [_get_balance_tool],
     )
 
-    assert tool_call.parse_error is None
-    assert tool_call.function == "get_balance"
+    assert tool_call.parse_error is not None
+    assert "has no parameters" in tool_call.parse_error
+    assert tool_call.function == "unknown"
     assert tool_call.arguments == {}
 
 
@@ -2026,16 +2027,11 @@ async def _hf_join_cities(cities: list[str]) -> str:
     return "cities:" + ",".join(cities)
 
 
-async def _hf_balance() -> str:
-    """Return the account balance."""
-    return "balance:100"
-
-
-def _hf_tool_call_message(tool_def: ToolDef, arguments: object) -> ChatMessageAssistant:
+def _hf_assistant_message(tool_def: ToolDef, arguments: object) -> ChatMessageAssistant:
     from inspect_ai.model._providers.util.hf_handler import HFHandler
 
     handler = HFHandler("org/qwen-instruct-model", "qwen-instruct")
-    message = handler.parse_assistant_response(
+    return handler.parse_assistant_response(
         f"<tool_call>{json.dumps({'name': tool_def.name, 'arguments': arguments})}</tool_call>",
         [
             ToolInfo(
@@ -2045,6 +2041,10 @@ def _hf_tool_call_message(tool_def: ToolDef, arguments: object) -> ChatMessageAs
             )
         ],
     )
+
+
+def _hf_tool_call_message(tool_def: ToolDef, arguments: object) -> ChatMessageAssistant:
+    message = _hf_assistant_message(tool_def, arguments)
 
     assert message.tool_calls is not None
     assert len(message.tool_calls) == 1
@@ -2058,8 +2058,6 @@ def _hf_tool_call_message(tool_def: ToolDef, arguments: object) -> ChatMessageAs
     [
         ("", _hf_echo, "echo:"),
         ([], _hf_join_cities, "cities:"),
-        ("", _hf_balance, "balance:100"),
-        ([], _hf_balance, "balance:100"),
     ],
 )
 async def test_hf_empty_string_or_list_arguments_execute_as_first_parameter(
@@ -2075,6 +2073,35 @@ async def test_hf_empty_string_or_list_arguments_execute_as_first_parameter(
     assert isinstance(messages[-1], ChatMessageTool)
     assert messages[-1].error is None
     assert messages[-1].content == expected_content
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("arguments", ["", [], False, 0])
+async def test_hf_falsy_bare_arguments_do_not_invoke_tool_without_parameters(
+    arguments: object,
+) -> None:
+    from inspect_ai.model._call_tools import execute_tools
+
+    calls: list[str] = []
+
+    async def hf_balance_spy() -> str:
+        """Return the account balance."""
+        calls.append("called")
+        return "balance:100"
+
+    tool_def = ToolDef(hf_balance_spy)
+    message = _hf_assistant_message(tool_def, arguments)
+
+    assert message.tool_calls is not None
+    assert len(message.tool_calls) == 1
+    assert message.tool_calls[0].parse_error is not None
+
+    messages, _ = await execute_tools([message], [tool_def])
+
+    assert isinstance(messages[-1], ChatMessageTool)
+    assert messages[-1].error is not None
+    assert messages[-1].error.type == "parsing"
+    assert calls == []
 
 
 @pytest.mark.anyio
