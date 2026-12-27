@@ -87,9 +87,23 @@ def parse_tool_call_content(content: str, tools: list[ToolInfo]) -> ToolCall:
         # see if we can get the fields (if not report error)
         name = tool_call_data.get("name", None)
         arguments = tool_call_data.get("arguments", None)
-        if not name or not arguments:
+        if not name or arguments is None:
             raise ValueError(
                 "Required 'name' and 'arguments' not provided in JSON dictionary."
+            )
+
+        # a tool with no parameters is called with an empty object, so a bare
+        # falsy value ("", [], false, 0) is a parse error rather than being
+        # silently dropped and running the tool with {}
+        tool_info = next((tool for tool in tools if tool.name == name), None)
+        if (
+            tool_info is not None
+            and not tool_info.parameters.properties
+            and _is_bare_falsy_arguments(arguments)
+        ):
+            raise ValueError(
+                f"Tool '{name}' has no parameters, so arguments must be an "
+                "empty JSON dictionary ({})."
             )
 
         # now perform the parse (we need to call thi function because it includes
@@ -112,6 +126,17 @@ def parse_tool_call_content(content: str, tools: list[ToolInfo]) -> ToolCall:
             arguments={},
             parse_error=parse_error,
         )
+
+
+def _is_bare_falsy_arguments(arguments: object) -> bool:
+    """Whether arguments is a bare falsy value: "", [], false or 0.
+
+    An empty object ({}), which is also falsy in Python, is a valid arguments
+    value and returns False here.
+    """
+    if isinstance(arguments, bool):
+        return not arguments
+    return arguments == "" or arguments == [] or arguments == 0
 
 
 def model_specific_tool_parse(response: str, model_name: str) -> tuple[str, list[str]]:

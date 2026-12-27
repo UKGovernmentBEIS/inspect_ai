@@ -9,6 +9,8 @@ from inspect_ai.model import (
     ModelAPI,
     ModelInfo,
     ModelOutput,
+    get_model,
+    modelapi,
     set_model_info,
 )
 from inspect_ai.model._model_info import clear_model_info_cache
@@ -37,6 +39,107 @@ def reset_model_info() -> Iterator[None]:
     clear_model_info_cache()
     yield
     clear_model_info_cache()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("model", "family", "model_args"),
+    [
+        ("openai/custom-alias", "gpt-5.5", {}),
+        ("openai/azure/custom-alias", "gpt-5.5", {}),
+        ("anthropic/vertex/custom-alias", "claude-opus-4-7", {}),
+        ("anthropic/bedrock/custom-alias", "claude-opus-4-7", {}),
+        (
+            "google/vertex/projects/p/locations/us-central1/endpoints/1",
+            "gemini-3-pro-preview",
+            {"project": "p", "location": "us-central1"},
+        ),
+        ("together/org/custom-alias", "gpt-oss-120b", {}),
+    ],
+)
+async def test_family_registered_under_full_model_name(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    family: str,
+    model_args: dict[str, Any],
+) -> None:
+    monkeypatch.setenv("AZUREAI_OPENAI_BASE_URL", "https://example.openai.azure.com")
+    monkeypatch.setenv("AZUREAI_OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("ANTHROPIC_VERTEX_PROJECT_ID", "p")
+    monkeypatch.setenv("ANTHROPIC_VERTEX_REGION", "global")
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("TOGETHER_API_KEY", "test-key")
+    set_model_info(model, ModelInfo(family=family))
+
+    async with get_model(model, memoize=False, **model_args) as m:
+        assert str(m) == model
+        assert m.api.model_family() == family
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("family", "responses_api"),
+    [(None, False), ("gpt-4o", False), ("gpt-5.5", True)],
+)
+async def test_azure_deployment_family_selects_api_during_initialization(
+    monkeypatch: pytest.MonkeyPatch, family: str | None, responses_api: bool
+) -> None:
+    monkeypatch.setenv("AZUREAI_OPENAI_API_KEY", "test-key")
+    if family is not None:
+        set_model_info("openai/azure/my-deploy", ModelInfo(family=family))
+
+    async with get_model(
+        "openai/azure/my-deploy",
+        base_url="https://example.openai.azure.com",
+        memoize=False,
+    ) as m:
+        assert isinstance(m.api, OpenAIAPI)
+        assert m.api.responses_api is responses_api
+        assert m.api.service_model_name() == "my-deploy"
+
+
+@pytest.mark.anyio
+async def test_family_registration_precedence() -> None:
+    model = "openai/azure/my-deploy"
+    set_model_info("openai/my-deploy", ModelInfo(family="canonical"))
+    set_model_info(model, ModelInfo(context_length=1000))
+    async with get_model(
+        model, api_key="k", base_url="https://example.openai.azure.com", memoize=False
+    ) as m:
+        assert m.api.model_family() == "canonical"
+        set_model_info("azure/my-deploy", ModelInfo(family="configured"))
+        assert m.api.model_family() == "configured"
+        set_model_info(model, ModelInfo(family="full"))
+        assert m.api.model_family() == "full"
+
+
+class _FamilyAtInitAPI(ModelAPI):
+    def __init__(self, model_name: str, nested: bool = True, **kwargs: Any) -> None:
+        super().__init__(model_name)
+        self.family_at_init = self.model_family()
+        self.nested = _FamilyAtInitAPI(model_name, nested=False) if nested else None
+
+    async def generate(self, *args: Any, **kwargs: Any) -> ModelOutput:
+        raise NotImplementedError
+
+
+@modelapi(name="family-at-init")
+def _family_at_init() -> type[ModelAPI]:
+    return _FamilyAtInitAPI
+
+
+def test_custom_provider_finds_family_during_initialization() -> None:
+    set_model_info("family-at-init/route/alias", ModelInfo(family="my-family"))
+
+    api = get_model("family-at-init/route/alias", memoize=False).api
+
+    assert isinstance(api, _FamilyAtInitAPI)
+    assert api.family_at_init == "my-family"
+    assert api.model_family() == "my-family"
+    # constructed directly, so it has no provider name to look up
+    assert api.nested is not None
+    assert api.nested.family_at_init == "route/alias"
 
 
 def test_anthropic_alias_uses_family_for_capabilities() -> None:
