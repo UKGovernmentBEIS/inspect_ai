@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import anyio
+from tenacity import Future, RetryError
 from test_helpers.utils import failing_solver_deterministic, identity_solver
 
 from inspect_ai import Task, eval
@@ -13,7 +14,7 @@ from inspect_ai._eval.task.run import (
 )
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai.dataset import MemoryDataset, Sample
-from inspect_ai.log import EvalLog, recompute_metrics
+from inspect_ai.log import EvalLog, read_eval_log, recompute_metrics
 from inspect_ai.log._edit import ProvenanceData
 from inspect_ai.scorer import (
     CORRECT,
@@ -84,6 +85,48 @@ def solver_that_raises_on_sample_2():
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         if state.sample_id == 2:
             raise RuntimeError("boom")
+        state.metadata["ran"] = True
+        return state
+
+    return solve
+
+
+class _ProviderClientError(Exception):
+    """Google-shaped 429: code/status/details separate, message missing."""
+
+    def __init__(self) -> None:
+        self.code = 429
+        self.status = "RESOURCE_EXHAUSTED"
+        self.message = None
+        self.details = {
+            "error": {
+                "status": self.status,
+                "details": [
+                    {
+                        "violations": [
+                            {
+                                "quotaMetric": "generativelanguage.googleapis.com/"
+                                "generate_content_free_tier_requests",
+                                "quotaValue": "15",
+                            }
+                        ]
+                    }
+                ],
+            }
+        }
+        super().__init__(f"{self.code} {self.status}. {self.details}")
+
+
+@solver
+def solver_that_exhausts_retries_on_sample_2():
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        if state.sample_id == 2:
+            cause = _ProviderClientError()
+            attempt: Future = Future(1)
+            attempt.set_exception(cause)
+            error = RetryError(attempt)
+            error.__cause__ = cause
+            raise error
         state.metadata["ran"] = True
         return state
 
@@ -200,6 +243,48 @@ def test_score_on_error_contributes_to_metrics():
     sample_2 = next(s for s in log.samples if s.id == 2)
     assert sample_2.error is not None
     assert sample_2.scores["score_by_solver_completion"].value == INCORRECT
+
+
+def test_score_on_error_missing_provider_message_counts_sample(
+    tmp_path: Path,
+) -> None:
+    # Exhausted retries wrapping a Google-shaped 429 whose message is
+    # missing: the saved sample error must be nonempty provider text, and
+    # the failed sample must still be scored and counted (accuracy 0.5,
+    # not 1.0 from dropping it).
+    log = eval(
+        Task(
+            dataset=MemoryDataset([Sample(id=1, input="hi"), Sample(id=2, input="hi")]),
+            solver=solver_that_exhausts_retries_on_sample_2(),
+            scorer=score_by_solver_completion(),
+        ),
+        score_on_error=True,
+        fail_on_error=False,
+        display="none",
+        log_dir=str(tmp_path),
+    )[0]
+
+    saved = read_eval_log(log.location)
+    assert saved.status == "success"
+    assert saved.error is None
+    assert saved.results is not None
+    assert saved.results.completed_samples == 1
+    score = saved.results.scores[0]
+    assert score.metrics["accuracy"].value == 0.5
+    assert score.scored_samples == 2
+
+    assert saved.samples is not None
+    sample_2 = next(s for s in saved.samples if s.id == 2)
+    assert sample_2.error is not None
+    assert sample_2.error.message.strip()
+    assert "429 RESOURCE_EXHAUSTED" in sample_2.error.message
+    assert "quota" in sample_2.error.message.lower()
+    assert "RetryError" not in sample_2.error.message
+    assert sample_2.scores is not None
+    assert sample_2.scores["score_by_solver_completion"].value == INCORRECT
+    error_events = [e for e in sample_2.events if e.event == "error"]
+    assert error_events
+    assert "429 RESOURCE_EXHAUSTED" in error_events[-1].error.message
 
 
 def test_score_on_error_scorer_error_counts_sample_once():

@@ -164,3 +164,73 @@ def test_exception_message_unwraps_nested_retry_error() -> None:
 def test_exception_message_retry_error_without_cause() -> None:
     error = _retry_error(ValueError("429 RESOURCE_EXHAUSTED"), chain=False)
     assert "429 RESOURCE_EXHAUSTED" in exception_message(error)
+
+
+class _ProviderClientError(Exception):
+    """Google-shaped provider error: code/status separate from message."""
+
+    def __init__(self, message: str | None) -> None:
+        self.code = 429
+        self.status = "RESOURCE_EXHAUSTED"
+        self.message = message
+        self.details = {
+            "error": {
+                "status": self.status,
+                "details": [
+                    {
+                        "violations": [
+                            {
+                                "quotaMetric": "generativelanguage.googleapis.com/"
+                                "generate_content_free_tier_requests",
+                                "quotaValue": "15",
+                            }
+                        ]
+                    }
+                ],
+            }
+        }
+        super().__init__(f"{self.code} {self.status}. {self.details}")
+
+
+def test_exception_message_retry_preserves_code_status_and_quota() -> None:
+    error = _retry_error(
+        _ProviderClientError("You exceeded your current quota, limit 15/min")
+    )
+    assert exception_message(error) == (
+        "429 RESOURCE_EXHAUSTED: You exceeded your current quota, limit 15/min"
+    )
+
+
+@pytest.mark.parametrize("message", [None, "", "  "])
+def test_exception_message_retry_missing_provider_message(
+    message: str | None,
+) -> None:
+    text = exception_message(_retry_error(_ProviderClientError(message)))
+    assert text.strip()
+    assert "429 RESOURCE_EXHAUSTED" in text
+    assert "quota" in text.lower()
+    assert "RetryError" not in text
+
+
+def test_exception_message_retry_empty_text_fallback_keeps_details() -> None:
+    error = _ProviderClientError(None)
+    error.args = ()
+    text = exception_message(_retry_error(error))
+    assert text.startswith("429 RESOURCE_EXHAUSTED:")
+    assert "quota" in text.lower()
+
+    del error.code, error.status
+    text = exception_message(_retry_error(error))
+    assert "quota" in text.lower()
+
+
+def test_exception_message_retry_code_not_matched_inside_number() -> None:
+    error = _retry_error(_ProviderClientError("limit 14290/min quota exceeded"))
+    assert exception_message(error).startswith("429 RESOURCE_EXHAUSTED:")
+
+
+def test_exception_message_missing_message_is_nonempty() -> None:
+    # ordinary formatting is stable when a message exists, but a missing
+    # message must not produce empty/None saved error text
+    assert exception_message(_ProviderClientError(None)).strip()
+    assert exception_message(_retry_error(ValueError())) == "ValueError()"
