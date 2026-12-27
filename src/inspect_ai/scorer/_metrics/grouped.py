@@ -9,8 +9,8 @@ from inspect_ai.scorer._metric import (
     Value,
     ValueToFloat,
     metric,
-    metric_scores,
     value_to_float,
+    wrap_metric_scores,
 )
 
 
@@ -46,20 +46,15 @@ def grouped(
         each of its entries is reported under "{group name}-{key}" (e.g.
         "math-lower" and "math-upper").
 
-    Raises:
-        ValueError: If the metric is declared with `scores="unreduced"` (e.g.
-          `frequency()`), which `grouped()` does not pass through.
+        The grouped metric receives the scores the metric declares with
+        `@metric(scores=...)`: for a `scores="unreduced"` metric (e.g.
+        `frequency()`), every epoch's scores.
     """
     metric_label = (
         f"{registry_unqualified_name(metric)}()"
         if is_registry_object(metric)
         else "the metric"
     )
-    if is_registry_object(metric) and metric_scores(metric) == "unreduced":
-        raise ValueError(
-            f"grouped() does not support {metric_label}, which is declared with "
-            'scores="unreduced": grouped() would receive epoch-reduced scores.'
-        )
 
     def grouped_metric(scores: list[SampleScore]) -> Value:
         import numpy as np
@@ -136,7 +131,7 @@ def grouped(
 
             return _flatten({all_label: all_group_metric, **grouped_scores})
 
-    return grouped_metric
+    return wrap_metric_scores(grouped_metric, metric)
 
 
 def _flatten(grouped_scores: Mapping[str, Value | None]) -> Value:

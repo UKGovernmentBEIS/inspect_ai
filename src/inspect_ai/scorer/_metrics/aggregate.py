@@ -9,6 +9,7 @@ from .._metric import (
     Value,
     ValueToFloat,
     metric,
+    wrap_metric_scores,
 )
 
 logger = getLogger(__name__)
@@ -155,4 +156,4 @@ def aggregate(
 
         return agg_protocol(extracted)
 
-    return aggregate_metric
+    return wrap_metric_scores(aggregate_metric, agg)

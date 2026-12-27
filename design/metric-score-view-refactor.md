@@ -57,6 +57,20 @@ def _frequency(...) -> Metric:
 This preserves `--no-epochs-reducer` for existing metrics, because existing
 metrics are `auto`.
 
+## Wrapper Metrics
+
+`grouped()` and `aggregate()` pass the scores they receive to another metric,
+so they have no mode of their own. An instance reports the mode of the metric
+it wraps (`wrap_metric_scores()`), and `metric_scores()` returns that when
+the instance's registry metadata declares no mode. A declared mode takes
+precedence, so a `@metric(scores="unreduced")` factory that returns
+`grouped(...)` keeps its declaration. The mode is derived when the wrapper is
+constructed, so it is rebuilt with the metric on recompute and is not recorded
+in the log. Nested wrappers resolve from the inside out.
+
+The mode stays per instance: `grouped(frequency(), ...)` runs once over the raw
+epoch scores, and `grouped(accuracy(), ...)` runs once per reducer.
+
 ## Result Computation Shape
 
 The core change should be in `eval_results()` / `compute_eval_scores()`.
