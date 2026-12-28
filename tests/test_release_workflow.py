@@ -596,31 +596,38 @@ def test_a_new_head_gets_new_checks() -> None:
     assert _dispatch(gh) == WORKFLOWS
 
 
-def test_missing_release_branch_dispatches_nothing(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    # e.g. the release PR has merged and its branch is deleted.
-    gh = FakeGitHub()
-    gh.fail = lambda args: args[2].endswith(f"/branches/{BRANCH}")
-    gh.fail_stderr = "gh: Branch not found (HTTP 404)"
-    assert _dispatch(gh) == []
-    assert len(gh.calls) == 1
-    assert f"No branch {BRANCH}" in capsys.readouterr().out
-
-
-def test_failed_branch_lookup_fails_the_dispatch(
+@pytest.mark.parametrize(
+    "stderr,status",
+    [
+        # e.g. the release PR has merged and its branch is deleted.
+        ("gh: Branch not found (HTTP 404)", 0),
+        # e.g. the repository does not exist.
+        ("gh: Not Found (HTTP 404)", 1),
+        ("gh: Server Error (HTTP 502)", 1),
+    ],
+)
+def test_only_a_missing_release_branch_is_nothing_to_dispatch(
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stderr: str,
+    status: int,
 ) -> None:
     gh = FakeGitHub()
     gh.fail = lambda args: args[2].endswith(f"/branches/{BRANCH}")
+    gh.fail_stderr = stderr
     monkeypatch.setattr(release_workflow, "run", gh)
     assert (
         release_workflow.main(
             ["--repo", GH_REPO, "dispatch-checks", "--branch", BRANCH, *WORKFLOWS]
         )
-        == 1
+        == status
     )
-    assert gh.dispatches() == []
+    assert len(gh.calls) == 1
+    captured = capsys.readouterr()
+    if status == 0:
+        assert f"No branch {BRANCH}" in captured.out
+    else:
+        assert stderr in captured.err
 
 
 def test_cli_reports_errors(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2307,14 +2314,43 @@ def _run_workflow_step(
     return result, _parse_github_output(output.read_text())
 
 
+# Answers `gh pr list` like gh: the newest --limit PRs (30 by default) that match,
+# with only the --json fields, passed through --jq.
+FAKE_PR_LIST = """\
+import argparse, json, subprocess, sys
+
+assert sys.argv[1:3] == ["pr", "list"]
+parser = argparse.ArgumentParser()
+for name in ("repo", "head", "base", "state", "json", "jq"):
+    parser.add_argument(f"--{name}", required=True)
+parser.add_argument("--limit", type=int, default=30)
+args = parser.parse_args(sys.argv[3:])
+query = [args.repo, args.head, args.base, args.state]
+assert query == ["UKGovernmentBEIS/inspect_ai", "release-please--branches--main"] + [
+    "main",
+    "open",
+], query
+with open("../prs.json") as f:
+    prs = json.load(f)[: args.limit]
+fields = args.json.split(",")
+prs = [{field: pr[field] for field in fields} for pr in prs]
+subprocess.run(["jq", args.jq], input=json.dumps(prs), text=True, check=True)
+"""
+
+
 @pytest.mark.skipif(
     any(shutil.which(tool) is None for tool in ("bash", "jq")),
     reason="needs bash and jq",
 )
 @pytest.mark.parametrize(
     "forks,expected",
-    [([], "false"), ([True], "false"), ([False], "true"), ([True, False], "true")],
-    ids=["none", "fork", "same-repo", "both"],
+    [
+        ([], "false"),
+        ([True], "false"),
+        ([False], "true"),
+        ([True] * 30 + [False], "true"),
+    ],
+    ids=["none", "fork", "same-repo", "same-repo-past-default-limit"],
 )
 def test_only_this_repositorys_release_pr_is_found(
     tmp_path: Path, forks: list[bool], expected: str
@@ -2324,8 +2360,7 @@ def test_only_this_repositorys_release_pr_is_found(
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     gh = bin_dir / "gh"
-    # Applies the step's --jq filter (its last argument) to the listed PRs.
-    gh.write_text(f'#!/bin/bash\njq "${{@: -1}}" "{tmp_path}/prs.json"\n')
+    gh.write_text(f"#!{sys.executable}\n{FAKE_PR_LIST}")
     gh.chmod(0o755)
     cwd = tmp_path / "work"
     cwd.mkdir()

@@ -298,14 +298,19 @@ def dispatch_checks(
     Dispatches nothing if the branch does not exist.
 
     Raises:
-        LookupFailed: If the branch could not be read.
+        CalledProcessError: If the branch could not be read.
         ReleaseError: If any run lookup or dispatch failed (after trying all).
     """
-    head = _api(run_, f"repos/{repo}/branches/{branch}", "--jq", ".commit.sha")
-    if head is None:
+    try:
+        sha = run_(
+            ["gh", "api", f"repos/{repo}/branches/{branch}", "--jq", ".commit.sha"]
+        ).strip()
+    except subprocess.CalledProcessError as e:
+        # A missing repository is "Not Found (HTTP 404)" and still fails.
+        if "Branch not found (HTTP 404)" not in (e.stderr or ""):
+            raise
         print(f"No branch {branch}; no checks to dispatch")
         return []
-    sha = head.strip()
     dispatched: list[str] = []
     failed: list[str] = []
     for workflow in workflows:
