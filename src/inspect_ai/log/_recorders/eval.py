@@ -2400,7 +2400,8 @@ def _sample_key(filename: str) -> SampleRecordKey | None:
 
 def _set_artifact_sources(samples: Iterable[EvalSample], location: str) -> None:
     """Record the log that samples were read from, for reading their artifacts."""
-    if url_protocol(location) is None:
+    # a wrapped path (`simplecache::/x`) has no protocol but is not a local path
+    if url_protocol(location) is None and filesystem(location).is_local():
         # not resolve(): a link is followed when the artifact is read
         location = Path(location).absolute().as_posix()
     for sample in samples:

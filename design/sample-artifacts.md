@@ -335,7 +335,9 @@ Elsewhere than a running sample, `read()` raises `ValueError` whenever there is
 no stored content to read (a sample without a source), whatever the name, and
 `KeyError` when the listing has no such name. Stored content is verified
 against the listing's size and SHA-256; a mismatch or a listed member missing
-from the source raises `ValueError` naming the log, sample and artifact.
+from the source raises `ValueError` naming the log, sample and artifact. A log
+that cannot be reached (deleted, denied, timed out) raises the storage error
+instead, and `swarm_diff()` must allow for it.
 `swarm_diff()`'s `ValueError` cases are these, plus a failed save of a name
 with no earlier successful write in the attempt (a failed replacement leaves
 the earlier entry): `read()` reports it as `KeyError`, and the companion

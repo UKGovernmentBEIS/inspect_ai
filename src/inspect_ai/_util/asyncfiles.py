@@ -2068,9 +2068,7 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
     ) -> None:
         if self._owns_context:
             _current_async_fs.set(None)
-            # a cancelled caller must still close the clients
-            with anyio.CancelScope(shield=True):
-                await self.close()
+            await self.close()
 
     async def close(
         self,

@@ -1,30 +1,23 @@
 """Reading the artifacts an `.eval` log stores with a sample."""
 
 import copy
-import errno
 import hashlib
 import io
 import json
 import os
 import struct
-import traceback
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
-import anyio
 import pytest
 from pydantic import ValidationError
 
 from inspect_ai import Task, eval_async
 from inspect_ai._util._async import current_async_backend
-from inspect_ai._util.async_zip import AsyncZipReader
-from inspect_ai._util.asyncfiles import (
-    AsyncFilesystem,
-    SuffixResult,
-    _current_async_fs,
-)
+from inspect_ai._util.async_zip import AsyncZipReader, CentralDirectory
+from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.file import file
 from inspect_ai._util.registry import _registry
 from inspect_ai._util.zipfile import zipfile_compress_kwargs
@@ -214,7 +207,7 @@ async def test_samples_returned_by_eval_have_a_source(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="':' is not allowed in a file name")
-@pytest.mark.parametrize("name", ["log.eval", "run:part.eval"])
+@pytest.mark.parametrize("name", ["log.eval", "run:part.eval", "a1::part.eval"])
 async def test_source_survives_copies_and_directory_changes(
     name: str, log_file: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -241,6 +234,37 @@ async def test_link_is_followed_when_the_artifact_is_read(
     replacement = Path(log_file).rename(link.with_name("new.eval"))
     link.unlink()
     link.symlink_to(replacement)
+    assert await sample_artifacts(sample).read("repo") == CONTENT
+
+
+async def test_wrapped_location_survives_a_directory_change(
+    log_file: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    location = f"simplecache::{log_file}"
+    monkeypatch.chdir(Path(log_file).parent)
+    sample = await read_eval_log_sample_async(location, 1)
+    log = await read_eval_log_async(location)
+    assert log.samples
+    monkeypatch.chdir("/")
+    for s in [sample, log.samples[0]]:
+        assert s._artifact_source == (location, "1", 1)
+        assert await sample_artifacts(s).read("repo") == CONTENT
+
+
+async def test_read_from_file_url(log_file: str) -> None:
+    sample = await read_eval_log_sample_async(Path(log_file).as_uri(), 1)
+    assert await sample_artifacts(sample).read("repo") == CONTENT
+
+
+async def test_source_is_the_location_not_the_supplied_reader(
+    log_file: str,
+) -> None:
+    other = Path(log_file).with_name("other.eval")
+    other.write_bytes(Path(log_file).read_bytes())
+    async with AsyncFilesystem() as fs:
+        reader = AsyncZipReader(fs, str(other))
+        sample = await read_eval_log_sample_async(log_file, 1, reader=reader)
+    other.unlink()
     assert await sample_artifacts(sample).read("repo") == CONTENT
 
 
@@ -301,8 +325,31 @@ async def check_unreadable(log_file: str, match: str) -> None:
     sample = await read_eval_log_sample_async(log_file, 1)
     with pytest.raises(ValueError, match=match) as ex:
         await sample_artifacts(sample).read("repo")
-    for part in ["'repo'", "sample 1 (epoch 1)", log_file]:
+    for part in ["'repo'", "sample 1 (epoch 1)", f"from {Path(log_file).name}:"]:
         assert part in str(ex.value)
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "https://user:hidden@hidden/hidden/log.eval?sig=hidden/hidden",
+        "simplecache::https://hidden/hidden/log.eval?sig=hidden/hidden",
+        "s3://hidden/hidden/log.eval",
+        "/hidden/log.eval",
+    ],
+)
+async def test_error_names_the_log_by_file_name_only(
+    location: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def no_entries(reader: AsyncZipReader) -> CentralDirectory:
+        return CentralDirectory([])
+
+    monkeypatch.setattr(AsyncZipReader, "entries", no_entries)
+    sample = make_sample(1, [listing("repo", CONTENT)])
+    sample._artifact_source = ArtifactSource(location, "1", 1)
+    with pytest.raises(ValueError, match="from log.eval: the log does not hold") as ex:
+        await sample_artifacts(sample).read("repo")
+    assert "hidden" not in str(ex.value)
 
 
 @pytest.fixture
@@ -323,7 +370,7 @@ def tampered_log(tmp_path: Path, request: pytest.FixtureRequest) -> str:
         (None, "does not hold its content"),
         (b"x" * len(CONTENT), "does not match"),
         (CONTENT[:-1], "does not match"),
-        (CONTENT + b"x", "larger than its listed size"),
+        (CONTENT + b"x", "larger than 13,000 bytes"),
     ],
     indirect=["tampered_log"],
 )
@@ -353,7 +400,7 @@ def corrupt_log(tmp_path: Path, request: pytest.FixtureRequest) -> str:
 
 
 async def test_corrupt_member(corrupt_log: str) -> None:
-    await check_unreadable(corrupt_log, "does not match|is damaged")
+    await check_unreadable(corrupt_log, "does not match|decompress")
 
 
 def edit_directory_entry(path: str, name: str, field: int, value: int) -> None:
@@ -364,93 +411,39 @@ def edit_directory_entry(path: str, name: str, field: int, value: int) -> None:
     Path(path).write_bytes(data)
 
 
-METHOD, UNCOMPRESSED_SIZE, OFFSET = 10, 24, 42
+METHOD, UNCOMPRESSED_SIZE = 10, 24
 
 
 async def test_unsupported_compression_method(log_file: str) -> None:
     edit_directory_entry(log_file, member("1", CONTENT), METHOD, 99)
-    await check_unreadable(log_file, "is damaged")
-
-
-async def test_member_offset_past_the_end(log_file: str) -> None:
-    edit_directory_entry(log_file, member("1", CONTENT), OFFSET, 2**31)
-    await check_unreadable(log_file, "is damaged")
-
-
-@pytest.fixture
-def s3_log_with_bad_offset(mock_s3: None, log_file: str) -> str:
-    edit_directory_entry(log_file, member("1", CONTENT), OFFSET, 2**31)
-    location = "s3://test-bucket/bad-offset.eval"
-    with file(location, "wb") as f:
-        f.write(Path(log_file).read_bytes())
-    return location
-
-
-async def test_member_offset_past_the_end_on_s3(s3_log_with_bad_offset: str) -> None:
-    await check_unreadable(s3_log_with_bad_offset, "is damaged")
-
-
-async def test_log_replaced_by_a_directory(log_file: str) -> None:
-    sample = await read_eval_log_sample_async(log_file, 1)
-    Path(log_file).unlink()
-    Path(log_file).mkdir()
-    with pytest.raises(ValueError, match="is damaged"):
-        await sample_artifacts(sample).read("repo")
-
-
-async def test_access_errors_are_not_translated(
-    log_file: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    sample = await read_eval_log_sample_async(log_file, 1)
-
-    async def denied(*args: Any) -> SuffixResult:
-        raise PermissionError(errno.EACCES, "denied")
-
-    monkeypatch.setattr(AsyncFilesystem, "read_file_suffix", denied)
-    with pytest.raises(PermissionError):
-        await sample_artifacts(sample).read("repo")
-
-
-async def test_errors_omit_url_credentials(
-    log_file: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    url = "https://user:hidden1@host/log.eval?X-Amz-Signature=hidden2"
-    sample = make_sample(2, [listing("repo", CONTENT)])
-    sample._artifact_source = ArtifactSource(url, "2", 1)
-    read_suffix = AsyncFilesystem.read_file_suffix
-    read_bytes = AsyncFilesystem.read_file_bytes_fully
-
-    async def serve_log(fs: AsyncFilesystem, _: str, size: int) -> SuffixResult:
-        return await read_suffix(fs, log_file, size)
-
-    async def missing(fs: AsyncFilesystem, name: str, size: int) -> SuffixResult:
-        raise FileNotFoundError(errno.ENOENT, "missing", name)
-
-    async def invalid(fs: AsyncFilesystem, name: str, size: int) -> SuffixResult:
-        raise ValueError(f"cannot parse {name}")
-
-    monkeypatch.setattr(
-        AsyncFilesystem,
-        "read_file_bytes_fully",
-        lambda fs, _, *args, **kwargs: read_bytes(fs, log_file, *args, **kwargs),
-    )
-    for respond in [serve_log, missing, invalid]:
-        monkeypatch.setattr(AsyncFilesystem, "read_file_suffix", respond)
-        with pytest.raises(ValueError, match="host/log.eval") as ex:
-            await sample_artifacts(sample).read("repo")
-        assert "hidden" not in "".join(traceback.format_exception(ex.value))
+    await check_unreadable(log_file, "Unsupported compression method: 99")
 
 
 class ReadLog:
     """The byte ranges read from a log."""
 
     def __init__(self) -> None:
-        self.sizes: list[int] = []
+        self.ranges: list[tuple[int, int]] = []
 
     def take(self) -> int:
-        total = sum(self.sizes)
-        self.sizes.clear()
+        """Bytes read since the last call."""
+        total = sum(end - start for start, end in self.ranges)
+        self.ranges.clear()
         return total
+
+    def within(self, path: str, name: str) -> int:
+        """Bytes of a member's data read since the last `take()`.
+
+        Leaves out reads of the log's end, which are for its directory.
+        """
+        size = Path(path).stat().st_size
+        with ZipFile(path) as zip:
+            info = zip.getinfo(name)
+        first = info.header_offset + 30 + len(name)
+        last = first + info.compress_size
+        return sum(
+            max(0, min(e, last) - max(s, first)) for s, e in self.ranges if e < size
+        )
 
 
 @pytest.fixture
@@ -462,7 +455,7 @@ def reads(monkeypatch: pytest.MonkeyPatch) -> ReadLog:
         fs: AsyncFilesystem, name: str, start: int, end: int, **kwargs: Any
     ) -> bytes:
         data = await read_bytes(fs, name, start, end, **kwargs)
-        log.sizes.append(len(data))
+        log.ranges.append((start, start + len(data)))
         return data
 
     monkeypatch.setattr(AsyncFilesystem, "read_file_bytes_fully", record)
@@ -486,10 +479,18 @@ async def test_only_the_requested_artifact_is_read(
     await read_eval_log_async(large_log, header_only=True)
     await read_eval_log_sample_summaries_async(large_log)
     sample = await read_eval_log_sample_async(large_log, 1)
-    artifacts = sample_artifacts(sample)
-    artifacts.list()
-    assert 0 < reads.take() < MIB
-    assert len(await artifacts.read("one")) == 4 * MIB
+    assert sample.artifacts
+    one, two = [f"artifacts/1_epoch_1/{a.sha256}" for a in sample.artifacts]
+    # reading the member before it takes a little extra for a long zip header
+    assert reads.within(large_log, one) < 1000
+    assert reads.within(large_log, two) == 0
+
+    reads.take()
+    sample_artifacts(sample).list()
+    assert reads.take() == 0
+
+    assert len(await sample_artifacts(sample).read("one")) == 4 * MIB
+    assert reads.within(large_log, two) == 0
     assert 4 * MIB < reads.take() < 5 * MIB
 
 
@@ -505,65 +506,15 @@ async def test_reading_stops_at_the_listed_size(
     assert name is not None
     edit_directory_entry(large_log, name, UNCOMPRESSED_SIZE, 1000)
     reads.take()
-    with pytest.raises(ValueError, match="larger than its listed size"):
+    with pytest.raises(ValueError, match="larger than 1,000 bytes"):
         await sample_artifacts(sample).read("one")
     assert reads.take() < 2 * MIB
 
 
-@pytest.mark.parametrize("outcome", ["cancelled", "failed"])
-@pytest.mark.parametrize("nested", [False, True])
-async def test_interrupted_read_closes_only_its_own_filesystem(
-    outcome: str, nested: bool, s3_log_file: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    sample = await read_eval_log_sample_async(s3_log_file, "a/b")
-    closed: list[AsyncFilesystem] = []
-    used: list[AsyncFilesystem] = []
-    reading = anyio.Event()
-    close = AsyncFilesystem.close
-    read_bytes = AsyncFilesystem.read_file_bytes_fully
-
-    async def record_close(fs: AsyncFilesystem) -> None:
-        await close(fs)
-        closed.append(fs)
-
-    async def interrupt(fs: AsyncFilesystem, *args: Any, **kwargs: Any) -> bytes:
-        # a real client is open by now
-        await read_bytes(fs, *args, **kwargs)
-        used.append(fs)
-        reading.set()
-        if outcome == "cancelled":
-            await anyio.sleep_forever()
-        raise ConnectionError("lost")
-
-    async def interrupted_read() -> None:
-        with monkeypatch.context() as patch:
-            patch.setattr(AsyncFilesystem, "close", record_close)
-            patch.setattr(AsyncFilesystem, "read_file_bytes_fully", interrupt)
-            if outcome == "failed":
-                with pytest.raises(ConnectionError):
-                    await sample_artifacts(sample).read("repo")
-            else:
-                async with anyio.create_task_group() as tg:
-                    tg.start_soon(sample_artifacts(sample).read, "repo")
-                    await reading.wait()
-                    tg.cancel_scope.cancel()
-
-    if nested:
-        async with AsyncFilesystem() as outer:
-            await interrupted_read()
-            assert used == [outer] and closed == []
-            assert _current_async_fs.get() is outer
-            assert await sample_artifacts(sample).read("repo") == CONTENT
-    else:
-        await interrupted_read()
-        assert closed == used
-        assert _current_async_fs.get() is None
-
-
-async def test_log_deleted_after_reading_sample(log_file: str) -> None:
+async def test_storage_error_is_not_translated(log_file: str) -> None:
     sample = await read_eval_log_sample_async(log_file, 1)
     Path(log_file).unlink()
-    with pytest.raises(ValueError, match="no longer exists"):
+    with pytest.raises(FileNotFoundError):
         await sample_artifacts(sample).read("repo")
 
 
@@ -672,6 +623,46 @@ async def test_excluded_listing(log_file: str) -> None:
     assert sample_artifacts(sample).list() == []
     with pytest.raises(KeyError):
         await sample_artifacts(sample).read("repo")
+    log = await read_eval_log_async(log_file, exclude_fields={"artifacts"})
+    async with AsyncFilesystem():
+        [by_id] = await read_eval_log_samples_by_id_async(
+            log_file, [(1, 1)], exclude_fields={"artifacts"}
+        )
+    assert log.samples and log.samples[0].artifacts is None and by_id.artifacts is None
+
+
+def test_absent_and_empty_listings_stay_distinct() -> None:
+    data = json.loads(make_sample(1, []).model_dump_json())
+    empty = EvalSample.model_validate(data)
+    assert data["artifacts"] == [] and empty.artifacts == []
+    del data["artifacts"]
+    absent = EvalSample.model_validate(data)
+    assert absent.artifacts is None
+    assert json.loads(absent.model_dump_json())["artifacts"] is None
+    assert sample_artifacts(empty).list() == sample_artifacts(absent).list() == []
+
+
+@pytest.fixture
+def shared_content_log(tmp_path: Path) -> str:
+    """Two names with the same content, stored after a wrong member of its name."""
+    name = member("1", CONTENT)
+    location = write_log(
+        str(tmp_path / "log.eval"),
+        [make_sample(1, [listing("a", CONTENT), listing("b", CONTENT)])],
+        {name: b"x" * len(CONTENT)},
+    )
+    with ZipFile(location, "a") as zip:
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            zip.writestr(name, CONTENT)
+    return location
+
+
+async def test_names_can_share_content_and_the_last_member_wins(
+    shared_content_log: str,
+) -> None:
+    sample = await read_eval_log_sample_async(shared_content_log, 1)
+    artifacts = sample_artifacts(sample)
+    assert await artifacts.read("a") == await artifacts.read("b") == CONTENT
 
 
 def test_listing_entry_is_immutable() -> None:

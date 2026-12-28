@@ -604,8 +604,7 @@ class AsyncZipReader:
         del buf
 
         while True:
-            # in a thread, as a chunk can expand enough to block the event loop
-            await anyio.to_thread.run_sync(decompressor.write, chunk)
+            decompressor.write(chunk)
             position += len(chunk)
             remaining -= len(chunk)
             if remaining <= 0:
@@ -618,7 +617,7 @@ class AsyncZipReader:
             if not chunk:
                 # the file ends before the member does
                 break
-        return await anyio.to_thread.run_sync(decompressor.finish)
+        return decompressor.finish()
 
     async def _get_member_range_and_method(
         self, member: str | ZipEntry
