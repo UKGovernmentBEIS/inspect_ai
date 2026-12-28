@@ -1,10 +1,12 @@
 import math
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from inspect_ai import Epochs, Task, eval
 from inspect_ai.dataset import Sample
+from inspect_ai.log import read_eval_log, recompute_metrics
 from inspect_ai.scorer import (
     Score,
     Scorer,
@@ -425,6 +427,43 @@ def _metric_value(log, name: str) -> float:
     entries = [s for s in log.results.scores if name in s.metrics]
     assert len(entries) == 1
     return entries[0].metrics[name].value
+
+
+@scorer(metrics=[])
+def _epoch_judge(index: int) -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        panels = ([0, 0, 1], [0, 1, 1])
+        return Score(value=panels[state.epoch - 1][index])
+
+    return score
+
+
+def test_krippendorff_recompute_after_log_round_trip(tmp_path: Path) -> None:
+    task = Task(
+        dataset=[Sample(input="q", target="t")],
+        scorer=multi_scorer([_epoch_judge(i) for i in range(3)], "collect"),
+        metrics=[krippendorff_alpha()],
+    )
+    log = eval(
+        task, epochs=2, model="mockllm/model", display="none", log_dir=str(tmp_path)
+    )[0]
+    assert log.status == "success", log.error
+    expected = pytest.approx(-1 / 9)
+    assert _metric_value(log, "krippendorff_alpha") == expected
+
+    saved = read_eval_log(log.location)
+    assert _metric_value(saved, "krippendorff_alpha") == expected
+    recompute_metrics(saved)
+    assert _metric_value(saved, "krippendorff_alpha") == expected
+
+    assert saved.samples is not None
+    first = next(s for s in saved.samples if s.epoch == 1)
+    assert first.scores is not None
+    (panel,) = first.scores.values()
+    assert panel.value == [0, 0, 1]
+    panel.value = [0, 0, 0]
+    recompute_metrics(saved)
+    assert _metric_value(saved, "krippendorff_alpha") == pytest.approx(3 / 8)
 
 
 def test_krippendorff_panel_with_reduced_metric_has_two_result_entries():
