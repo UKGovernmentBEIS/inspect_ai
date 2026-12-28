@@ -7429,9 +7429,6 @@
             "title": "Type"
           }
         },
-        "required": [
-          "default"
-        ],
         "title": "JSONSchema",
         "type": "object"
       },
@@ -9741,8 +9738,7 @@
           }
         },
         "required": [
-          "type",
-          "config"
+          "type"
         ],
         "title": "SandboxEnvironmentSpec",
         "type": "object"
@@ -12356,7 +12352,6 @@
           "event",
           "name",
           "input",
-          "result",
           "events"
         ],
         "title": "SubtaskEvent",
