@@ -348,6 +348,7 @@ inspect eval arc.py --model google/gemini-2.5-pro
 ```
 
 For the `google` provider, custom model args (`-M`) are forwarded to the `genai.Client` function.
+You can pass additional REST `GenerateContentRequest` fields using `GenerateConfig(extra_body=...)` or `--extra-body` (for example, `'{"generationConfig": {"mediaResolution": "MEDIA_RESOLUTION_HIGH"}}'`). Nested dicts are deep-merged into direct, streamed, and batched requests, while list and scalar values (such as `tools` or `safetySettings`) replace Inspect-generated values; `extra_body` is not sent to `count_tokens`. Do not place credentials in `extra_body` (unlike `extra_headers`, it is logged verbatim). `continuation_token` (managed by Inspect) and `extra_headers` (use `GenerateConfig.extra_headers` instead) are rejected in `extra_body`. Remote MCP servers in `extra_body["tools"]` are rejected; the Google provider does not support remote MCP execution in Inspect, so use `mcp_server_http()` with default local execution (`execution="local"`) instead.
 Google GenAI requests use a default SDK transport timeout of 1 hour when `timeout` is not configured; setting `timeout` applies the same value to each Google SDK request attempt and to Inspect's overall retry budget.
 
 The following environment variables are supported by the Google provider
@@ -560,7 +561,7 @@ export MOONSHOT_API_KEY=your-moonshot-api-key
 inspect eval arc.py --model moonshot/kimi-k3
 ```
 
-Note that Kimi K3 uses fixed sampling (Moonshot recommends omitting sampling parameters), so the `moonshot` provider does not pass `temperature`, `top_p`, or penalty options to K3 models. K3's thinking effort accepts `low`, `high`, and `max` (the default): `none` and `minimal` are submitted as `low`, `medium` as `high`, and `xhigh` as `max`. K3 always reasons, so `none` uses the lowest effort rather than the default.
+Note that Kimi K3 uses fixed sampling (Moonshot recommends omitting sampling parameters), so the `moonshot` provider does not pass `temperature`, `top_p`, or penalty options to K3 models. Thinking effort defaults to `max`. `low` through `max` are submitted unchanged, and `none` and `minimal` are submitted as `low`. Moonshot documents all five levels for Kimi K3.2 Flash. On K3 and K3.1 Pro, its API runs `medium` as `high` and `xhigh` as `max`. Moonshot documents K3 models as always reasoning, so `none` uses the lowest effort rather than the default.
 
 The `moonshot` provider streams only when the caller passes an `on_stream` callback to `generate()` or sets [`stream_idle_timeout`](models.qmd#stream-idle-timeout). Pass `-M stream=false` to never stream.
 
@@ -1914,7 +1915,7 @@ When the upstream model is a Meta Muse model (recognized by LiteLLM's `meta` pro
 
 ### Reasoning Effort {#litellm-proxy-reasoning-effort}
 
-Google models get the same `reasoning_effort` mapping as the [Google](#google-gemini) provider: Gemini 3 and later (and names matching no known Gemini model, such as predeployment codenames) take `minimal` through `high`, with `xhigh` and `max` lowered to `high` and `minimal` raised to `low` where the model does not support it.
+Google models get the same `reasoning_effort` mapping as the [Google](#google-gemini) provider, except that Gemini models get no level above `high`, which is the highest LiteLLM accepts for them: Gemini 3 and later (and names matching no known Gemini model, such as predeployment codenames) take `minimal` through `high`, with `xhigh` and `max` lowered to `high` and `minimal` raised to `low` where the model does not support it.
 
 When the proxy or upstream model rejects the requested `reasoning_effort`, Inspect retries with the nearest effort the model accepts (or with no effort, if the model takes none), warns once, and uses that effort for later requests. Reasoning returned by the upstream model (including Claude thinking blocks and Gemini thought signatures) is sent back on the next turn.
 

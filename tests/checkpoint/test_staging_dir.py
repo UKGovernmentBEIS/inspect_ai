@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
+from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.nofollow import UnsafePathError
 from inspect_ai.util._checkpoint import Manual
 from inspect_ai.util._checkpoint._layout._paths import sample_dir_segment
@@ -245,13 +246,14 @@ async def test_hydrate_refuses_link_at_storage_dir_in_staging(
         ),
         pytest.raises(UnsafePathError, match="it is a link"),
     ):
-        await hydrate(
-            config=ResolvedCheckpointConfig(trigger=Manual()),
-            log_location=log_location,
-            sample_id="s1",
-            epoch=0,
-            resume_checkpoint=None,
-        )
+        async with AsyncFilesystem():
+            await hydrate(
+                config=ResolvedCheckpointConfig(trigger=Manual()),
+                log_location=log_location,
+                sample_id="s1",
+                epoch=0,
+                resume_checkpoint=None,
+            )
 
     assert stat.S_IMODE(Path(context_dir(str(sample_root))).stat().st_mode) == 0o700
     assert sorted(p.name for p in outside.iterdir()) == ["kept"]

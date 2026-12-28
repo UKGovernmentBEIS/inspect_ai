@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -1262,6 +1263,11 @@ def test_hf_task_refuses_args_that_are_not_a_mapping(
             "generate",
             "stop_seqs",
         ),
+        (
+            '{name: prompt_template, args: {template: "{a.\\ud800}"}}',
+            "prompt_template",
+            "template",
+        ),
     ],
 )
 def test_hf_task_refuses_strings_that_are_not_valid_unicode(
@@ -1386,3 +1392,295 @@ def test_hf_task_passes_an_explicit_null_revision_to_the_dataset(monkeypatch, tm
     hf.task_create_from_hf("hf/org/repo", revision=None)
     hf.task_create_from_hf("hf/org/repo")
     assert revisions == [None, "main"]
+
+
+_TEMPLATE_STEPS = [
+    ("{prompt.__class__}", "{prompt.__class__}"),
+    ("{prompt[0]}", "{prompt[0]}"),
+    ("{prompt:{width.real}}", "{width.real}"),
+]
+"""Templates with an attribute step, an index step and a step in a format spec."""
+
+_TEMPLATE_ARGS = [
+    ("solver", "prompt_template", "template"),
+    ("solver", "system_message", "template"),
+    ("solver", "user_message", "template"),
+    ("solver", "chain_of_thought", "template"),
+    ("solver", "multiple_choice", "template"),
+    ("solver", "self_critique", "critique_template"),
+    ("solver", "self_critique", "completion_template"),
+    ("scorer", "model_graded_qa", "template"),
+    ("scorer", "model_graded_fact", "template"),
+]
+"""Every template argument an `eval.yaml` can pass."""
+
+
+def _template_entry(name, arg, template):
+    if name == "multiple_choice":
+        template = "{question} {choices} " + template
+    args = {arg: template}
+    if name == "self_critique":
+        other = (
+            "completion_template" if arg == "critique_template" else "critique_template"
+        )
+        args[other] = "{question}"
+    return {"name": name, "args": args}
+
+
+@pytest.mark.parametrize("template,field", _TEMPLATE_STEPS)
+@pytest.mark.parametrize("kind,name,arg", _TEMPLATE_ARGS)
+def test_hf_task_refuses_template_fields_with_steps(
+    monkeypatch, tmp_path, kind, name, arg, template, field
+):
+    from inspect_ai._util.error import PrerequisiteError
+
+    entry = _template_entry(name, arg, template)
+    solvers = [entry] if kind == "solver" else [{"name": "generate"}]
+    scorers = [entry] if kind == "scorer" else [{"name": "match"}]
+    with pytest.raises(
+        PrerequisiteError,
+        match=re.escape(
+            f"Task 'hf/org/repo' {kind} '{name}' argument '{arg}' is not a valid "
+            f"value: replacement field '{field}' has an attribute or index step"
+        ),
+    ):
+        _hf_tasks(monkeypatch, tmp_path, solvers, scorers)
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["{row[name]}", "{a[/b]}", "{a[:smile:]}", "{a\\[0]}", "{row[first  last name]}"],
+)
+def test_hf_task_refusal_prints_the_field_as_written(
+    monkeypatch, tmp_path, capsys, field
+):
+    import io
+
+    import rich
+    from rich.console import Console
+
+    from inspect_ai._cli.eval import _json_prerequisite_errors_to_stderr
+    from inspect_ai._util.error import (
+        PrerequisiteError,
+        SilentException,
+        exception_hook,
+    )
+
+    with pytest.raises(PrerequisiteError) as ex:
+        _hf_tasks(
+            monkeypatch,
+            tmp_path,
+            [{"name": "prompt_template", "args": {"template": f"{field} {{prompt}}"}}],
+            [{"name": "match"}],
+        )
+    expected = f"replacement field '{field}' has an attribute or index step"
+    assert expected in str(ex.value)
+    assert expected in ex.value.message
+
+    # default, plain and log displays: no highlighting, and no wrapping on a
+    # narrow terminal
+    def no_highlighting(text):
+        raise AssertionError("the message was highlighted")
+
+    output = io.StringIO()
+    monkeypatch.setattr(
+        rich,
+        "_console",
+        Console(file=output, width=20, highlighter=no_highlighting),
+    )
+    exception_hook()(PrerequisiteError, ex.value, None)
+    assert expected in output.getvalue()
+
+    # --display none
+    monkeypatch.setattr(rich, "_console", Console(file=output, quiet=True))
+    capsys.readouterr()
+    exception_hook()(PrerequisiteError, ex.value, None)
+    assert expected in capsys.readouterr().err
+
+    # --json
+    with pytest.raises(SilentException):
+        with _json_prerequisite_errors_to_stderr(True):
+            raise ex.value
+    assert expected in capsys.readouterr().err
+
+
+def test_prerequisite_error_markup_still_renders(monkeypatch):
+    import io
+
+    import rich
+    from rich.console import Console
+
+    from inspect_ai._util.error import PrerequisiteError, exception_hook
+
+    output = io.StringIO()
+    monkeypatch.setattr(rich, "_console", Console(file=output, width=1000))
+    exception_hook()(
+        PrerequisiteError, PrerequisiteError("[bold]Install x[/bold]"), None
+    )
+    assert "Install x" in output.getvalue()
+    assert "[bold]" not in output.getvalue()
+
+
+def test_hf_task_refuses_a_template_that_does_not_parse(monkeypatch, tmp_path):
+    from inspect_ai._util.error import PrerequisiteError
+
+    with pytest.raises(
+        PrerequisiteError,
+        match="solver 'prompt_template' argument 'template' is not a valid value: "
+        "it is not a valid template",
+    ):
+        _hf_tasks(
+            monkeypatch,
+            tmp_path,
+            [{"name": "prompt_template", "args": {"template": "{prompt"}}],
+            [{"name": "match"}],
+        )
+
+
+def test_hf_task_formats_templates_with_plain_fields(monkeypatch, tmp_path):
+    from inspect_ai import eval
+    from inspect_ai.event import ModelEvent
+    from inspect_ai.model import ModelOutput, get_model
+
+    tasks = _hf_tasks(
+        monkeypatch,
+        tmp_path,
+        [
+            {
+                "name": "prompt_template",
+                "args": {"template": "P {prompt!r} {prompt:.4} {{x.y}}"},
+            },
+            {"name": "generate"},
+            {
+                "name": "self_critique",
+                "args": {
+                    "critique_template": "C {completion:>5} {question!s:.3}",
+                    "completion_template": "R {critique!a} {completion:<{width}}",
+                },
+            },
+        ],
+        [
+            {
+                "name": "model_graded_qa",
+                "args": {"template": "G {question:.4} {answer!r} {criterion:^5}"},
+            }
+        ],
+    )
+    # sample metadata, used in a nested format spec
+    tasks[0].dataset[0].metadata = {"width": 4}
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=[ModelOutput.from_content("mockllm/model", m) for m in "abc"],
+    )
+    log = eval(tasks, model=model, model_roles={"grader": _grader("GRADE: C")})[0]
+    assert log.status == "success"
+    [sample] = log.samples
+    prompts = [e.input[-1].text for e in sample.events if isinstance(e, ModelEvent)]
+    assert prompts == [
+        "P 'What is 1+1?' What {x.y}",
+        "C     a Wha",
+        "R 'b' a   ",
+        "G What 'c'   2  ",
+    ]
+    assert sample.scores["model_graded_qa"].value == "C"
+
+
+@pytest.mark.parametrize("template", ["{prompt:>{width}}", "{prompt:{width:>3}}"])
+def test_hf_task_loads_a_plain_field_in_a_format_spec(template):
+    from inspect_ai._eval.task.hf import _hf_create
+
+    _hf_create("hf/org/repo", "solver", "prompt_template", {"template": template})
+
+
+@pytest.mark.parametrize(
+    "template,field",
+    [
+        ("{prompt:{width:{fill}}}", "{fill}"),
+        ("{prompt:" + "{x:" * 10000 + "}" * 10001, "{x}"),
+    ],
+)
+def test_hf_task_refuses_fields_nested_more_than_one_level(template, field):
+    from inspect_ai._eval.task.hf import _hf_create
+    from inspect_ai._util.error import PrerequisiteError
+
+    with pytest.raises(
+        PrerequisiteError,
+        match=re.escape(
+            "solver 'prompt_template' argument 'template' is not a valid value: "
+            f"replacement field '{field}' is nested in format specs more than "
+            "one level deep"
+        ),
+    ):
+        _hf_create("hf/org/repo", "solver", "prompt_template", {"template": template})
+
+
+def test_hf_task_retry_refuses_template_fields_with_steps(monkeypatch, tmp_path):
+    from inspect_ai import eval, eval_retry
+    from inspect_ai._eval.task import hf
+    from inspect_ai._util.error import PrerequisiteError
+
+    _hf_spec(
+        monkeypatch,
+        tmp_path,
+        [{"name": "prompt_template", "args": {"template": "{prompt}"}}],
+        [{"name": "match"}],
+    )
+    log = eval(
+        "hf/org/repo",
+        model="mockllm/model",
+        display="none",
+        log_dir=str(tmp_path / "logs"),
+    )[0]
+
+    # the spec now has a template with a step; the dataset is never loaded
+    _hf_spec(
+        monkeypatch,
+        tmp_path,
+        [{"name": "prompt_template", "args": {"template": "{prompt[0]}"}}],
+        [{"name": "match"}],
+    )
+
+    def no_dataset(**kwargs):
+        raise AssertionError("dataset loaded")
+
+    monkeypatch.setattr(hf, "hf_dataset", no_dataset)
+    with pytest.raises(
+        PrerequisiteError,
+        match=re.escape(
+            "solver 'prompt_template' argument 'template' is not a valid value: "
+            "replacement field '{prompt[0]}' has an attribute or index step"
+        ),
+    ):
+        eval_retry(log, display="none", log_dir=str(tmp_path / "logs"))
+
+
+@pytest.mark.parametrize("template,field", _TEMPLATE_STEPS)
+def test_hf_scorer_rebuild_refuses_template_fields_with_steps(
+    monkeypatch, tmp_path, template, field
+):
+    from inspect_ai import eval
+    from inspect_ai._eval.score import resolve_scorers
+    from inspect_ai._eval.task.hf import hf_scorer_from_log
+    from inspect_ai._util.error import PrerequisiteError
+
+    _hf_spec(
+        monkeypatch,
+        tmp_path,
+        [{"name": "generate"}],
+        [{"name": "model_graded_qa", "args": {"template": "{question}"}}],
+    )
+    log = eval(
+        "hf/org/repo",
+        model="mockllm/model",
+        score=False,
+        display="none",
+        log_dir=str(tmp_path / "logs"),
+    )[0]
+    match = re.escape(f"replacement field '{field}' has an attribute or index step")
+
+    # a log whose recorded template has a step is refused when rescoring
+    log.eval.scorers[0].options["template"] = template
+    with pytest.raises(PrerequisiteError, match=match):
+        resolve_scorers(log)
+    with pytest.raises(PrerequisiteError, match=match):
+        hf_scorer_from_log("hf/org/repo", "model_graded_qa", {"template": template})

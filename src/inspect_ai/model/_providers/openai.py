@@ -49,7 +49,9 @@ from .._openai import (
     reasons_by_default_model,
 )
 from .._openai_models import (
+    ReasoningEffort,
     TopEffort,
+    accepted_reasoning_effort_model,
     always_reasons_model,
     is_gpt_5_model,
     is_gpt_5_plus_model,
@@ -621,6 +623,14 @@ class OpenAIAPI(ModelAPI):
         # an Azure deployment name need not say which model it serves, so
         # nothing is lowered below `xhigh` there
         return "xhigh" if top == "high" and self.is_azure() else top
+
+    def accepted_reasoning_effort(
+        self, effort: ReasoningEffort
+    ) -> ReasoningEffort | None:
+        # an Azure deployment name need not say which model it serves
+        if self.is_azure():
+            return effort
+        return accepted_reasoning_effort_model(effort, self.model_family())
 
     def reasons_by_default(self) -> bool:
         # strict version check, no codename fold-in: whether a codename reasons

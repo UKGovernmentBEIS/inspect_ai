@@ -3633,7 +3633,7 @@ def http_log_servers(
     # Async HTTP filesystems are cached and keep the event loop they were
     # created on; each TestClient runs its own loop.
     monkeypatch.setattr(inspect_ai._view.common, "_async_connections", {})
-    fsspec.get_filesystem_class("http").clear_instance_cache()
+    _drop_http_filesystems()
     fname = "2025-01-01T00-00-00+00-00_task_taskid.eval"
     write_eval_log(tmp_path, fname)
     target = _LogHTTPServer(root=tmp_path)
@@ -3641,8 +3641,24 @@ def http_log_servers(
     try:
         yield target, redirector, fname
     finally:
+        _drop_http_filesystems()
         redirector.close()
         target.close()
+
+
+def _drop_http_filesystems() -> None:
+    """Close and forget the cached HTTP filesystems.
+
+    An asynchronous `HTTPFileSystem` does not close its aiohttp session when
+    it is dropped. The garbage collector then logs "Unclosed client session",
+    and the record can land in the transcript of a later test.
+    """
+    http = fsspec.get_filesystem_class("http")
+    for fs in inspect_ai._view.common._async_connections.values():
+        if isinstance(fs, http) and fs._session is not None:
+            http.close_session(None, fs._session)
+    inspect_ai._view.common._async_connections.clear()
+    http.clear_instance_cache()
 
 
 _HTTP_READ_ROUTES = [
@@ -3748,8 +3764,7 @@ def test_http_log_read_with_double_colon_is_not_a_chain(
         direct.raise_for_status()
         target_requests = len(target.requests)
         # cached HTTP filesystems keep the first client's event loop
-        inspect_ai._view.common._async_connections.clear()
-        fsspec.get_filesystem_class("http").clear_instance_cache()
+        _drop_http_filesystems()
         with _http_view_client(redirector.url) as client:
             redirected = client.get(_http_route(route, fname))
     finally:

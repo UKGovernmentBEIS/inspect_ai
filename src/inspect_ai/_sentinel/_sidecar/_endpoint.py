@@ -5,6 +5,7 @@ import re
 import secrets
 import sys
 import traceback
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from itertools import count
 from logging import getLogger
@@ -13,7 +14,7 @@ from urllib.parse import unquote, urlsplit
 
 import anyio
 
-from ._sign import answer_message, eval_call_message, now, sign
+from ._sign import answer_message, close_message, eval_call_message, now, sign
 
 if TYPE_CHECKING:
     import httpx2
@@ -55,6 +56,8 @@ class SidecarCallError(RuntimeError):
         super().__init__(f"The sidecar's {method} failed: {message}")
         self.method = method
         self.code = code
+        self.asked_at: float | None = None
+        """When the call was sent, by the event loop's clock, for a call the eval signed (`Sidecar.eval_call`)."""
 
 
 @dataclass
@@ -78,14 +81,30 @@ class EvalAccess:
         async with self.lock:
             pass
 
-    def credentials(self, method: str) -> dict[str, Any]:
-        """The eval's id, and a signature of a call to a method made now, for the call's params."""
+    def credentials(
+        self, method: str, params: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """The eval's id, and a signature of a call to a method made now, for the call's params.
+
+        Params that close an attempt (`close_attempt`) get a second signature, of the sample and the attempt, made at the same time.
+        """
         timestamp = now()
-        return {
+        signed: dict[str, Any] = {
             "eval_id": self.eval_id,
             "timestamp": timestamp,
             "mac": sign(self.token, eval_call_message(method, self.eval_id, timestamp)),
         }
+        if params is not None and params.get("close_attempt") is not None:
+            signed["close_mac"] = sign(
+                self.token,
+                close_message(
+                    self.eval_id,
+                    timestamp,
+                    params["sample_uuid"],
+                    params["close_attempt"],
+                ),
+            )
+        return signed
 
     def answer_params(
         self, id: str, decision: str, reason: str | None
@@ -154,7 +173,14 @@ class Sidecar:
             _raise_unchained(
                 SidecarCallError(method, "the eval hasn't registered with the sidecar")
             )
-        return await self.call(method, {**params, **access.credentials(method)})
+        asked_at = anyio.current_time()
+        try:
+            return await self.call(
+                method, {**params, **access.credentials(method, params)}
+            )
+        except SidecarCallError as ex:
+            ex.asked_at = asked_at
+            raise
 
     async def answer_question(
         self, id: str, decision: str, reason: str | None
@@ -277,6 +303,8 @@ def _chained(error: BaseException) -> BaseException | None:
 class _Client(NamedTuple):
     sdk: Any
     base_url: str
+    principal: object = None
+    """What tells the model's credentials apart from another model's with the same base URL and API key, as a Google model's way of authenticating does; None for a provider whose API key does."""
 
 
 class NoSidecar(NamedTuple):
@@ -290,7 +318,7 @@ class NoSidecar(NamedTuple):
 async def proxy_client(api: "ModelAPI") -> _Client | None:
     """The SDK client of a model whose calls a sidecar can read, when its base URL was set.
 
-    Anthropic, OpenAI and OpenAI-compatible providers (such as Together, vLLM, Ollama and `openai-api/<service>/<model>`) are probed. Only a base URL someone set can point at a proxy, so a provider's own default address is never probed.
+    Anthropic, OpenAI, OpenAI-compatible (such as Together, vLLM, Ollama and `openai-api/<service>/<model>`) and Google providers, on the Gemini API and on Vertex AI, are probed. Only a base URL someone set can point at a proxy, so a provider's own default address is never probed.
     """
     from inspect_ai.model._providers.util import model_base_url
 
@@ -309,6 +337,13 @@ async def proxy_client(api: "ModelAPI") -> _Client | None:
         if isinstance(api, OpenAIAPI) and not (api.is_azure() or api.is_bedrock()):
             if model_base_url(api.base_url, "OPENAI_BASE_URL") is not None:
                 return _Client(api.client, str(api.client.base_url))
+    elif module == "inspect_ai.model._providers.google":
+        from inspect_ai.model._providers.google import GoogleGenAIAPI
+
+        if isinstance(api, GoogleGenAIAPI):
+            google = api.proxy_endpoint()
+            if google is not None:
+                return _Client(google, google.base_url, google.principal)
     else:
         # the provider knows whether its base URL was set or is the service's
         # own; the openai SDK may be absent for other providers

@@ -30,7 +30,7 @@ Inspect includes both text matching scorers as well as model graded scorers. Bel
 :   Score multiple-choice questions produced by the `multiple_choice()` solver. Unshuffles any choices the solver shuffled before scoring, and supports multiple correct answers via a comma-separated `target` (e.g. `"A,B"`). Raises a scoring error if the sample has no choices.
 
 `math()`
-:   Compare answers for mathematical equivalence rather than as text. Extracts answers (supporting both `\boxed{}` LaTeX notation and plain text), normalizes expressions, and uses a non-evaluating mathematical grammar with bounded SymPy comparison across LaTeX, fractions, roots, percentages, sets, matrices, and algebra. Mathematical answers are treated as data: parsing and comparison run in a time-bounded worker thread and never evaluate answer text as Python. Output with no readable answer at all, or an answer that trips a parsing limit, is `INCORRECT` with `reason="invalid_response_format"`; prose that simply fails to match is `INCORRECT` with no reason; an answer that exceeds the scoring time limit is `INCORRECT` with `reason="timeout"`. A sample with no usable reference answer raises a scoring error. Requires the optional math dependencies (install with `pip install inspect-ai[math]`).
+:   Compare answers for mathematical equivalence rather than as text. Extracts answers (supporting both `\boxed{}` LaTeX notation and plain text), normalizes expressions, and uses a non-evaluating mathematical grammar with bounded SymPy comparison across LaTeX, fractions, roots, percentages, sets, matrices, and algebra. Mathematical answers are treated as data: parsing and comparison run in a time-bounded worker thread and never evaluate answer text as Python. Output with no readable answer at all, or an answer that trips a parsing limit, is `INCORRECT` with `reason="invalid_response_format"`; prose that simply fails to match is `INCORRECT` with no reason; an answer that exceeds the scoring time limit is `INCORRECT` with `reason="timeout"`. A sample with no usable reference answer raises a scoring error. Requires the optional math dependencies (install with `pip install inspect-ai[math]`). Its prose fallback is intentionally lenient — see [Prose fallback in math()](#prose-fallback-in-math) below.
 
 `perplexity()`
 :   Compute per-token negative log-likelihood (NLL) from prompt log probabilities, for full-text perplexity benchmarks (WikiText, C4). Requires `prompt_logprobs` in `GenerateConfig`. See [Perplexity](perplexity.qmd).
@@ -39,6 +39,14 @@ Inspect includes both text matching scorers as well as model graded scorers. Bel
 :   Compute NLL of target-completion tokens only, given a prompt context, for benchmarks like ARC-C, MMLU, and HumanEval where only trailing target tokens are scored. See [Perplexity](perplexity.qmd).
 
 :::
+
+### Prose fallback in math() {#prose-fallback-in-math}
+
+When the primary extracted answer from `math()` is prose that does not match the target, `math()` tries other expression-valued candidates from the completion, including the last non-empty line and the last number anywhere in the output. This makes answers like `42 because geometry proves it` score correctly, but it also means a target number mentioned later in prose can be scored `CORRECT` even when the stated answer is different — or is given in words, such as `\boxed{no solution exists}`.
+
+For example, with target `42`, the completion `Answer: 41 (the other candidate, 42, fails the check).` scores `CORRECT` and records `Score.answer` as `42`, not `41`.
+
+For strict evals, recommend boxing the final answer as a number or parseable expression in `\boxed{...}`. A bare final line alone can be ambiguous: for example, with target `42`, `I tried $42$ first.` followed by `41` alone on the last line scores `CORRECT` and records `42`, while ending with `\boxed{41}` scores `INCORRECT` and records `41`. Earlier inline math can therefore take precedence over a bare final line. An answer in words, such as `\boxed{no solution exists}`, can still fall back to a number mentioned elsewhere.
 
 ## When the output doesn't match
 

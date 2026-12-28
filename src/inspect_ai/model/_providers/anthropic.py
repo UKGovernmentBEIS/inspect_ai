@@ -38,6 +38,7 @@ from anthropic.lib.streaming import AsyncMessageStream
 from anthropic.types import (
     AssistantMessageParam,
     Base64PDFSourceParam,
+    BashCodeExecutionToolResultBlock,
     BrowserStateBlockParam,
     CacheControlEphemeralParam,
     CitationsConfigParam,
@@ -61,6 +62,7 @@ from anthropic.types import (
     SystemMessageParam,
     TextBlock,
     TextBlockParam,
+    TextEditorCodeExecutionToolResultBlock,
     ThinkingBlock,
     ThinkingBlockParam,
     ToolChoiceAnyParam,
@@ -75,6 +77,7 @@ from anthropic.types import (
     ToolUseBlock,
     ToolUseBlockParam,
     UserMessageParam,
+    WebFetchToolResultBlock,
     WebSearchResultBlock,
     WebSearchTool20250305Param,
     WebSearchTool20260209Param,
@@ -91,6 +94,7 @@ from anthropic.types.beta import (
     BetaBashCodeExecutionToolResultBlock,
     BetaBashCodeExecutionToolResultBlockParam,
     BetaCodeExecutionTool20250825Param,
+    BetaCodeExecutionToolResultBlock,
     BetaCompact20260112EditParam,
     BetaCompactionBlock,
     BetaCompactionBlockParam,
@@ -813,26 +817,30 @@ class AnthropicAPI(ModelAPI):
             )
         else:
             base_url = model_base_url(self.base_url, "ANTHROPIC_BASE_URL")
-            # Support OAuth Bearer auth via ANTHROPIC_AUTH_TOKEN. When set,
-            # create the client with auth_token= instead of api_key= (the SDK
-            # rejects passing both).
-            auth_token = os.environ.get("ANTHROPIC_AUTH_TOKEN")
-            if auth_token:
-                default_headers = self._oauth_default_headers(model_args)
-                return AsyncAnthropic(
-                    base_url=base_url,
-                    auth_token=auth_token,
-                    default_headers=default_headers,
-                    **model_args,
-                )
-            # resolve api_key
-            if not self.api_key:
-                self.api_key = os.environ.get(ANTHROPIC_API_KEY, None)
-            if self.api_key is None:
+            # An explicit api_key (constructor argument or credential hook)
+            # takes precedence over ambient environment credentials. Keep an
+            # environment-derived key in a local so it isn't mistaken for an
+            # explicit one when the client is re-created.
+            api_key = self.api_key
+            if not api_key:
+                # Support OAuth Bearer auth via ANTHROPIC_AUTH_TOKEN. When set,
+                # create the client with auth_token= instead of api_key= (the
+                # SDK rejects passing both).
+                auth_token = os.environ.get("ANTHROPIC_AUTH_TOKEN")
+                if auth_token:
+                    default_headers = self._oauth_default_headers(model_args)
+                    return AsyncAnthropic(
+                        base_url=base_url,
+                        auth_token=auth_token,
+                        default_headers=default_headers,
+                        **model_args,
+                    )
+                api_key = os.environ.get(ANTHROPIC_API_KEY, None)
+            if api_key is None:
                 raise environment_prerequisite_error("Anthropic", ANTHROPIC_API_KEY)
             return AsyncAnthropic(
                 base_url=base_url,
-                api_key=self.api_key,
+                api_key=api_key,
                 **model_args,
             )
 
@@ -846,18 +854,18 @@ class AnthropicAPI(ModelAPI):
     @override
     async def refresh_credentials(self) -> None:
         # In-flight requests and SDK retries share this client; closing it
-        # during credential refresh would also fail other samples. Bedrock,
-        # Vertex and ANTHROPIC_AUTH_TOKEN credentials don't come from the key
-        # hooks, so those keep the default rebuild.
+        # during credential refresh would also fail other samples. Rebuild
+        # for Bedrock, Vertex, and token auth, including when an environment
+        # key switches to a token. Explicit and hook-supplied keys still win.
         if (
             not isinstance(self.client, AsyncAnthropic)
             or self.client.auth_token
-            or os.environ.get("ANTHROPIC_AUTH_TOKEN")
+            or (not self.api_key and os.environ.get("ANTHROPIC_AUTH_TOKEN"))
         ):
             await super().refresh_credentials()
             return
         super().initialize()
-        self.client.api_key = self.api_key
+        self.client.api_key = self.api_key or os.environ.get(ANTHROPIC_API_KEY, None)
 
     @override
     async def aclose(self) -> None:
@@ -3683,12 +3691,16 @@ MessageBlock = Union[
     | BetaServerToolUseBlock
     | WebSearchToolResultBlock
     | BetaWebSearchToolResultBlock
+    | WebFetchToolResultBlock
+    | BetaWebFetchToolResultBlock
+    | CodeExecutionToolResultBlock
+    | BetaCodeExecutionToolResultBlock
+    | BashCodeExecutionToolResultBlock
+    | BetaBashCodeExecutionToolResultBlock
+    | TextEditorCodeExecutionToolResultBlock
+    | BetaTextEditorCodeExecutionToolResultBlock
     | BetaMCPToolUseBlock
     | BetaMCPToolResultBlock
-    | BetaBashCodeExecutionToolResultBlock
-    | BetaTextEditorCodeExecutionToolResultBlock
-    | CodeExecutionToolResultBlock
-    | BetaWebFetchToolResultBlock
     | BetaFallbackBlock
     | BetaAdvisorToolResultBlock
 ]
@@ -3727,83 +3739,89 @@ def _strip_text_block_citations(block: MessageBlockParam) -> MessageBlockParam:
     return block
 
 
+class _AssistantBlockClasses(NamedTuple):
+    non_beta: type[MessageBlock]
+    beta: type[MessageBlock]
+
+
+# Assistant wire block `type` -> (non-beta SDK class, beta SDK class).
+# Beta-only block types use their beta class on both paths.
+_ASSISTANT_BLOCK_CLASSES: dict[str, _AssistantBlockClasses] = {
+    "text": _AssistantBlockClasses(TextBlock, BetaTextBlock),
+    "thinking": _AssistantBlockClasses(ThinkingBlock, BetaThinkingBlock),
+    "redacted_thinking": _AssistantBlockClasses(
+        RedactedThinkingBlock, BetaRedactedThinkingBlock
+    ),
+    "tool_use": _AssistantBlockClasses(ToolUseBlock, BetaToolUseBlock),
+    "server_tool_use": _AssistantBlockClasses(
+        ServerToolUseBlock, BetaServerToolUseBlock
+    ),
+    "web_search_tool_result": _AssistantBlockClasses(
+        WebSearchToolResultBlock, BetaWebSearchToolResultBlock
+    ),
+    "web_fetch_tool_result": _AssistantBlockClasses(
+        WebFetchToolResultBlock, BetaWebFetchToolResultBlock
+    ),
+    "code_execution_tool_result": _AssistantBlockClasses(
+        CodeExecutionToolResultBlock, BetaCodeExecutionToolResultBlock
+    ),
+    "bash_code_execution_tool_result": _AssistantBlockClasses(
+        BashCodeExecutionToolResultBlock, BetaBashCodeExecutionToolResultBlock
+    ),
+    "text_editor_code_execution_tool_result": _AssistantBlockClasses(
+        TextEditorCodeExecutionToolResultBlock,
+        BetaTextEditorCodeExecutionToolResultBlock,
+    ),
+    "mcp_tool_use": _AssistantBlockClasses(BetaMCPToolUseBlock, BetaMCPToolUseBlock),
+    "mcp_tool_result": _AssistantBlockClasses(
+        BetaMCPToolResultBlock, BetaMCPToolResultBlock
+    ),
+    "compaction": _AssistantBlockClasses(BetaCompactionBlock, BetaCompactionBlock),
+    "advisor_tool_result": _AssistantBlockClasses(
+        BetaAdvisorToolResultBlock, BetaAdvisorToolResultBlock
+    ),
+    "fallback": _AssistantBlockClasses(BetaFallbackBlock, BetaFallbackBlock),
+}
+
+# Default fields synthesized when absent from stored params: `caller` defaults
+# to `direct` so rebuilt server tool uses carry a caller while preserving
+# recorded caller links (e.g. dynamic filtering), and `trigger` satisfies
+# BetaFallbackBlock's required field (added in anthropic 0.110.0; inspect only
+# round-trips `from`/`to`).
+_ASSISTANT_BLOCK_DEFAULTS: dict[str, dict[str, Any]] = {
+    "server_tool_use": {"caller": {"type": "direct"}},
+    "fallback": {"trigger": {"type": "refusal"}},
+}
+
+
+def _assistant_block_from_param(
+    block_param: MessageBlockParam, *, beta: bool
+) -> MessageBlock | None:
+    block_type = block_param["type"]
+    classes = _ASSISTANT_BLOCK_CLASSES.get(block_type)
+    if classes is None:
+        logger.warning(f"Unexpected assistant message block type: {block_type}")
+        return None
+
+    # `advisor` is a beta-only server tool name; non-beta ServerToolUseBlock
+    # rejects it, so validate with BetaServerToolUseBlock on both paths.
+    use_beta = beta or (
+        block_param["type"] == "server_tool_use" and block_param["name"] == "advisor"
+    )
+    block_cls = classes.beta if use_beta else classes.non_beta
+    defaults = _ASSISTANT_BLOCK_DEFAULTS.get(block_type)
+    payload = {**defaults, **block_param} if defaults else block_param
+    return block_cls.model_validate(payload)
+
+
 async def assistant_message_blocks(
     message: ChatMessageAssistant, *, beta: bool = False
 ) -> list[MessageBlock]:
     blocks: list[MessageBlock] = []
-    block_params = await assistant_message_block_params(message)
-    for block_param in block_params:
-        if block_param["type"] == "text":
-            text_cls = BetaTextBlock if beta else TextBlock
-            blocks.append(text_cls.model_validate(block_param))
-        elif block_param["type"] == "thinking":
-            thinking_cls = BetaThinkingBlock if beta else ThinkingBlock
-            blocks.append(thinking_cls.model_validate(block_param))
-        elif block_param["type"] == "redacted_thinking":
-            redacted_cls = BetaRedactedThinkingBlock if beta else RedactedThinkingBlock
-            blocks.append(redacted_cls.model_validate(block_param))
-        elif block_param["type"] == "tool_use":
-            if beta:
-                blocks.append(
-                    BetaToolUseBlock(
-                        id=block_param["id"],
-                        input=block_param["input"],
-                        name=block_param["name"],
-                        type=block_param["type"],
-                    )
-                )
-            else:
-                blocks.append(ToolUseBlock.model_validate(block_param))
-        elif block_param["type"] == "server_tool_use":
-            # preserve the caller link (e.g. web search w/ dynamic filtering is
-            # called from a code execution block) -- synthesize 'direct' only
-            # when the param doesn't carry a caller
-            blocks.append(
-                BetaServerToolUseBlock.model_validate(
-                    {"caller": {"type": "direct"}, **block_param}
-                )
-            )
-
-        elif block_param["type"] == "web_search_tool_result":
-            web_search_cls = (
-                BetaWebSearchToolResultBlock if beta else WebSearchToolResultBlock
-            )
-            blocks.append(web_search_cls.model_validate(block_param))
-        elif block_param["type"] == "bash_code_execution_tool_result":
-            blocks.append(
-                BetaBashCodeExecutionToolResultBlock.model_validate(block_param)
-            )
-        elif block_param["type"] == "text_editor_code_execution_tool_result":
-            blocks.append(
-                BetaTextEditorCodeExecutionToolResultBlock.model_validate(block_param)
-            )
-        elif block_param["type"] == "code_execution_tool_result":
-            blocks.append(CodeExecutionToolResultBlock.model_validate(block_param))
-        elif block_param["type"] == "mcp_tool_use":
-            blocks.append(BetaMCPToolUseBlock.model_validate(block_param))
-        elif block_param["type"] == "mcp_tool_result":
-            blocks.append(BetaMCPToolResultBlock.model_validate(block_param))
-        elif block_param["type"] == "web_fetch_tool_result":
-            blocks.append(BetaWebFetchToolResultBlock.model_validate(block_param))
-        elif block_param["type"] == "compaction":
-            blocks.append(BetaCompactionBlock.model_validate(block_param))
-        elif block_param["type"] == "advisor_tool_result":
-            blocks.append(BetaAdvisorToolResultBlock.model_validate(block_param))
-        elif block_param["type"] == "fallback":
-            # BetaFallbackBlock requires a server-side refusal `trigger` (added in
-            # anthropic 0.110.0); inspect only round-trips `from`/`to`, so
-            # synthesize one when the param doesn't carry it -- mirroring the
-            # server_tool_use "synthesize a default caller" pattern above.
-            blocks.append(
-                BetaFallbackBlock.model_validate(
-                    {"trigger": {"type": "refusal"}, **block_param}
-                )
-            )
-        else:
-            logger.warning(
-                f"Unexpecxted assistant message block type: {block_param['type']}"
-            )
-
+    for block_param in await assistant_message_block_params(message):
+        block = _assistant_block_from_param(block_param, beta=beta)
+        if block is not None:
+            blocks.append(block)
     return blocks
 
 
