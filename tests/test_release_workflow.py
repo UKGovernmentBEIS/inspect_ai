@@ -2370,6 +2370,7 @@ def test_jobs_after_the_build_use_the_commit_it_checked() -> None:
     assert jobs["publish-npm"]["with"]["commit"] == commit
 
 
+@needs_bash
 @pytest.mark.parametrize(
     "commit,ok", [("a" * 40, True), ("", False), ("1.2.3", False), ("main", False)]
 )
