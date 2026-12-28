@@ -1,6 +1,5 @@
 import builtins
 import hashlib
-import re
 import zlib
 from typing import TYPE_CHECKING
 
@@ -10,7 +9,6 @@ import zstandard
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.compression import DecompressedSizeError
-from inspect_ai._util.file import basename, is_wrapped_path, url_protocol
 from inspect_ai._util.zip_common import ZipCompressionMethod
 
 if TYPE_CHECKING:
@@ -78,7 +76,7 @@ class SampleArtifacts:
         if artifact is None:
             raise KeyError(name)
 
-        error = f"Cannot read {artifact_of} from {_log_file_name(source.location)}"
+        error = f"Cannot read {artifact_of} from the log the sample was read from"
         member = artifact_member_name(source.sample_id, source.epoch, artifact.sha256)
         data: bytes | None = None
         async with AsyncFilesystem() as fs:
@@ -107,16 +105,3 @@ class SampleArtifacts:
                 f"{error}: the content does not match the listed size and SHA-256."
             )
         return data
-
-
-def _log_file_name(location: str) -> str:
-    """The file name in a log's location, or "the source log" if it has none.
-
-    The rest of a URL is left out, as it can carry credentials.
-    """
-    if url_protocol(location) is not None:
-        url = re.split(r"[?#]", location, maxsplit=1)[0]
-        location = url.rpartition("://")[2].partition("/")[2].strip("/")
-    elif is_wrapped_path(location):
-        location = location.rpartition("::")[2]
-    return basename(location) if location else "the source log"

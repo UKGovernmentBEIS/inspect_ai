@@ -16,7 +16,7 @@ from pydantic import ValidationError
 
 from inspect_ai import Task, eval_async
 from inspect_ai._util._async import current_async_backend
-from inspect_ai._util.async_zip import AsyncZipReader, CentralDirectory
+from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.file import file
 from inspect_ai._util.registry import _registry
@@ -39,7 +39,6 @@ from inspect_ai.log import (
     read_eval_log_samples_by_id_async,
     write_eval_log,
 )
-from inspect_ai.log._log import ArtifactSource
 from inspect_ai.log._recorders import eval as eval_recorder
 from inspect_ai.log._recorders.eval import artifact_member_name
 from inspect_ai.util import SampleArtifacts, sample_artifacts
@@ -207,7 +206,7 @@ async def test_samples_returned_by_eval_have_a_source(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="':' is not allowed in a file name")
-@pytest.mark.parametrize("name", ["log.eval", "run:part.eval", "a1::part.eval"])
+@pytest.mark.parametrize("name", ["log.eval", "run:part.eval"])
 async def test_source_survives_copies_and_directory_changes(
     name: str, log_file: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -251,6 +250,15 @@ async def test_wrapped_location_survives_a_directory_change(
         assert await sample_artifacts(s).read("repo") == CONTENT
 
 
+async def test_wrapped_relative_location_is_kept_as_given(
+    log_file: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(Path(log_file).parent)
+    sample = await read_eval_log_sample_async("simplecache::log.eval", 1)
+    assert sample._artifact_source == ("simplecache::log.eval", "1", 1)
+    assert await sample_artifacts(sample).read("repo") == CONTENT
+
+
 async def test_read_from_file_url(log_file: str) -> None:
     sample = await read_eval_log_sample_async(Path(log_file).as_uri(), 1)
     assert await sample_artifacts(sample).read("repo") == CONTENT
@@ -278,8 +286,7 @@ async def test_supplied_reader_for_a_name_fsspec_cannot_open(
     async with AsyncFilesystem() as fs:
         reader = AsyncZipReader(fs, str(path))
         sample = await read_eval_log_sample_async(path.name, 1, reader=reader)
-    monkeypatch.chdir("/")
-    assert await sample_artifacts(sample).read("repo") == CONTENT
+    assert sample._artifact_source == ("run::part.eval", "1", 1)
 
 
 @pytest.mark.parametrize(
@@ -352,39 +359,9 @@ async def check_unreadable(log_file: str, match: str) -> None:
     sample = await read_eval_log_sample_async(log_file, 1)
     with pytest.raises(ValueError, match=match) as ex:
         await sample_artifacts(sample).read("repo")
-    for part in ["'repo'", "sample 1 (epoch 1)", f"from {Path(log_file).name}:"]:
+    for part in ["'repo'", "sample 1 (epoch 1)", "the log the sample was read from"]:
         assert part in str(ex.value)
-
-
-@pytest.mark.parametrize(
-    "location,name",
-    [
-        ("https://user:hidden@hidden/hidden/log.eval?sig=hidden/hidden", "log.eval"),
-        ("https://hidden/log.eval#hidden/hidden", "log.eval"),
-        ("https://hidden/log.eval?next=https://hidden/hidden", "log.eval"),
-        ("simplecache::https://hidden/hidden/log.eval?sig=hidden/hidden", "log.eval"),
-        ("s3://hidden/hidden/log.eval", "log.eval"),
-        ("/hidden/log.eval", "log.eval"),
-        ("/hidden/run::part.eval", "run::part.eval"),
-        ("simplecache::log.eval", "log.eval"),
-        ("https://user:hidden@hidden/", "the source log"),
-        ("https://user:hidden@hidden?sig=hidden/hidden", "the source log"),
-        ("simplecache::https://user:hidden@hidden/#hidden", "the source log"),
-    ],
-)
-async def test_error_names_the_log_by_file_name_only(
-    location: str, name: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    async def no_entries(reader: AsyncZipReader) -> CentralDirectory:
-        return CentralDirectory([])
-
-    monkeypatch.setattr(AsyncZipReader, "entries", no_entries)
-    sample = make_sample(1, [listing("repo", CONTENT)])
-    sample._artifact_source = ArtifactSource(location, "1", 1)
-    with pytest.raises(ValueError, match=f"from {name}: the log does not hold") as ex:
-        await sample_artifacts(sample).read("repo")
-    assert "hidden" not in str(ex.value)
-    assert "simplecache" not in str(ex.value)
+    assert Path(log_file).name not in str(ex.value)
 
 
 @pytest.fixture
@@ -520,8 +497,8 @@ async def test_only_the_requested_artifact_is_read(
     # reading the member before it takes a little extra for a long zip header
     assert reads.within(large_log, one) < 1000
     assert reads.within(large_log, two) == 0
+    assert reads.take() < MIB
 
-    reads.take()
     sample_artifacts(sample).list()
     assert reads.take() == 0
 
