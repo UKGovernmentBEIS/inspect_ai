@@ -6,7 +6,7 @@ import sys
 from typing import Any
 
 
-def create_server(name: str) -> Any:
+def create_server(name: str, instructions: str | None = None) -> Any:
     """High-level MCP server for whichever mcp major version is installed.
 
     mcp 2.0 removed the low-level `Server` decorator API and renamed the
@@ -15,12 +15,19 @@ def create_server(name: str) -> Any:
     type-checks) under either version.
     """
     try:
-        return importlib.import_module("mcp.server.mcpserver").MCPServer(name)
+        return importlib.import_module("mcp.server.mcpserver").MCPServer(
+            name, instructions=instructions
+        )
     except ImportError:
-        return importlib.import_module("mcp.server.fastmcp").FastMCP(name)
+        return importlib.import_module("mcp.server.fastmcp").FastMCP(
+            name, instructions=instructions
+        )
 
 
-server = create_server("test-server")
+_pre_parser = argparse.ArgumentParser(add_help=False)
+_pre_parser.add_argument("--instructions", default=None)
+_pre_args, _ = _pre_parser.parse_known_args()
+server = create_server("test-server", instructions=_pre_args.instructions)
 
 
 @server.tool(description="Echoes back the input message")
@@ -63,6 +70,7 @@ if __name__ == "__main__":
         "--transport", choices=["stdio", "streamable-http"], default="stdio"
     )
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--instructions", default=None)
     args = parser.parse_args()
     sys.stderr.write("[STARTUP] Test MCP server starting\n")
     sys.stderr.flush()

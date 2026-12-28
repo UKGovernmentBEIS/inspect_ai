@@ -2661,3 +2661,61 @@ def test_sandbox_bridge_records_a_large_denied_call_within_a_memory_bound(
         f"peak Python heap growth {growth / 2**20:.0f} MiB for a "
         f"{service_request_bytes / 2**20:.0f} MiB request"
     )
+
+
+async def test_bridged_tools_instructions_explicit_and_from_mcp() -> None:
+    import sys
+
+    from test_helpers.utils import skip_if_no_mcp_package  # noqa: F401
+
+    from inspect_ai.agent._agent import AgentState
+    from inspect_ai.agent._bridge.sandbox.bridge import _register_bridged_tools
+    from inspect_ai.agent._bridge.sandbox.service import initialize_mcp
+    from inspect_ai.agent._bridge.sandbox.types import SandboxAgentBridge
+    from inspect_ai.tool import mcp_server_stdio, mcp_tools
+
+    mcp_test_server = str(Path(__file__).parent / "mcp_test_server.py")
+    instructions_text = "Always call echo before answering."
+    server = mcp_server_stdio(
+        name="demo",
+        command=sys.executable,
+        args=[mcp_test_server, "--instructions", instructions_text],
+    )
+    tools = await mcp_tools(server).tools()
+
+    bridge = SandboxAgentBridge(
+        state=AgentState(messages=[]),
+        filter=None,
+        retry_refusals=None,
+        compaction=None,
+        port=13131,
+        model="mockllm/model",
+    )
+
+    # BridgedToolsSpec without explicit instructions forwards MCP tool instructions
+    _register_bridged_tools(bridge, BridgedToolsSpec(name="demo", tools=tools), 13131)
+    init_fn = initialize_mcp(bridge)
+    assert await init_fn("demo") == {"instructions": instructions_text}
+
+    # Explicit instructions override / work for plain Inspect tools
+    _register_bridged_tools(
+        bridge,
+        BridgedToolsSpec(
+            name="explicit",
+            tools=[calculator_add([])],
+            instructions="Use calculator_add for math.",
+        ),
+        13131,
+    )
+    assert await init_fn("explicit") == {"instructions": "Use calculator_add for math."}
+
+    # Server with no instructions returns empty metadata
+    _register_bridged_tools(
+        bridge,
+        BridgedToolsSpec(name="plain", tools=[calculator_add([])]),
+        13131,
+    )
+    assert await init_fn("plain") == {}
+
+    with pytest.raises(ValueError, match="Unknown bridged tools server"):
+        await init_fn("missing")

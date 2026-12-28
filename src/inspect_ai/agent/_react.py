@@ -29,7 +29,9 @@ from inspect_ai.model._model import Model, ModelRefusalError, get_model
 from inspect_ai.model._trim import partition_messages, trim_messages
 from inspect_ai.review._policy import ReviewPolicy
 from inspect_ai.scorer._score import score
+from inspect_ai.tool._mcp._types import MCPServer
 from inspect_ai.tool._mcp.connection import mcp_connection
+from inspect_ai.tool._mcp.tools import MCPToolSourceLocal
 from inspect_ai.tool._tool import Tool, ToolResult, ToolSource, tool
 from inspect_ai.tool._tool_def import ToolDef
 from inspect_ai.tool._tool_info import parse_tool_info
@@ -225,6 +227,11 @@ def react(
                 value_type=list[ChatMessage],
             )
             state.output = cp.track("output", lambda: state.output, state.output)
+            mcp_instructions_applied = cp.track(
+                "mcp_instructions_applied",
+                lambda: mcp_instructions_applied,
+                False,
+            )
 
             # Scoring-phase resume: the prior attempt's agent loop ran
             # to clean exit and the harness will run scoring next. State
@@ -237,6 +244,10 @@ def react(
                 mcp_connection(tools),
                 agent_channel() as ch,
             ):
+                if not mcp_instructions_applied:
+                    await _apply_mcp_instructions(state, tools)
+                    mcp_instructions_applied = True
+
                 # resolve overflow handling
                 overflow = _resolve_overflow(truncation)
 
@@ -520,6 +531,11 @@ def react_no_submit(
                 value_type=list[ChatMessage],
             )
             state.output = cp.track("output", lambda: state.output, state.output)
+            mcp_instructions_applied = cp.track(
+                "mcp_instructions_applied",
+                lambda: mcp_instructions_applied,
+                False,
+            )
 
             # Scoring-phase resume: the prior attempt's agent loop ran
             # to clean exit and the harness will run scoring next. State
@@ -532,6 +548,10 @@ def react_no_submit(
                 mcp_connection(tools),
                 agent_channel() as ch,
             ):
+                if not mcp_instructions_applied:
+                    await _apply_mcp_instructions(state, tools)
+                    mcp_instructions_applied = True
+
                 # resolve overflow handling
                 overflow = _resolve_overflow(truncation)
 
@@ -677,6 +697,53 @@ def _prompt_to_system_message(
     else:
         system_message = None
     return system_message
+
+
+async def _apply_mcp_instructions(
+    state: AgentState,
+    tools: Sequence[Tool | ToolDef | ToolSource],
+) -> None:
+    sections: list[str] = []
+    seen: set[str] = set()
+    for t in tools:
+        instructions: str | None = None
+        server_name: str | None = None
+        if isinstance(t, MCPServer):
+            instructions = await t.instructions()
+            server_name = getattr(t, "_name", None)
+        elif isinstance(t, MCPToolSourceLocal):
+            instructions = await t.instructions()
+            server_name = getattr(t._server, "_name", None)
+        else:
+            tool_obj = t.tool if isinstance(t, ToolDef) else t
+            raw = getattr(tool_obj, "_mcp_instructions", None)
+            if isinstance(raw, str):
+                instructions = raw
+
+        if instructions and instructions not in seen:
+            seen.add(instructions)
+            if server_name:
+                sections.append(
+                    f"## {server_name} MCP Server Instructions\n\n{instructions}"
+                )
+            else:
+                sections.append(instructions)
+
+    if not sections:
+        return
+
+    mcp_text = "\n\n".join(sections)
+    if state.messages and isinstance(state.messages[0], ChatMessageSystem):
+        existing = state.messages[0]
+        if isinstance(existing.content, str):
+            content: str | list[Content] = (
+                f"{existing.content}\n\n{mcp_text}" if existing.content else mcp_text
+            )
+        else:
+            content = [*existing.content, ContentText(text=f"\n\n{mcp_text}")]
+        state.messages[0] = ChatMessageSystem(content=content)
+    else:
+        state.messages.insert(0, ChatMessageSystem(content=mcp_text))
 
 
 def _resolve_overflow(

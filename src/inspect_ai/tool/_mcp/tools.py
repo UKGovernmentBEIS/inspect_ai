@@ -61,3 +61,6 @@ class MCPToolSourceLocal(ToolSource):
                 return any([fnmatch(ToolDef(tool).name, t) for t in self._tools])
 
         return [mcp_tool for mcp_tool in mcp_tools if include_tool(mcp_tool)]
+
+    async def instructions(self) -> str | None:
+        return await self._server.instructions()

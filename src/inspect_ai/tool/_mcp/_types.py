@@ -18,3 +18,7 @@ class MCPServer(ToolSource, AbstractAsyncContextManager["MCPServer"]):
     async def tools(self) -> list[Tool]:
         """List of all tools provided by this server"""
         ...
+
+    async def instructions(self) -> str | None:
+        """Instructions provided by the server during initialization."""
+        return None
