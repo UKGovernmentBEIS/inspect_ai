@@ -117,6 +117,7 @@ from inspect_ai.model._generate_config import has_image_output, normalized_batch
 from inspect_ai.model._google_parts import (
     FunctionCallPart,
     GooglePart,
+    NoContentPart,
     google_part,
     is_gemini_thought,
     parts_to_inspect_content,
@@ -2730,8 +2731,14 @@ def gemini_native_tool_combination_config(tool_choice: ToolChoice) -> ToolConfig
 
 
 def _response_part(part: Part) -> GooglePart:
-    """A response's part, with no `safety_decision` in a function call's arguments."""
+    """A response's part, as Inspect replays it.
+
+    A function call has no `safety_decision` in its arguments, and a signature
+    on its own is dropped, as no part is left to send it back on.
+    """
     read = google_part(part)
+    if isinstance(read, NoContentPart):
+        return NoContentPart()
     if isinstance(read, FunctionCallPart) and "safety_decision" in read.args:
         args = {k: v for k, v in read.args.items() if k != "safety_decision"}
         return replace(read, args=args)

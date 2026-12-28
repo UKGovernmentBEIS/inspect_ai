@@ -1001,11 +1001,6 @@ _MODEL_TURNS: dict[str, tuple[list[Part], list[InspectContent], list[str]]] = {
         [_reasoning("hmm"), ContentText(text="hi")],
         [],
     ),
-    "text, bare signature": (
-        [Part(text="hi"), Part(thought_signature=_SIGNATURE)],
-        [ContentText(text="hi"), _reasoning()],
-        [],
-    ),
     "signed image": (
         [
             Part(
@@ -1132,11 +1127,21 @@ async def test_every_converter_reads_a_model_turn_alike(reader: str, turn: str) 
     if message.tool_calls and reader in ("provider", "convert"):
         assert message.tool_calls[0].id == "call-1"
 
-    # replay sends a signature with the content after it, so not one after all of it
-    if turn not in ("text, bare signature", "audio"):
+    if turn != "audio":
         replayed = (await google_content(MagicMock(), message)).parts or []
         signatures = [p.thought_signature for p in replayed if p.thought_signature]
         assert signatures == [_SIGNATURE]
+
+
+async def test_a_signature_on_its_own_is_kept_only_by_messages_from_google() -> None:
+    """Replaying a turn with nothing else would send Gemini a turn without parts."""
+    content = Content(role="model", parts=[Part(thought_signature=_SIGNATURE)])
+    assert (await _read_model_turn("convert", content.parts or [])).content == [
+        _reasoning()
+    ]
+    assert (await _read_model_turn("provider", content.parts or [])).content == ""
+    wire = content.model_dump(mode="json", exclude_none=True)
+    assert messages_from_google_contents([wire], None) == []
 
 
 @pytest.mark.parametrize("reader", ["provider", "convert"])

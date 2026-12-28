@@ -970,6 +970,9 @@ def _bridge_part(part: Any) -> GooglePart:
             "The Google agent bridge does not support fileData media; "
             "send the bytes as inlineData instead."
         )
+    if isinstance(read, NoContentPart):
+        # no part is left to replay a signature on
+        return NoContentPart()
     signature = read.thought_signature
     if isinstance(signature, bytes) and signature.startswith(
         _ENCODED_THOUGHT_SIGNATURE_PREFIX
