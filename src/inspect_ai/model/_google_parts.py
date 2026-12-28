@@ -13,8 +13,9 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
+from itertools import groupby
 from logging import getLogger
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias, TypeVar
 
 from pydantic import JsonValue
 from pydantic.alias_generators import to_camel
@@ -44,6 +45,7 @@ from inspect_ai.model._providers._google_reasoning import (
 from inspect_ai.tool._tool_call import ToolCall
 
 if TYPE_CHECKING:
+    from google.genai.types import Content as GoogleContent
     from google.genai.types import Part
 
 logger = getLogger(__name__)
@@ -241,6 +243,61 @@ def is_gemini_thought(content: Content) -> bool:
     Gemini rejects it as an unsigned image if replay doesn't mark it as a thought.
     """
     return isinstance(content.internal, dict) and _THOUGHT_KEY in content.internal
+
+
+GoogleContentT = TypeVar("GoogleContentT", "GoogleContent", dict[str, Any])
+
+
+def join_streamed_turns(contents: Sequence[GoogleContentT]) -> list[GoogleContentT]:
+    """Contents with each server tool result in the same model content as its call.
+
+    The SDK's `Chat.send_message_stream()` records each chunk of a turn as a
+    model content, so a result can be in a later one than its call. The contents
+    of such a turn become one, as when it isn't streamed. Others are unchanged.
+    """
+    joined: list[GoogleContentT] = []
+    for is_model_turn, group in groupby(contents, _is_model_content):
+        chunks = list(group)
+        if is_model_turn and any(
+            _has_result_without_call(_parts(chunk)) for chunk in chunks[1:]
+        ):
+            parts = [part for chunk in chunks for part in _parts(chunk)]
+            first = chunks[0]
+            chunks = [
+                {**first, "parts": parts}
+                if isinstance(first, dict)
+                else first.model_copy(update={"parts": parts})
+            ]
+        joined.extend(chunks)
+    return joined
+
+
+def _is_model_content(content: "GoogleContent | dict[str, Any]") -> bool:
+    # some clients send function results as the model
+    return _field(content, "role") == "model" and not any(
+        _field(part, "function_response") is not None for part in _parts(content)
+    )
+
+
+def _parts(content: "GoogleContent | dict[str, Any]") -> list[Any]:
+    return list(_field(content, "parts") or [])
+
+
+def _has_result_without_call(parts: list[Any]) -> bool:
+    has_code = False
+    call_ids: set[Any] = set()
+    for part in parts:
+        if _field(part, "executable_code") is not None:
+            has_code = True
+        elif (call := _field(part, "tool_call")) is not None:
+            call_ids.add(_field(call, "id"))
+        elif _field(part, "code_execution_result") is not None:
+            if not has_code:
+                return True
+        elif (response := _field(part, "tool_response")) is not None:
+            if _field(response, "id") not in call_ids:
+                return True
+    return False
 
 
 class InspectParts(NamedTuple):

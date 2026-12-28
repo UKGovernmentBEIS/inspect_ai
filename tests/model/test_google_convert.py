@@ -46,6 +46,7 @@ from inspect_ai.model import (
     model_output_from_google,
 )
 from inspect_ai.model._chat_message import (
+    ChatMessage,
     ChatMessageAssistant,
     ChatMessageSystem,
     ChatMessageTool,
@@ -1085,11 +1086,6 @@ _MODEL_TURNS: dict[str, tuple[list[Part], list[InspectContent], list[str]]] = {
         ],
         [],
     ),
-    "audio": (
-        [Part(inline_data=Blob(mime_type="audio/wav", data=b"RIFF"))],
-        [ContentAudio(audio="data:audio/wav;base64,UklGRg==", format="wav")],
-        [],
-    ),
 }
 
 
@@ -1127,10 +1123,135 @@ async def test_every_converter_reads_a_model_turn_alike(reader: str, turn: str) 
     if message.tool_calls and reader in ("provider", "convert"):
         assert message.tool_calls[0].id == "call-1"
 
-    if turn != "audio":
-        replayed = (await google_content(MagicMock(), message)).parts or []
-        signatures = [p.thought_signature for p in replayed if p.thought_signature]
-        assert signatures == [_SIGNATURE]
+    replayed = (await google_content(MagicMock(), message)).parts or []
+    signatures = [p.thought_signature for p in replayed if p.thought_signature]
+    assert signatures == [_SIGNATURE]
+
+
+async def test_only_the_bridge_skips_audio(caplog: pytest.LogCaptureFixture) -> None:
+    """Replaying it would upload a file for the bridge's client."""
+    audio = Part(inline_data=Blob(mime_type="audio/wav", data=b"RIFF"))
+    for reader in ("provider", "convert"):
+        assert (await _read_model_turn(reader, [audio])).content == [
+            ContentAudio(audio="data:audio/wav;base64,UklGRg==", format="wav")
+        ]
+    assert caplog.text == ""
+
+    for role in ("user", "model"):
+        caplog.clear()
+        wire = Content(role=role, parts=[audio]).model_dump(
+            mode="json", exclude_none=True, by_alias=True
+        )
+        assert messages_from_google_contents([wire], None) == []
+        assert "doesn't pass 'audio/wav' content" in caplog.text
+
+
+def _search(search_id: str) -> tuple[Part, Part]:
+    call = GoogleToolCall(id=search_id, tool_type=ToolType.GOOGLE_SEARCH_WEB, args={})
+    response = ToolResponse(
+        id=search_id, tool_type=ToolType.GOOGLE_SEARCH_WEB, response={"r": search_id}
+    )
+    return (
+        Part(tool_call=call, thought_signature=_SIGNATURE),
+        Part(tool_response=response, thought_signature=_SIGNATURE),
+    )
+
+
+_CODE = Part(
+    executable_code=ExecutableCode(code="1+1", language=Language.PYTHON),
+    thought_signature=_SIGNATURE,
+)
+_CODE_RESULT = Part(
+    code_execution_result=CodeExecutionResult(outcome=Outcome.OUTCOME_OK, output="2")
+)
+
+# the chunks of a streamed turn, and the results of its server tool calls
+_STREAMED_TURNS: dict[str, tuple[list[list[Part]], list[str]]] = {
+    "code": ([[_CODE], [_CODE_RESULT], [Part(text="2")]], ["2"]),
+    "search beside a function call": (
+        [
+            [Part(text="Searching.")],
+            [_search("a")[0], Part(function_call=_CALL)],
+            [_search("a")[1]],
+        ],
+        ['{"r": "a"}'],
+    ),
+    "parallel searches": (
+        [
+            [_search("a")[0]],
+            [_search("b")[0]],
+            [_search("a")[1]],
+            [_search("b")[1]],
+        ],
+        ['{"r": "a"}', '{"r": "b"}'],
+    ),
+    "result with the next call": (
+        [[_search("a")[0]], [*_search("b"), _search("a")[1]]],
+        ['{"r": "a"}', '{"r": "b"}'],
+    ),
+}
+
+
+async def _read_history(reader: str, contents: list[Content]) -> list[ChatMessage]:
+    if reader == "convert":
+        return await messages_from_google(contents)
+    by_alias = reader == "bridge camelCase"
+    return messages_from_google_contents(
+        [
+            c.model_dump(mode="json", exclude_none=True, by_alias=by_alias)
+            for c in contents
+        ],
+        None,
+    )
+
+
+@pytest.mark.parametrize("turn", _STREAMED_TURNS)
+@pytest.mark.parametrize("reader", ["convert", "bridge camelCase", "bridge snake_case"])
+async def test_streamed_turn_keeps_its_server_tool_results(
+    reader: str, turn: str
+) -> None:
+    """The SDK's chat history has a content for each chunk of a streamed turn."""
+    chunks, results = _STREAMED_TURNS[turn]
+    user = Content(role="user", parts=[Part(text="Go.")])
+    whole = Content(role="model", parts=[part for chunk in chunks for part in chunk])
+
+    # a second turn like the first stays apart from it
+    split = [Content(role="model", parts=chunk) for chunk in chunks]
+    messages = await _read_history(reader, [user, *split, user, *split])
+
+    unsplit = await _read_history(reader, [user, whole, user, whole])
+    assert [(m.role, m.content) for m in messages] == [
+        (m.role, m.content) for m in unsplit
+    ]
+    assert isinstance(messages[1].content, list)
+    assert [
+        c.result for c in messages[1].content if isinstance(c, ContentToolUse)
+    ] == results
+
+
+@pytest.mark.parametrize("reader", ["convert", "bridge camelCase"])
+async def test_other_consecutive_model_contents_stay_apart(reader: str) -> None:
+    contents = [
+        Content(role="model", parts=[Part(text="One")]),
+        Content(role="model", parts=[_CODE, _CODE_RESULT]),
+        Content(role="model", parts=list(_search("a"))),
+    ]
+    assert len(await _read_history(reader, contents)) == 3
+
+
+def test_streamed_turn_ends_at_a_model_role_function_response() -> None:
+    """The Antigravity SDK sends function results as model contents."""
+    response = FunctionResponse(name="bash", response={"output": "ok"})
+    contents = [
+        Content(role="model", parts=[Part(function_call=_CALL)]),
+        Content(role="model", parts=[Part(function_response=response)]),
+        Content(role="model", parts=[_CODE]),
+        Content(role="model", parts=[_CODE_RESULT]),
+    ]
+    messages = messages_from_google_contents(
+        [c.model_dump(mode="json", exclude_none=True) for c in contents], None
+    )
+    assert [m.role for m in messages[-3:]] == ["assistant", "tool", "assistant"]
 
 
 async def test_a_signature_on_its_own_is_kept_only_by_messages_from_google() -> None:

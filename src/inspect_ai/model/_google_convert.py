@@ -23,6 +23,7 @@ from inspect_ai.model._google_parts import (
     InspectParts,
     TextPart,
     google_part,
+    join_streamed_turns,
     parts_to_inspect_content,
 )
 from inspect_ai.model._model_output import ModelOutput
@@ -60,11 +61,12 @@ async def messages_from_google(
         messages.append(ChatMessageSystem(content=system_instruction))
 
     # Convert each Content to ChatMessage (may produce multiple messages per Content)
-    for content in contents:
-        # Convert dict to Content if needed
-        if isinstance(content, dict):
-            content = Content.model_validate(content)
-
+    for content in join_streamed_turns(
+        [
+            Content.model_validate(content) if isinstance(content, dict) else content
+            for content in contents
+        ]
+    ):
         message_list = await chat_message_from_google_content(content, model)
         messages.extend(message_list)  # Flatten: extend instead of append
 

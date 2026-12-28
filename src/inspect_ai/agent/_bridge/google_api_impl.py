@@ -43,6 +43,7 @@ from inspect_ai.model._google_parts import (
     decode_base64,
     google_part,
     is_gemini_thought,
+    join_streamed_turns,
     media_content,
     parts_to_inspect_content,
     signature_text,
@@ -660,7 +661,7 @@ def messages_from_google_contents(
                     inferred_results.extend(pending.responses)
         pending_tool_calls.clear()
 
-    for content in contents:
+    for content in join_streamed_turns(contents):
         role = content.get("role", "user")
         parts = content.get("parts", [])
 
@@ -870,12 +871,7 @@ def _extract_user_parts(
             content_parts.append(ContentText(text=part.text))
 
         elif isinstance(part, InlineMediaPart):
-            if not part.mime_type.startswith("image/"):
-                logger.warning(
-                    "The Google agent bridge doesn't pass a user's "
-                    f"'{part.mime_type}' content to the model."
-                )
-            elif (image := media_content(part)) is not None:
+            if (image := media_content(part)) is not None:
                 content_parts.append(image)
 
         elif isinstance(part, FunctionResponsePart):
@@ -970,6 +966,12 @@ def _bridge_part(part: Any) -> GooglePart:
             "The Google agent bridge does not support fileData media; "
             "send the bytes as inlineData instead."
         )
+    if isinstance(read, InlineMediaPart) and not read.mime_type.startswith("image/"):
+        logger.warning(
+            "The Google agent bridge doesn't pass "
+            f"'{read.mime_type}' content to the model."
+        )
+        return NoContentPart()
     if isinstance(read, NoContentPart):
         # no part is left to replay a signature on
         return NoContentPart()
