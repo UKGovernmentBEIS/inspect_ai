@@ -214,3 +214,57 @@ def test_cloudflare_session_affinity_omitted_without_active_sample(
     api = _cloudflare_api(monkeypatch, None)
 
     assert api.request_headers(GenerateConfig()) == {}
+
+
+@skip_if_no_openai_package
+def test_cloudflare_context_window_error_in_body_is_model_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 413 with the message nested under "errors" maps to model_length.
+
+    Newer openai versions only include the body in str(ex) when it has a
+    single message field, so the recorded Cloudflare response below
+    stringifies to just "Error code: 413".
+    """
+    import httpx2
+    from openai import APIStatusError
+
+    from inspect_ai.model import ModelOutput
+    from inspect_ai.model._providers.cloudflare import CloudFlareAPI
+
+    monkeypatch.setenv("CLOUDFLARE_API_KEY", "test-key")
+    monkeypatch.setenv("CLOUDFLARE_ACCOUNT_ID", "account-id")
+    api = CloudFlareAPI(model_name="@cf/meta/llama-3.3-70b-instruct-fp8-fast")
+
+    response = httpx2.Response(
+        status_code=413,
+        request=httpx2.Request("POST", "https://example/v1/chat/completions"),
+    )
+    body = {
+        "errors": [
+            {
+                "message": (
+                    "AiError: Ai: The estimated number of input and maximum "
+                    "output tokens (101276) exceeded this model context "
+                    "window limit (24000)."
+                ),
+                "code": 5021,
+            }
+        ],
+        "success": False,
+        "result": {},
+        "messages": [],
+    }
+    result = api.handle_bad_request(
+        APIStatusError("Error code: 413", response=response, body=body)
+    )
+    assert isinstance(result, ModelOutput)
+    assert result.stop_reason == "model_length"
+
+    # an unrelated 413 still passes through as an error
+    other = APIStatusError(
+        "Error code: 413",
+        response=response,
+        body={"errors": [{"message": "payload too large", "code": 413}]},
+    )
+    assert isinstance(api.handle_bad_request(other), Exception)
