@@ -40,6 +40,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, NamedTuple, Optional
 
+PYPROJECT_FILE = Path("pyproject.toml")
 SANDBOX_TOOLS_UTILS_DIR = Path("src/inspect_ai/tool/_sandbox_tools_utils")
 SHA256SUMS_FILE = SANDBOX_TOOLS_UTILS_DIR / "SHA256SUMS"
 SANDBOX_TOOLS_BASE_URL = "https://inspect-sandbox-tools.s3.us-east-2.amazonaws.com"
@@ -343,14 +344,13 @@ def verify_sandbox_tools_bundle(
     logging.info(f"✓ Pre-build gate passed: sandbox tools v{version} verified")
 
 
-def read_package_data_globs(
-    pyproject: Path = Path(__file__).resolve().parents[1] / "pyproject.toml",
-) -> List[str]:
+def read_package_data_globs(pyproject: Path = PYPROJECT_FILE) -> List[str]:
     """Read the `inspect_ai` package-data globs from pyproject.toml.
 
-    Defaults to this script's own revision, which is also the built tree
-    except when CI rebuilds an older tag for the parity check; that build is
-    then held to the current package-data contract.
+    Defaults to the pyproject.toml of the tree being built, like the sandbox
+    tools files the other gates read, so a build is held to its own
+    package-data list. The parity check runs this script's revision against
+    an older tag, which lacks any file added to the list since.
 
     Raises:
         RuntimeError: On Python < 3.11 without `tomli` (installed with

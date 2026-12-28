@@ -58,6 +58,10 @@ from inspect_ai.util._checkpoint import (
     checkpointer,
 )
 from inspect_ai.util._checkpoint._layout.schemas import Checkpoint, SnapshotDetails
+from inspect_ai.util._checkpoint._layout.staging_dir import (
+    ensure_sample_staging_dir,
+    sample_staging_dir,
+)
 from inspect_ai.util._checkpoint._restore_scope import remove_existing_symlinks_command
 from inspect_ai.util._checkpoint._triggers import CheckpointTriggerKind
 from inspect_ai.util._checkpoint.checkpointer import Checkpointer, ResumeCheckpoint
@@ -195,13 +199,18 @@ class _CountingCheckpointer(_EnteredCheckpointer):
         return _snapshot_info(_fake_summary(checkpoint_id))
 
 
-def _fake_hydration(sample_checkpoints_dir: str, context_dir: str) -> HydrationResult:
-    # Local destination: sample root equals the sample checkpoints dir;
-    # no staging dir.
+def _fake_hydration(
+    sample_checkpoints_dir: str,
+    context_dir: str,
+    staging_dir: str | None = None,
+) -> HydrationResult:
+    # Local destination by default: sample root equals the sample
+    # checkpoints dir and there is no staging dir. Pass `staging_dir`
+    # for a remote destination, where the sample root is the staging dir.
     return HydrationResult(
         sample_checkpoints_dir=sample_checkpoints_dir,
-        sample_staging_dir=None,
-        sample_root=sample_checkpoints_dir,
+        sample_staging_dir=staging_dir,
+        sample_root=staging_dir or sample_checkpoints_dir,
         context_dir=context_dir,
         host_restic=Path("/fake/restic"),
         host_repo=f"{sample_checkpoints_dir}/restic/host",
@@ -2861,6 +2870,176 @@ async def test_checkpointer_setup_close_unsubscribes_and_closes_store(
         assert setup._cached is None
         fake_transcript._event(InfoEvent(data="after-close"))
         setup.close()
+
+
+@contextmanager
+def _patch_staging_cache_dir(tmp_path: Path) -> Iterator[None]:
+    """Redirect the staging dir's cache root to a tmp directory."""
+
+    def fake_cache_dir(subdir: str | None) -> Path:
+        d = tmp_path / "cache" / (subdir or "")
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    with patch(
+        "inspect_ai.util._checkpoint._layout.staging_dir.inspect_cache_dir",
+        side_effect=fake_cache_dir,
+    ):
+        yield
+
+
+async def _staging_for(eval_checkpoints_dir: str) -> Path:
+    """Create a staging dir holding a payload file, as a sample would."""
+    staging = Path(await ensure_sample_staging_dir(eval_checkpoints_dir, 1, 0))
+    (staging / "pack").write_bytes(b"x" * 1024)
+    (staging / "context").mkdir()
+    return staging
+
+
+@contextmanager
+def _remote_hydration(staging: Path) -> Iterator[None]:
+    hydration = _fake_hydration(
+        "s3://bucket/t.checkpoints/1__0",
+        str(staging / "context"),
+        staging_dir=str(staging),
+    )
+    with patch(
+        "inspect_ai.util._checkpoint.checkpointer_impl.hydrate",
+        return_value=hydration,
+    ):
+        yield
+
+
+def _active_sample(log_location: str, checkpoints_location: str | None = None) -> Any:
+    from inspect_ai.dataset import Sample
+    from inspect_ai.log._samples import active_sample
+
+    return active_sample(
+        task="t",
+        log_location=log_location,
+        model="mockllm/model",
+        sample=Sample(id=1, input="hi"),
+        epoch=0,
+        message_limit=None,
+        token_limit=None,
+        cost_limit=None,
+        time_limit=None,
+        working_limit=None,
+        fails_on_error=False,
+        transcript=Transcript(),
+        eval_id="eval-1",
+        checkpoint=ResolvedCheckpointConfig(
+            trigger=TurnInterval(every=1),
+            checkpoints_location=checkpoints_location,
+        ),
+        sample_uuid="sample-uuid-1",
+    )
+
+
+async def test_active_sample_teardown_removes_staging(tmp_path: Path) -> None:
+    # Part 1 of #5954: staging survives re-entry within the sample
+    # (only teardown knows the sample will not enter again) and is
+    # removed when the sample is fully done. On main this fails
+    # because staging is left behind.
+    with _patch_staging_cache_dir(tmp_path):
+        log_location = "s3://bucket/t.eval"
+        staging = await _staging_for("s3://bucket/t.checkpoints")
+        with _remote_hydration(staging):
+            async with _active_sample(log_location) as active:
+                async with active.checkpointer:
+                    pass
+                assert staging.is_dir()
+                async with active.checkpointer:
+                    pass
+                assert staging.is_dir()
+        assert not staging.exists()
+
+
+async def test_active_sample_teardown_removes_staging_after_error(
+    tmp_path: Path,
+) -> None:
+    # An errored sample does not keep staging for `retry_on_error`:
+    # resume repopulates it from the destination, and uncommitted
+    # staging must not become the resumed state.
+    with _patch_staging_cache_dir(tmp_path):
+        log_location = "s3://bucket/t.eval"
+        staging = await _staging_for("s3://bucket/t.checkpoints")
+        with _remote_hydration(staging):
+            with pytest.raises(RuntimeError, match="agent failed"):
+                async with _active_sample(log_location) as active:
+                    async with active.checkpointer:
+                        raise RuntimeError("agent failed")
+        assert not staging.exists()
+
+
+async def test_active_sample_teardown_removes_staging_under_cancellation(
+    tmp_path: Path,
+) -> None:
+    # Teardown cleanup is shielded: cancelling the sample must not
+    # skip it (teardown waits for the deletion, Ctrl-C included).
+    with _patch_staging_cache_dir(tmp_path):
+        log_location = "s3://bucket/t.eval"
+        staging = await _staging_for("s3://bucket/t.checkpoints")
+        with _remote_hydration(staging):
+            with anyio.CancelScope() as scope:
+                async with _active_sample(log_location) as active:
+                    async with active.checkpointer:
+                        scope.cancel()
+                        await anyio.sleep(0)
+        assert not staging.exists()
+
+
+async def test_active_sample_teardown_leaves_other_evals_staging(
+    tmp_path: Path,
+) -> None:
+    # Two evals of the same log whose `checkpoints_location` overrides
+    # send them to different destinations derive different staging
+    # paths; finishing one must not remove the other's live staging.
+    with _patch_staging_cache_dir(tmp_path):
+        log_location = "s3://logs/t.eval"
+        assert sample_staging_dir("s3://bucket/t.checkpoints", 1, 0) != (
+            sample_staging_dir("s3://other/t.checkpoints", 1, 0)
+        )
+        staging = await _staging_for("s3://bucket/t.checkpoints")
+        other_staging = await _staging_for("s3://other/t.checkpoints")
+        with _remote_hydration(staging):
+            async with _active_sample(
+                log_location, checkpoints_location="s3://bucket"
+            ) as active:
+                async with active.checkpointer:
+                    pass
+        assert not staging.exists()
+        assert other_staging.is_dir()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="chmod read-only dirs are POSIX-only")
+async def test_active_sample_teardown_staging_failure_warns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Deletion errors reach the warning handler; teardown must not
+    # mask the sample's own outcome.
+    if os.geteuid() == 0:
+        pytest.skip("read-only dirs do not block rmtree for root")
+    with _patch_staging_cache_dir(tmp_path):
+        log_location = "s3://bucket/t.eval"
+        staging = await _staging_for("s3://bucket/t.checkpoints")
+        # A read-only subdir makes the real rmtree fail; with
+        # ignore_errors=True it would silently leave staging behind.
+        locked = staging / "locked"
+        locked.mkdir()
+        (locked / "pack").write_text("pack")
+        locked.chmod(0o500)
+        try:
+            with _remote_hydration(staging), caplog.at_level(logging.WARNING):
+                async with _active_sample(log_location) as active:
+                    async with active.checkpointer:
+                        pass
+        finally:
+            locked.chmod(0o700)
+        assert staging.is_dir()
+        assert any(
+            "failed to remove sample staging dir" in r.message for r in caplog.records
+        )
 
 
 async def test_checkpointer_setup_reconstruct_preserves_transcript_store(

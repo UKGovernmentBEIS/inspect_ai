@@ -1,17 +1,26 @@
 import json
+from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
-from typing import Any
+from typing import Any, NamedTuple
 
 import anyio
 import pytest
 from anyio.abc import TaskStatus
 from test_helpers.utils import skip_if_github_action, skip_if_no_vllm
 
+from inspect_ai._util.constants import BASE_64_DATA_REMOVED
+from inspect_ai._util.images import UnresolvedMediaError
+from inspect_ai.event import ModelEvent
+from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import (
     ChatMessageUser,
+    ContentImage,
+    ContentText,
+    ContentVideo,
     GenerateConfig,
     get_model,
+    messages_to_openai,
 )
 from inspect_ai.model._model_config import model_to_model_config
 from inspect_ai.model._model_data.model_data import ModelInfo
@@ -23,23 +32,20 @@ from inspect_ai.model._providers.vllm import (
 )
 
 
-@pytest.mark.parametrize(
-    "provider,model_args,path",
-    [
-        pytest.param("vllm", {}, "/v1/chat/completions", id="default-lazy"),
-        pytest.param("vllm", {"lazy_init": False}, "/v1/chat/completions", id="eager"),
-        pytest.param("vllm-completions", {}, "/v1/completions", id="completions"),
-    ],
-)
-async def test_vllm_generate_against_http_server(
+class _VLLMHTTPServer(NamedTuple):
+    base_url: str
+    paths: list[str]
+    requests: list[dict[str, Any]]
+
+
+@pytest.fixture
+def vllm_http_server(
     monkeypatch: pytest.MonkeyPatch,
     isolated_model_registry: None,
-    provider: str,
-    model_args: dict[str, Any],
-    path: str,
-) -> None:
+) -> Iterator[_VLLMHTTPServer]:
     monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
     paths: list[str] = []
+    requests: list[dict[str, Any]] = []
 
     class Handler(BaseHTTPRequestHandler):
         def reply(self, payload: dict[str, object]) -> None:
@@ -53,7 +59,9 @@ async def test_vllm_generate_against_http_server(
             self.reply({"data": [{"id": "my-model", "max_model_len": 4096}]})
 
         def do_POST(self) -> None:
-            self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append(
+                json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            )
             chat = self.path == "/v1/chat/completions"
             choice = (
                 {"message": {"role": "assistant", "content": "ok"}}
@@ -74,18 +82,103 @@ async def test_vllm_generate_against_http_server(
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            async with get_model(
-                f"{provider}/my-model",
+            yield _VLLMHTTPServer(
                 base_url=f"http://127.0.0.1:{server.server_port}/v1",
-                config=GenerateConfig(max_retries=0),
-                memoize=False,
-                **model_args,
-            ) as model:
-                assert (await model.generate("Hi")).completion == "ok"
+                paths=paths,
+                requests=requests,
+            )
         finally:
             server.shutdown()
             thread.join()
-    assert paths == ["/v1/models", path]
+
+
+@pytest.mark.parametrize(
+    "provider,model_args,path",
+    [
+        pytest.param("vllm", {}, "/v1/chat/completions", id="default-lazy"),
+        pytest.param("vllm", {"lazy_init": False}, "/v1/chat/completions", id="eager"),
+        pytest.param("vllm-completions", {}, "/v1/completions", id="completions"),
+    ],
+)
+async def test_vllm_generate_against_http_server(
+    vllm_http_server: _VLLMHTTPServer,
+    provider: str,
+    model_args: dict[str, Any],
+    path: str,
+) -> None:
+    async with get_model(
+        f"{provider}/my-model",
+        base_url=vllm_http_server.base_url,
+        config=GenerateConfig(max_retries=0),
+        memoize=False,
+        **model_args,
+    ) as model:
+        assert (await model.generate("Hi")).completion == "ok"
+    assert vllm_http_server.paths == ["/v1/models", path]
+
+
+async def test_vllm_video_input(vllm_http_server: _VLLMHTTPServer) -> None:
+    video = "data:video/mp4;base64,AAAA"
+    image = "data:image/png;base64,iVBORw0KGgo="
+    message = ChatMessageUser(
+        content=[
+            ContentText(text="Compare"),
+            ContentImage(image=image),
+            ContentVideo(video=video, format="mp4"),
+            ContentText(text="with this clip"),
+            ContentVideo(video="data:;base64,AQID", format="mov"),
+        ]
+    )
+    init_transcript(Transcript())
+    async with get_model(
+        "vllm/my-model", base_url=vllm_http_server.base_url, memoize=False
+    ) as model:
+        assert (await model.generate([message])).completion == "ok"
+
+    (request,) = vllm_http_server.requests
+    assert request["messages"][0]["content"] == [
+        {"type": "text", "text": "Compare"},
+        {"type": "image_url", "image_url": {"url": image, "detail": "auto"}},
+        {"type": "video_url", "video_url": {"url": video}},
+        {"type": "text", "text": "with this clip"},
+        {"type": "video_url", "video_url": {"url": "data:video/quicktime;base64,AQID"}},
+    ]
+    (event,) = [e for e in transcript().events if isinstance(e, ModelEvent)]
+    assert event.call is not None
+    redacted_video = {"type": "video_url", "video_url": {"url": BASE_64_DATA_REMOVED}}
+    assert event.call.request["messages"] == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Compare"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": BASE_64_DATA_REMOVED, "detail": "auto"},
+                },
+                redacted_video,
+                {"type": "text", "text": "with this clip"},
+                redacted_video,
+            ],
+        }
+    ]
+
+
+async def test_openai_chat_still_rejects_video() -> None:
+    video = ContentVideo(video="data:video/mp4;base64,AAAA", format="mp4")
+    with pytest.raises(RuntimeError, match="Video content is not currently supported"):
+        await messages_to_openai([ChatMessageUser(content=[video])])
+
+
+async def test_vllm_serializer_rejects_unresolved_video(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
+    api = VLLMAPI("my-model")
+    message = ChatMessageUser(
+        content=[ContentVideo(video="file:///tmp/clip.mp4", format="mp4")]
+    )
+    with pytest.raises(UnresolvedMediaError, match="materialized"):
+        await api.messages_to_openai([message])
 
 
 async def test_vllm_reresolve_preserves_pending_rebuild(
@@ -503,3 +596,94 @@ def test_redacted_base_url_is_kept_for_the_log(
         "vllm/org/model", base_url=base_url, lazy_init=lazy_init, memoize=False
     )
     assert model_to_model_config(model).base_url == base_url
+
+
+def _capture_vllm_launch(
+    monkeypatch: pytest.MonkeyPatch, **kwargs: Any
+) -> tuple[VLLMAPI, list[str], dict[str, Any]]:
+    """Construct a VLLMAPI that starts a server; capture the launch."""
+    import sys
+    from subprocess import Popen
+    from unittest.mock import Mock
+
+    from inspect_ai.model._providers import vllm as _vllm
+
+    monkeypatch.delenv("VLLM_BASE_URL", raising=False)
+    monkeypatch.delenv("INSPECT_EVAL_MODEL_BASE_URL", raising=False)
+    monkeypatch.setitem(sys.modules, "vllm", Mock())
+    monkeypatch.setattr(_vllm, "_vllm_servers", {})
+    captured: dict[str, Any] = {}
+
+    def fake_start_local_server(
+        cmd: list[str], **start_kwargs: Any
+    ) -> tuple[str, Any, int]:
+        captured["cmd"] = cmd
+        captured.update(start_kwargs)
+        return "http://localhost:1234/v1", Mock(spec=Popen), 1234
+
+    monkeypatch.setattr(_vllm, "start_local_server", fake_start_local_server)
+    api = VLLMAPI("org/model", lazy_init=False, **kwargs)
+    return api, captured["cmd"], captured
+
+
+def _flag(cmd: list[str], flag: str) -> str:
+    return cmd[cmd.index(flag) + 1]
+
+
+def test_vllm_started_server_binds_loopback_with_generated_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    api, cmd, captured = _capture_vllm_launch(monkeypatch)
+    key = _flag(cmd, "--api-key")
+    assert _flag(cmd, "--host") == "127.0.0.1"
+    assert captured["host"] == "127.0.0.1"
+    assert key != "inspectai" and len(key) >= 32
+    assert api.api_key == key
+    assert captured["api_key"] == key
+
+
+def test_vllm_started_server_keeps_configured_host_and_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_API_KEY", "env-key")
+    api, cmd, _ = _capture_vllm_launch(monkeypatch, host="0.0.0.0")
+    assert _flag(cmd, "--host") == "0.0.0.0"
+    assert _flag(cmd, "--api-key") == "env-key"
+    assert api.api_key == "env-key"
+
+    api, cmd, _ = _capture_vllm_launch(monkeypatch, api_key="arg-key")
+    assert _flag(cmd, "--api-key") == "arg-key"
+    assert api.api_key == "arg-key"
+
+
+@pytest.mark.parametrize("source", ["arg", "env"])
+def test_vllm_started_server_keeps_an_explicit_old_default_key(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    kwargs: dict[str, Any] = {}
+    if source == "arg":
+        kwargs["api_key"] = "inspectai"
+    else:
+        monkeypatch.setenv("VLLM_API_KEY", "inspectai")
+    api, cmd, _ = _capture_vllm_launch(monkeypatch, **kwargs)
+    assert _flag(cmd, "--api-key") == "inspectai"
+    assert api.api_key == "inspectai"
+
+
+def test_vllm_generated_key_is_never_parsed_as_a_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    for _ in range(200):
+        _, cmd, _ = _capture_vllm_launch(monkeypatch)
+        assert _flag(cmd, "--api-key").isalnum()
+
+
+def test_vllm_named_server_keeps_default_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    api = VLLMAPI("org/model", base_url="http://localhost:8000/v1", lazy_init=False)
+    assert api.api_key == "inspectai"

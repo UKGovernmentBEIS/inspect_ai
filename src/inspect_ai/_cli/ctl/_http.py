@@ -15,7 +15,10 @@ from typing import Any, Literal, NoReturn
 import anyio
 import httpx
 
-from inspect_ai._control.discovery import DiscoveredControlServer
+from inspect_ai._control.discovery import (
+    DiscoveredControlServer,
+    unavailable_reason,
+)
 
 # Explicit re-export: this module is `list_discovered_servers`'s one canonical
 # home inside the ctl package — every other module calls
@@ -61,7 +64,10 @@ def _resolve_target_server(pid: int | None) -> DiscoveredControlServer:
     """
     servers = list_discovered_servers()
     if not servers:
-        _fail("not_found", "No running inspect processes found.")
+        message = "No running inspect processes found."
+        if reason := unavailable_reason():
+            message = f"{message} {reason}"
+        _fail("not_found", message)
 
     if pid is not None:
         matching = [s for s in servers if s.pid == pid]

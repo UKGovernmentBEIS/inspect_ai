@@ -208,7 +208,7 @@ async def _read_checkpoint_file(
 
 
 async def delete_sample_checkpoints_dir(
-    eval_dir: str, sample_id: int | str, epoch: int, *, log_location: str
+    eval_dir: str, sample_id: int | str, epoch: int
 ) -> None:
     """Delete a sample's checkpoints dir and its staging dir (idempotent).
 
@@ -220,7 +220,7 @@ async def delete_sample_checkpoints_dir(
     host-local staging dir a remote destination stages through is
     cleared too, so fresh provisioning starts from nothing on both sides.
     """
-    await clear_sample_staging_dir(log_location, sample_id, epoch)
+    await clear_sample_staging_dir(eval_dir, sample_id, epoch)
     await _delete_tree_checkpoints_first(
         sample_checkpoints_dir(eval_dir, sample_id, epoch)
     )

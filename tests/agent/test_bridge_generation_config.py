@@ -1968,6 +1968,55 @@ def test_google_usage_metadata_reports_thinking_tokens():
     assert without["candidatesTokenCount"] == 40
 
 
+def test_google_usage_metadata_counts_cached_prompt_tokens():
+    from inspect_ai.agent._bridge.google_api_impl import gemini_usage_metadata
+    from inspect_ai.model._model_output import ModelUsage
+
+    cached = gemini_usage_metadata(
+        ModelUsage(
+            input_tokens=70,
+            input_tokens_cache_read=20,
+            output_tokens=5,
+            total_tokens=95,
+        )
+    )
+    assert cached["promptTokenCount"] == 90
+    assert cached["cachedContentTokenCount"] == 20
+    assert (
+        cached["promptTokenCount"] + cached["candidatesTokenCount"]
+        == cached["totalTokenCount"]
+    )
+
+    # absent rather than zeroed, so "no cache hit" and "not reported" stay distinct
+    uncached = gemini_usage_metadata(
+        ModelUsage(input_tokens=70, output_tokens=5, total_tokens=75)
+    )
+    assert uncached["promptTokenCount"] == 70
+    assert "cachedContentTokenCount" not in uncached
+
+
+def test_openai_responses_usage_round_trips_cached_prompt_tokens():
+    from inspect_ai.model._model_output import ModelUsage
+    from inspect_ai.model._openai_responses import (
+        model_usage_from_response_usage,
+        responses_model_usage,
+    )
+
+    usage = ModelUsage(
+        input_tokens=70, input_tokens_cache_read=20, output_tokens=5, total_tokens=95
+    )
+    bridged = responses_model_usage(usage)
+    assert bridged is not None
+    assert bridged.input_tokens == 90
+    assert bridged.input_tokens_details.cached_tokens == 20
+    assert bridged.input_tokens + bridged.output_tokens == bridged.total_tokens
+
+    round_trip = model_usage_from_response_usage(bridged)
+    assert round_trip is not None
+    assert round_trip.input_tokens == usage.input_tokens
+    assert round_trip.input_tokens_cache_read == usage.input_tokens_cache_read
+
+
 @pytest.fixture
 def _warn_once_messages() -> Any:
     # warn_once dedupes via a module-level list; clear it and yield it so the

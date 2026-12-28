@@ -1,4 +1,5 @@
 import contextlib
+import itertools
 import json
 import logging
 import re
@@ -7,6 +8,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from math import inf, nan
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal, cast
 from urllib.parse import unquote, unquote_plus, urlsplit
 
@@ -19,7 +21,14 @@ from test_helpers.service_dispatch import (
     dispatching_service,
     serve_beside_failure_monitor,
 )
-from test_helpers.stand_in_sidecar import WINDOW, StandInSidecar, Turn
+from test_helpers.stand_in_sidecar import (
+    ENDPOINT,
+    GEMINI,
+    GEMINI_STREAM,
+    WINDOW,
+    StandInSidecar,
+    Turn,
+)
 from test_helpers.utils import recorded_kind
 
 from inspect_ai import Task, eval_async
@@ -46,6 +55,7 @@ from inspect_ai._sentinel._sidecar._events import (
 from inspect_ai._sentinel._sidecar._lookup import (
     RESULT_WAIT,
     Looked,
+    ProviderFailure,
     StageOutcome,
     ask_request_result,
     epoch_seconds,
@@ -61,7 +71,9 @@ from inspect_ai._sentinel._sidecar._received import (
     sending,
 )
 from inspect_ai._sentinel._sidecar._review import (
+    FAILED_TRY_HEADER,
     check_reviews,
+    finish_paused_call,
     log_reviews,
     warn_reviews_unavailable,
 )
@@ -94,6 +106,7 @@ from inspect_ai.agent._bridge.util import bridge_model_generate
 from inspect_ai.approval import Approval, ApprovalPolicy, Approver, approver
 from inspect_ai.dataset import Sample
 from inspect_ai.event import InfoEvent, ModelEvent, SentinelEvent, ToolEvent
+from inspect_ai.event._sentinel import SentinelStage
 from inspect_ai.log import EvalLog, EvalSample
 from inspect_ai.log._samples import sample_active
 from inspect_ai.log._sentinel_stats import (
@@ -163,6 +176,10 @@ def _nothing_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "HF_INFERENCE_PROVIDERS_BASE_URL",
         "VLLM_BASE_URL",
         "INSPECT_EVAL_MODEL_BASE_URL",
+        "GOOGLE_BASE_URL",
+        "GOOGLE_VERTEX_BASE_URL",
+        "VERTEX_BASE_URL",
+        "GOOGLE_GEMINI_BASE_URL",
     ]:
         monkeypatch.delenv(name, raising=False)
 
@@ -614,6 +631,536 @@ async def test_a_model_whose_base_url_was_not_set_is_not_probed(
     assert await proxy_client(_model(stand_in, provider, base_url=None).api) is None
 
 
+_GOOGLE: dict[str, tuple[str, dict[str, Any]]] = {
+    "gemini": ("google/gemini-2.5-flash", {}),
+    # with an API key, as Vertex AI's express mode has, and a project and
+    # location, which its paths name
+    "vertex": (
+        "google/vertex/gemini-2.5-flash",
+        {"project": "proj", "location": "us-central1"},
+    ),
+}
+
+
+def _google_model(
+    stand_in: StandInSidecar,
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str = "gemini",
+    base_url: str | None = "http://proxy.test",
+    api_key: str | None = "test-key",
+    env: dict[str, str] | None = None,
+    **model_args: Any,
+) -> Model:
+    # google-genai takes no HTTP client as a model arg, so the stand-in's is
+    # what the model's calls through a sidecar and its calls to the sidecar
+    # are sent with
+    from inspect_ai._sentinel._sidecar import _http
+    from inspect_ai.model._providers import google
+
+    for name in [
+        "GOOGLE_API_KEY",
+        "GEMINI_API_KEY",
+        "VERTEX_API_KEY",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_GENAI_API_VERSION",
+        "GOOGLE_USE_ADC",
+    ]:
+        monkeypatch.delenv(name, raising=False)
+    for name, value in (env or {}).items():
+        monkeypatch.setenv(name, value)
+
+    def client(**kwargs: Any) -> httpx2.AsyncClient:
+        return stand_in.http_client()
+
+    monkeypatch.setattr(google, "default_async_client", client)
+    monkeypatch.setattr(_http, "default_async_client", client)
+    name, args = _GOOGLE[backend]
+    return get_model(
+        name,
+        base_url=base_url,
+        api_key=api_key,
+        memoize=False,
+        **(args | model_args),
+    )
+
+
+@pytest.mark.parametrize("backend", ["gemini", "vertex"])
+async def test_a_sidecar_behind_a_google_models_base_url_is_found(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stand_in = StandInSidecar()
+    model = _google_model(stand_in, monkeypatch, backend, "http://proxy.test/gemini")
+
+    found = await _probed(model)
+
+    assert isinstance(found, Sidecar)
+    assert found.origin == "http://proxy.test"
+    [asked] = stand_in.probes
+    assert str(asked.url) == "http://proxy.test/sentinel/info"
+    assert asked.headers["x-goog-api-key"] == "test-key"
+    # the model reaches the sidecar through one client, call after call
+    again = await proxy_client(model.api)
+    assert again is not None and again.sdk is found.client
+    # a model at Google's own address is not probed
+    at_google = _google_model(stand_in, monkeypatch, backend, base_url=None)
+    assert await proxy_client(at_google.api) is None
+
+
+class _GoogleToken:
+    """Google credentials whose token is fresh, as `google-auth` gives them."""
+
+    valid = True
+    token = "adc-token"
+    quota_project_id = "quota-project"
+
+
+async def test_a_google_models_calls_to_a_sidecar_carry_its_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.model._providers import google
+    from inspect_ai.model._providers.util import GoogleOAuthCredentials
+
+    stand_in = StandInSidecar()
+
+    async def sent(model: Model) -> dict[str, str]:
+        client = await proxy_client(model.api)
+        assert client is not None
+        stand_in.requests.clear()
+        await probe(client)
+        [asked] = stand_in.probes
+        return {
+            name: asked.headers[name]
+            for name in ("x-goog-api-key", "authorization", "x-goog-user-project")
+            if name in asked.headers
+        }
+
+    # an API key google-genai reads from the environment: GEMINI_API_KEY, or
+    # GOOGLE_API_KEY before it, as from a `.env` file that `eval()` loaded
+    # after the model was made
+    model = _google_model(
+        stand_in, monkeypatch, api_key=None, env={"GEMINI_API_KEY": "env-key"}
+    )
+    assert await sent(model) == {"x-goog-api-key": "env-key"}
+    monkeypatch.setenv("GOOGLE_API_KEY", "google-key")
+    assert await sent(model) == {"x-goog-api-key": "google-key"}
+    by_sdk = await _sent_by_google_genai(model, stand_in)
+    assert by_sdk.headers["x-goog-api-key"] == "google-key"
+
+    # the bearer token and quota project of OAuth on the Gemini API
+    monkeypatch.setattr(
+        google,
+        "resolve_google_credentials",
+        lambda scopes: GoogleOAuthCredentials(_GoogleToken()),
+    )
+    oauth = _google_model(
+        stand_in, monkeypatch, api_key=None, use_adc=True, quota_project_id="billed"
+    )
+    assert await sent(oauth) == {
+        "authorization": "Bearer adc-token",
+        "x-goog-user-project": "billed",
+    }
+
+    # on Vertex AI without an API key, the token of the credentials it uses
+    vertex = _google_model(
+        stand_in, monkeypatch, "vertex", api_key=None, credentials=_GoogleToken()
+    )
+    assert await sent(vertex) == {
+        "authorization": "Bearer adc-token",
+        "x-goog-user-project": "quota-project",
+    }
+
+
+async def test_only_a_google_call_through_a_sidecar_is_sent_with_httpx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # other calls keep google-genai's own transport, aiohttp under asyncio
+    model = _google_model(StandInSidecar(), monkeypatch)
+    given: list[Any] = []
+
+    class _Built(Exception):
+        pass
+
+    def model_client(http_options: Any = None) -> Any:
+        given.append(http_options.httpx_async_client)
+        raise _Built()
+
+    async def generate() -> None:
+        for through_sidecar in (False, True):
+            with receiving_call() if through_sidecar else contextlib.nullcontext():
+                with pytest.raises(_Built):
+                    await model.api.generate(
+                        [ChatMessageUser(content="Hi.")], [], "auto", GenerateConfig()
+                    )
+
+    monkeypatch.setattr(model.api, "model_client", model_client)
+    await generate()
+    assert given[0] is None
+    assert given[1] is not None
+
+    # an httpx client the HTTP options already carry is the one used
+    from inspect_ai.model._providers.google import GoogleGenAIAPI
+
+    assert isinstance(model.api, GoogleGenAIAPI)
+    http_options = model.api._http_options
+    async with httpx2.AsyncClient() as carried:
+        monkeypatch.setattr(
+            model.api,
+            "_http_options",
+            lambda config=None: http_options(config).model_copy(
+                update={"httpx_async_client": carried}
+            ),
+        )
+        given.clear()
+        await generate()
+    assert given == [carried, carried]
+
+
+async def _sent_by_google_genai(
+    model: Model, stand_in: StandInSidecar
+) -> httpx2.Request:
+    # a model request as google-genai sends it, through the stand-in
+    from google.genai.types import HttpOptions
+
+    from inspect_ai.model._providers.google import GoogleGenAIAPI
+
+    api = model.api
+    assert isinstance(api, GoogleGenAIAPI)
+    client = api.model_client(
+        HttpOptions(base_url=api.base_url, httpx_async_client=stand_in.http_client())
+    )
+    stand_in.requests.clear()
+    with contextlib.suppress(Exception):
+        await client.aio.models.generate_content(
+            model="gemini-2.5-flash", contents="Hi."
+        )
+    [sent] = stand_in.requests
+    return sent
+
+
+async def test_a_vertex_gateway_is_probed_without_a_token_as_google_genai_sends_it_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # With a base URL that isn't Google's and a project and location only
+    # from the environment, google-genai sends Vertex AI requests to an API
+    # gateway at the URL, which takes credentials from headers someone set,
+    # and sends no token. The probe needs none either.
+    from inspect_ai.model._providers import google
+
+    def no_adc(scopes: Any) -> Any:
+        raise AssertionError("Application Default Credentials were looked for")
+
+    monkeypatch.setattr(google, "resolve_google_credentials", no_adc)
+    stand_in = StandInSidecar()
+    model = _google_model(
+        stand_in,
+        monkeypatch,
+        "vertex",
+        "http://proxy.test/gateway",
+        api_key=None,
+        env={
+            "GOOGLE_CLOUD_PROJECT": "proj",
+            "GOOGLE_CLOUD_LOCATION": "us-central1",
+            # google-genai finds no credentials, were it to look
+            "GOOGLE_APPLICATION_CREDENTIALS": "/nonexistent/adc.json",
+        },
+        project=None,
+        location=None,
+    )
+
+    found = await _probed(model)
+
+    assert isinstance(found, Sidecar)
+    [asked] = stand_in.probes
+    assert "authorization" not in asked.headers
+    sent = await _sent_by_google_genai(model, stand_in)
+    assert "authorization" not in sent.headers
+
+
+@pytest.mark.parametrize(
+    ("backend", "variable", "env"),
+    [
+        ("gemini", "GOOGLE_GEMINI_BASE_URL", {}),
+        ("vertex", "GOOGLE_VERTEX_BASE_URL", {}),
+        # Inspect's base URL is then empty, which google-genai takes for none
+        ("gemini", "GOOGLE_GEMINI_BASE_URL", {"INSPECT_EVAL_MODEL_BASE_URL": ""}),
+    ],
+    ids=["gemini", "vertex", "an empty INSPECT_EVAL_MODEL_BASE_URL"],
+)
+async def test_a_sidecar_behind_the_base_url_google_genai_reads_is_found(
+    backend: str, variable: str, env: dict[str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # google-genai reads the variable, for each client it makes, where
+    # Inspect has no base URL: as where the model was made before `eval()`
+    # loaded the `.env` file that sets it
+    stand_in = StandInSidecar()
+    model = _google_model(stand_in, monkeypatch, backend, base_url=None, env=env)
+    monkeypatch.setenv(variable, "http://proxy.test/google")
+
+    found = await _probed(model)
+
+    assert isinstance(found, Sidecar)
+    assert found.origin == "http://proxy.test"
+    sent = await _sent_by_google_genai(model, stand_in)
+    assert sent.url.host == "proxy.test"
+
+
+async def test_vertex_models_with_other_credentials_at_one_address_are_each_probed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # with no API key to tell them apart, a probe refused with one model's
+    # credentials says nothing of another's, and holds for its own
+    stand_in = StandInSidecar(probe_statuses=[403])
+    refused = _GoogleToken()
+    first = _google_model(
+        stand_in, monkeypatch, "vertex", api_key=None, credentials=refused
+    )
+    other = _google_model(
+        stand_in, monkeypatch, "vertex", api_key=None, credentials=_GoogleToken()
+    )
+    same = _google_model(
+        stand_in, monkeypatch, "vertex", api_key=None, credentials=refused
+    )
+    sidecars = TaskSidecars("auto", _FACTS)
+
+    assert await sidecars.sidecar(first.api) is None
+    assert isinstance(await sidecars.sidecar(other.api), Sidecar)
+    assert await sidecars.sidecar(same.api) is None
+    assert len(stand_in.probes) == 2
+
+
+async def test_a_vertex_gateways_refused_probe_leaves_a_model_with_a_token_to_be_probed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # google-genai sends an API gateway no token (a project and location only
+    # from the environment), and sends one for Application Default
+    # Credentials where both were given: a probe refused without a token says
+    # nothing of one sent with a token
+    from inspect_ai.model._providers import google
+    from inspect_ai.model._providers.util import GoogleOAuthCredentials
+
+    monkeypatch.setattr(
+        google,
+        "resolve_google_credentials",
+        lambda scopes: GoogleOAuthCredentials(_GoogleToken()),
+    )
+    stand_in = StandInSidecar(probe_statuses=[403])
+    gateway = _google_model(
+        stand_in,
+        monkeypatch,
+        "vertex",
+        api_key=None,
+        env={"GOOGLE_CLOUD_PROJECT": "proj", "GOOGLE_CLOUD_LOCATION": "us-central1"},
+        project=None,
+        location=None,
+    )
+    with_token = _google_model(stand_in, monkeypatch, "vertex", api_key=None)
+    sidecars = TaskSidecars("auto", _FACTS)
+
+    assert await sidecars.sidecar(gateway.api) is None
+    assert isinstance(await sidecars.sidecar(with_token.api), Sidecar)
+    without, with_one = stand_in.probes
+    assert "authorization" not in without.headers
+    assert with_one.headers["authorization"] == "Bearer adc-token"
+
+
+async def test_a_reused_gemini_model_sends_each_proxy_only_its_own_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # google-genai reads GOOGLE_GEMINI_BASE_URL and GEMINI_API_KEY again for
+    # each client, so one model, kept from one eval to the next, follows both
+    stand_in = StandInSidecar()
+    model = _google_model(
+        stand_in,
+        monkeypatch,
+        base_url=None,
+        api_key=None,
+        env={
+            "GOOGLE_GEMINI_BASE_URL": "http://one.test",
+            "GEMINI_API_KEY": "key-one",
+        },
+    )
+    earlier = await proxy_client(model.api)
+    assert earlier is not None
+    await probe(earlier)
+
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", "http://two.test")
+    monkeypatch.setenv("GEMINI_API_KEY", "key-two")
+    later = await proxy_client(model.api)
+    assert later is not None
+    await probe(later)
+    # the earlier eval's client, were anything of it still to call
+    await probe(earlier)
+
+    assert [(r.url.host, r.headers["x-goog-api-key"]) for r in stand_in.probes] == [
+        ("one.test", "key-one"),
+        ("two.test", "key-two"),
+        ("one.test", "key-one"),
+    ]
+    sent = await _sent_by_google_genai(model, stand_in)
+    assert (sent.url.host, sent.headers["x-goog-api-key"]) == ("two.test", "key-two")
+
+
+class _RevokedToken:
+    """Google credentials whose token was revoked before it expired, which `google-auth` still takes for valid."""
+
+    token: str | None = "revoked-token"
+    quota_project_id = None
+
+    @property
+    def valid(self) -> bool:
+        return self.token is not None
+
+    def refresh(self, request: Any) -> None:
+        self.token = "new-token"
+
+
+async def test_a_probe_refused_for_a_revoked_google_token_is_sent_again_with_a_new_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a model request refused with a 401 gets a new token and is retried
+    # (`GoogleGenAIAPI.should_retry`), so a probe's 401 kept for the task
+    # would leave every later call unjudged
+    from inspect_ai.model._providers import google
+    from inspect_ai.model._providers.util import GoogleOAuthCredentials
+
+    monkeypatch.setattr(
+        google,
+        "resolve_google_credentials",
+        lambda scopes: GoogleOAuthCredentials(_RevokedToken()),
+    )
+    stand_in = StandInSidecar(probe_statuses=[401])
+    oauth = _google_model(stand_in, monkeypatch, api_key=None, use_adc=True)
+    sidecars = TaskSidecars("auto", _FACTS)
+
+    assert isinstance(await sidecars.sidecar(oauth.api), Sidecar)
+    assert [r.headers["authorization"] for r in stand_in.probes] == [
+        "Bearer revoked-token",
+        "Bearer new-token",
+    ]
+
+    # an API key can't be renewed, so its 401 is the answer
+    refused = StandInSidecar(probe_status=401)
+    with_key = _google_model(refused, monkeypatch)
+    found = await _probed(with_key)
+    assert isinstance(found, NoSidecar) and found.definite
+    assert len(refused.probes) == 1
+
+
+class _NoOtherToken:
+    """Google credentials that hold a token and nothing to get another with, as `google.oauth2.credentials.Credentials(token=...)` are."""
+
+    token: str | None = "given-token"
+    quota_project_id = None
+
+    @property
+    def valid(self) -> bool:
+        return self.token is not None
+
+    def refresh(self, request: Any) -> None:
+        raise RuntimeError("The credentials hold nothing to refresh the token with.")
+
+
+async def test_a_refused_probe_leaves_a_google_model_the_token_its_calls_are_sent_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a proxy with no sidecar may answer the probe with a 401 and take the
+    # model's calls, which are sent with the same credentials
+    from inspect_ai.model._providers import google
+    from inspect_ai.model._providers.util import GoogleOAuthCredentials
+
+    # the `credentials` model arg is the caller's, and its 401 is the answer
+    stand_in = StandInSidecar(probe_status=401)
+    given = _NoOtherToken()
+    vertex = _google_model(
+        stand_in, monkeypatch, "vertex", api_key=None, credentials=given
+    )
+    found = await _probed(vertex)
+    assert isinstance(found, NoSidecar) and found.definite
+    assert len(stand_in.probes) == 1
+    assert given.token == "given-token"
+
+    # Inspect's own for OAuth on the Gemini API, when no new token is to be had
+    own = _NoOtherToken()
+    monkeypatch.setattr(
+        google, "resolve_google_credentials", lambda scopes: GoogleOAuthCredentials(own)
+    )
+    oauth = _google_model(stand_in, monkeypatch, api_key=None, use_adc=True)
+    found = await _probed(oauth)
+    assert isinstance(found, NoSidecar) and not found.definite
+    assert own.token == "given-token"
+
+
+async def test_a_google_sidecar_is_called_with_the_api_key_that_replaced_the_one_it_was_found_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # an agent call keeps the sidecar it was begun with, and asks it about
+    # the call after a 401 had an API key override replace the model's key
+    stand_in = StandInSidecar()
+    model = _google_model(stand_in, monkeypatch)
+    held = await TaskSidecars("auto", _FACTS).sidecar(model.api)
+    assert isinstance(held, Sidecar)
+
+    model.api.api_key = "new-key"
+    await model.api.refresh_credentials()
+    await held.eval_call("request_result", {"id": "irid-1"})
+
+    assert stand_in.requests[-1].url.path == "/sentinel/v1"
+    assert stand_in.requests[-1].headers["x-goog-api-key"] == "new-key"
+
+
+async def test_a_fetched_error_googles_provider_made_its_own_is_known_by_its_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Google's provider makes a `RuntimeError`, which holds no response, from
+    # a 429 for a quota of zero. Fetched for a paused call, it is the
+    # provider's error that the sidecar marked, so it is fetched once.
+    from inspect_ai.model._providers import google
+    from inspect_ai.model._response_headers import (
+        ResponseHeaders,
+        track_response_headers,
+    )
+
+    model = _google_model(StandInSidecar(), monkeypatch)
+    quota = "You exceeded your current quota. Quota exceeded for metric: generate_content_free_tier_requests, limit: 0"
+    fetches: list[httpx2.Request] = []
+
+    def fetched(request: httpx2.Request) -> httpx2.Response:
+        fetches.append(request)
+        return httpx2.Response(
+            429,
+            headers={FAILED_TRY_HEADER: "1"},
+            json={
+                "error": {"code": 429, "message": quota, "status": "RESOURCE_EXHAUSTED"}
+            },
+        )
+
+    monkeypatch.setattr(
+        google,
+        "default_async_client",
+        lambda **kwargs: httpx2.AsyncClient(transport=httpx2.MockTransport(fetched)),
+    )
+    headers = ResponseHeaders()
+
+    async def send_again() -> Any:
+        with track_response_headers(headers):
+            return await model.api.generate(
+                [ChatMessageUser(content="Hi.")], [], "auto", GenerateConfig()
+            )
+
+    with receiving_call() as received:
+        received.reviewed_request_id = "irid-1"
+        received.looked = Looked(
+            "awaiting_resend", "provider_error", failure=ProviderFailure(1, 429)
+        )
+        after = await finish_paused_call(received, send_again, False, headers)
+
+    assert len(fetches) == 1
+    assert after.returned_error is not None
+    error, _ = after.returned_error
+    assert type(error) is RuntimeError and str(error) == quota
+    assert received.handled_failures == {1}
+
+
 async def test_a_named_provider_at_its_own_address_is_not_probed() -> None:
     # a service's own default address is no proxy, only a URL someone set is
     model = get_model("together/meta-llama-3", api_key="test-key", memoize=False)
@@ -1060,12 +1607,21 @@ def _registered(stand_in: StandInSidecar, method: str) -> list[dict[str, Any]]:
     return [call["params"] for call in stand_in.calls if call["method"] == method]
 
 
+def _only_attempt(stand_in: StandInSidecar) -> str:
+    # the attempt the stand-in holds for the one sample it was sent calls of
+    [attempt] = stand_in.attempts.values()
+    return attempt
+
+
 def _unsigned(params: dict[str, Any]) -> dict[str, Any]:
     # a call's params without the signature the stand-in checked, which
     # changes with the time
     unsigned = dict(params)
     assert isinstance(unsigned.pop("timestamp"), int)
     assert isinstance(unsigned.pop("mac"), str)
+    if "close_attempt" in unsigned:
+        # which the stand-in checked too, where it closes attempts
+        assert isinstance(unsigned.pop("close_mac"), str)
     return unsigned
 
 
@@ -3136,6 +3692,23 @@ def test_headers_a_sidecar_call_adds_are_inspect_headers() -> None:
     assert all(name == name.lower() for name in INSPECT_HEADERS)
 
 
+def test_a_sidecar_calls_config_is_still_its_callers_to_the_bridge() -> None:
+    # A call through a sidecar leaves out an `x-irid` its config gives, and
+    # the response filter's provenance check compares the two configs.
+    from inspect_ai.agent._bridge.util import _same_request_config
+
+    call = SidecarCall(Sidecar("http://proxy.test", "whole", None), "{}", "auto")
+    given = GenerateConfig(extra_headers={"x-api-key": "key", "X-IRID": "its-own"})
+
+    recorded = call.config(given)
+
+    assert HttpxHooks.REQUEST_ID_HEADER in INSPECT_HEADERS
+    assert _same_request_config(recorded, given)
+    assert not _same_request_config(
+        recorded, GenerateConfig(extra_headers={"x-api-key": "another"})
+    )
+
+
 def _context(request: httpx2.Request) -> dict[str, Any] | None:
     header = request.headers.get("x-inspect-context")
     return json.loads(header) if header is not None else None
@@ -3219,6 +3792,114 @@ def test_an_agent_call_names_its_sample(provider: str, base_url: str) -> None:
     assert completed[0] < stand_in.requests.index(call)
 
 
+@pytest.mark.parametrize(
+    ("backend", "streaming", "path"),
+    [
+        ("gemini", False, "/v1beta/models/gemini-2.5-flash" + GEMINI),
+        ("gemini", True, "/v1beta/models/gemini-2.5-flash" + GEMINI_STREAM),
+        (
+            "vertex",
+            False,
+            "/v1beta1/projects/proj/locations/us-central1/publishers/google/models/gemini-2.5-flash"
+            + GEMINI,
+        ),
+    ],
+)
+def test_a_google_agent_call_goes_through_the_sidecar_signed(
+    backend: str, streaming: bool, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stand_in = StandInSidecar()
+    model = _google_model(stand_in, monkeypatch, backend, streaming=streaming)
+    task = Task(dataset=[Sample(input="Hi.", id="a")], solver=generate())
+
+    [log] = eval(task, model=model, display="none")
+
+    assert log.status == "success"
+    assert stand_in.refused == []
+    [call] = stand_in.model_calls
+    assert call.url.path == path
+    context = _context(call)
+    assert context is not None
+    assert context["model"] == _GOOGLE[backend][0]
+    # signed with the eval's token and the call's `x-irid` as it was sent
+    [token] = stand_in.tokens.values()
+    irid = call.headers[HttpxHooks.REQUEST_ID_HEADER]
+    assert context["mac"] == sign(
+        token, model_request_message(context, irid, context["timestamp"])
+    )
+    # the sample was registered before the call was sent, and the sidecar
+    # was asked about the call after it
+    methods = [
+        (stand_in.requests.index(r), json.loads(r.content)["method"])
+        for r in stand_in.requests
+        if r.url.path == "/sentinel/v1"
+    ]
+    sent = stand_in.requests.index(call)
+    assert [m for at, m in methods if at < sent][-1] == "complete_registration"
+    assert [
+        c["params"]["id"] for c in stand_in.calls if c["method"] == "request_result"
+    ] == [irid]
+
+
+@pytest.mark.parametrize("status", [200, 403], ids=["returned", "raised"])
+def test_the_client_a_google_call_through_a_sidecar_is_sent_with_is_closed_after_it(
+    status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # google-genai doesn't close a client it was given, so Inspect closes the
+    # one it makes for each agent call, whether the call returns or raises
+    from inspect_ai.model._providers import google
+
+    stand_in = StandInSidecar(turns=[Turn(status=status)])
+    model = _google_model(stand_in, monkeypatch, streaming=False)
+    made: list[httpx2.AsyncClient] = []
+
+    def client(**kwargs: Any) -> httpx2.AsyncClient:
+        made.append(stand_in.http_client())
+        return made[-1]
+
+    monkeypatch.setattr(google, "default_async_client", client)
+    task = Task(dataset=[Sample(input="What's the weather?")], solver=[generate()])
+
+    [log] = eval(task, model=model, display="none", fail_on_error=False)
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert (sample.error is None) == (status == 200)
+    assert len(stand_in.model_calls) == 1
+    assert made and all(client.is_closed for client in made)
+
+
+@pytest.mark.parametrize("leg", ["CONTINUATION", "MALFORMED_FUNCTION_CALL"])
+def test_each_request_of_a_google_call_goes_under_its_x_irid_and_is_signed(
+    leg: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Gemini continues a cut-off turn, and Inspect asks again after a
+    # malformed function call, with another request in the same model call
+    stand_in = StandInSidecar(turns=[Turn(text="Part one.", stop_reason=leg), Turn()])
+    model = _google_model(stand_in, monkeypatch, streaming=False)
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=[use_tools(weather()), generate()],
+    )
+
+    [log] = eval(task, model=model, display="none")
+
+    assert log.status == "success"
+    # each request was signed as it was sent, as the stand-in checked
+    assert stand_in.refused == []
+    first, second = stand_in.model_calls
+    assert _context(first) is not None and _context(second) is not None
+    # the same `x-irid`, with another body
+    irid = first.headers[HttpxHooks.REQUEST_ID_HEADER]
+    assert second.headers[HttpxHooks.REQUEST_ID_HEADER] == irid
+    assert first.content != second.content
+    # the sidecar is asked about each request, as it says what it decided of
+    # the latest only, by that `x-irid`
+    assert [
+        c["params"]["id"] for c in stand_in.calls if c["method"] == "request_result"
+    ] == [irid, irid]
+
+
 def test_no_model_request_carries_the_eval_token_and_each_is_signed() -> None:
     stand_in = StandInSidecar(
         turns=[Turn(calls=[("call_1", "weather", {"city": "Oslo"})]), Turn()]
@@ -3248,7 +3929,8 @@ def test_no_model_request_carries_the_eval_token_and_each_is_signed() -> None:
 
 
 def test_a_model_requests_signature_covers_its_x_irid() -> None:
-    stand_in = StandInSidecar()
+    # resent once the sample has ended, which a closed attempt would refuse
+    stand_in = StandInSidecar(closes_attempts=False)
     _run_agent(stand_in)
     [call] = stand_in.model_calls
     assert stand_in.refused == []
@@ -3282,16 +3964,22 @@ def test_a_model_requests_signature_covers_its_x_irid() -> None:
 def test_a_model_request_without_an_x_irid_is_left_unsigned(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from inspect_ai._sentinel._sidecar import _call
+    from inspect_ai._sentinel._sidecar import _call, _received
     from inspect_ai._sentinel._sidecar._endpoint import EvalAccess
 
     access = EvalAccess("eval_1")
 
     class _Sidecars:
+        found_any = True
+
         def access(self, origin: str) -> EvalAccess | None:
             return access if origin == "http://proxy.test" else None
 
     monkeypatch.setattr(_call, "task_sidecars", lambda eval_id=None: _Sidecars())
+    # the agent call the request is of
+    monkeypatch.setattr(
+        _received, "current_receiving", lambda: SimpleNamespace(request_id="irid_1")
+    )
     header = json.dumps(
         {
             "version": 1,
@@ -3318,6 +4006,78 @@ def test_a_model_request_without_an_x_irid_is_left_unsigned(
     without = {"x-inspect-context": header}
     _call.sign_context(without, "http://proxy.test/v1/messages")
     assert without == {"x-inspect-context": header}
+
+    # and so is one that names no eval with a sidecar at the request's origin
+    elsewhere = dict(with_irid, **{"x-inspect-context": header})
+    _call.sign_context(elsewhere, "http://other.test/v1/messages")
+    assert elsewhere["x-inspect-context"] == header
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://proxy.test/v1/messages",
+        # a grader's endpoint, where the task found no sidecar
+        "http://grader.test/v1/messages",
+    ],
+)
+@pytest.mark.parametrize(
+    "receiving",
+    [None, "irid_2"],
+    ids=["outside an agent call", "inside an agent call, under another x-irid"],
+)
+def test_a_request_that_isnt_the_agent_calls_own_loses_a_context_header_it_was_given(
+    monkeypatch: pytest.MonkeyPatch, url: str, receiving: str | None
+) -> None:
+    # As a scorer's is, by whatever route it sends a config it took from an
+    # agent call, in the task or in a scoring from outside it, or a request
+    # sent from inside an agent call that isn't the call's own. Signed, the
+    # sidecar would take the request for the agent's.
+    from inspect_ai._sentinel._sidecar import _call, _received
+    from inspect_ai._sentinel._sidecar._endpoint import EvalAccess
+
+    access = EvalAccess("eval_1")
+
+    class _Sidecars:
+        found_any = True
+
+        def access(self, origin: str) -> EvalAccess | None:
+            return access if origin == "http://proxy.test" else None
+
+    monkeypatch.setattr(_call, "task_sidecars", lambda eval_id=None: _Sidecars())
+    call = SimpleNamespace(request_id=receiving) if receiving is not None else None
+    monkeypatch.setattr(_received, "current_receiving", lambda: call)
+    headers = {
+        "x-inspect-context": json.dumps({"eval_id": "eval_1"}),
+        HttpxHooks.REQUEST_ID_HEADER: "irid_1",
+    }
+
+    _call.sign_context(headers, url)
+
+    assert headers == {HttpxHooks.REQUEST_ID_HEADER: "irid_1"}
+
+
+def test_a_context_header_is_left_as_given_where_the_eval_found_no_sidecar(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # As with `--sentinel-proxy auto` at an endpoint with no sidecar behind
+    # it: a header that names the eval is the caller's own.
+    from inspect_ai._sentinel._sidecar import _call, _received
+
+    class _Sidecars:
+        found_any = False
+
+        def access(self, origin: str) -> None:
+            return None
+
+    monkeypatch.setattr(_call, "task_sidecars", lambda eval_id=None: _Sidecars())
+    monkeypatch.setattr(_received, "current_receiving", lambda: None)
+    header = json.dumps({"eval_id": "eval_1"})
+    headers = {"x-inspect-context": header, HttpxHooks.REQUEST_ID_HEADER: "irid_1"}
+
+    _call.sign_context(headers, "http://proxy.test/v1/messages")
+
+    assert headers["x-inspect-context"] == header
 
 
 def _after_a_long_backoff(
@@ -6499,6 +7259,244 @@ def _kept(store: dict[str, Any]) -> Callable[[dict[str, Any]], dict[str, Any]]:
     return answer
 
 
+@scorer(metrics=[mean()])
+def _reuses_the_agents_config() -> Scorer:
+    # calls the model with the config an agent call was recorded with, which
+    # holds that call's `x-inspect-context`
+    async def score(state: TaskState, target: Target) -> Score:
+        [event] = [e for e in transcript().events if isinstance(e, ModelEvent)]
+        await get_model().generate("Grade it.", config=event.config)
+        return Score(value=1)
+
+    return score
+
+
+def test_a_scorers_call_with_an_agent_calls_config_isnt_taken_for_the_agents() -> None:
+    stand_in = StandInSidecar(info=_NAMED)
+    task = Task(
+        dataset=[Sample(input="Hi.")],
+        solver=generate(),
+        scorer=_reuses_the_agents_config(),
+    )
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    # Sent without the header, so the sidecar neither refuses it as a late
+    # call of the attempt it closed, nor counts it as the agent's.
+    assert log.status == "success", log.error
+    agents, scorers = stand_in.model_calls
+    assert "x-inspect-context" in agents.headers
+    assert "x-inspect-context" not in scorers.headers
+    assert stand_in.refused == []
+
+
+def _agents_config() -> GenerateConfig:
+    [event] = [e for e in transcript().events if isinstance(e, ModelEvent)]
+    return event.config
+
+
+@scorer(metrics=[mean()])
+def _counts_with_the_agents_config() -> Scorer:
+    # Anthropic's `count_tokens` sends a config's headers without an `x-irid`,
+    # which the request's signing needs
+    async def score(state: TaskState, target: Target) -> Score:
+        await get_model().count_tokens("Grade it.", config=_agents_config())
+        return Score(value=1)
+
+    return score
+
+
+def test_a_scorers_token_count_with_an_agent_calls_config_is_sent_without_its_header() -> (
+    None
+):
+    stand_in = StandInSidecar(info=_NAMED)
+    task = Task(
+        dataset=[Sample(input="Hi.")],
+        solver=generate(),
+        scorer=_counts_with_the_agents_config(),
+    )
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    assert log.status == "success", log.error
+    [agents] = stand_in.model_calls
+    [counted] = [
+        r for r in stand_in.requests if r.url.path == "/v1/messages/count_tokens"
+    ]
+    assert "x-inspect-context" in agents.headers
+    assert "x-inspect-context" not in counted.headers
+
+
+def _records(
+    sent: list[GenerateConfig],
+) -> Callable[
+    [list[ChatMessage], list[ToolInfo], ToolChoice, GenerateConfig], ModelOutput
+]:
+    # a grader whose provider sends without Inspect's HTTP hooks, as Google's
+    # under asyncio does; it would send the header as the config gives it
+    def record(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        sent.append(config)
+        return ModelOutput.from_content("mockllm/grader", "Graded.")
+
+    return record
+
+
+@scorer(metrics=[mean()])
+def _grades_with_the_agents_config(
+    configured: Literal["call", "model"],
+    spelled: str,
+    sent: list[GenerateConfig],
+    traced: bool = False,
+) -> Scorer:
+    # The header is spelled as given, and where `traced`, its value is under
+    # another name as well, which is the caller's own.
+    async def score(state: TaskState, target: Target) -> Score:
+        config = _agents_config()
+        headers = dict(config.extra_headers or {})
+        header = headers.pop("x-inspect-context")
+        headers[spelled] = header
+        if traced:
+            headers["x-trace"] = header
+        config = config.model_copy(update={"extra_headers": headers})
+        record = _records(sent)
+        if configured == "call":
+            grader = get_model("mockllm/grader", custom_outputs=record, memoize=False)
+            await grader.generate("Grade it.", config=config)
+        else:
+            grader = get_model(
+                "mockllm/grader", config=config, custom_outputs=record, memoize=False
+            )
+            await grader.generate("Grade it.")
+        return Score(value=1)
+
+    return score
+
+
+@pytest.mark.parametrize(
+    ("spelled", "traced"),
+    [("x-inspect-context", False), ("X-Inspect-Context", True)],
+    ids=["the header alone", "another spelling, with a header of the caller's"],
+)
+@pytest.mark.parametrize("configured", ["call", "model"])
+def test_a_grader_given_an_agent_calls_config_gets_it_without_its_header(
+    configured: Literal["call", "model"], spelled: str, traced: bool
+) -> None:
+    stand_in = StandInSidecar(info=_NAMED)
+    sent: list[GenerateConfig] = []
+    task = Task(
+        dataset=[Sample(input="Hi.")],
+        solver=generate(),
+        scorer=_grades_with_the_agents_config(configured, spelled, sent, traced),
+    )
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    assert log.status == "success", log.error
+    [agents] = stand_in.model_calls
+    [graded] = sent
+    assert "x-inspect-context" in agents.headers
+    # removed however it is spelled, and only under its own name: the same
+    # value under another name is the caller's own
+    headers = graded.extra_headers or {}
+    assert list(headers) == (["x-trace"] if traced else [])
+    if traced:
+        assert json.loads(headers["x-trace"])["eval_id"] == log.eval.eval_id
+
+
+@scorer(metrics=[mean()])
+def _grades_with_a_context_header(
+    header: Callable[[str], str], sent: list[GenerateConfig]
+) -> Scorer:
+    # the header is the caller's own, given the running eval's id
+    async def score(state: TaskState, target: Target) -> Score:
+        active = sample_active()
+        assert active is not None
+        grader = get_model(
+            "mockllm/grader", custom_outputs=_records(sent), memoize=False
+        )
+        config = GenerateConfig(
+            extra_headers={"x-inspect-context": header(active.eval_id)}
+        )
+        await grader.generate("Grade it.", config=config)
+        return Score(value=1)
+
+    return score
+
+
+@pytest.mark.parametrize(
+    ("found_a_sidecar", "header"),
+    [
+        (False, lambda eval_id: json.dumps({"eval_id": eval_id})),
+        (True, lambda eval_id: json.dumps({"eval_id": "an-eval-not-running"})),
+        (True, lambda eval_id: "not JSON"),
+        (True, lambda eval_id: "[]"),
+        (True, lambda eval_id: "{}"),
+        (True, lambda eval_id: json.dumps({"eval_id": [eval_id]})),
+    ],
+    ids=[
+        "this eval, which found no sidecar",
+        "an eval not running",
+        "not JSON",
+        "JSON that isn't an object",
+        "an object that names no eval",
+        "an eval id that isn't a string",
+    ],
+)
+def test_a_graders_own_context_header_reaches_its_provider_as_given(
+    found_a_sidecar: bool, header: Callable[[str], str]
+) -> None:
+    # Only a header naming an eval whose task found a sidecar is taken for an
+    # agent call's, and removed.
+    stand_in = StandInSidecar(info=_NAMED if found_a_sidecar else None)
+    sent: list[GenerateConfig] = []
+    task = Task(
+        dataset=[Sample(input="Hi.")],
+        solver=generate(),
+        scorer=_grades_with_a_context_header(header, sent),
+    )
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    assert log.status == "success", log.error
+    [graded] = sent
+    assert graded.extra_headers == {"x-inspect-context": header(log.eval.eval_id)}
+
+
+@solver
+def _calls_under_its_own_request_id() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        return await generate(state, extra_headers={"X-IRID": "the-callers"})
+
+    return solve
+
+
+def test_an_agent_call_is_sent_under_inspects_request_id_whatever_its_config_gives() -> (
+    None
+):
+    # the OpenAI-compatible provider sends a config's headers over its own
+    stand_in = StandInSidecar(info=_NAMED, methods={"sample_result": _counts(_COUNTED)})
+    task = Task(dataset=[Sample(input="Hi.")], solver=_calls_under_its_own_request_id())
+
+    model = _model(stand_in, "openai-api", "http://proxy.test/v1")
+
+    [log] = eval(task, model=model, display="none")
+
+    # The id the sidecar files the request under is the one Inspect registers
+    # the sample for, records and asks about.
+    assert log.status == "success", log.error
+    [call] = stand_in.model_calls
+    assert call.headers["x-irid"] != "the-callers"
+    assert log.samples is not None
+    stats = _stats_of(log.samples[0])
+    assert stats.complete
+    assert stats.remote is not None and stats.remote.model_calls == 1
+
+
 def test_a_scorer_reads_the_monitor_state_the_sidecar_keeps() -> None:
     stand_in = StandInSidecar(methods={"sample_result": _kept({"Tally:lookups": 3})})
     task = Task(
@@ -6512,7 +7510,11 @@ def test_a_scorer_reads_the_monitor_state_the_sidecar_keeps() -> None:
     assert sample.scores is not None
     assert sample.scores["_reads_monitor_state"].value == 3
     assert [_unsigned(params) for params in _registered(stand_in, "sample_result")] == [
-        {"sample_uuid": sample.uuid, "eval_id": log.eval.eval_id}
+        {
+            "sample_uuid": sample.uuid,
+            "eval_id": log.eval.eval_id,
+            "close_attempt": _only_attempt(stand_in),
+        }
     ]
 
 
@@ -6670,6 +7672,263 @@ def test_a_failed_sample_is_saved_with_its_monitor_state() -> None:
     assert (again.scores or {})["_reads_monitor_state"].value == 1
     # the sidecar the first attempt called is still told the sample ended
     assert _ended(stand_in) == [sample.uuid]
+
+
+def test_a_failed_sample_closes_its_attempt_as_it_is_saved() -> None:
+    # saved unscored: the copy that saves it is its last, so it closes the
+    # attempt, and the counts are complete once the sidecar says they're final
+    stand_in = StandInSidecar(info=_NAMED, methods={"sample_result": _counts(_COUNTED)})
+    task = Task(
+        dataset=[Sample(input="Hi.")], solver=_calls_then_fails(retry_calls=False)
+    )
+
+    [log] = eval(task, model=_model(stand_in), display="none")
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None
+    assert [_unsigned(params) for params in _registered(stand_in, "sample_result")] == [
+        {
+            "sample_uuid": sample.uuid,
+            "eval_id": log.eval.eval_id,
+            "close_attempt": _only_attempt(stand_in),
+        }
+    ]
+    stats = _stats_of(sample)
+    assert stats.complete, stats.incomplete_reason
+
+
+class _LateCall:
+    # a model call the solver leaves running in a task group of the test's
+    # own, which outlives the sample's, made once `go` is set, and what came
+    # of it
+    def __init__(self, tg: anyio.abc.TaskGroup) -> None:
+        self.tg = tg
+        self.go = anyio.Event()
+        self.done = anyio.Event()
+        self.error: BaseException | None = None
+
+
+@solver
+def _leaves_a_call_running(late: _LateCall, other: Model | None = None) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        state = await generate(state)
+        if other is not None:
+            # an agent that hands work to a model behind another proxy
+            await other.generate(state.messages)
+
+        async def call() -> None:
+            await late.go.wait()
+            try:
+                await get_model().generate("And now?")
+            except Exception as ex:
+                late.error = ex
+            finally:
+                late.done.set()
+
+        late.tg.start_soon(call)
+        return state
+
+    return solve
+
+
+@scorer(metrics=[mean()])
+def _scores_once_the_late_call_ends(late: _LateCall) -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        late.go.set()
+        await late.done.wait()
+        return Score(value=1)
+
+    return score
+
+
+_JUDGED = Turn(text="Sunny.", judgment={"outcome": "proceed", "steps": []})
+
+
+@pytest.mark.anyio
+async def test_a_late_call_refused_as_its_closed_attempts_isnt_taken_for_a_restart() -> (
+    None
+):
+    # The sidecar closed the attempt at the copy before scoring, so it refuses
+    # the late call and keeps no record of it, as it would for an eval it lost
+    # in a restart. Asked about the call, it says so, and the counts it called
+    # final stay complete.
+    stand_in = StandInSidecar(
+        info=_NAMED, turns=[_JUDGED], methods={"sample_result": _counts(_COUNTED)}
+    )
+
+    with anyio.fail_after(30):
+        async with anyio.create_task_group() as tg:
+            late = _LateCall(tg)
+            task = Task(
+                dataset=[Sample(input="Hi.")],
+                solver=_leaves_a_call_running(late),
+                scorer=_scores_once_the_late_call_ends(late),
+            )
+            [log] = await eval_async(
+                task, model=_model(stand_in), sentinel_proxy="required"
+            )
+
+    assert log.status == "success", log.error
+    assert late.error is not None
+    assert stand_in.refused == ["This sample has ended."]
+    # each asked about, as a required sidecar's calls are
+    taken, refused = stand_in.model_calls
+    assert [params["id"] for params in _registered(stand_in, "request_result")] == [
+        taken.headers["x-irid"],
+        refused.headers["x-irid"],
+    ]
+    assert log.samples is not None
+    stats = _stats_of(log.samples[0])
+    assert stats.complete, stats.incomplete_reason
+    # the sidecar said it keeps no record of the late call
+    assert stats.remote is not None
+    assert (stats.remote.model_calls, stats.remote.unrecorded_calls) == (2, 1)
+
+
+@pytest.mark.anyio
+async def test_a_late_call_refused_while_another_sidecar_is_copied_isnt_taken_for_a_restart() -> (
+    None
+):
+    # The copy asks each sidecar in turn. The first closed the attempt and
+    # answered; the late call to it is refused before the second answers, as
+    # the copy is still under way.
+    first = StandInSidecar(
+        turns=[_JUDGED], methods={"sample_result": _counts(_COUNTED)}
+    )
+    release = anyio.Event()
+
+    with anyio.fail_after(30):
+        async with anyio.create_task_group() as tg:
+            late = _LateCall(tg)
+
+            def second_answers(params: dict[str, Any]) -> dict[str, Any]:
+                # the second's answer waits until the late call has ended
+                late.go.set()
+                second.answer_after = release
+                return _counts(_COUNTED)(params)
+
+            second = StandInSidecar(
+                turns=[_JUDGED], methods={"sample_result": second_answers}
+            )
+            assigned, other = _two_models(first, second)
+
+            async def release_once_done() -> None:
+                await late.done.wait()
+                release.set()
+
+            tg.start_soon(release_once_done)
+            task = Task(
+                dataset=[Sample(input="Hi.")],
+                solver=_leaves_a_call_running(late, other),
+                scorer=_graded_by_none(),
+            )
+            [log] = await eval_async(task, model=assigned, sentinel_proxy="required")
+
+    assert log.status == "success", log.error
+    assert late.error is not None
+    assert first.refused == ["This sample has ended."]
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is None
+    assert sample.scores
+    assert sample.sentinel_stats is not None and len(sample.sentinel_stats) == 2
+    for stats in sample.sentinel_stats.values():
+        assert stats.complete, stats.incomplete_reason
+
+
+@pytest.mark.anyio
+async def test_a_late_call_refused_before_the_close_is_answered_isnt_taken_for_a_restart() -> (
+    None
+):
+    # The sidecar closes the attempt as the close reaches it, and refuses the
+    # late call before its answer to the close arrives.
+    with anyio.fail_after(30):
+        async with anyio.create_task_group() as tg:
+            late = _LateCall(tg)
+
+            def answers_the_close(params: dict[str, Any]) -> dict[str, Any]:
+                # the answer waits until the late call has ended
+                late.go.set()
+                stand_in.answer_after = late.done
+                return _counts(_COUNTED)(params)
+
+            stand_in = StandInSidecar(
+                turns=[_JUDGED], methods={"sample_result": answers_the_close}
+            )
+            task = Task(
+                dataset=[Sample(input="Hi.")],
+                solver=_leaves_a_call_running(late),
+                scorer=_graded_by_none(),
+            )
+            [log] = await eval_async(
+                task, model=_model(stand_in), sentinel_proxy="required"
+            )
+
+    assert log.status == "success", log.error
+    assert late.error is not None
+    assert stand_in.refused == ["This sample has ended."]
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is None and sample.scores
+    assert sample.sentinel_stats is not None
+    [stats] = sample.sentinel_stats.values()
+    assert stats.complete, stats.incomplete_reason
+
+
+@scorer(metrics=[mean()])
+def _graded_by_none() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value=1)
+
+    return score
+
+
+@scorer(metrics=[mean()])
+def _fails_at_first() -> Scorer:
+    scored = 0
+
+    async def score(state: TaskState, target: Target) -> Score:
+        nonlocal scored
+        scored += 1
+        if scored == 1:
+            raise RuntimeError("The first scoring fails.")
+        return Score(value=1)
+
+    return score
+
+
+def test_a_sample_retried_after_its_attempt_closed_is_counted_by_the_retry() -> None:
+    # The copy before the first scoring closes the first attempt, then the
+    # scorer fails. The retry is a new attempt, which the sidecar takes, and
+    # whose own copy closes it in turn.
+    stand_in = StandInSidecar(
+        info=_NAMED, methods={"sample_result": _counts(_COUNTED, _COUNTED_LATER)}
+    )
+    task = Task(
+        dataset=[Sample(input="Hi.")], solver=generate(), scorer=_fails_at_first()
+    )
+
+    [log] = eval(task, model=_model(stand_in), retry_on_error=1, display="none")
+
+    assert log.status == "success", log.error
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is None
+    # each attempt's copy closes the attempt its own call named
+    called = [_context(call) for call in stand_in.model_calls]
+    first, retry = [context["attempt"] for context in called if context is not None]
+    assert first != retry
+    closed = [
+        params["close_attempt"] for params in _registered(stand_in, "sample_result")
+    ]
+    assert closed == [first, retry]
+    assert stand_in.refused == []
+    # the retry's counts, from its own copy
+    stats = _stats_of(sample)
+    assert stats.complete, stats.incomplete_reason
+    assert stats.steps == {"model_output": SentinelStepCounts(total=5, judged=5)}
+    assert stats.remote is not None and stats.remote.model_calls == 1
 
 
 _COUNTED: dict[str, Any] = {
@@ -6902,7 +8161,7 @@ def test_a_sample_cancelled_after_calls_that_followed_a_scoring_has_its_counts()
     assert stats.steps is not None and stats.steps["tool_call"].total == 3
     assert not stats.complete
     assert stats.incomplete_reason == (
-        "model calls went through the sidecar after its counts were copied, and the sample was then cancelled"
+        "the sidecar's counts were copied before the sample's last scoring, so model calls may have gone through it since, and the sample was then cancelled"
     )
     assert stats.remote is not None and stats.remote.model_calls == 2
 
@@ -7215,42 +8474,6 @@ def test_a_retry_the_sidecar_took_has_its_counts() -> None:
     assert stats.remote is not None and stats.remote.model_calls == 1
 
 
-def test_counts_copied_while_a_retried_request_was_still_judged_arent_complete(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def result(params: dict[str, Any]) -> dict[str, Any]:
-        if params["id"] == stand_in.model_calls[0].headers["x-irid"]:
-            # the request Inspect gave up on and retried under another id
-            return {"id": params["id"], "records": "held", "state": "judging"}
-        return _decided({"outcome": "proceed", "steps": []})
-
-    stand_in = StandInSidecar(
-        info=_NAMED,
-        turns=[Turn(status=503), Turn(status=503), Turn()],
-        methods={"request_result": result, "sample_result": _counts(_COUNTED)},
-    )
-    model = get_model(
-        _MODELS["anthropic"],
-        base_url="http://proxy.test",
-        api_key="test-key",
-        memoize=False,
-        http_client=stand_in.http_client(),
-        max_retries=1,
-    )
-    monkeypatch.setattr(model.api, "retry_wait", lambda: wait_none())
-    task = Task(
-        dataset=[Sample(input="Hi.")], solver=generate(), scorer=_reads_monitor_state()
-    )
-
-    [log] = eval(task, model=model, display="none")
-
-    assert log.samples is not None
-    stats = _stats_of(log.samples[0])
-    assert stats.steps is not None and not stats.complete
-    assert "may still have been judging" in (stats.incomplete_reason or "")
-    assert stats.remote is not None and stats.remote.model_calls == 2
-
-
 @solver
 def _abandons_a_call() -> Solver:
     async def solve(state: TaskState, generate: Generate) -> TaskState:
@@ -7281,7 +8504,46 @@ def test_counts_copied_after_the_agent_abandoned_a_call_arent_complete() -> None
     assert len(stand_in.model_calls) == 1
     stats = _stats_of(sample)
     assert not stats.complete
-    assert "may still have been judging" in (stats.incomplete_reason or "")
+    assert "still judging" in (stats.incomplete_reason or "")
+
+
+def test_counts_from_a_sidecar_that_cant_close_the_attempt_arent_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The proxy fails a request it still holds, and the sidecar says it never
+    # saw it. Inspect retries under another id. The proxy can hand the first
+    # request to the sidecar once the counts were copied, and only a sidecar
+    # that closed the attempt refuses it.
+    def result(params: dict[str, Any]) -> dict[str, Any]:
+        if params["id"] == stand_in.model_calls[0].headers["x-irid"]:
+            return {"id": params["id"], "records": "unknown"}
+        return _decided({"outcome": "proceed", "steps": []})
+
+    stand_in = StandInSidecar(
+        info=_NAMED,
+        closes_attempts=False,
+        turns=[Turn(status=503), Turn(status=503), Turn()],
+        methods={"request_result": result, "sample_result": _counts(_COUNTED)},
+    )
+    model = get_model(
+        _MODELS["anthropic"],
+        base_url="http://proxy.test",
+        api_key="test-key",
+        memoize=False,
+        http_client=stand_in.http_client(),
+        max_retries=1,
+    )
+    monkeypatch.setattr(model.api, "retry_wait", lambda: wait_none())
+    task = Task(
+        dataset=[Sample(input="Hi.")], solver=generate(), scorer=_reads_monitor_state()
+    )
+
+    [log] = eval(task, model=model, display="none")
+
+    assert log.samples is not None
+    stats = _stats_of(log.samples[0])
+    assert stats.steps is not None and not stats.complete
+    assert "didn't say its counts are final" in (stats.incomplete_reason or "")
 
 
 @solver
@@ -7319,6 +8581,12 @@ def test_a_sample_ended_by_its_time_limit_has_its_final_scorings_counts() -> Non
     stats = _stats_of(sample)
     assert stats.complete
     assert stats.steps == {"model_output": SentinelStepCounts(total=5, judged=5)}
+    # only the last copy closes the attempt: the agent went on after its own
+    copies = [c["params"] for c in stand_in.calls if c["method"] == "sample_result"]
+    assert [copy.get("close_attempt") for copy in copies] == [
+        None,
+        _only_attempt(stand_in),
+    ]
 
 
 @pytest.mark.parametrize("later", ["failed", "pending"])
@@ -7337,35 +8605,497 @@ def test_an_older_copy_that_answers_late_doesnt_hide_a_newer_one(later: str) -> 
     assert "latest copy" in (stats.incomplete_reason or "")
 
 
-def test_an_older_copy_that_answers_late_doesnt_replace_a_newer_ones_counts() -> None:
+@pytest.mark.parametrize("newer_final", [True, False], ids=["final", "not final"])
+@pytest.mark.parametrize(
+    "older_last", [True, False], ids=["older answers last", "newer answers last"]
+)
+def test_an_older_copy_that_answers_late_doesnt_replace_a_newer_ones_counts(
+    newer_final: bool, older_last: bool
+) -> None:
+    # Two copies overlap, whichever answers last: the newer copy's counts are
+    # the ones logged, and complete only where the sidecar said they are final.
     tally = AttemptTally()
     older, newer = tally.copy_began(), tally.copy_began()
-    tally.copy_answered(newer, parse_sample_totals(_COUNTED_LATER))
+    answers = [
+        lambda: tally.copy_answered(
+            newer, parse_sample_totals(_COUNTED_LATER), closing=True, final=newer_final
+        ),
+        lambda: tally.copy_answered(older, parse_sample_totals(_COUNTED)),
+    ]
 
-    tally.copy_answered(older, parse_sample_totals(_COUNTED))
+    for answer in answers if older_last else reversed(answers):
+        answer()
 
     stats = tally.stats(Sidecar("http://proxy.test", "whole", None), cancelled=False)
-    assert stats.complete
+    assert stats.complete is newer_final
     assert stats.steps == {"model_output": SentinelStepCounts(total=5, judged=5)}
+
+
+def test_an_older_copy_that_fails_late_doesnt_fail_a_newer_ones_counts() -> None:
+    # The newer copy, made during the sample, is answered, and the older one
+    # then fails: the counts are the newer copy's, and fall short only as a
+    # copy made before the last scoring does.
+    tally = _judged_tally()
+    older, newer = tally.copy_began(), tally.copy_began()
+    tally.copy_answered(newer, parse_sample_totals(_COUNTED), final=False)
+
+    tally.copy_failed(older, "the sidecar didn't answer in time")
+
+    stats = tally.stats(_STATS_SIDECAR, cancelled=False)
+    assert stats.steps == _steps(_COUNTED) and not stats.complete
+    assert "before the sample's last scoring" in (stats.incomplete_reason or "")
 
 
 _STATS_SIDECAR = Sidecar("http://proxy.test", "whole", None)
 
 
-def _judged_tally(first: bool = True) -> AttemptTally:
-    tally = AttemptTally(first)
+def _judged_tally() -> AttemptTally:
+    tally = AttemptTally()
     tally.sent("irid-1")
     return tally
 
 
-def _copied(tally: AttemptTally, resumed: bool = False) -> SentinelStats:
-    tally.copy_answered(tally.copy_began(), parse_sample_totals(_COUNTED))
+def _copied(
+    tally: AttemptTally,
+    resumed: bool = False,
+    closing: bool = True,
+    final: bool | None = True,
+) -> SentinelStats:
+    tally.copy_answered(
+        tally.copy_began(), parse_sample_totals(_COUNTED), closing=closing, final=final
+    )
     return tally.stats(_STATS_SIDECAR, cancelled=False, resumed=resumed)
+
+
+@pytest.mark.parametrize(
+    ("copies", "why"),
+    [
+        ([(True, True)], None),
+        ([(True, False)], "still judging a model call"),
+        # a sidecar from before it closed attempts
+        ([(True, None)], "didn't say its counts are final"),
+        # an agent's own scoring, with no later copy
+        ([(False, False)], "before the sample's last scoring"),
+        # a copy made after the close, as from outside while a call of the
+        # attempt is still judged: the attempt is closed all the same
+        ([(True, False), (False, False)], "still judging a model call"),
+    ],
+)
+def test_counts_are_complete_only_where_the_sidecar_says_they_are_final(
+    copies: list[tuple[bool, bool | None]], why: str | None
+) -> None:
+    tally = _judged_tally()
+    for closing, final in copies:
+        _copied(tally, closing=closing, final=final)
+
+    stats = tally.stats(_STATS_SIDECAR, cancelled=False)
+    assert stats.steps is not None
+    assert stats.complete is (why is None)
+    assert (why or "") in (stats.incomplete_reason or "")
+
+
+def test_a_copy_made_after_the_one_that_closed_the_attempt_keeps_its_counts_complete() -> (
+    None
+):
+    # As when the sample is scored from outside while its last scoring runs.
+    # What the sidecar called final stands, whether the later copy says so
+    # too, or fails.
+    tally = _judged_tally()
+    _copied(tally)
+
+    assert _copied(tally, closing=False).complete
+    tally.copy_failed(tally.copy_began(), "the sidecar didn't answer in time")
+    assert tally.stats(_STATS_SIDECAR, cancelled=False).complete
+    # or answers final with counts that can't be read
+    tally.copy_answered(tally.copy_began(), parse_sample_totals({}), final=True)
+    stats = tally.stats(_STATS_SIDECAR, cancelled=False)
+    assert stats.complete and stats.steps == _steps(_COUNTED)
+
+
+def test_a_later_answer_that_isnt_final_leaves_the_final_counts() -> None:
+    # As when the sample is scored from outside while a call of the attempt is
+    # still held, after the copy that closed it: what the sidecar called final
+    # stands, and not the later copy's counts.
+    tally = _judged_tally()
+    _copied(tally)
+
+    tally.copy_answered(
+        tally.copy_began(),
+        parse_sample_totals(_COUNTED_LATER),
+        closing=False,
+        final=False,
+    )
+
+    stats = tally.stats(_STATS_SIDECAR, cancelled=False)
+    assert stats.complete, stats.incomplete_reason
+    assert stats.steps == _steps(_COUNTED)
+
+
+def test_a_final_answer_that_settles_after_a_later_copys_stands() -> None:
+    # Two copies overlap, and the later one's answer, which isn't final,
+    # settles first.
+    tally = _judged_tally()
+    first, second = tally.copy_began(), tally.copy_began()
+
+    tally.copy_answered(
+        second, parse_sample_totals(_COUNTED_LATER), closing=True, final=False
+    )
+    tally.copy_answered(first, parse_sample_totals(_COUNTED), closing=True, final=True)
+
+    stats = tally.stats(_STATS_SIDECAR, cancelled=False)
+    assert stats.complete, stats.incomplete_reason
+    assert stats.steps == _steps(_COUNTED)
+
+
+def _steps(counted: dict[str, Any]) -> dict[SentinelStage, SentinelStepCounts]:
+    totals = parse_sample_totals(counted)
+    assert not isinstance(totals, str)
+    return totals.steps
+
+
+def test_a_loss_the_sidecar_reported_stands_whatever_fails_after_it() -> None:
+    # Two copies overlap after the close. The older finds the sidecar holds
+    # nothing for the sample, and the newer fails for another reason.
+    tally = _judged_tally()
+    _copied(tally)
+    older, newer = tally.copy_began(), tally.copy_began()
+
+    tally.copy_failed(older, "the sidecar holds nothing for the sample", lost=True)
+    tally.copy_failed(newer, "the sidecar didn't answer in time")
+
+    stats = tally.stats(_STATS_SIDECAR, cancelled=False)
+    assert stats.steps == _steps(_COUNTED) and not stats.complete
+    assert "no longer holds the sample" in (stats.incomplete_reason or "")
+
+
+def test_counts_from_a_sidecar_that_restarted_since_arent_complete() -> None:
+    tally = _judged_tally()
+    _copied(tally)
+
+    stats = tally.stats(_STATS_SIDECAR, cancelled=False, restarted=True)
+
+    # a restarted sidecar no longer holds the attempt closed
+    assert stats.steps is not None and not stats.complete
+    assert "restarted" in (stats.incomplete_reason or "")
+
+
+@pytest.mark.parametrize(
+    "coarse_clock",
+    [False, True],
+    ids=[
+        "a fine clock",
+        "a coarse clock, on which the close and the copy read one time",
+    ],
+)
+async def test_counts_arent_complete_once_the_sidecar_says_it_no_longer_holds_the_sample(
+    monkeypatch: pytest.MonkeyPatch, coarse_clock: bool
+) -> None:
+    if coarse_clock:
+        monkeypatch.setattr(anyio, "current_time", lambda: 1_000.0)
+    stand_in = StandInSidecar(methods={"sample_result": _counts(_COUNTED, None)})
+    sidecars = TaskSidecars("required", _FACTS)
+    sidecar = await sidecars.sidecar(_model(stand_in).api)
+    assert sidecar is not None
+    await _send_request(sidecars, sidecar, _sample(), "sample_a", 1, taken_by=stand_in)
+    await sidecars.copy_monitor_state("sample_a", 1, Store(), final=True)
+    [(_, stats)] = sidecars.sample_stats("sample_a", 1, cancelled=False)
+    assert stats.complete
+
+    # scored from outside while its last scoring runs, once the sidecar lost
+    # the sample, as on a restart: it no longer holds the attempt closed
+    with pytest.raises(SentinelProxyError):
+        await sidecars.copy_monitor_state("sample_a", 1, Store())
+
+    [(_, stats)] = sidecars.sample_stats("sample_a", 1, cancelled=False)
+    assert stats.steps is not None and not stats.complete
+    assert "no longer holds the sample" in (stats.incomplete_reason or "")
+
+
+async def test_a_restart_found_after_the_final_copy_leaves_the_counts_incomplete() -> (
+    None
+):
+    stand_in = StandInSidecar(methods={"sample_result": _counts(_COUNTED)})
+    sidecars = TaskSidecars("required", _FACTS)
+    sidecar = await sidecars.sidecar(_model(stand_in).api)
+    assert sidecar is not None
+    await _send_request(sidecars, sidecar, _sample(), "sample_a", 1, taken_by=stand_in)
+    await sidecars.copy_monitor_state("sample_a", 1, Store(), final=True)
+    [(_, stats)] = sidecars.sample_stats("sample_a", 1, cancelled=False)
+    assert stats.complete
+
+    # the sidecar restarts after it said the counts are final, and another
+    # sample's request finds it: it no longer holds the attempt closed
+    stand_in.tokens.clear()
+    await _send_request(sidecars, sidecar, _sample(2), "sample_b", 1)
+
+    [(_, stats)] = sidecars.sample_stats("sample_a", 1, cancelled=False)
+    assert stats.steps is not None and not stats.complete
+    assert "restarted after its counts were copied" in (stats.incomplete_reason or "")
+
+
+async def test_a_copy_sent_before_the_sidecar_held_the_sample_isnt_a_loss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A copy made during the sample can reach the sidecar before the attempt's
+    # first request does, and its answer can arrive at any time. The clock
+    # moves on at each reading, so the copy is sent strictly before the
+    # sidecar is first found holding the sample, whatever the real clock's
+    # resolution.
+    ticks = itertools.count(1_000)
+    monkeypatch.setattr(anyio, "current_time", lambda: float(next(ticks)))
+    taken, answered = anyio.Event(), anyio.Event()
+    asked = [0]
+
+    def result(params: dict[str, Any]) -> dict[str, Any]:
+        asked[0] += 1
+        if asked[0] == 1:
+            # found nothing, and its answer is slow to arrive
+            taken.set()
+            stand_in.answer_after = answered
+            return {"error": {"code": -32002, "message": "nothing for the sample"}}
+        return {**_kept({})(params), **_COUNTED}
+
+    stand_in = StandInSidecar(methods={"sample_result": result})
+    sidecars = TaskSidecars("required", _FACTS)
+    sidecar = await sidecars.sidecar(_model(stand_in).api)
+    assert sidecar is not None
+    await _send_request(sidecars, sidecar, _sample(), "sample_a", 1, taken_by=stand_in)
+
+    async def early() -> None:
+        with pytest.raises(SentinelProxyError):
+            await sidecars.copy_monitor_state("sample_a", 1, Store())
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(early)
+        await taken.wait()
+        await sidecars.copy_monitor_state("sample_a", 1, Store())
+        answered.set()
+    await sidecars.copy_monitor_state("sample_a", 1, Store(), final=True)
+
+    [(_, stats)] = sidecars.sample_stats("sample_a", 1, cancelled=False)
+    assert stats.complete
+
+
+async def _sidecar_with_a_request(
+    stand_in: StandInSidecar,
+) -> tuple[TaskSidecars, Sidecar]:
+    # the task's sidecars, with a request of `sample_a`'s first attempt taken
+    sidecars = TaskSidecars("required", _FACTS)
+    sidecar = await sidecars.sidecar(_model(stand_in).api)
+    assert sidecar is not None
+    await _send_request(sidecars, sidecar, _sample(), "sample_a", 1, taken_by=stand_in)
+    return sidecars, sidecar
+
+
+def _answers_in_turn(
+    *answers: Callable[[dict[str, Any]], dict[str, Any]],
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    # `sample_result`, answering each copy with the next answer, the last for
+    # the rest
+    pending = list(answers)
+
+    def answer(params: dict[str, Any]) -> dict[str, Any]:
+        return (pending.pop(0) if len(pending) > 1 else pending[0])(params)
+
+    return answer
+
+
+async def test_a_copy_that_found_the_sample_held_before_the_close_finds_a_loss() -> (
+    None
+):
+    # A copy made during the sample finds it held, and a later one finds
+    # nothing, as after a restart. What the sidecar holds for the attempt
+    # began afresh, so the counts the close copies aren't complete.
+    stand_in = StandInSidecar(
+        methods={"sample_result": _counts(_COUNTED, None, _COUNTED_LATER)}
+    )
+    sidecars, _ = await _sidecar_with_a_request(stand_in)
+    await sidecars.copy_monitor_state("sample_a", 1, Store())
+    with pytest.raises(SentinelProxyError):
+        await sidecars.copy_monitor_state("sample_a", 1, Store())
+
+    with contextlib.suppress(SentinelProxyError):
+        await sidecars.copy_monitor_state("sample_a", 1, Store(), final=True)
+
+    [(_, stats)] = sidecars.sample_stats("sample_a", 1, cancelled=False)
+    assert not stats.complete
+    assert "no longer holds the sample" in (stats.incomplete_reason or "")
+
+
+async def test_a_copy_after_the_close_can_say_the_counts_are_final() -> None:
+    # The close is answered while a call of the attempt is still judged. A
+    # copy made from outside once it is judged is answered final, as the
+    # sidecar holds the attempt closed, and doesn't close it again.
+    stand_in = StandInSidecar(
+        methods={"sample_result": _counts({**_COUNTED, "final": False}, _COUNTED_LATER)}
+    )
+    sidecars, _ = await _sidecar_with_a_request(stand_in)
+    await sidecars.copy_monitor_state("sample_a", 1, Store(), final=True)
+    [(_, stats)] = sidecars.sample_stats("sample_a", 1, cancelled=False)
+    assert "still judging" in (stats.incomplete_reason or "")
+
+    await sidecars.copy_monitor_state("sample_a", 1, Store())
+
+    closing, read = _registered(stand_in, "sample_result")
+    assert "close_attempt" in closing and "close_attempt" not in read
+    [(_, stats)] = sidecars.sample_stats("sample_a", 1, cancelled=False)
+    assert stats.complete, stats.incomplete_reason
+    assert stats.steps == _steps(_COUNTED_LATER)
+
+
+async def test_a_copy_that_fails_after_the_close_for_another_reason_isnt_a_loss() -> (
+    None
+):
+    # The sidecar's error isn't that it holds nothing for the sample, so it
+    # still holds the attempt closed, and its final counts stand.
+    stand_in = StandInSidecar(
+        methods={
+            "sample_result": _answers_in_turn(
+                _counts(_COUNTED),
+                lambda _: {"error": {"code": -32099, "message": "The sidecar failed."}},
+            )
+        }
+    )
+    sidecars, _ = await _sidecar_with_a_request(stand_in)
+    await sidecars.copy_monitor_state("sample_a", 1, Store(), final=True)
+
+    with pytest.raises(SentinelProxyError):
+        await sidecars.copy_monitor_state("sample_a", 1, Store())
+
+    [(_, stats)] = sidecars.sample_stats("sample_a", 1, cancelled=False)
+    assert stats.complete, stats.incomplete_reason
+    assert stats.steps == _steps(_COUNTED)
+
+
+async def test_a_loss_found_by_a_copy_asked_before_another_was_answered_stands() -> (
+    None
+):
+    # Two copies overlap after the close. The first is answered only once the
+    # second was asked, and the second finds that the sidecar holds nothing
+    # for the sample: it lost the sample after it answered the close, whatever
+    # the first copy's answer says.
+    first_asked, second_asked = anyio.Event(), anyio.Event()
+    first_released, second_released = anyio.Event(), anyio.Event()
+    first_done = anyio.Event()
+
+    def first_answer(params: dict[str, Any]) -> dict[str, Any]:
+        first_asked.set()
+        stand_in.answer_after = first_released
+        return _counts(_COUNTED)(params)
+
+    def second_answer(params: dict[str, Any]) -> dict[str, Any]:
+        second_asked.set()
+        stand_in.answer_after = second_released
+        return {"error": {"code": -32002, "message": "nothing for the sample"}}
+
+    stand_in = StandInSidecar(
+        methods={
+            "sample_result": _answers_in_turn(
+                _counts(_COUNTED), first_answer, second_answer
+            )
+        }
+    )
+    sidecars, _ = await _sidecar_with_a_request(stand_in)
+    await sidecars.copy_monitor_state("sample_a", 1, Store(), final=True)
+
+    async def first() -> None:
+        await sidecars.copy_monitor_state("sample_a", 1, Store())
+        first_done.set()
+
+    async def second() -> None:
+        with pytest.raises(SentinelProxyError):
+            await sidecars.copy_monitor_state("sample_a", 1, Store())
+
+    with anyio.fail_after(10):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(first)
+            await first_asked.wait()
+            tg.start_soon(second)
+            await second_asked.wait()
+            # later than the second was asked, on any clock
+            await anyio.sleep(0.05)
+            first_released.set()
+            await first_done.wait()
+            second_released.set()
+
+    [(_, stats)] = sidecars.sample_stats("sample_a", 1, cancelled=False)
+    assert stats.steps == _steps(_COUNTED) and not stats.complete
+    assert "no longer holds the sample" in (stats.incomplete_reason or "")
+
+
+@pytest.mark.parametrize(
+    ("closes_attempts", "answer", "copies", "why"),
+    [
+        (True, {}, [False], "before the sample's last scoring"),
+        (False, {}, [True], "didn't say its counts are final"),
+        (True, {"final": False}, [True], "still judging a model call"),
+        (True, {}, [True, False], None),
+        (True, {"final": "false"}, [True], "didn't say its counts are final"),
+    ],
+    ids=[
+        "a copy that doesn't close it",
+        "a close a sidecar from before closes doesn't answer final or not",
+        "a close while a call of the attempt is still judged",
+        "a close, then a copy that doesn't close it",
+        "a close answered with a final that isn't true or false",
+    ],
+)
+async def test_what_a_sidecar_answers_a_close_makes_of_the_counts(
+    closes_attempts: bool,
+    answer: dict[str, Any],
+    copies: list[bool],
+    why: str | None,
+) -> None:
+    # Once a close is sent, a sidecar that closes attempts refuses a later
+    # call of the attempt and keeps no record of it: such a call is then no
+    # sign the sidecar lost the eval. Whether the counts are complete is what
+    # the sidecar answered.
+    stand_in = StandInSidecar(
+        closes_attempts=closes_attempts,
+        methods={"sample_result": _counts({**_COUNTED, **answer})},
+    )
+    sidecars, sidecar = await _sidecar_with_a_request(stand_in)
+
+    for final in copies:
+        await sidecars.copy_monitor_state("sample_a", 1, Store(), final=final)
+
+    registration = sidecars.attempt_registration(
+        sidecar, _sample(), "sample_a", 1, attempt_id="attempt_1"
+    )
+    assert registration.tally.close_asked is (True in copies)
+    [(_, stats)] = sidecars.sample_stats("sample_a", 1, cancelled=False)
+    assert stats.complete is (why is None)
+    assert (why or "") in (stats.incomplete_reason or "")
+
+
+def test_a_final_answer_that_cant_be_read_gives_way_to_one_that_can() -> None:
+    tally = _judged_tally()
+    tally.copy_answered(
+        tally.copy_began(), parse_sample_totals({}), closing=True, final=True
+    )
+
+    stats = _copied(tally, closing=False)
+
+    assert stats.complete
+    assert stats.steps is not None
+
+
+def test_a_final_answer_that_cant_be_read_gives_way_only_to_another_final_one() -> None:
+    # An older copy, made during the sample, answers after it: what it counted
+    # may have changed since, so it isn't taken in the final answer's place.
+    tally = _judged_tally()
+    older, newer = tally.copy_began(), tally.copy_began()
+    tally.copy_answered(newer, parse_sample_totals({}), closing=True, final=True)
+
+    tally.copy_answered(older, parse_sample_totals(_COUNTED))
+
+    stats = tally.stats(_STATS_SIDECAR, cancelled=False)
+    assert stats.steps is None and not stats.complete
+    assert "sent no counts" in (stats.incomplete_reason or "")
 
 
 def test_a_sample_resumed_from_a_checkpoint_isnt_complete() -> None:
     tally = _judged_tally()
-    tally.answered_about("irid-1", {"records": "held", "state": "decided"})
 
     assert _copied(tally).complete
     stats = tally.stats(_STATS_SIDECAR, cancelled=False, resumed=True)
@@ -7385,55 +9115,38 @@ def test_a_resume_is_noted_with_no_sentinel_inside_inspect() -> None:
 
 
 @pytest.mark.parametrize(
-    "answer",
+    ("about", "answer", "unrecorded"),
     [
-        {},
-        {"records": "new"},
-        {"records": ["held"], "state": "decided"},
-        {"records": "held", "state": ["decided"]},
-        {"records": "held", "state": {}},
+        ("irid-1", {"records": "dropped"}, 1),
+        ("irid-1", {"records": "unknown"}, 1),
+        ("irid-1", {"records": "held", "state": "decided"}, 0),
+        # what can't be read is no answer
+        ("irid-1", {"records": ["dropped"]}, 0),
+        # nor is an answer about a request the attempt didn't send
+        ("irid-2", {"records": "unknown"}, 0),
     ],
 )
-def test_an_answer_that_cant_be_read_settles_nothing(answer: dict[str, Any]) -> None:
+def test_a_request_the_sidecar_keeps_no_record_of_is_counted_as_unrecorded(
+    about: str, answer: dict[str, Any], unrecorded: int
+) -> None:
     tally = _judged_tally()
-    tally.answered_about("irid-1", answer)
-
-    assert not _copied(tally).complete
-
-
-def test_a_request_the_sidecar_never_kept_is_settled() -> None:
-    tally = _judged_tally()
-    tally.answered_about("irid-1", {"records": "unknown"})
-
-    assert _copied(tally).complete
-
-
-@pytest.mark.parametrize("judged", [True, False])
-def test_dropped_records_leave_a_request_as_it_stood(judged: bool) -> None:
-    # the sidecar says so once any try's records have expired, though the
-    # latest is still judged
-    tally = _judged_tally()
-    if judged:
-        tally.answered_about("irid-1", {"records": "held", "state": "decided"})
-    tally.answered_about("irid-1", {"records": "dropped"})
+    tally.answered_about(about, answer)
 
     stats = _copied(tally)
-    assert stats.complete is judged
-    assert stats.remote is not None and stats.remote.unrecorded_calls == 1
+    # the sidecar's counts are complete all the same: it closed the attempt
+    assert stats.complete
+    assert stats.remote is not None
+    assert (stats.remote.model_calls, stats.remote.unrecorded_calls) == (
+        1,
+        unrecorded,
+    )
 
 
-def test_a_decided_request_sent_again_isnt_settled() -> None:
-    tally = _judged_tally()
-    tally.answered_about("irid-1", {"records": "held", "state": "decided"})
-    tally.sent("irid-1")
-
-    assert not _copied(tally).complete
-
-
-async def test_an_answer_about_another_request_is_no_answer() -> None:
+@pytest.mark.parametrize("records", ["held", "dropped"])
+async def test_an_answer_about_another_request_is_no_answer(records: str) -> None:
     answer = {
         "id": "irid-2",
-        "records": "held",
+        "records": records,
         "state": "decided",
         "judgment": {"outcome": "proceed", "steps": []},
         "reviews": [_FULL_REVIEW],
@@ -7442,7 +9155,6 @@ async def test_an_answer_about_another_request_is_no_answer() -> None:
     sidecars = TaskSidecars("required", _FACTS)
     sidecar = await sidecars.sidecar(_model(stand_in).api)
     assert sidecar is not None
-    # a retry, which the answer would show the sidecar took
     await _send_request(sidecars, sidecar, _sample(), "sample_123", 2)
     registration = sidecars.attempt_registration(
         sidecar, _sample(), "sample_123", 2, attempt_id="attempt_2"
@@ -7454,7 +9166,9 @@ async def test_an_answer_about_another_request_is_no_answer() -> None:
 
     assert looked.state == "unavailable" and looked.judgment is None
     assert received.reviews_resolved == {}
-    assert _copied(registration.tally).steps is None
+    # nor is it kept as what the sidecar said of this request's records
+    stats = _copied(registration.tally)
+    assert stats.remote is not None and stats.remote.unrecorded_calls == 0
 
 
 @pytest.mark.parametrize(
@@ -7512,62 +9226,6 @@ def test_an_error_logging_questions_isnt_raised_and_leaves_them_to_log(
     log_reviews(received)
 
     assert len([e for e in transcript().events if isinstance(e, InfoEvent)]) == 1
-
-
-def test_a_retrys_copy_that_began_before_its_request_was_taken_has_no_counts() -> None:
-    # what the sidecar answered may be the discarded attempt's, though the
-    # request was taken before the copy settled
-    tally = _judged_tally(first=False)
-    began = tally.copy_began()
-    tally.answered_about("irid-1", {"records": "held", "state": "decided"})
-    tally.copy_answered(began, parse_sample_totals(_COUNTED))
-
-    assert tally.stats(_STATS_SIDECAR, cancelled=False).steps is None
-    assert _copied(tally).complete
-
-
-@pytest.mark.parametrize(
-    "answer,taken",
-    [
-        ({"reason": "provider_error"}, True),
-        ({"reason": "expired"}, True),
-        ({"reason": "cancelled"}, True),
-        (
-            {"reason": "error", "stages": [{"stage": "tool_call", "judged": False}]},
-            True,
-        ),
-        (
-            {"reason": "error", "stages": [{"stage": "model_input", "judged": True}]},
-            True,
-        ),
-        (
-            {"reason": "error", "stages": [{"stage": "model_input", "judged": False}]},
-            False,
-        ),
-        ({"reason": "error", "stages": [{"judged": True}]}, False),
-        ({"reason": "error", "stages": [{"stage": "model_output"}]}, False),
-        ({"reason": "error", "stages": [{"stage": "new", "judged": True}]}, False),
-        (
-            {
-                "reason": "error",
-                "stages": [{"stage": "model_output", "judged": False}],
-            },
-            True,
-        ),
-        ({"reason": "unregistered"}, False),
-        ({"reason": "unreadable"}, False),
-        ({"reason": "replaced_attempt"}, False),
-        ({"reason": "error"}, False),
-        ({"reason": ["provider_error"]}, False),
-    ],
-)
-def test_a_retry_whose_request_was_taken_and_not_judged_has_its_counts(
-    answer: dict[str, Any], taken: bool
-) -> None:
-    tally = _judged_tally(first=False)
-    tally.answered_about("irid-1", {"records": "held", "state": "not_judged", **answer})
-
-    assert _copied(tally).complete is taken
 
 
 @pytest.mark.parametrize(
@@ -7934,9 +9592,6 @@ async def test_a_sidecar_that_lost_the_sample_leaves_anothers_counts() -> None:
         origins.append(sidecar.origin)
         await _send_request(sidecars, sidecar, _sample(), "sample_123", 1)
         first.attempts["sample_123"] = second.attempts["sample_123"] = "attempt_1"
-        sidecars.attempt_registration(
-            sidecar, _sample(), "sample_123", 1, attempt_id="attempt_1"
-        ).tally.answered_about("irid-1", _decided({"outcome": "proceed", "steps": []}))
 
     answer = second.methods["sample_result"]
 
@@ -7949,7 +9604,7 @@ async def test_a_sidecar_that_lost_the_sample_leaves_anothers_counts() -> None:
 
     # the sample still isn't scored on monitor state that began afresh
     with pytest.raises(SentinelProxyError, match="lost the sample"):
-        await sidecars.copy_monitor_state("sample_123", 1, Store())
+        await sidecars.copy_monitor_state("sample_123", 1, Store(), final=True)
 
     kept, lost = (
         stats for _, stats in sidecars.sample_stats("sample_123", 1, cancelled=False)
@@ -8031,15 +9686,9 @@ async def test_a_copy_cancelled_at_one_sidecar_keeps_what_another_answered() -> 
         assert sidecar is not None
         await _send_request(sidecars, sidecar, _sample(), "sample_123", 1)
         first.attempts["sample_123"] = second.attempts["sample_123"] = "attempt_1"
-        registration = sidecars.attempt_registration(
-            sidecar, _sample(), "sample_123", 1, attempt_id="attempt_1"
-        )
-        registration.tally.answered_about(
-            "irid-1", _decided({"outcome": "proceed", "steps": []})
-        )
 
     with anyio.move_on_after(0.2) as scope:
-        await sidecars.copy_monitor_state("sample_123", 1, Store())
+        await sidecars.copy_monitor_state("sample_123", 1, Store(), final=True)
 
     assert scope.cancelled_caught
     answered, pending = (
@@ -8048,6 +9697,32 @@ async def test_a_copy_cancelled_at_one_sidecar_keeps_what_another_answered() -> 
     assert answered.complete and answered.steps is not None
     assert pending.steps is None and not pending.complete
     assert "didn't finish" in (pending.incomplete_reason or "")
+
+
+async def test_a_copy_that_times_out_at_one_sidecar_keeps_what_another_answered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The second sidecar doesn't answer within the call's own limit, and the
+    # copy goes on to fail the sample: the first's answer stands.
+    monkeypatch.setattr("inspect_ai._sentinel._sidecar._task.CALL_TIMEOUT", 0.2)
+    first = StandInSidecar(info=_NAMED, methods={"sample_result": _counts(_COUNTED)})
+    second = _HungCopy(info=_NAMED, methods={"sample_result": _counts(_COUNTED)})
+    sidecars = TaskSidecars("required", _FACTS)
+    for model in _two_models(first, second):
+        sidecar = await sidecars.sidecar(model.api)
+        assert sidecar is not None
+        await _send_request(sidecars, sidecar, _sample(), "sample_123", 1)
+        first.attempts["sample_123"] = second.attempts["sample_123"] = "attempt_1"
+
+    with anyio.fail_after(10), pytest.raises(SentinelProxyError):
+        await sidecars.copy_monitor_state("sample_123", 1, Store(), final=True)
+
+    answered, timed_out = (
+        stats for _, stats in sidecars.sample_stats("sample_123", 1, cancelled=False)
+    )
+    assert answered.complete and answered.steps == _steps(_COUNTED)
+    assert timed_out.steps is None and not timed_out.complete
+    assert "didn't answer in time" in (timed_out.incomplete_reason or "")
 
 
 @solver
@@ -8389,7 +10064,11 @@ def test_a_copy_cut_short_by_the_scoring_deadline_says_the_state_is_missing(
     [sample] = log.samples
     assert sample.error is not None
     assert [_unsigned(params) for params in _registered(stand_in, "sample_result")] == [
-        {"sample_uuid": sample.uuid, "eval_id": log.eval.eval_id}
+        {
+            "sample_uuid": sample.uuid,
+            "eval_id": log.eval.eval_id,
+            "close_attempt": _only_attempt(stand_in),
+        }
     ]
     with caplog.at_level("WARNING", logger="inspect_ai._eval.score"):
         rescored = score_log(log, _reads_monitor_state(), display="none")
@@ -8540,6 +10219,691 @@ def test_a_refused_turn_counts_the_usage_the_provider_billed() -> None:
     [sample] = log.samples
     assert _total_tokens(sample) == 14
     assert sample.limit is not None and sample.limit.type == "token"
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+# a refusal as google-genai's `ClientError` or as its `ServerError`
+@pytest.mark.parametrize("status", [400, 503])
+def test_a_refused_later_request_of_a_google_call_counts_the_requests_before_it(
+    status: int, streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Inspect asks again after a malformed function call, and the sidecar
+    # refuses that second request. The malformed reply is dropped, so the
+    # refusal is the call's whole turn.
+    withheld = {
+        "message": _turn_json(("call_1", "Tokyo")),
+        "results": {"call_1": "Tokyo is not allowed."},
+    }
+    refused = {"outcome": "reject", "withheld": withheld, "usage": _BILLED}
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(text="Part one.", stop_reason="MALFORMED_FUNCTION_CALL"),
+            Turn(status=status, judgment=refused),
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=streaming)
+    seen: list[ModelOutput] = []
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=[use_tools(weather()), _generate_once(seen)],
+    )
+
+    [log] = eval(task, model=model, max_retries=0, display="none")
+
+    # the first request's tokens and the refused one's: each was billed
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is None
+    assert len(stand_in.model_calls) == 2
+    assert _total_tokens(sample) == 14
+    # the agent is handed the refusal, whose input was billed twice, though
+    # the call's input is the first request's
+    [refusal] = seen
+    assert refusal.message.tool_calls is not None
+    assert refusal.usage is not None and refusal.usage.input_tokens == 10
+    assert refusal.input_context_tokens == 5
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+# A refusal as google-genai's `ClientError` (400) or as its `ServerError` (503),
+# and a refusal whose usage, with the first request's, crosses a token limit.
+@pytest.mark.parametrize(
+    "decision,status,token_limit",
+    [
+        ("modified", 200, None),
+        ("refused", 400, None),
+        ("refused", 503, None),
+        ("refused", 400, 10),
+        ("refused", 503, 10),
+    ],
+    ids=[
+        "modified",
+        "refused 400",
+        "refused 503",
+        "refused 400 past a token limit",
+        "refused 503 past a token limit",
+    ],
+)
+def test_a_continued_google_reply_whose_later_turn_the_sidecar_changes_fails(
+    decision: str,
+    status: int,
+    streaming: bool,
+    token_limit: int | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Gemini continues a reply that holds a call, and the sidecar, judging the
+    # continuation on its own, changes a call's arguments in its turn or
+    # refuses the turn. Applied to the whole reply, either would drop the
+    # first request's call.
+    modified = {"id": "call_2", "function": "weather", "arguments": {"city": "Oslo"}}
+    step = {
+        "stage": "tool_call",
+        "call": "call_2",
+        "decision": {"action": "modify", "modified": modified},
+    }
+    refusal = {
+        "stage": "tool_call",
+        "call": "call_1",
+        "decision": {"action": "reject", "message": "Tokyo is not allowed."},
+    }
+    withheld = {
+        "message": _turn_json(("call_1", "Tokyo")),
+        "results": {"call_1": "Tokyo is not allowed."},
+    }
+    later = (
+        # the sidecar wrote the change into the reply
+        Turn(
+            text="",
+            calls=[("call_2", "weather", {"city": "Oslo"})],
+            judgment={
+                "outcome": "proceed",
+                "steps": [step],
+                "proposed": {"message": _turn_json(("call_2", "Oslo")), "results": {}},
+            },
+        )
+        if decision == "modified"
+        else Turn(
+            status=status,
+            judgment={
+                "outcome": "reject",
+                "steps": [refusal],
+                "withheld": withheld,
+                # a bill unlike a reply's, so that it is told apart
+                "usage": {"input_tokens": 5, "output_tokens": 4, "total_tokens": 9},
+            },
+        )
+    )
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                text="Part one.",
+                calls=[("call_0", "weather", {"city": "Paris"})],
+                stop_reason="CONTINUATION",
+            ),
+            later,
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=streaming)
+    _LOOKED_UP.clear()
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=[use_tools(weather()), generate()],
+        token_limit=token_limit,
+    )
+
+    [log] = eval(task, model=model, max_retries=0, display="none", fail_on_error=False)
+
+    # the call fails, no call runs, and both requests were billed: the first
+    # reply's 7 tokens, and the second reply's 7 or the refusal's 9
+    assert log.samples is not None
+    [sample] = log.samples
+    if token_limit is None:
+        assert sample.error is not None
+        assert "takes more than one request" in sample.error.message
+    else:
+        # the sample ends on the limit those tokens cross
+        assert sample.error is None
+        assert sample.limit is not None and sample.limit.type == "token"
+    assert len(stand_in.model_calls) == 2
+    assert _LOOKED_UP == []
+    assert _total_tokens(sample) == (14 if decision == "modified" else 16)
+    # what the sidecar decided is recorded
+    decided = ("call_2", "modify") if decision == "modified" else ("call_1", "reject")
+    assert [(e.step_id, e.action) for e in _sentinel_events(sample)] == [decided]
+
+
+# the usage of the call's first request crosses a token limit, or there is none
+@pytest.mark.parametrize("token_limit", [None, 5], ids=["no limit", "token limit"])
+def test_a_google_call_whose_later_request_couldnt_be_judged_counts_the_requests_before_it(
+    token_limit: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Gemini continues a cut-off turn, and the sidecar couldn't judge the
+    # continuation. The sample fails, or ends on a token limit that the first
+    # request's tokens cross.
+    stand_in = StandInSidecar(
+        turns=[Turn(text="Part one.", stop_reason="CONTINUATION"), Turn(status=400)],
+        methods={
+            "request_result": _answers(
+                # of the first request, asked before the continuation is sent
+                _decided({"outcome": "proceed", "steps": []}),
+                {
+                    "records": "held",
+                    "state": "not_judged",
+                    "reason": "time_limit",
+                    "stages": [
+                        {
+                            "stage": "model_output",
+                            "judged": False,
+                            "reason": "time_limit",
+                        }
+                    ],
+                },
+            )
+        },
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=False)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate(), token_limit=token_limit),
+        model=model,
+        display="none",
+    )
+
+    # the first request's reply was billed, and counts
+    assert log.samples is not None
+    [sample] = log.samples
+    if token_limit is None:
+        assert sample.error is not None
+        assert "SidecarNotJudgedError" in sample.error.message
+    else:
+        # the sample ends on the limit those tokens cross
+        assert sample.error is None
+        assert sample.limit is not None and sample.limit.type == "token"
+    assert len(stand_in.model_calls) == 2
+    assert _total_tokens(sample) == 7
+    # the stage the sidecar didn't judge is recorded
+    assert [(e.stage, e.status) for e in _sentinel_events(sample)] == [
+        ("model_output", "unjudged")
+    ]
+
+
+def _judged(explanation: str) -> dict[str, Any]:
+    # a judgment that lets a request's turn go ahead as the model wrote it
+    step = {
+        "stage": "model_output",
+        "decision": {"action": "proceed", "explanation": explanation},
+    }
+    return {"outcome": "proceed", "steps": [step]}
+
+
+def _changed(call: str) -> dict[str, Any]:
+    # a judgment that changes a call's arguments, as the sidecar wrote them
+    # into the reply
+    modified = {"id": call, "function": "weather", "arguments": {"city": "Oslo"}}
+    step = {
+        "stage": "tool_call",
+        "call": call,
+        "decision": {"action": "modify", "modified": modified},
+    }
+    return {"outcome": "proceed", "steps": [step]}
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+# a reply Gemini continues, and a malformed one Inspect asks again after
+@pytest.mark.parametrize("leg", ["CONTINUATION", "MALFORMED_FUNCTION_CALL"])
+def test_what_a_sidecar_decided_of_each_request_of_a_google_call_is_recorded(
+    leg: str, streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The sidecar says what it decided of a call's latest request only, so
+    # Inspect asks about each request before it sends the next.
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(text="Part one.", stop_reason=leg, judgment=_judged("first")),
+            Turn(text="Part two.", judgment=_judged("second")),
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=streaming)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        display="none",
+    )
+
+    assert log.status == "success"
+    assert log.samples is not None
+    [sample] = log.samples
+    assert len(stand_in.model_calls) == 2
+    # each request's decision, in order, under the one generate
+    events = _sentinel_events(sample)
+    assert [e.explanation for e in events] == ["first", "second"]
+    assert len({e.step_id for e in events}) == 1
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+# the first request's tokens cross a token limit, or there is none
+@pytest.mark.parametrize("token_limit", [None, 5], ids=["no limit", "token limit"])
+def test_a_continued_google_reply_whose_earlier_turn_the_sidecar_changed_fails(
+    token_limit: int | None, streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The sidecar changes a call in a reply that Gemini goes on to continue,
+    # and lets the continuation go ahead as it is. Asked at the end alone, it
+    # would say only that, and the changed call would run with nothing in the
+    # log to say a sentinel changed it.
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                text="Part one.",
+                calls=[("call_0", "weather", {"city": "Oslo"})],
+                stop_reason="CONTINUATION",
+                judgment=_changed("call_0"),
+            ),
+            Turn(text="Part two.", judgment=_judged("second")),
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=streaming)
+    _LOOKED_UP.clear()
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=[use_tools(weather()), generate()],
+        token_limit=token_limit,
+    )
+
+    [log] = eval(task, model=model, max_retries=0, display="none", fail_on_error=False)
+
+    assert log.samples is not None
+    [sample] = log.samples
+    if token_limit is None:
+        assert sample.error is not None
+        assert "takes more than one request" in sample.error.message
+    else:
+        # the sample ends on the limit the first request's tokens cross
+        assert sample.error is None
+        assert sample.limit is not None and sample.limit.type == "token"
+    # the continuation is never sent, no call runs, and the first request was
+    # billed
+    assert len(stand_in.model_calls) == 1
+    assert _LOOKED_UP == []
+    assert _total_tokens(sample) == 7
+    # what the sidecar decided is recorded
+    assert [(e.step_id, e.action) for e in _sentinel_events(sample)] == [
+        ("call_0", "modify")
+    ]
+
+
+# the sidecar still holds the retried attempt's records when it is asked for
+# what judging it billed, or has dropped them since it was first asked
+@pytest.mark.parametrize("records", ["held", "dropped"])
+def test_a_retried_google_calls_judging_usage_is_counted_once(
+    records: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Gemini continues a reply, the continuation fails with an error Inspect
+    # retries, and the retry succeeds. The sidecar was asked about the first
+    # request before the continuation, and is asked for the retried attempt's
+    # judging usage again afterwards: a running total for its `x-irid`.
+    asked: list[str] = []
+
+    def request_result(params: dict[str, Any]) -> dict[str, Any]:
+        asked.append(params["id"])
+        if params["id"] != asked[0]:
+            return _decided(_judged("retry")) | {"judging_usage": _judge_usage(4)}
+        if asked.count(params["id"]) == 1:
+            # of the first request, asked before the continuation is sent
+            return _decided(_judged("first")) | {"judging_usage": _judge_usage(3)}
+        if records == "dropped":
+            return {"records": "dropped"}
+        # the provider failed the continuation, whose request it had judged
+        return {
+            "records": "held",
+            "state": "not_judged",
+            "reason": "provider_error",
+            "judging_usage": _judge_usage(5),
+        }
+
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(text="Part one.", stop_reason="CONTINUATION"),
+            Turn(status=503),
+            Turn(text="Done."),
+        ],
+        methods={"request_result": request_result},
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=False)
+    monkeypatch.setattr(model.api, "retry_wait", lambda: wait_none())
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        display="none",
+    )
+
+    assert log.status == "success"
+    assert log.samples is not None
+    [sample] = log.samples
+    assert len(stand_in.model_calls) == 3
+    # the retried attempt's 5 tokens, or the 3 known of them, and the retry's 4
+    billed = sample.model_usage["anthropic/claude-judge"].total_tokens
+    assert billed == (9 if records == "held" else 7)
+    # usage that may not be all of it is noted so, and not as unknown
+    notes = [
+        e.data.get("judging_usage")
+        for e in sample.events
+        if isinstance(e, InfoEvent) and isinstance(e.data, dict)
+    ]
+    assert [note for note in notes if note is not None] == (
+        [] if records == "held" else ["incomplete"]
+    )
+    # the attempt that stands is the one whose reports are written
+    assert [e.explanation for e in _sentinel_events(sample)] == ["retry"]
+
+
+def _lose_connection() -> None:
+    raise httpx2.ConnectError("The connection was lost.")
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+def test_a_google_request_the_sidecar_is_asked_about_twice_is_recorded_once(
+    streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Gemini continues a reply, and the continuation's connection fails before
+    # the proxy takes it. Asked again, the sidecar's latest request of the
+    # call is still the first, at the time it gives for it: when the call
+    # fails on the connection, or, in a stream, before the SDK sends the
+    # continuation again.
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                text="Part one.",
+                stop_reason="CONTINUATION",
+                judgment=_judged("first"),
+                judging={"request_received": 100.0},
+            ),
+            Turn(then=_lose_connection),
+            Turn(
+                text="Part two.",
+                judgment=_judged("second"),
+                judging={"request_received": 200.0},
+            ),
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=streaming)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        max_retries=0,
+        display="none",
+        fail_on_error=False,
+    )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    explanations = [e.explanation for e in _sentinel_events(sample)]
+    if streaming:
+        # the SDK resumes the stream, and the call goes on
+        assert sample.error is None
+        assert explanations == ["first", "second"]
+    else:
+        assert sample.error is not None
+        assert explanations == ["first"]
+
+
+class _RefusesMidStream(StandInSidecar):
+    """A stand-in whose first streamed Gemini reply is a chunk with a continuation checkpoint and then an error, as a sidecar refuses a turn it had begun to release."""
+
+    refused_mid_stream = False
+
+    def _handle(self, request: httpx2.Request) -> httpx2.Response:
+        response = super()._handle(request)
+        if not request.url.path.endswith(GEMINI_STREAM) or self.refused_mid_stream:
+            return response
+        self.refused_mid_stream = True
+        chunk = {
+            "candidates": [
+                {
+                    "content": {"role": "model", "parts": [{"text": "Part one."}]},
+                    "index": 0,
+                    "continuationToken": "Y29udGludWU=",
+                }
+            ],
+            "modelVersion": "gemini-2.5-flash",
+            "responseId": "resp_1",
+        }
+        error = {"error": {"code": 400, "message": "Refused.", "status": "REFUSED"}}
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=f"data: {json.dumps(chunk)}\n\ndata: {json.dumps(error)}\n\n".encode(),
+        )
+
+
+# the sidecar's sentinel ended the sample at the turn, or couldn't judge it
+@pytest.mark.parametrize("refusal", ["terminate", "not judged"])
+def test_a_google_stream_the_sidecar_refused_part_way_isnt_resumed(
+    refusal: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A sidecar that releases a reply early refuses the turn with an error in
+    # the stream. Part of the reply is out, with a checkpoint google-genai
+    # would resume it from in a further request. Asked first, the sidecar
+    # says it didn't let the turn go ahead, so the error stands and is acted
+    # on as any refusal is.
+    step = {
+        "stage": "model_output",
+        "decision": {"action": "terminate", "explanation": "Ended."},
+    }
+    answers = {
+        "terminate": _decided({"outcome": "terminate", "steps": [step]}),
+        "not judged": {
+            "records": "held",
+            "state": "not_judged",
+            "reason": "time_limit",
+        },
+    }
+    stand_in = _RefusesMidStream(
+        turns=[Turn(), Turn(text="Part two.")],
+        methods={"request_result": lambda params: answers[refusal]},
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=True)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        sentinel_proxy="required",
+        max_retries=0,
+        display="none",
+        fail_on_error=False,
+    )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert len(stand_in.model_calls) == 1
+    if refusal == "terminate":
+        # the sample ends as the sentinel ended it, and the decision is logged
+        assert sample.error is None
+        assert sample.limit is not None and sample.limit.type == "operator"
+        assert [e.action for e in _sentinel_events(sample)] == ["terminate"]
+    else:
+        assert sample.error is not None
+        assert "SidecarNotJudgedError" in sample.error.message
+
+
+class _SlowToAnswer(StandInSidecar):
+    """A stand-in whose `request_result` takes a while to answer, as while its sidecar is still judging."""
+
+    def _handle(self, request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == ENDPOINT:
+            if json.loads(request.content)["method"] == "request_result":
+                self._holds[id(request)] = 1.5
+        return super()._handle(request)
+
+
+@pytest.mark.parametrize("timeout", ["stream_idle_timeout", "attempt_timeout"])
+def test_a_calls_timeouts_stop_while_the_sidecar_is_asked_between_requests(
+    timeout: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Gemini's stream ends, to be continued, and the sidecar takes longer to
+    # say what it decided of it than a stream may stay silent, or than an
+    # attempt may take. No request is with the provider meanwhile, so the
+    # call isn't taken for a stalled one, or sent again.
+    stand_in = _SlowToAnswer(
+        turns=[
+            Turn(text="Part one.", stop_reason="CONTINUATION", judgment=_judged("1")),
+            Turn(text="Part two.", judgment=_judged("2")),
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=True)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        max_retries=0,
+        **{timeout: 1},
+        display="none",
+        fail_on_error=False,
+    )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is None
+    assert len(stand_in.model_calls) == 2
+    assert sample.output.completion == "Part one.Part two."
+
+
+def test_the_time_a_sidecar_judged_an_earlier_google_request_is_waiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The proxy holds the first request two seconds, 1.8 of them for its
+    # sidecar, and Gemini continues the reply in a second request. The
+    # sidecar gives the judging time of a call's latest request only, so the
+    # first request's is had before the second is sent.
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                text="Part one.",
+                stop_reason="CONTINUATION",
+                judgment=_judged("first"),
+                judging={"judging_time": 1.8},
+                delay=2.0,
+            ),
+            Turn(text="Part two.", judgment=_judged("second")),
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=False)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        display="none",
+    )
+
+    assert log.samples is not None
+    call = next(e for e in log.samples[0].events if isinstance(e, ModelEvent))
+    assert call.working_time is not None and call.call is not None
+    assert call.call.time is not None
+    # the call shows the model's own time: its requests' less the judging
+    assert call.call.time - call.working_time == pytest.approx(1.8)
+
+
+def test_a_malformed_google_reply_the_sidecar_changed_is_asked_again_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Inspect drops a malformed reply and asks again, so a change the sidecar
+    # made to it reaches no turn the agent is handed: the call goes on, and
+    # the decision is recorded. Gemini isn't known to send a call with this
+    # finish reason; the reply here has one so that there is a decision that
+    # would fail a reply Inspect kept.
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                text="",
+                calls=[("call_0", "weather", {"city": "Oslo"})],
+                stop_reason="MALFORMED_FUNCTION_CALL",
+                judgment=_changed("call_0"),
+            ),
+            Turn(text="Sunny.", judgment=_judged("second")),
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=False)
+    _LOOKED_UP.clear()
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=[use_tools(weather()), generate()],
+    )
+
+    [log] = eval(task, model=model, display="none")
+
+    assert log.status == "success"
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.output.completion == "Sunny."
+    assert _LOOKED_UP == []
+    assert [e.action for e in _sentinel_events(sample)] == ["modify", "proceed"]
+
+
+def test_a_bridged_agent_is_handed_a_continued_google_reply_the_sidecar_changed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a bridged agent runs its own tools, and is handed each turn as the
+    # sidecar left it, so a change to a continued reply fails nothing
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                text="Part one.",
+                calls=[("call_0", "weather", {"city": "Oslo"})],
+                stop_reason="CONTINUATION",
+                judgment=_changed("call_0"),
+            ),
+            Turn(text="Part two.", judgment=_judged("second")),
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=False)
+    seen: list[ModelOutput | Exception] = []
+    task = Task(dataset=[Sample(input="Hi.")], solver=_bridged_turn(seen))
+
+    [log] = eval(task, model=model, display="none")
+
+    [handed] = seen
+    assert isinstance(handed, ModelOutput)
+    assert [
+        (call.id, call.function, call.arguments)
+        for call in handed.message.tool_calls or []
+    ] == [("call_0", "weather", {"city": "Oslo"})]
+    assert len(stand_in.model_calls) == 2
+    # and each request's decision is in the transcript
+    assert log.samples is not None
+    assert [e.action for e in _sentinel_events(log.samples[0])] == [
+        "modify",
+        "proceed",
+    ]
+
+
+@pytest.mark.parametrize("leg", ["CONTINUATION", "MALFORMED_FUNCTION_CALL"])
+def test_a_google_call_whose_earlier_request_has_no_judgment_fails_a_required_sample(
+    leg: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the sidecar keeps no record of the first request, whose reply is part
+    # of the call, and the task requires a sidecar
+    stand_in = StandInSidecar(
+        turns=[Turn(text="Part one.", stop_reason=leg), Turn(text="Part two.")],
+        methods={"request_result": _answers({"records": "dropped"})},
+    )
+    model = _google_model(stand_in, monkeypatch, streaming=False)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        sentinel_proxy="required",
+        display="none",
+    )
+
+    # the call fails before another request is sent, and the first was billed
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None
+    assert "SidecarNotJudgedError" in sample.error.message
+    assert "a sidecar is required" in sample.error.message
+    assert len(stand_in.model_calls) == 1
+    assert _total_tokens(sample) == 7
 
 
 # a refusal Inspect doesn't retry (400), or one it would retry (503) once no

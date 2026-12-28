@@ -12,7 +12,7 @@ from functools import partial
 from io import BytesIO
 from logging import getLogger
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Annotated, Any, Literal, TypeAlias, cast
+from typing import IO, TYPE_CHECKING, Annotated, Any, Literal, TypeAlias
 from urllib.parse import urlparse
 from zipfile import ZipFile
 
@@ -49,6 +49,18 @@ if TYPE_CHECKING:
 
 
 logger = getLogger(__name__)
+
+
+async def _s3fs_cat(s3: Any, path: str) -> bytes:
+    """Read the whole of `path` with s3fs's own `_cat_file`.
+
+    s3fs splits `path` into bucket and key itself, so access point ARNs and
+    keys with a literal '#' or '?' read correctly. The `AsyncFilesystem` read
+    parses `path` as a URL, which mis-splits an access point ARN and drops a
+    '#' or '?' and what follows it.
+    """
+    data: bytes = await _run_on_fsspec_loop(s3, s3._cat_file(path))
+    return data
 
 
 class Segment(TypedDict):
@@ -771,11 +783,9 @@ class SampleBufferFilestore(SampleBuffer):
 
     async def _read_file(self, path: str, fs: AsyncFilesystem | None) -> bytes:
         if is_s3_filename(path):
-            # Preserve s3fs's bucket and key for access point ARNs and
-            # literal '#' or '?' characters that URL parsing would drop.
             s3 = self._fs.fs
             if s3.split_path(path)[:2] != s3_bucket_and_key(path):
-                return cast(bytes, await _run_on_fsspec_loop(s3, s3._cat_file(path)))
+                return await _s3fs_cat(s3, path)
         if fs is not None:
             return await fs.read_file(path)
         async with AsyncFilesystem() as afs:
