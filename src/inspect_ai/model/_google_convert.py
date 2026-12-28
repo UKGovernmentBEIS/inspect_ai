@@ -179,10 +179,16 @@ def _model_turn(parts: "list[Part]") -> InspectParts:
     """A model turn's content and tool calls.
 
     Its calls keep their reasoning anchors only where they matter to replay:
-    in a turn with a signature or a server tool call.
+    in a turn with a signature or a server tool call. A call without a name is
+    skipped.
     """
     turn = parts_to_inspect_content(
-        [google_part(part) for part in parts], allow_file_data=True
+        [
+            google_part(part)
+            for part in parts
+            if part.function_call is None or part.function_call.name
+        ],
+        allow_file_data=True,
     )
     if any(
         isinstance(c, ContentToolUse)

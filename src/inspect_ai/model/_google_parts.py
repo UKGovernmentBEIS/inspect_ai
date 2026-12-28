@@ -252,13 +252,17 @@ def join_streamed_turns(contents: Sequence[GoogleContentT]) -> list[GoogleConten
     """Contents with each server tool result in the same model content as its call.
 
     The SDK's `Chat.send_message_stream()` records each chunk of a turn as a
-    model content, so a result can be in a later one than its call. The contents
-    of such a turn become one, as when it isn't streamed. Others are unchanged.
+    model content, so a result can be in a later one than its call. If a chunk
+    after the first has a result, the turn's contents become one, as when it
+    isn't streamed. Others are unchanged.
     """
     joined: list[GoogleContentT] = []
     for is_model_turn, group in groupby(contents, _is_model_content):
         chunks = list(group)
-        if is_model_turn and _has_split_result(chunks):
+        if is_model_turn and any(
+            _has_part(chunk, "tool_response", "code_execution_result")
+            for chunk in chunks[1:]
+        ):
             parts = [part for chunk in chunks for part in _parts(chunk)]
             first = chunks[0]
             chunks = [
@@ -272,8 +276,8 @@ def join_streamed_turns(contents: Sequence[GoogleContentT]) -> list[GoogleConten
 
 def _is_model_content(content: "GoogleContent | dict[str, Any]") -> bool:
     # some clients send function results as the model
-    return _field(content, "role") == "model" and not any(
-        _field(part, "function_response") is not None for part in _parts(content)
+    return _field(content, "role") == "model" and not _has_part(
+        content, "function_response"
     )
 
 
@@ -281,22 +285,9 @@ def _parts(content: "GoogleContent | dict[str, Any]") -> list[Any]:
     return list(_field(content, "parts") or [])
 
 
-def _has_split_result(chunks: "Sequence[GoogleContent | dict[str, Any]]") -> bool:
-    """Whether a chunk has a server tool result while an earlier call has none."""
-    unanswered = 0
-    for chunk in chunks:
-        parts = _parts(chunk)
-        calls = _count(parts, "executable_code", "tool_call")
-        results = _count(parts, "code_execution_result", "tool_response")
-        if results and unanswered > 0:
-            return True
-        unanswered = max(0, unanswered + calls - results)
-    return False
-
-
-def _count(parts: list[Any], *fields: str) -> int:
-    return sum(
-        any(_field(part, field) is not None for field in fields) for part in parts
+def _has_part(content: "GoogleContent | dict[str, Any]", *names: str) -> bool:
+    return any(
+        _field(part, name) is not None for part in _parts(content) for name in names
     )
 
 

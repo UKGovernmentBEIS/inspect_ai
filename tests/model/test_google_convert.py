@@ -1242,23 +1242,43 @@ async def test_streamed_turn_keeps_its_server_tool_results(
     ] == results
 
 
+@pytest.mark.parametrize("call, result", [_search("a"), (_CODE, _CODE_RESULT)])
+@pytest.mark.parametrize("same_chunk", [True, False])
 @pytest.mark.parametrize("reader", ["convert", "bridge camelCase"])
-async def test_streamed_turn_after_a_result_whose_call_was_cut(reader: str) -> None:
-    parts = [_search("cut")[1], *_search("a")]
-    contents = [Content(role="model", parts=[part]) for part in parts]
-    message = (await _read_history(reader, contents))[-1]
-    assert isinstance(message.content, list)
-    assert [c.result for c in message.content if isinstance(c, ContentToolUse)] == [
-        '{"r": "a"}'
+async def test_streamed_turn_after_a_result_whose_call_was_cut(
+    reader: str, same_chunk: bool, call: Part, result: Part
+) -> None:
+    cut = _search("cut")[1]
+    chunks = [[cut, call], [result]] if same_chunk else [[cut], [call], [result]]
+    messages = await _read_history(
+        reader, [Content(role="model", parts=chunk) for chunk in chunks]
+    )
+    message = messages[-1]
+    assert isinstance(message, ChatMessageAssistant)
+    replayed = (await google_content(MagicMock(), message)).parts
+    assert replayed == [call, result]
+
+
+async def test_messages_from_google_skips_a_call_with_a_blank_name() -> None:
+    """Some traces leave out a call's name."""
+    parts = [
+        Part(function_call=FunctionCall(name="", args={}), thought_signature=b"blank"),
+        Part(function_call=_CALL, thought_signature=_SIGNATURE),
     ]
+    message = await _read_model_turn("convert", parts)
+    assert [call.function for call in message.tool_calls or []] == ["bash"]
+    replayed = (await google_content(MagicMock(), message)).parts
+    assert replayed == parts[1:]
 
 
 @pytest.mark.parametrize("reader", ["convert", "bridge camelCase"])
-async def test_other_consecutive_model_contents_stay_apart(reader: str) -> None:
+async def test_streamed_turn_without_a_later_result_is_a_message_per_chunk(
+    reader: str,
+) -> None:
     contents = [
-        Content(role="model", parts=[Part(text="One")]),
         Content(role="model", parts=[_CODE, _CODE_RESULT]),
-        Content(role="model", parts=list(_search("a"))),
+        Content(role="model", parts=[Part(text="One")]),
+        Content(role="model", parts=[Part(text="Two")]),
     ]
     assert len(await _read_history(reader, contents)) == 3
 
