@@ -254,7 +254,7 @@ def join_streamed_turns(contents: Sequence[GoogleContentT]) -> list[GoogleConten
     The SDK's `Chat.send_message_stream()` records each chunk of a turn as a
     model content, so a result can be in a later one than its call. If a chunk
     after the first has a result, the turn's contents become one, as when it
-    isn't streamed. Others are unchanged.
+    isn't streamed, and so do the pieces of each text. Others are unchanged.
     """
     joined: list[GoogleContentT] = []
     for is_model_turn, group in groupby(contents, _is_model_content):
@@ -263,7 +263,7 @@ def join_streamed_turns(contents: Sequence[GoogleContentT]) -> list[GoogleConten
             _has_part(chunk, "tool_response", "code_execution_result")
             for chunk in chunks[1:]
         ):
-            parts = [part for chunk in chunks for part in _parts(chunk)]
+            parts = _join_text([part for chunk in chunks for part in _parts(chunk)])
             first = chunks[0]
             chunks = [
                 {**first, "parts": parts}
@@ -272,6 +272,50 @@ def join_streamed_turns(contents: Sequence[GoogleContentT]) -> list[GoogleConten
             ]
         joined.extend(chunks)
     return joined
+
+
+def _join_text(parts: list[Any]) -> list[Any]:
+    """Parts with the consecutive pieces of a text or thought as one part.
+
+    A signature ends the text it comes with, or directly after.
+    """
+    runs: list[list[Any]] = []
+    for part in parts:
+        if (
+            runs
+            and _is_text(runs[-1][-1])
+            and _is_text(part)
+            and _field(runs[-1][-1], "thought_signature") is None
+            and bool(_field(runs[-1][-1], "thought")) == bool(_field(part, "thought"))
+        ):
+            runs[-1].append(part)
+        else:
+            runs.append([part])
+    joined: list[Any] = []
+    for run in runs:
+        last = run[-1]
+        if len(run) > 1:
+            text = "".join(_field(part, "text") or "" for part in run)
+            last = (
+                {**last, "text": text}
+                if isinstance(last, dict)
+                else last.model_copy(update={"text": text})
+            )
+        joined.append(last)
+    return joined
+
+
+def _is_text(part: Any) -> bool:
+    """Whether a part has text, or a signature on its own, and nothing else."""
+    fields = part if isinstance(part, dict) else getattr(part, "__dict__", None)
+    if fields is None or not isinstance(_field(part, "text") or "", str):
+        return False
+    return {name for name, value in fields.items() if value is not None} <= {
+        "text",
+        "thought",
+        "thought_signature",
+        "thoughtSignature",
+    }
 
 
 def _is_model_content(content: "GoogleContent | dict[str, Any]") -> bool:

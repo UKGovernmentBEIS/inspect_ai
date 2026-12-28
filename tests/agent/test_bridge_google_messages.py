@@ -59,6 +59,7 @@ from inspect_ai.model._openrouter_reasoning import (
     openrouter_reasoning_details_to_reasoning,
     reasoning_to_openrouter_reasoning_details,
 )
+from inspect_ai.model._providers.anthropic import message_param
 from inspect_ai.model._providers.google import completion_choice_from_candidate
 from inspect_ai.model._providers.google import content as google_content
 from inspect_ai.tool import ToolCall
@@ -1519,6 +1520,49 @@ async def test_gemini_turn_survives_the_bridge(turn: str, sdk_client: bool) -> N
         base64.b64decode(part.get("thoughtSignature", ""), validate=True)
 
     assert await _echoed_to_gemini(wire, sdk_client) == _BRIDGED_TURNS[turn]
+
+
+@pytest.mark.parametrize("keeps_ids", [True, False])
+@pytest.mark.parametrize("next_model", ["google/gemini-3-pro-preview", "mockllm/model"])
+@pytest.mark.parametrize("turn", _BRIDGED_TURNS)
+async def test_another_provider_gets_only_a_gemini_turns_text_and_calls(
+    turn: str, next_model: str, keeps_ids: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Claude rejects Gemini's server tool calls and images in its own turns."""
+    from inspect_ai.agent import AgentState
+    from inspect_ai.model import get_model
+
+    outputs = [
+        _gemini_output(*_BRIDGED_TURNS[turn], types.Part(text="Done.")),
+        ModelOutput.from_content("model", "ok"),
+    ]
+    inputs: list[list[ChatMessage]] = []
+
+    async def generate(input: list[ChatMessage], **_: object) -> ModelOutput:
+        inputs.append(list(input))
+        return outputs[len(inputs) - 1]
+
+    bridge = AgentBridge(AgentState(messages=[]))
+    user = {"role": "user", "parts": [{"text": "Go."}]}
+    contents = [user]
+    for name in ("google/gemini-3-pro-preview", next_model):
+        model = get_model(name, api_key="unused", memoize=False)
+        monkeypatch.setattr(model.api, "generate", generate)
+        bridge.model_aliases = {"inspect": model}
+        content = await _google_reply(bridge, contents)
+        if not keeps_ids:
+            for part in content["parts"]:
+                part.get("functionCall", {}).pop("id", None)
+        contents = [*contents, content, user]
+    reply = outputs[0].message
+
+    [returned] = [m for m in inputs[1] if isinstance(m, ChatMessageAssistant)]
+    assert reply.id and returned.id in (reply.id, edited_id(reply.id, returned))
+    if next_model.startswith("mockllm"):
+        assert returned.text.endswith("Done.")
+        # as sent to Claude
+        blocks = json.loads(json.dumps((await message_param(returned))["content"]))
+        assert {block["type"] for block in blocks} <= {"text", "tool_use"}
 
 
 async def test_google_bridge_keeps_a_signature_after_the_text() -> None:

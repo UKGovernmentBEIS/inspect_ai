@@ -144,7 +144,8 @@ async def inspect_google_api_request_impl(
     has_computer_use = any(
         "computerUse" in google_tool for google_tool in google_tools or []
     )
-    if has_computer_use and ModelName(model).api != "google":
+    for_google = ModelName(model).api == "google"
+    if has_computer_use and not for_google:
         raise RuntimeError(
             f"computer use with the Google agent bridge requires a "
             f"Google model, got '{ModelName(model)}'"
@@ -170,6 +171,7 @@ async def inspect_google_api_request_impl(
         system_instruction,
         inferred_results,
         handed=bridge._handouts.wire_names,
+        for_google=for_google,
     )
     await validate_bridge_media(bridge, messages)
     debug_log("INSPECT MESSAGES", messages)
@@ -217,19 +219,24 @@ async def inspect_google_api_request_impl(
     # matches it
     wire_content = json.loads(json.dumps(response["candidates"][0]["content"]))
     handed = bridge._handouts.wire_names
-    transported = messages_from_google_contents([wire_content], None, handed=handed)
+    transported = messages_from_google_contents(
+        [wire_content], None, handed=handed, for_google=for_google
+    )
     # a scaffold that drops the call ids sends the reply back in this form
     without_ids = _without_call_ids(wire_content)
-    bridge._record_transported_reply(
-        output.message, messages_from_google_contents([without_ids], None)
-    )
     for form, form_handed in ((wire_content, handed), (without_ids, None)):
-        merged = _gemini_cli_merged(form)
-        if merged != form:
-            bridge._record_transported_reply(
-                output.message,
-                messages_from_google_contents([merged], None, handed=form_handed),
-            )
+        for content in (form, _gemini_cli_merged(form)):
+            # the next request can go to another provider's model
+            for next_for_google in (True, False):
+                bridge._record_transported_reply(
+                    output.message,
+                    messages_from_google_contents(
+                        [content],
+                        None,
+                        handed=form_handed,
+                        for_google=next_for_google,
+                    ),
+                )
 
     # update state if we have more messages than the last generation
     await bridge._track_state(messages, output, [transported])
@@ -583,8 +590,13 @@ def messages_from_google_contents(
     inferred_results: list[ChatMessageTool] | None = None,
     *,
     handed: Callable[[str], AbstractSet[str] | None] | None = None,
+    for_google: bool = True,
 ) -> list[ChatMessage]:
     """Inspect messages for Google contents.
+
+    Unless they are `for_google`, model turns keep only text and function
+    calls. Other providers reject the rest, such as Gemini's server tool calls
+    and signatures.
 
     With `handed` (the functions of the calls the bridge handed over under
     an id, `_Handouts.wire_names`), a call takes the id its `functionCall`
@@ -641,8 +653,7 @@ def messages_from_google_contents(
         if first_role == "model":
             first_parts = first_content.get("parts", [])
             has_function_calls = any(
-                isinstance(p, dict) and ("functionCall" in p or "function_call" in p)
-                for p in first_parts
+                _has_field(p, "functionCall", "function_call") for p in first_parts
             )
             if has_function_calls:
                 messages.append(
@@ -695,7 +706,9 @@ def messages_from_google_contents(
                 messages.extend(tool_messages)
 
             other_parts = [p for p in parts if not _is_function_response_part(p)]
-            assistant_content, tool_calls = _extract_model_parts(other_parts, handed)
+            assistant_content, tool_calls = _extract_model_parts(
+                other_parts, handed, for_google
+            )
 
             if tool_calls:
                 settle_pending()
@@ -797,10 +810,13 @@ def _function_part_id(
     return part_id
 
 
+def _has_field(part: Any, *names: str) -> bool:
+    """Whether a part has a value under one of `names`. Some clients send nulls."""
+    return isinstance(part, dict) and any(part.get(name) is not None for name in names)
+
+
 def _is_function_response_part(part: Any) -> bool:
-    return isinstance(part, dict) and (
-        "functionResponse" in part or "function_response" in part
-    )
+    return _has_field(part, "functionResponse", "function_response")
 
 
 class _CallQueue:
@@ -1029,6 +1045,7 @@ def _first_call_reasoning(
 def _extract_model_parts(
     parts: list[dict[str, Any]],
     handed: Callable[[str], AbstractSet[str] | None] | None = None,
+    for_google: bool = True,
 ) -> tuple[list[Content] | None, list[ToolCall]]:
     """Extract assistant content and function calls from model parts.
 
@@ -1038,6 +1055,10 @@ def _extract_model_parts(
     embedded_capsule: ReasoningCapsule | None = None
     capsule_idx = 0
     for part in map(_bridge_part, parts):
+        if not for_google and isinstance(part, TextPart):
+            part = replace(part, thought_signature=None)
+        elif not for_google and not isinstance(part, FunctionCallPart):
+            part = NoContentPart()
         if isinstance(part, TextPart) and not part.thought:
             text, capsule = parse_content_with_reasoning(part.text)
             if capsule is not None:

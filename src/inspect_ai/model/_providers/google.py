@@ -113,6 +113,7 @@ from inspect_ai.model import (
     TopLogprob,
 )
 from inspect_ai.model._chat_message import ChatMessageSystem
+from inspect_ai.model._compaction.edit import is_result_cleared
 from inspect_ai.model._generate_config import has_image_output, normalized_batch_config
 from inspect_ai.model._google_parts import (
     FunctionCallPart,
@@ -2971,15 +2972,31 @@ def _replay_server_tool_responses_after_unsigned_calls(parts: list[Part]) -> lis
     return replayed
 
 
+def _saved_gemini_parts(tool: ContentToolUse) -> list[Part] | None:
+    """The parts Gemini sent for a server tool use, if saved.
+
+    A result that compaction cleared is left out. Gemini accepts the call
+    without it.
+    """
+    if not isinstance(tool.internal, dict) or not isinstance(
+        gemini_parts := tool.internal.get("gemini_parts"), list
+    ):
+        return None
+    parts = [Part.model_validate(part) for part in gemini_parts]
+    if is_result_cleared(tool):
+        return [
+            part
+            for part in parts
+            if part.tool_response is None and part.code_execution_result is None
+        ]
+    return parts
+
+
 def parts_from_server_tool_use(tool: ContentToolUse) -> list[Part]:
     """Reconstruct Gemini request parts from server-side tool use."""
+    gemini_request_parts = _saved_gemini_parts(tool)
     if tool.tool_type == "web_search":
-        if (
-            isinstance(tool.internal, dict)
-            and (gemini_parts := tool.internal.get("gemini_parts")) is not None
-            and isinstance(gemini_parts, list)
-        ):
-            gemini_request_parts = [Part.model_validate(part) for part in gemini_parts]
+        if gemini_request_parts is not None:
             missing_signature = any(
                 part.tool_call is not None and part.thought_signature is None
                 for part in gemini_request_parts
@@ -2998,12 +3015,8 @@ def parts_from_server_tool_use(tool: ContentToolUse) -> list[Part]:
     # Prefer the verbatim parts captured at response time — they preserve any
     # thought_signature carried on executable_code / code_execution_result,
     # which Gemini 3 mixed-mode requires on the next turn.
-    if (
-        isinstance(tool.internal, dict)
-        and (gemini_parts := tool.internal.get("gemini_parts")) is not None
-        and isinstance(gemini_parts, list)
-    ):
-        return [Part.model_validate(part) for part in gemini_parts]
+    if gemini_request_parts is not None:
+        return gemini_request_parts
 
     # Legacy fallback for eval logs captured before signatures were preserved
     # on executable_code: reconstruct from the typed fields. No signature is

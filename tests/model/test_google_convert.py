@@ -44,6 +44,8 @@ from inspect_ai.agent._bridge.google_api_impl import (
 )
 from inspect_ai.agent._bridge.util import _check_provider_owned_content
 from inspect_ai.model import (
+    CompactionEdit,
+    get_model,
     messages_from_google,
     model_output_from_google,
 )
@@ -1251,6 +1253,54 @@ async def test_streamed_turn_after_a_result_whose_call_was_cut(
     assert isinstance(message, ChatMessageAssistant)
     replayed = (await google_content(MagicMock(), message)).parts
     assert replayed == [call, result]
+
+
+@pytest.mark.parametrize("reader", ["convert", "bridge camelCase", "bridge snake_case"])
+async def test_streamed_turn_joins_the_pieces_of_a_text(reader: str) -> None:
+    def text(text: str, thought: bool | None = None) -> Part:
+        return Part(text=text, thought=thought)
+
+    signature = Part(text="", thought_signature=_SIGNATURE)
+    chunks = [
+        *[text("Let me "), _CODE, _CODE_RESULT, text("Pl", True), text("an", True)],
+        *[text('{"a":"he'), text('llo"}'), signature, text("Do"), text("ne")],
+    ]
+    unsplit = [
+        *[text("Let me "), _CODE, _CODE_RESULT, text("Plan", True)],
+        Part(text='{"a":"hello"}', thought_signature=_SIGNATURE),
+        text("Done"),
+    ]
+    [message] = await _read_history(
+        reader, [Content(role="model", parts=[part]) for part in chunks]
+    )
+    assert message.content == (await _read_model_turn(reader, unsplit)).content
+    assert message.text == (await _read_model_turn("provider", unsplit)).text
+
+
+@pytest.mark.parametrize("reader", ["provider", "convert", "bridge camelCase"])
+async def test_a_result_that_compaction_cleared_is_not_replayed(reader: str) -> None:
+    call, response = _search("a")
+    parts = [call, response, _CODE, _CODE_RESULT, Part(text="2")]
+    message = await _read_model_turn(reader, parts)
+    user = ChatMessageUser(content="Go.")
+    history: list[ChatMessage] = [user, message, user]
+    [_, compacted, _], _ = await CompactionEdit(keep_tool_uses=0).compact(
+        get_model("mockllm/model"), history, []
+    )
+    assert isinstance(compacted, ChatMessageAssistant)
+    replayed = (await google_content(MagicMock(), compacted)).parts
+    assert replayed == [call, _CODE, Part(text="2")]
+
+
+@pytest.mark.parametrize("exclude_none", [True, False])
+async def test_the_bridge_ignores_null_fields(exclude_none: bool) -> None:
+    """The SDK's `model_dump()` has every kind of part, all but one of them null."""
+    parts = [*_search("a"), _CODE, _CODE_RESULT, Part(text="2")]
+    content = Content(role="model", parts=parts)
+    wire = content.model_dump(mode="json", exclude_none=exclude_none)
+    [message] = messages_from_google_contents([wire], None)
+    assert isinstance(message, ChatMessageAssistant)
+    assert (await google_content(MagicMock(), message)).parts == parts
 
 
 async def test_messages_from_google_skips_a_call_with_a_blank_name() -> None:
