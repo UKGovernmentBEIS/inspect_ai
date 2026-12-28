@@ -1604,6 +1604,7 @@ async def test_streaming_recovery_emits_all_eval_sample_fields() -> None:
             assert raw["timelines"] is None
             assert raw["invalidation"] is None
             assert raw["error_retries"] is None
+            assert raw["artifacts"] is None
             assert raw["limit"] is None
 
             # Read-back round-trip: keyset equals emitted keyset
@@ -1611,6 +1612,7 @@ async def test_streaming_recovery_emits_all_eval_sample_fields() -> None:
             assert read_log.samples is not None
             read_keys = set(read_log.samples[0].model_dump(mode="json").keys())
             assert read_keys == set(raw.keys())
+            assert read_log.samples[0].artifacts is None
 
 
 @pytest.mark.parametrize("fixture_completed", [False, True])

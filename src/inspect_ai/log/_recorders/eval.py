@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from functools import partial
 from io import BytesIO
 from logging import getLogger
+from pathlib import Path
 from typing import (
     IO,
     TYPE_CHECKING,
@@ -64,11 +65,11 @@ from inspect_ai._util.constants import (
 from inspect_ai._util.error import EvalError, WriteConflictError
 from inspect_ai._util.file import (
     FileSystem,
-    absolute_file_path,
     dirname,
     file,
     filesystem,
     local_path,
+    url_protocol,
 )
 from inspect_ai._util.json import (
     ExcludingObjectBuilder,
@@ -2399,7 +2400,9 @@ def _sample_key(filename: str) -> SampleRecordKey | None:
 
 def _set_artifact_sources(samples: Iterable[EvalSample], location: str) -> None:
     """Record the log that samples were read from, for reading their artifacts."""
-    location = absolute_file_path(location)
+    if url_protocol(location) is None:
+        # not resolve(): a link is followed when the artifact is read
+        location = Path(location).absolute().as_posix()
     for sample in samples:
         sample._artifact_source = ArtifactSource(location, str(sample.id), sample.epoch)
 
