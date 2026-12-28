@@ -240,6 +240,20 @@ def test_file_uri_log_name_under_an_override_is_decoded(override: str) -> None:
             )
 
 
+@pytest.mark.parametrize("override", ["/ckpts", "file:///ckpts"])
+def test_raw_hash_in_file_uri_log_dir_keeps_log_names_distinct(override: str) -> None:
+    """Under an override, a raw ``#`` or ``?`` in a ``file://`` log's dir does not cut its name.
+
+    Two logs in that dir get their own checkpoints dirs.
+    """
+    root = Path(os.path.abspath(os.sep)).as_uri()
+    for raw in ["#", "?"]:
+        x = _ckpt(f"{root}logs/a{raw}b/x.eval", override)
+        y = _ckpt(f"{root}logs/a{raw}b/y.eval", override)
+        assert x == _local("/ckpts", "x.checkpoints")
+        assert y == _local("/ckpts", "y.checkpoints")
+
+
 def test_relative_location_naming_a_filesystem_is_not_joined(tmp_path: Path) -> None:
     """A relative location with a ``name:`` prefix is returned as main derives it."""
     assert eval_checkpoints_dir("/logs/x.eval", "mem:ckpts", str(tmp_path)) == (

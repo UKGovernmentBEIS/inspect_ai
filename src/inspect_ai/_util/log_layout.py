@@ -13,6 +13,7 @@ Pure path computation — no filesystem side effects.
 import os
 import re
 from types import ModuleType
+from urllib.parse import unquote
 
 from inspect_ai._util.constants import MODEL_NONE
 from inspect_ai._util.file import (
@@ -132,12 +133,13 @@ def eval_checkpoints_dir(
     produces an empty path segment (which S3 honors literally as an
     extra "directory").
 
-    A ``file://`` result is converted with ``local_path`` (with
-    ``override_root``, the override and the log location are converted
-    separately, as the startup copy did), and a relative path that names
-    no filesystem (no ``name:`` prefix) is joined onto ``base_dir`` (or the
-    current directory). Any other spelling, ``~`` and ``local://``
-    included, is returned as main derives it.
+    A ``file://`` result is converted with ``local_path``. With
+    ``override_root``, only the override is converted, and a ``file://``
+    log's name is the last component of its URI, percent-decoded, so a
+    raw ``#`` or ``?`` in the log's directory does not cut it. A relative
+    path that names no filesystem (no ``name:`` prefix) is joined onto
+    ``base_dir`` (or the current directory). Any other spelling, ``~``
+    and ``local://`` included, is returned as main derives it.
 
     Raises:
         ValueError: The local checkpoints dir path holds ``::`` (see
@@ -149,7 +151,8 @@ def eval_checkpoints_dir(
     if not is_local_location(path):
         return path
     if override_root:
-        name = f"{log_basename(local_path(log_location))}.checkpoints"
+        if log_location.startswith("file://"):
+            name = f"{log_basename(unquote(basename(log_location)))}.checkpoints"
         path = f"{local_path(parent)}/{name}"
     else:
         path = local_path(path)
