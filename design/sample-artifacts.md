@@ -276,10 +276,13 @@ under the key), and its `read()` raises `ValueError`.
 
 An `EvalSample` read from an `.eval` file or URL remembers, in a private
 attribute, its **source**: the log's absolute location and the record key it
-was read under. That source is how its artifacts are read and copied; it
-survives `model_copy`. A pydantic private attribute takes part in model
-equality, so `EvalSample` gets an `__eq__` that leaves out only the source and
-compares everything else as today, its existing private attributes included;
+was read under. A location with an fsspec wrapper, such as
+`simplecache::log.eval`, is saved exactly as given, so a caller who changes
+directory must pass an absolute path inside the wrapper. That source is how its
+artifacts are read and copied; it survives `model_copy`. A pydantic private
+attribute takes part in model equality, so `EvalSample` gets an `__eq__` that
+leaves out only the source and compares everything else as today, its existing
+private attributes included;
 samples then compare as they do today. Every copy from a source reads members
 under the source's key and writes them under the key of the record being
 written, so a copy whose id or epoch was changed still finds its members. A

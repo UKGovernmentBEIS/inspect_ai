@@ -1,5 +1,6 @@
 import builtins
 import hashlib
+import re
 import zlib
 from typing import TYPE_CHECKING
 
@@ -9,7 +10,8 @@ import zstandard
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.compression import DecompressedSizeError
-from inspect_ai._util.file import basename, url_protocol
+from inspect_ai._util.file import basename, is_wrapped_path, url_protocol
+from inspect_ai._util.zip_common import ZipCompressionMethod
 
 if TYPE_CHECKING:
     from inspect_ai.log._log import EvalSample, SampleArtifact
@@ -76,25 +78,24 @@ class SampleArtifacts:
         if artifact is None:
             raise KeyError(name)
 
-        # the file name only, as the rest of a URL can carry credentials
-        log = basename(source.location)
-        if url_protocol(source.location) is not None:
-            log = basename(source.location.split("?")[0])
-        error = f"Cannot read {artifact_of} from {log}"
+        error = f"Cannot read {artifact_of} from {_log_file_name(source.location)}"
         member = artifact_member_name(source.sample_id, source.epoch, artifact.sha256)
         data: bytes | None = None
         async with AsyncFilesystem() as fs:
             reader = AsyncZipReader(fs, source.location)
             entry = (await reader.entries()).entry(member) if member else None
             if entry is not None:
+                # checked here, as a filesystem can raise NotImplementedError too
+                try:
+                    ZipCompressionMethod(entry.compression_method)
+                except ValueError as ex:
+                    raise ValueError(
+                        f"{error}: unknown compression method "
+                        f"{entry.compression_method}."
+                    ) from ex
                 try:
                     data = await reader.read_member_fully(entry, max_size=artifact.size)
-                except (
-                    DecompressedSizeError,
-                    NotImplementedError,  # unknown compression method
-                    zlib.error,
-                    zstandard.ZstdError,
-                ) as ex:
+                except (DecompressedSizeError, zlib.error, zstandard.ZstdError) as ex:
                     raise ValueError(f"{error}: {ex}") from ex
         if data is None:
             raise ValueError(f"{error}: the log does not hold its content.")
@@ -106,3 +107,16 @@ class SampleArtifacts:
                 f"{error}: the content does not match the listed size and SHA-256."
             )
         return data
+
+
+def _log_file_name(location: str) -> str:
+    """The file name in a log's location, or "the source log" if it has none.
+
+    The rest of a URL is left out, as it can carry credentials.
+    """
+    if url_protocol(location) is not None:
+        url = re.split(r"[?#]", location, maxsplit=1)[0]
+        location = url.rpartition("://")[2].partition("/")[2].strip("/")
+    elif is_wrapped_path(location):
+        location = location.rpartition("::")[2]
+    return basename(location) if location else "the source log"

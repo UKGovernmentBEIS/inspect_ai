@@ -68,6 +68,7 @@ from inspect_ai._util.file import (
     dirname,
     file,
     filesystem,
+    is_wrapped_path,
     local_path,
     url_protocol,
 )
@@ -2400,8 +2401,7 @@ def _sample_key(filename: str) -> SampleRecordKey | None:
 
 def _set_artifact_sources(samples: Iterable[EvalSample], location: str) -> None:
     """Record the log that samples were read from, for reading their artifacts."""
-    # a wrapped path (`simplecache::/x`) has no protocol but is not a local path
-    if url_protocol(location) is None and filesystem(location).is_local():
+    if url_protocol(location) is None and not is_wrapped_path(location):
         # not resolve(): a link is followed when the artifact is read
         location = Path(location).absolute().as_posix()
     for sample in samples:

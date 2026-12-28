@@ -268,11 +268,38 @@ async def test_source_is_the_location_not_the_supplied_reader(
     assert await sample_artifacts(sample).read("repo") == CONTENT
 
 
-@pytest.mark.parametrize("url", ["s3://bucket/logs/run.eval/", "https://h/a?b=/c/"])
-def test_source_keeps_a_url_as_given(url: str) -> None:
-    sample = make_sample(1, None)
+@pytest.mark.skipif(os.name == "nt", reason="':' is not allowed in a file name")
+async def test_supplied_reader_for_a_name_fsspec_cannot_open(
+    log_file: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fsspec takes `run` for a protocol it does not know."""
+    path = Path(log_file).rename(Path(log_file).with_name("run::part.eval"))
+    monkeypatch.chdir(path.parent)
+    async with AsyncFilesystem() as fs:
+        reader = AsyncZipReader(fs, str(path))
+        sample = await read_eval_log_sample_async(path.name, 1, reader=reader)
+    monkeypatch.chdir("/")
+    assert await sample_artifacts(sample).read("repo") == CONTENT
+
+
+@pytest.mark.parametrize(
+    "url", ["s3://bucket/logs/run.eval/", "https://h/log.eval?version=/2/"]
+)
+async def test_storage_receives_a_url_as_given(
+    url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    requested: list[str] = []
+
+    async def refuse(fs: AsyncFilesystem, name: str, size: int) -> None:
+        requested.append(name)
+        raise ConnectionError("refused")
+
+    monkeypatch.setattr(AsyncFilesystem, "read_file_suffix", refuse)
+    sample = make_sample(1, [listing("repo", CONTENT)])
     eval_recorder._set_artifact_sources([sample], url)
-    assert sample._artifact_source == (url, "1", 1)
+    with pytest.raises(ConnectionError):
+        await sample_artifacts(sample).read("repo")
+    assert requested == [url]
 
 
 @pytest.fixture
@@ -330,16 +357,23 @@ async def check_unreadable(log_file: str, match: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "location",
+    "location,name",
     [
-        "https://user:hidden@hidden/hidden/log.eval?sig=hidden/hidden",
-        "simplecache::https://hidden/hidden/log.eval?sig=hidden/hidden",
-        "s3://hidden/hidden/log.eval",
-        "/hidden/log.eval",
+        ("https://user:hidden@hidden/hidden/log.eval?sig=hidden/hidden", "log.eval"),
+        ("https://hidden/log.eval#hidden/hidden", "log.eval"),
+        ("https://hidden/log.eval?next=https://hidden/hidden", "log.eval"),
+        ("simplecache::https://hidden/hidden/log.eval?sig=hidden/hidden", "log.eval"),
+        ("s3://hidden/hidden/log.eval", "log.eval"),
+        ("/hidden/log.eval", "log.eval"),
+        ("/hidden/run::part.eval", "run::part.eval"),
+        ("simplecache::log.eval", "log.eval"),
+        ("https://user:hidden@hidden/", "the source log"),
+        ("https://user:hidden@hidden?sig=hidden/hidden", "the source log"),
+        ("simplecache::https://user:hidden@hidden/#hidden", "the source log"),
     ],
 )
 async def test_error_names_the_log_by_file_name_only(
-    location: str, monkeypatch: pytest.MonkeyPatch
+    location: str, name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async def no_entries(reader: AsyncZipReader) -> CentralDirectory:
         return CentralDirectory([])
@@ -347,9 +381,10 @@ async def test_error_names_the_log_by_file_name_only(
     monkeypatch.setattr(AsyncZipReader, "entries", no_entries)
     sample = make_sample(1, [listing("repo", CONTENT)])
     sample._artifact_source = ArtifactSource(location, "1", 1)
-    with pytest.raises(ValueError, match="from log.eval: the log does not hold") as ex:
+    with pytest.raises(ValueError, match=f"from {name}: the log does not hold") as ex:
         await sample_artifacts(sample).read("repo")
     assert "hidden" not in str(ex.value)
+    assert "simplecache" not in str(ex.value)
 
 
 @pytest.fixture
@@ -416,7 +451,7 @@ METHOD, UNCOMPRESSED_SIZE = 10, 24
 
 async def test_unsupported_compression_method(log_file: str) -> None:
     edit_directory_entry(log_file, member("1", CONTENT), METHOD, 99)
-    await check_unreadable(log_file, "Unsupported compression method: 99")
+    await check_unreadable(log_file, "unknown compression method 99")
 
 
 class ReadLog:
@@ -476,6 +511,7 @@ def large_log(tmp_path: Path) -> str:
 async def test_only_the_requested_artifact_is_read(
     large_log: str, reads: ReadLog
 ) -> None:
+    await read_eval_log_async(large_log)
     await read_eval_log_async(large_log, header_only=True)
     await read_eval_log_sample_summaries_async(large_log)
     sample = await read_eval_log_sample_async(large_log, 1)
@@ -494,19 +530,20 @@ async def test_only_the_requested_artifact_is_read(
     assert 4 * MIB < reads.take() < 5 * MIB
 
 
+@pytest.mark.parametrize("size", [0, 1000])
 async def test_reading_stops_at_the_listed_size(
-    tmp_path: Path, large_log: str, reads: ReadLog
+    size: int, large_log: str, reads: ReadLog
 ) -> None:
     """The archive understates a member's size to match its listing."""
     sample = await read_eval_log_sample_async(large_log, 1)
     assert sample.artifacts
     [one, _] = sample.artifacts
-    sample.artifacts = [one.model_copy(update={"size": 1000})]
+    sample.artifacts = [one.model_copy(update={"size": size})]
     name = artifact_member_name("1", 1, one.sha256)
     assert name is not None
-    edit_directory_entry(large_log, name, UNCOMPRESSED_SIZE, 1000)
+    edit_directory_entry(large_log, name, UNCOMPRESSED_SIZE, size)
     reads.take()
-    with pytest.raises(ValueError, match="larger than 1,000 bytes"):
+    with pytest.raises(ValueError, match=f"larger than {size:,} bytes"):
         await sample_artifacts(sample).read("one")
     assert reads.take() < 2 * MIB
 
@@ -514,8 +551,35 @@ async def test_reading_stops_at_the_listed_size(
 async def test_storage_error_is_not_translated(log_file: str) -> None:
     sample = await read_eval_log_sample_async(log_file, 1)
     Path(log_file).unlink()
+    artifacts = sample_artifacts(sample)
+    assert [a.name for a in artifacts.list()] == ["repo", "empty"]
+    with pytest.raises(KeyError):
+        await artifacts.read("other")
     with pytest.raises(FileNotFoundError):
+        await artifacts.read("repo")
+
+
+async def test_unsupported_storage_read_is_not_a_content_error(
+    log_file: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The log's directory reads, but the filesystem refuses the member's range."""
+    sample = await read_eval_log_sample_async(log_file, 1)
+    with ZipFile(log_file) as zip:
+        offset = zip.getinfo(member("1", CONTENT)).header_offset
+    read_bytes = AsyncFilesystem.read_file_bytes_fully
+    refused = NotImplementedError("no range reads")
+
+    async def refuse(
+        fs: AsyncFilesystem, name: str, start: int, end: int, **kwargs: Any
+    ) -> bytes:
+        if start == offset:
+            raise refused
+        return await read_bytes(fs, name, start, end, **kwargs)
+
+    monkeypatch.setattr(AsyncFilesystem, "read_file_bytes_fully", refuse)
+    with pytest.raises(NotImplementedError) as ex:
         await sample_artifacts(sample).read("repo")
+    assert ex.value is refused
 
 
 @pytest.fixture(params=[digest(CONTENT).upper(), "../" + digest(CONTENT), ""])
@@ -554,6 +618,30 @@ def two_sample_log(tmp_path: Path) -> str:
         [make_sample(id, [listing("repo", CONTENT)]) for id in ["a", "a_epoch_1/x"]],
         {member("a_epoch_1/x", CONTENT): CONTENT},
     )
+
+
+@pytest.fixture
+def normalized_member_log(tmp_path: Path) -> str:
+    """A log written on Windows, where zip member names get forward slashes."""
+    location = write_log(
+        str(tmp_path / "written.eval"),
+        [make_sample("a\\b", [listing("repo", CONTENT)])],
+        {member("a\\b", CONTENT): CONTENT},
+    )
+    normalized = tmp_path / "log.eval"
+    with ZipFile(location) as source, ZipFile(normalized, "w") as zip:
+        for name in source.namelist():
+            zip.writestr(name.replace("\\", "/"), source.read(name))
+        assert "samples/a/b_epoch_1.json" in zip.namelist()
+    return str(normalized)
+
+
+async def test_member_is_found_by_the_id_in_the_sample(
+    normalized_member_log: str,
+) -> None:
+    log = await read_eval_log_async(normalized_member_log)
+    assert log.samples and log.samples[0].id == "a\\b"
+    assert await sample_artifacts(log.samples[0]).read("repo") == CONTENT
 
 
 async def test_member_belongs_to_one_sample(two_sample_log: str) -> None:

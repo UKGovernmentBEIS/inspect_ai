@@ -277,6 +277,16 @@ def url_protocol(url: str) -> str | None:
     return protocol
 
 
+def is_wrapped_path(path: str) -> bool:
+    """Whether fsspec reads `path` through a wrapper, as in ``simplecache::/x``.
+
+    This is fsspec's own test, and opens no filesystem. A local file name can
+    hold ``::`` too, as in ``run::part.eval``.
+    """
+    wrapper, separator, _ = path.partition("::")
+    return bool(separator) and wrapper in fsspec.available_protocols()
+
+
 def dirname(file: str) -> str:
     base = basename(file)
     return file[: -(len(base) + 1)]
