@@ -1,5 +1,6 @@
 import math
 import os
+from collections.abc import Awaitable, Callable
 from logging import getLogger
 from typing import Any, Literal, cast
 
@@ -20,6 +21,7 @@ from openai.types.responses import Response, ResponseCompactionItem
 from typing_extensions import override
 
 from inspect_ai._util.content import Content, ContentReasoning
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.http_defaults_httpx2 import default_client_kwargs
 from inspect_ai._util.logger import warn_once
 from inspect_ai.log._samples import set_active_model_event_call
@@ -193,6 +195,20 @@ def _is_stream_rejected_error(
     return isinstance(error, BadRequestError) and error.param == "stream"
 
 
+def _unavailable_token_provider() -> str:
+    """Stand in for the token provider of a model created from an eval log.
+
+    Logs record the function as `None`. Refusing here, when a request is about to
+    be sent, keeps the model from using another credential but still lets a log be
+    scored by scorers that don't call it.
+    """
+    raise PrerequisiteError(
+        "This model can't send requests: azure_ad_token_provider is None. Eval logs "
+        "don't record the function, so a model created from a log doesn't have it. "
+        "Run the eval again with the function, or resume it as an eval set."
+    )
+
+
 class OpenAIAPI(ModelAPI):
     def __init__(
         self,
@@ -263,6 +279,23 @@ class OpenAIAPI(ModelAPI):
             raise ValueError("responses_phase must be a bool")
         self.responses_phase: bool = responses_phase
 
+        # an Azure AD credential passed as a model arg is the only one used (see
+        # `_apply_api_key_overrides()`, which the super constructor calls)
+        self.token_provider: Callable[[], str | Awaitable[str]] | None = None
+        if self.is_azure() and "azure_ad_token_provider" in model_args:
+            token_provider = model_args.pop("azure_ad_token_provider")
+            if token_provider is None:
+                token_provider = _unavailable_token_provider
+            elif not callable(token_provider):
+                raise PrerequisiteError(
+                    "azure_ad_token_provider must be a function that returns a token."
+                )
+            self.token_provider = token_provider
+        self._azure_ad_auth = self.is_azure() and (
+            self.token_provider is not None
+            or model_args.get("azure_ad_token") is not None
+        )
+
         # call super
         super().__init__(
             model_name=model_name,
@@ -327,8 +360,7 @@ class OpenAIAPI(ModelAPI):
             self.aws_region = resolve_bedrock_region(model_args.pop("aws_region", None))
 
         # resolve api_key, managed identity (Azure), or AWS credentials (Bedrock)
-        self.token_provider = None
-        if not self.api_key:
+        if not self.api_key and not self._azure_ad_auth:
             if self.is_azure():
                 self.api_key = resolve_api_key(
                     [AZUREAI_OPENAI_API_KEY, AZURE_OPENAI_API_KEY]
@@ -393,7 +425,8 @@ class OpenAIAPI(ModelAPI):
                 self.base_url, AZURE_OPENAI_BASE_URL_VARS, "OpenAI"
             )
 
-            # use managed identity if available, otherwise API key
+            # the client rejects more than one of api_key, azure_ad_token (in
+            # model_args) and azure_ad_token_provider
             return AsyncAzureOpenAI(
                 api_key=self.api_key,
                 azure_ad_token_provider=self.token_provider,
@@ -435,6 +468,12 @@ class OpenAIAPI(ModelAPI):
                 else NOT_GIVEN,
                 **self.model_args,
             )
+
+    @override
+    def _apply_api_key_overrides(self) -> None:
+        # a key from a hook would conflict with the caller's Azure AD credential
+        if not self._azure_ad_auth:
+            super()._apply_api_key_overrides()
 
     def initialize(self) -> None:
         super().initialize()

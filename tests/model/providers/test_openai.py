@@ -7,11 +7,12 @@ from typing import Any, cast
 import httpx2
 import openai
 import pytest
+from click.testing import CliRunner
 from openai import DefaultAsyncHttpxClient
 from test_helpers.output_cache import check_output_cache_round_trip
 from test_helpers.utils import skip_if_no_openai, skip_if_no_openai_model
 
-from inspect_ai import Task, eval
+from inspect_ai import Task, eval, eval_retry, score, task
 from inspect_ai._util.content import (
     ContentData,
     ContentDocument,
@@ -19,8 +20,10 @@ from inspect_ai._util.content import (
     ContentReasoning,
     ContentText,
 )
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.dataset._dataset import Sample
 from inspect_ai.event import ModelEvent
+from inspect_ai.log import EvalLog, list_eval_logs, read_eval_log
 from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import (
     ChatMessage,
@@ -44,6 +47,7 @@ from inspect_ai.model._openai_responses import (
     REASONING_ENCRYPTED_CONTENT,
     openai_responses_inputs,
 )
+from inspect_ai.scorer import match
 from inspect_ai.tool import ToolFunction, computer, tool
 
 
@@ -2894,3 +2898,273 @@ async def test_openai_computer_tool_result_without_screenshot() -> None:
     )
     output = await model.generate([user, output.message, error], tools=tools)
     assert output.error is None
+
+
+class _AzureRequests:
+    """Records the auth headers of requests sent to a stand-in for Azure OpenAI."""
+
+    def __init__(self, status: list[int] | None = None) -> None:
+        self.status = status or []
+        self.auth: list[tuple[str | None, str | None]] = []
+        self.headers: httpx2.Headers = httpx2.Headers()
+        self.http_client = httpx2.AsyncClient(
+            transport=httpx2.MockTransport(self._respond)
+        )
+
+    def _respond(self, request: httpx2.Request) -> httpx2.Response:
+        self.headers = request.headers
+        self.auth.append(
+            (request.headers.get("authorization"), request.headers.get("api-key"))
+        )
+        status = self.status.pop(0) if self.status else 200
+        if status != 200:
+            return httpx2.Response(status, json={"error": {"message": "expired"}})
+        return httpx2.Response(
+            200,
+            json={
+                "id": "test",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-4o",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    def model(
+        self,
+        name: str = "openai/azure/gpt-4o",
+        memoize: bool = False,
+        **model_args: Any,
+    ) -> Model:
+        return get_model(
+            name,
+            base_url="https://test.openai.azure.com",
+            memoize=memoize,
+            http_client=self.http_client,
+            max_retries=0,
+            **model_args,
+        )
+
+
+@pytest.fixture
+def azure_credentials_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No API keys in the environment, and a stand-in for managed identity."""
+    for var in (
+        "OPENAI_API_KEY",
+        "AZUREAI_OPENAI_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "AZURE_OPENAI_AD_TOKEN",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.openai.resolve_azure_token_provider",
+        lambda provider_name: lambda: "managed-identity",
+    )
+
+
+async def _azure_ad_token() -> str:
+    return "my-token"
+
+
+@pytest.mark.parametrize(
+    "credential",
+    [
+        {"azure_ad_token": "my-token"},
+        {"azure_ad_token_provider": lambda: "my-token"},
+        {"azure_ad_token_provider": _azure_ad_token},
+    ],
+    ids=["token", "provider", "async-provider"],
+)
+async def test_azure_ad_credential_is_sent(
+    azure_credentials_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    credential: dict[str, Any],
+) -> None:
+    """A caller's Azure AD credential is used rather than a key from the environment."""
+    for var in ("AZUREAI_OPENAI_API_KEY", "AZURE_OPENAI_API_KEY", "OPENAI_API_KEY"):
+        monkeypatch.setenv(var, "env-key")
+    requests = _AzureRequests()
+    async with requests.model(
+        default_headers={"x-project-id": "my-project"}, **credential
+    ) as model:
+        await model.generate("hello")
+        assert requests.headers["x-project-id"] == "my-project"
+
+        model.api.initialize()
+        await model.generate("hello")
+        assert requests.headers["x-project-id"] == "my-project"
+    assert requests.auth == [("Bearer my-token", None)] * 2
+
+
+@pytest.mark.parametrize("as_provider", [False, True])
+async def test_azure_ad_credential_is_kept_on_refresh(
+    azure_credentials_env: None, monkeypatch: pytest.MonkeyPatch, as_provider: bool
+) -> None:
+    """A key from a hook is not sent, and a provider's new token is."""
+    from inspect_ai.model._providers.openai import OpenAIAPI
+
+    monkeypatch.setattr("inspect_ai.hooks._hooks.has_api_key_override", lambda: True)
+    monkeypatch.setattr(
+        "inspect_ai.hooks._hooks.override_api_key", lambda var, value: "hook-key"
+    )
+    token = "old-token"
+    requests = _AzureRequests(status=[401])
+    async with requests.model(
+        **(
+            {"azure_ad_token_provider": lambda: token}
+            if as_provider
+            else {"azure_ad_token": token}
+        )
+    ) as model:
+        assert isinstance(model.api, OpenAIAPI)
+        with pytest.raises(openai.AuthenticationError) as ex:
+            await model.api.client.chat.completions.create(
+                model="gpt-4o", messages=[{"role": "user", "content": "hello"}]
+            )
+        token = "new-token"
+        await model.before_retry(ex.value)
+        await model.generate("hello")
+        model.api.initialize()
+        await model.generate("hello")
+    refreshed = "Bearer new-token" if as_provider else "Bearer old-token"
+    assert requests.auth == [
+        ("Bearer old-token", None),
+        (refreshed, None),
+        (refreshed, None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "credentials",
+    [
+        {"api_key": "my-key", "azure_ad_token": "my-token"},
+        {"azure_ad_token": "my-token", "azure_ad_token_provider": lambda: "my-token"},
+    ],
+    ids=["key-and-token", "token-and-provider"],
+)
+def test_azure_rejects_two_credentials(
+    azure_credentials_env: None, credentials: dict[str, Any]
+) -> None:
+    with pytest.raises(openai.OpenAIError, match="mutually exclusive"):
+        _AzureRequests().model(**credentials)
+
+
+@pytest.mark.parametrize(
+    "name,env,model_args,auth",
+    [
+        ("openai/azure/gpt-4o", {}, {}, ("Bearer managed-identity", None)),
+        (
+            "openai/azure/gpt-4o",
+            {"AZUREAI_OPENAI_API_KEY": "env-key"},
+            {"azure_ad_token": None},
+            (None, "env-key"),
+        ),
+        ("openai/azure/gpt-4o", {}, {"api_key": "my-key"}, (None, "my-key")),
+        ("openai/gpt-4o", {"OPENAI_API_KEY": "env-key"}, {}, ("Bearer env-key", None)),
+    ],
+    ids=["identity", "none-args", "explicit-key", "not-azure"],
+)
+async def test_openai_auth_without_azure_ad_credential(
+    azure_credentials_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    env: dict[str, str],
+    model_args: dict[str, Any],
+    auth: tuple[str | None, str | None],
+) -> None:
+    for var, value in env.items():
+        monkeypatch.setenv(var, value)
+    requests = _AzureRequests()
+    async with requests.model(name, **model_args) as model:
+        await model.generate("hello")
+    assert requests.auth == [auth]
+
+
+def test_azure_ad_token_provider_must_be_a_function(
+    azure_credentials_env: None,
+) -> None:
+    with pytest.raises(PrerequisiteError, match="must be a function"):
+        _AzureRequests().model(azure_ad_token_provider="my-token")
+
+
+async def test_azure_ad_token_providers_do_not_share_a_model(
+    azure_credentials_env: None,
+) -> None:
+    requests = _AzureRequests()
+    for token in ("a", "b"):
+        model = requests.model(
+            memoize=True, azure_ad_token_provider=lambda token=token: token
+        )
+        await model.generate("hello")
+    assert requests.auth == [("Bearer a", None), ("Bearer b", None)]
+
+
+@task
+def _hello_task() -> Task:
+    return Task(dataset=[Sample(input="hello", target="ok")])
+
+
+@pytest.fixture
+def azure_requests(
+    azure_credentials_env: None, monkeypatch: pytest.MonkeyPatch
+) -> _AzureRequests:
+    """Records the requests of models that an eval or a retry creates."""
+    requests = _AzureRequests()
+    monkeypatch.setenv("AZUREAI_OPENAI_API_KEY", "env-key")
+    monkeypatch.setenv("AZUREAI_OPENAI_BASE_URL", "https://test.openai.azure.com")
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.openai.DefaultAsyncHttpxClient",
+        lambda **kwargs: httpx2.AsyncClient(
+            transport=httpx2.MockTransport(requests._respond)
+        ),
+    )
+    return requests
+
+
+def _eval_with_token_provider(log_dir: Path) -> EvalLog:
+    return eval(
+        _hello_task(),
+        model="openai/azure/gpt-4o",
+        model_args={"azure_ad_token_provider": lambda: "my-token"},
+        log_dir=str(log_dir),
+    )[0]
+
+
+@pytest.mark.parametrize("command", [False, True])
+def test_retry_without_azure_ad_token_provider_sends_no_request(
+    azure_requests: _AzureRequests, tmp_path: Path, command: bool
+) -> None:
+    """A model created from a log doesn't fall back to another credential."""
+    from inspect_ai._cli.eval import eval_retry_command
+
+    azure_requests.status = [401]
+    log = _eval_with_token_provider(tmp_path / "eval")
+    assert log.status == "error"
+
+    retry_dir = str(tmp_path / "retry")
+    if command:
+        CliRunner().invoke(eval_retry_command, [log.location, "--log-dir", retry_dir])
+    else:
+        eval_retry(log, log_dir=retry_dir)
+    retried = read_eval_log(list_eval_logs(retry_dir)[0])
+    assert retried.status == "error"
+    assert retried.error is not None
+    assert "azure_ad_token_provider is None" in retried.error.message
+    assert azure_requests.auth == [("Bearer my-token", None)]
+
+
+def test_log_with_azure_ad_token_provider_can_be_scored(
+    azure_requests: _AzureRequests, tmp_path: Path
+) -> None:
+    """A scorer that doesn't call the model doesn't need its credential."""
+    log = _eval_with_token_provider(tmp_path)
+    scored = score(log, match())
+    assert scored.results is not None
+    assert scored.results.scores[0].metrics["accuracy"].value == 1
+    assert azure_requests.auth == [("Bearer my-token", None)]
