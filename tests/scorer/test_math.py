@@ -488,6 +488,32 @@ def test_percentage_mismatches_stay_incorrect(answer: str, target: str) -> None:
     assert _score_answer(answer, (target,)).status == "incorrect"
 
 
+@pytest.mark.parametrize(
+    ("answer", "target", "status"),
+    [
+        ("-(5.6%)", "-0.056", "correct"),
+        ("-(5.6%)", "0.056", "incorrect"),
+        (r"33\frac{1}{3}\%", "0.333333333333", "correct"),
+        ("5.6%*2", "0.112", "correct"),
+        ("5.6%*2", "0.113", "incorrect"),
+        # Percent signs on both sides can cancel out.
+        ("14/250*100%", "5.6%", "correct"),
+        ("14/250*100%", "5.7%", "incorrect"),
+        ("(5.6%)^2", "5.6%*5.6%", "correct"),
+        # Percentages in sums, quotients and powers are not evaluated.
+        ("0.05601+(0%)", "5.6%", "incorrect"),
+        ("0%/2", "1%*1%*1%*1%*1%*1%", "incorrect"),
+        ("5.6/(25%+25%)%", "14/125", "correct"),
+        ("5.6/(50%+25%)%", "5.6/0.75/100", "correct"),
+        (r"10\%+5.6\%", "0.057", "incorrect"),
+        ("0/(2-2)%", "0", "incorrect"),
+    ],
+)
+def test_percentages_in_expressions(answer: str, target: str, status: str) -> None:
+    assert _score_answer(answer, (target,)).status == status
+    assert _score_answer(target, (answer,)).status == status
+
+
 def test_percentage_is_removed_before_latex_parser(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
