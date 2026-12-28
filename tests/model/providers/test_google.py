@@ -2,7 +2,7 @@ import asyncio
 import base64
 import hashlib
 import json
-import time
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, NamedTuple
@@ -4578,19 +4578,24 @@ async def test_google_oauth_concurrent_refresh_single_flight() -> None:
 @pytest.mark.anyio
 async def test_google_oauth_refresh_cancellable() -> None:
     """A cancelled waiter must not be shielded until the refresh thread finishes."""
+    release = threading.Event()
 
-    class _SlowCreds(_FakeCreds):
+    class _BlockedCreds(_FakeCreds):
         def refresh(self, request: Any) -> None:
-            time.sleep(2)
+            release.wait(timeout=30)
             super().refresh(request)
 
-    creds = _SlowCreds(valid=False)
+    creds = _BlockedCreds(valid=False)
     api = _adc_api(creds)
-    start = time.monotonic()
-    with pytest.raises(TimeoutError):
-        with anyio.fail_after(0.1):
-            await api._ensure_oauth_token()
-    assert time.monotonic() - start < 1.0
+    try:
+        with pytest.raises(TimeoutError):
+            with anyio.fail_after(0.1):
+                await api._ensure_oauth_token()
+        # The refresh cannot finish until `release` is set, so a waiter that
+        # returned here was not shielded until the refresh thread finished.
+        assert creds.refresh_calls == 0
+    finally:
+        release.set()
 
 
 @pytest.mark.anyio
