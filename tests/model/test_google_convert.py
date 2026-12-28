@@ -53,6 +53,11 @@ from inspect_ai.model._chat_message import (
     ChatMessageTool,
     ChatMessageUser,
 )
+from inspect_ai.model._google_parts import (
+    ServerToolCallPart,
+    ServerToolResponsePart,
+    parts_to_inspect_content,
+)
 from inspect_ai.model._model_output import ModelOutput
 from inspect_ai.model._providers.google import (
     completion_choice_from_candidate,
@@ -1281,6 +1286,44 @@ async def test_streamed_turn_without_a_later_result_is_a_message_per_chunk(
         Content(role="model", parts=[Part(text="Two")]),
     ]
     assert len(await _read_history(reader, contents)) == 3
+
+
+def test_pairing_searches_that_share_an_id_is_linear() -> None:
+    """The bridge pairs a client's parts on the event loop all samples share."""
+    comparisons = 0
+
+    class CountedId(str):
+        def __eq__(self, other: object) -> bool:
+            nonlocal comparisons
+            comparisons += 1
+            return super().__eq__(other)
+
+        __hash__ = str.__hash__
+
+    def work(n: int) -> int:
+        nonlocal comparisons
+        search = "GOOGLE_SEARCH_WEB"
+        calls = [
+            ServerToolCallPart(id=CountedId("a"), tool_type=search, args={}, wire={})
+            for _ in range(n)
+        ]
+        responses = [
+            ServerToolResponsePart(
+                id=CountedId("a"), tool_type=search, response={"r": i}, wire={}
+            )
+            for i in range(n)
+        ]
+        comparisons = 0
+        content = parts_to_inspect_content([*calls, *responses]).content
+        assert [c.result for c in content if isinstance(c, ContentToolUse)] == [
+            f'{{"r": {i}}}' for i in range(n)
+        ]
+        return comparisons
+
+    small, large = work(16), work(128)
+    assert small > 0
+    # linear is 8x; scanning the responses for each call is 64x
+    assert large <= 12 * small, (small, large)
 
 
 def test_streamed_turn_that_starts_a_history_follows_a_user_message() -> None:

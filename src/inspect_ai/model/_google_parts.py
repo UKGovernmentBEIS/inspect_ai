@@ -10,6 +10,7 @@ google-genai is an optional dependency, so it is not imported at module level.
 
 import base64
 import json
+from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
@@ -412,6 +413,12 @@ def _server_tool_results(parts: Sequence[GooglePart]) -> dict[int, int]:
     accepts the code without its result.
     """
     results: dict[int, int] = {}
+    # by id and tool type, so that pairing a batch is linear
+    responses: defaultdict[tuple[str | None, str | None], deque[int]]
+    responses = defaultdict(deque)
+    for i, part in enumerate(parts):
+        if isinstance(part, ServerToolResponsePart):
+            responses[part.id, part.tool_type].append(i)
     for i, part in enumerate(parts):
         if isinstance(part, ExecutableCodePart) and i + 1 < len(parts):
             result = parts[i + 1]
@@ -420,16 +427,14 @@ def _server_tool_results(parts: Sequence[GooglePart]) -> dict[int, int]:
             ):
                 results[i] = i + 1
         elif isinstance(part, ServerToolCallPart):
-            for j in range(i + 1, len(parts)):
-                response = parts[j]
-                if (
-                    isinstance(response, ServerToolResponsePart)
-                    and response.id == part.id
-                    and response.tool_type in (part.tool_type, None)
-                    and j not in results.values()
-                ):
-                    results[i] = j
-                    break
+            # a response without a type can answer a call of any type
+            queues = [responses[part.id, part.tool_type], responses[part.id, None]]
+            for queue in queues:
+                while queue and queue[0] < i:
+                    queue.popleft()
+            if any(queues):
+                first = min(filter(None, queues), key=lambda queue: queue[0])
+                results[i] = first.popleft()
     return results
 
 
