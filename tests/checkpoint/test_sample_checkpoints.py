@@ -499,13 +499,10 @@ async def test_delete_sample_checkpoints_dir(tmp_path: Path) -> None:
         ),
     )
 
-    log_location = str(tmp_path / "a.eval")
-    await delete_sample_checkpoints_dir(eval_dir, "s", 0, log_location=log_location)
+    await delete_sample_checkpoints_dir(eval_dir, "s", 0)
 
     assert not Path(sample_dir).exists()
-    await delete_sample_checkpoints_dir(  # idempotent
-        eval_dir, "s", 0, log_location=log_location
-    )
+    await delete_sample_checkpoints_dir(eval_dir, "s", 0)  # idempotent
 
 
 async def test_delete_eval_checkpoints_dir(
@@ -711,9 +708,7 @@ async def test_ensure_after_delete_recreates_sample_dir(tmp_path: Path) -> None:
             checkpoint_id=1, trigger="turn", turn=1, host=_info("snap-1")
         ),
     )
-    await delete_sample_checkpoints_dir(
-        eval_dir, "s", 0, log_location=str(tmp_path / "a.eval")
-    )
+    await delete_sample_checkpoints_dir(eval_dir, "s", 0)
 
     assert await ensure_sample_checkpoints_dir(eval_dir, "s", 0) == sample_dir
     assert list(Path(sample_dir).iterdir()) == []
@@ -842,9 +837,7 @@ async def test_delete_sample_checkpoints_dir_refuses_link(tmp_path: Path) -> Non
     _symlink(eval_dir / "s__0", outside)
 
     with pytest.raises(UnsafePathError, match="Refusing to delete"):
-        await delete_sample_checkpoints_dir(
-            str(eval_dir), "s", 0, log_location=str(tmp_path / "a.eval")
-        )
+        await delete_sample_checkpoints_dir(str(eval_dir), "s", 0)
     assert (outside / "ckpt-00001.json").exists()
 
 
@@ -856,9 +849,7 @@ async def test_delete_sample_checkpoints_dir_refuses_file_at_sample_dir(
     (eval_dir / "s__0").write_text("keep")
 
     with pytest.raises(UnsafePathError, match="Refusing to delete"):
-        await delete_sample_checkpoints_dir(
-            str(eval_dir), "s", 0, log_location=str(tmp_path / "a.eval")
-        )
+        await delete_sample_checkpoints_dir(str(eval_dir), "s", 0)
     assert (eval_dir / "s__0").read_text() == "keep"
 
 
@@ -878,9 +869,7 @@ async def test_delete_sample_checkpoints_dir_refuses_linked_eval_dir(
     with pytest.raises(
         UnsafePathError, match=f"Refusing to delete .*{re.escape(str(eval_dir))}"
     ):
-        await delete_sample_checkpoints_dir(
-            str(eval_dir), "s", 0, log_location=str(tmp_path / "a.eval")
-        )
+        await delete_sample_checkpoints_dir(str(eval_dir), "s", 0)
     with pytest.raises(UnsafePathError, match="Refusing to delete"):
         await delete_eval_checkpoints_dir(str(eval_dir))
     assert (outside / "s__0" / "ckpt-00001.json").exists()
@@ -896,9 +885,7 @@ async def test_delete_removes_inner_links_not_their_targets(tmp_path: Path) -> N
     _symlink(sample_dir / "ckpt-00001.json", outside / "ckpt-00001.json")
     _symlink(sample_dir / "restic", outside)
 
-    await delete_sample_checkpoints_dir(
-        str(eval_dir), "s", 0, log_location=str(tmp_path / "a.eval")
-    )
+    await delete_sample_checkpoints_dir(str(eval_dir), "s", 0)
 
     assert not sample_dir.exists()
     assert (outside / "ckpt-00001.json").read_text() == "{}"
@@ -971,9 +958,7 @@ async def test_delete_does_not_descend_into_directory_links(
     monkeypatch.setattr(module.shutil, "rmtree", recording_rmtree)
 
     if entry == "sample":
-        await delete_sample_checkpoints_dir(
-            str(eval_dir), "s", 0, log_location=str(tmp_path / "a.eval")
-        )
+        await delete_sample_checkpoints_dir(str(eval_dir), "s", 0)
         expected = "restic/junction/ckpt-00002.json"
     else:
         await delete_eval_checkpoints_dir(str(eval_dir))
@@ -1030,9 +1015,7 @@ async def test_delete_unlinks_checkpoint_files_newest_first(
     monkeypatch.setattr(module.shutil, "rmtree", recording_rmtree)
 
     if level == "sample":
-        await delete_sample_checkpoints_dir(
-            str(eval_dir), "s", 0, log_location=str(tmp_path / "a.eval")
-        )
+        await delete_sample_checkpoints_dir(str(eval_dir), "s", 0)
         expected = ["ckpt-00003.json", "ckpt-00001.json", "rmtree"]
     else:
         await delete_eval_checkpoints_dir(str(eval_dir))
@@ -1044,27 +1027,20 @@ async def test_delete_unlinks_checkpoint_files_newest_first(
     assert outside.read_text() == "{}"
 
 
-@pytest.mark.parametrize("log_name", ["x.eval", "..eval"])
-async def test_local_delete_leaves_staging_alone(tmp_path: Path, log_name: str) -> None:
-    """Deleting a local sample dir neither computes nor clears staging.
+async def test_local_delete_leaves_staging_alone(tmp_path: Path) -> None:
+    """Deleting a local sample dir does not clear staging.
 
-    Staging belongs to S3 destinations only, so a log name with no usable
-    staging name (``.``) does not stop the delete.
+    Staging belongs to S3 destinations only.
     """
     eval_dir = tmp_path / "x.checkpoints"
     sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
     (sample_dir / "ckpt-00001.json").write_text("{}")
-    log_location = str(tmp_path / log_name)
-    staging = None
-    if log_name == "x.eval":
-        staging = Path(staging_dir_module.sample_staging_dir(log_location, "s", 0))
-        staging.mkdir(parents=True)
+    staging = Path(staging_dir_module.sample_staging_dir(str(eval_dir), "s", 0))
+    staging.mkdir(parents=True)
 
-    await delete_sample_checkpoints_dir(
-        str(eval_dir), "s", 0, log_location=log_location
-    )
+    await delete_sample_checkpoints_dir(str(eval_dir), "s", 0)
     assert not sample_dir.exists()
-    assert staging is None or staging.is_dir()
+    assert staging.is_dir()
 
 
 @pytest.mark.parametrize("slot", ["in_sample", "sample"])
@@ -1083,16 +1059,12 @@ async def test_delete_removes_junction_not_its_target(
     sample_dir = Path(await ensure_sample_checkpoints_dir(str(eval_dir), "s", 0))
     if slot == "in_sample":
         _winapi.CreateJunction(str(outside), str(sample_dir / "restic"))
-        await delete_sample_checkpoints_dir(
-            str(eval_dir), "s", 0, log_location=str(tmp_path / "a.eval")
-        )
+        await delete_sample_checkpoints_dir(str(eval_dir), "s", 0)
         assert not sample_dir.exists()
     else:
         _winapi.CreateJunction(str(outside), str(eval_dir / "t__0"))
         with pytest.raises(UnsafePathError, match="Refusing to delete"):
-            await delete_sample_checkpoints_dir(
-                str(eval_dir), "t", 0, log_location=str(tmp_path / "a.eval")
-            )
+            await delete_sample_checkpoints_dir(str(eval_dir), "t", 0)
         await delete_eval_checkpoints_dir(str(eval_dir))
         assert not eval_dir.exists()
     assert (outside / "ckpt-00001.json").read_text() == "{}"
@@ -1219,7 +1191,7 @@ async def test_file_uri_eval_dir_keeps_sample_id_literal(
     assert found is not None and found.checkpoint_id == 1
     before = _tree(tmp_path)
 
-    await delete_sample_checkpoints_dir(eval_uri, sample_id, 1, log_location=log_uri)
+    await delete_sample_checkpoints_dir(eval_uri, sample_id, 1)
 
     assert not literal.exists()
     after = _tree(tmp_path)

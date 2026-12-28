@@ -38,3 +38,9 @@ def create_checkpointer(
         resume_checkpoint=resume_checkpoint,
         eval_checkpoints_dir=eval_checkpoints_dir,
     )
+
+
+async def cleanup_checkpointer_staging(setup: CheckpointerSetup) -> None:
+    """Remove the sample staging dir at teardown, if any."""
+    if isinstance(setup, _CheckpointerSetup):
+        await setup.cleanup_staging()

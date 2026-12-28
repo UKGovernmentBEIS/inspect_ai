@@ -167,11 +167,35 @@ jobs:
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
           fail() { echo "::error::$1"; exit 1; }
-          shopt -s nullglob
-          # Absolute: npm reads a bare `dir/file.tgz` as a GitHub shorthand.
-          TARBALLS=("$PWD"/npm-package/*.tgz)
+          shopt -s nullglob dotglob
+          TARBALLS=(npm-package/*.tgz)
           [ ${#TARBALLS[@]} -eq 1 ] || fail "Expected one package tarball, found ${#TARBALLS[@]}"
-          MANIFEST=$(tar -xOzf "${TARBALLS[0]}" package/package.json)
+          ENTRIES=(npm-package/*)
+          [ ${#ENTRIES[@]} -eq 1 ] || fail "Expected only the package tarball in the artifact, found ${#ENTRIES[@]} entries"
+          [ -f "${TARBALLS[0]}" ] && [ ! -L "${TARBALLS[0]}" ] || fail "The package tarball is not a regular file"
+          # Check and publish a copy at a path the workflow chooses, so the
+          # artifact's file name never reaches $GITHUB_OUTPUT or npm. Absolute:
+          # npm reads a bare `dir/file.tgz` as a GitHub shorthand.
+          TARBALL="$RUNNER_TEMP/log-viewer.tgz"
+          cp -- "${TARBALLS[0]}" "$TARBALL"
+          # npm drops each member's first path component when it reads the
+          # tarball, so package/package.json must be the only manifest in it.
+          # A file, not $(...), keeps an empty last member name.
+          MEMBERS=$(mktemp)
+          trap 'rm -f "$MEMBERS"' EXIT
+          tar -tzf "$TARBALL" > "$MEMBERS"
+          BAD=$(awk '
+            !/^package\// { print "Tarball member outside package/: " $0; exit }
+            /(^|\/)\.\.(\/|$)/ { print "Tarball member with a .. component: " $0; exit }
+            seen[$0]++ { print "Duplicate tarball member: " $0; exit }
+            /(^|\/)package\.json\/?$/ && $0 != "package/package.json" {
+              print "Unexpected package.json in tarball: " $0; exit
+            }' "$MEMBERS")
+          [ -z "$BAD" ] || fail "$BAD"
+          MANIFEST=$(tar -xOzf "$TARBALL" package/package.json)
+          # Only the workflow chooses the registry and dist-tag.
+          SETTINGS=$(jq 'has("publishConfig") or has("tag")' <<< "$MANIFEST")
+          [ "$SETTINGS" = false ] || fail "package.json must not set publishConfig or tag"
           NAME=$(jq -r .name <<< "$MANIFEST")
           VERSION=$(jq -r .version <<< "$MANIFEST")
           [ "$NAME" = "@meridianlabs/log-viewer" ] || fail "Unexpected package name '$NAME'"
@@ -182,7 +206,7 @@ jobs:
             [ "$VERSION" = "$TAG" ] || fail "Package version '$VERSION' does not match release tag '$TAG'"
           fi
           {
-            echo "tarball=${TARBALLS[0]}"
+            echo "tarball=$TARBALL"
             echo "name=$NAME"
             echo "version=$VERSION"
           } >> "$GITHUB_OUTPUT"
@@ -201,8 +225,25 @@ jobs:
             echo "published=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # npm reads the tarball with its own reader, so publish only if its
+      # dry-run reports the name and version checked above. The scoped
+      # registry flag takes precedence over a scoped registry in publishConfig,
+      # as --registry does over a plain one.
       - name: Publish to NPM
         if: ${{ steps.npm-version.outputs.published != 'true' }}
         env:
           TARBALL: ${{ steps.package.outputs.tarball }}
-        run: npm publish "$TARBALL" --ignore-scripts --access public ${{ inputs.prerelease && '--tag beta' || '' }}
+          NAME: ${{ steps.package.outputs.name }}
+          VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          set -o pipefail
+          publish() {
+            npm publish "$TARBALL" --ignore-scripts --access public --registry https://registry.npmjs.org/ \
+              --@meridianlabs:registry=https://registry.npmjs.org/ ${{ inputs.prerelease && '--tag beta' || '' }} "$@"
+          }
+          READ=$(publish --dry-run --json | jq -r 'to_entries | map("\(.value.name)@\(.value.version)") | join(" ")')
+          if [ "$READ" != "$NAME@$VERSION" ]; then
+            echo "::error::npm reads '$READ' from the tarball, expected '$NAME@$VERSION'"
+            exit 1
+          fi
+          publish

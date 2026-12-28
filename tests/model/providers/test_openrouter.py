@@ -1,15 +1,26 @@
-"""Tests for the OpenRouter provider's Anthropic prompt-caching support."""
+"""Tests for the OpenRouter provider.
+
+Covers Anthropic prompt caching, reasoning replay, sticky session routing, and
+errors returned in a 200 response.
+"""
 
 import json
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable, Coroutine
 
+import httpx2
 import pytest
+from openai import DefaultAsyncHttpxClient
 
+from inspect_ai.model import Model, get_model
 from inspect_ai.model._generate_config import GenerateConfig
+from inspect_ai.model._model import RetryDecision
 from inspect_ai.model._model_call import ModelCall
-from inspect_ai.model._model_output import ModelOutput, ModelUsage
+from inspect_ai.model._model_output import ModelOutput, ModelUsage, StopDetails
+from inspect_ai.model._openai import OpenAIResponseError
 from inspect_ai.model._providers.openrouter import (
     OpenRouterAPI,
+    OpenRouterError,
     _add_anthropic_cache_markers,
     _apply_cache_creation_usage,
 )
@@ -1028,3 +1039,487 @@ async def test_converted_stream_error_usage_attributed_to_served_model(
         assert served[0].usage == output.usage
     finally:
         await api.aclose()
+
+
+# -- Errors in a 200 response ---------------------------------------------------
+
+
+def _completion(
+    content: str = "ok",
+    finish_reason: str = "stop",
+    error: Any = None,
+) -> dict[str, Any]:
+    choice: dict[str, Any] = {
+        "index": 0,
+        "finish_reason": finish_reason,
+        "message": {"role": "assistant", "content": content},
+    }
+    if error is not None:
+        choice["error"] = error
+    return {
+        "id": "gen-1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "openai/gpt-4o",
+        "choices": [choice],
+        "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+    }
+
+
+def _response_with_choice_error(code: int) -> dict[str, Any]:
+    """A mid-generation failure: the error sits on the choice, beside partial text."""
+    return _completion(
+        content="partial",
+        finish_reason="error",
+        error={
+            "code": code,
+            "message": "openai/gpt-4o is temporarily rate-limited upstream",
+            "metadata": {"provider_name": "OpenAI"},
+        },
+    )
+
+
+def _raised(api: OpenRouterAPI, response: dict[str, Any]) -> BaseException:
+    with pytest.raises(Exception) as excinfo:
+        api.on_response(response)
+    return excinfo.value
+
+
+def test_on_response_choice_error_429_retries_as_rate_limit() -> None:
+    api = _make_api("openai/gpt-4o")
+    ex = _raised(api, _response_with_choice_error(429))
+    assert isinstance(ex, OpenAIResponseError)
+    assert api.should_retry(ex) == RetryDecision.rate_limit()
+
+
+@pytest.mark.parametrize("code", [408, 500, 502, 504])
+def test_on_response_choice_error_server_codes_retry_as_transient(code: int) -> None:
+    api = _make_api("openai/gpt-4o")
+    ex = _raised(api, _response_with_choice_error(code))
+    assert isinstance(ex, OpenAIResponseError)
+    assert api.should_retry(ex) == RetryDecision.transient()
+
+
+def test_on_response_choice_error_400_raises_without_retry() -> None:
+    api = _make_api("openai/gpt-4o")
+    ex = _raised(api, _response_with_choice_error(400))
+    assert isinstance(ex, OpenRouterError)
+    assert api.should_retry(ex) == RetryDecision.no()
+
+
+def test_openrouter_error_str_includes_message() -> None:
+    assert str(OpenRouterError({"code": 400, "message": "bad"})) == "Error 400 - bad"
+    with_metadata = OpenRouterError(
+        {"code": 400, "message": "bad", "metadata": {"raw": "x"}}
+    )
+    assert str(with_metadata) == 'Error 400 - bad\n{\n  "raw": "x"\n}'
+
+
+def test_on_response_top_level_error_wins_over_choice_error() -> None:
+    api = _make_api("openai/gpt-4o")
+    response = _response_with_choice_error(429) | {
+        "error": {"code": 400, "message": "bad"}
+    }
+    assert isinstance(_raised(api, response), OpenRouterError)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        "upstream exploded",
+        {"message": "boom"},
+        {"code": 502},
+        {"code": True, "message": "boom"},
+        None,
+        {},
+    ],
+    ids=["string", "no-code", "no-message", "bool-code", "none", "empty"],
+)
+def test_on_response_ignores_malformed_choice_error(error: Any) -> None:
+    response = _completion(content="partial", finish_reason="stop")
+    response["choices"][0]["error"] = error
+    _make_api("openai/gpt-4o").on_response(response)
+
+
+@pytest.mark.parametrize(
+    "error",
+    ["upstream exploded", {"code": True, "message": "boom"}, None],
+    ids=["string", "bool-code", "none"],
+)
+def test_on_response_finish_reason_error_without_usable_error_retries_as_transient(
+    error: Any,
+) -> None:
+    api = _make_api("openai/gpt-4o")
+    response = _completion(content="partial", finish_reason="error", error=error)
+    ex = _raised(api, response)
+    assert isinstance(ex, OpenAIResponseError)
+    assert api.should_retry(ex) == RetryDecision.transient()
+
+
+def test_on_response_accepts_normal_completion() -> None:
+    _make_api("openai/gpt-4o").on_response(_completion())
+
+
+async def test_generate_retries_choice_error_and_returns_next_completion() -> None:
+    responses = [_response_with_choice_error(429), _completion("ok")]
+    requests: list[httpx2.Request] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(200, json=responses[len(requests) - 1])
+
+    model = get_model(
+        "openrouter/openai/gpt-4o",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
+        memoize=False,
+    )
+    output = await model.generate("hello", config=GenerateConfig(max_retries=1))
+
+    assert len(requests) == 2
+    assert output.completion == "ok"
+
+
+def _chunk(response: dict[str, Any], choice: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": response["id"],
+        "object": "chat.completion.chunk",
+        "created": response["created"],
+        "model": response["model"],
+        "choices": [choice],
+    }
+
+
+def _sse(chunks: list[dict[str, Any]]) -> httpx2.Response:
+    body = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+    body += "data: [DONE]\n\n"
+    return httpx2.Response(
+        200, headers={"content-type": "text/event-stream"}, content=body.encode()
+    )
+
+
+def _streamed(response: dict[str, Any]) -> httpx2.Response:
+    """Stream a completion's choice, including any error, in a single chunk."""
+    choice = response["choices"][0]
+    return _sse(
+        [
+            _chunk(
+                response,
+                {k: v for k, v in choice.items() if k != "message"}
+                | {"delta": choice["message"]},
+            )
+        ]
+    )
+
+
+def _streamed_error_on_last_chunk(response: dict[str, Any]) -> httpx2.Response:
+    """Stream the partial text first, then the finish reason alone."""
+    choice = response["choices"][0]
+    return _sse(
+        [
+            _chunk(
+                response,
+                {"index": 0, "finish_reason": None, "delta": choice["message"]},
+            ),
+            _chunk(
+                response,
+                {k: v for k, v in choice.items() if k != "message"}
+                | {"delta": {"content": ""}},
+            ),
+        ]
+    )
+
+
+def _streaming_model(
+    handler: Callable[[httpx2.Request], Coroutine[None, None, httpx2.Response]],
+    stream: bool = True,
+) -> Model:
+    return get_model(
+        "openrouter/openai/gpt-4o",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
+        stream=stream,
+        memoize=False,
+    )
+
+
+async def test_generate_streamed_retries_choice_error_and_returns_next_completion() -> (
+    None
+):
+    responses = [_response_with_choice_error(429), _completion("ok")]
+    requests: list[httpx2.Request] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return _streamed(responses[len(requests) - 1])
+
+    output = await _streaming_model(handler).generate(
+        "hello", config=GenerateConfig(max_retries=1)
+    )
+
+    assert len(requests) == 2
+    assert output.completion == "ok"
+
+
+async def test_generate_streamed_choice_error_400_raises_without_retry() -> None:
+    requests: list[httpx2.Request] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return _streamed(_response_with_choice_error(400))
+
+    with pytest.raises(OpenRouterError):
+        await _streaming_model(handler).generate(
+            "hello", config=GenerateConfig(max_retries=1)
+        )
+
+    assert len(requests) == 1
+
+
+async def test_generate_streamed_finish_reason_error_without_error_retries() -> None:
+    responses = [
+        _streamed_error_on_last_chunk(
+            _completion(content="partial", finish_reason="error")
+        ),
+        _streamed(_completion("ok")),
+    ]
+    requests: list[httpx2.Request] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return responses[len(requests) - 1]
+
+    output = await _streaming_model(handler).generate(
+        "hello", config=GenerateConfig(max_retries=1)
+    )
+
+    assert len(requests) == 2
+    assert output.completion == "ok"
+
+
+async def test_generate_streamed_top_level_error_chunk_retries() -> None:
+    """OpenRouter's documented mid-stream error: a top-level `error` on the last chunk."""
+    response = _completion(content="partial")
+    error_chunk = _chunk(
+        response, {"index": 0, "finish_reason": "error", "delta": {"content": ""}}
+    ) | {"error": {"code": 429, "message": "Rate limit exceeded"}}
+    responses = [
+        _sse(
+            [
+                _chunk(
+                    response,
+                    {
+                        "index": 0,
+                        "finish_reason": None,
+                        "delta": response["choices"][0]["message"],
+                    },
+                ),
+                error_chunk,
+            ]
+        ),
+        _streamed(_completion("ok")),
+    ]
+    requests: list[httpx2.Request] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return responses[len(requests) - 1]
+
+    output = await _streaming_model(handler).generate(
+        "hello", config=GenerateConfig(max_retries=1)
+    )
+
+    assert len(requests) == 2
+    assert output.completion == "ok"
+
+
+_GEMINI_BLOCK = "Gemini blocked the request: PROHIBITED_CONTENT"
+
+
+def _gemini_model(
+    handler: Callable[[httpx2.Request], Coroutine[None, None, httpx2.Response]],
+) -> Model:
+    return get_model(
+        "openrouter/google/gemini-3.1-flash-lite",
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
+        memoize=False,
+    )
+
+
+async def test_generate_gemini_content_block_scorable_in_eval(tmp_path: Path) -> None:
+    """HTTP 200 code-400 Gemini block becomes a scorable content_filter output."""
+    from inspect_ai import Task, eval_async
+    from inspect_ai.dataset import Sample
+    from inspect_ai.event._model import ModelEvent
+    from inspect_ai.scorer import includes
+
+    requests: list[httpx2.Request] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(
+            200, json={"error": {"code": 400, "message": _GEMINI_BLOCK}}
+        )
+
+    async with _gemini_model(handler) as model:
+        logs = await eval_async(
+            Task(
+                dataset=[Sample(input="hello", target="PROHIBITED_CONTENT")],
+                scorer=includes(),
+            ),
+            model=model,
+            max_retries=1,
+            log_dir=str(tmp_path),
+        )
+
+    assert len(requests) == 1
+    assert logs[0].status == "success"
+    assert logs[0].samples is not None
+    sample = logs[0].samples[0]
+    assert sample.error is None
+    assert sample.output.stop_reason == "content_filter"
+    assert sample.output.completion == _GEMINI_BLOCK
+    assert sample.output.choices[0].stop_details == StopDetails(
+        type="refusal", explanation=_GEMINI_BLOCK
+    )
+    assert sample.output.model == "google/gemini-3.1-flash-lite"
+    assert sample.scores is not None and sample.scores["includes"].value == "C"
+    event = next(e for e in sample.events if isinstance(e, ModelEvent))
+    assert event.error is None
+    assert event.call is not None and event.call.error is True
+    assert event.call.response is not None
+    assert event.call.response["error"] == {"code": 400, "message": _GEMINI_BLOCK}
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"error": {"code": 400, "message": "Invalid request"}},
+        {"error": {"code": 403, "message": _GEMINI_BLOCK}},
+        {"error": {"code": 400, "message": "Gemini blocked the request: OTHER"}},
+        _completion(
+            "partial",
+            finish_reason="error",
+            error={"code": 400, "message": _GEMINI_BLOCK},
+        ),
+    ],
+)
+async def test_generate_other_openrouter_errors_still_raise(
+    response: dict[str, Any],
+) -> None:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json=response)
+
+    async with _gemini_model(handler) as model:
+        with pytest.raises(OpenRouterError):
+            await model.generate("hello", config=GenerateConfig(max_retries=1))
+
+
+@pytest.mark.parametrize("tokens", [None, 12])
+async def test_gemini_block_usage(tokens: int | None) -> None:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        body: dict[str, Any] = {"error": {"code": 400, "message": _GEMINI_BLOCK}}
+        if tokens is not None:
+            body["usage"] = {
+                "prompt_tokens": tokens,
+                "completion_tokens": 0,
+                "total_tokens": tokens,
+            }
+        return httpx2.Response(200, json=body)
+
+    async with _gemini_model(handler) as model:
+        output = await model.generate("hello", config=GenerateConfig(max_retries=1))
+    assert output._rejection is (tokens is None)
+    if tokens is not None:
+        assert output.usage is not None and output.usage.input_tokens == tokens
+
+
+# -- Reported cost ---------------------------------------------------------------
+
+
+def _usage_with(**fields: Any) -> dict[str, Any]:
+    return {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12} | fields
+
+
+def _completion_with_usage(usage: dict[str, Any]) -> dict[str, Any]:
+    return _completion("ok") | {"usage": usage}
+
+
+def _mock_model(response: dict[str, Any]) -> Model:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json=response)
+
+    return _streaming_model(handler, stream=False)
+
+
+async def test_generate_records_reported_cost_without_server_tools() -> None:
+    model = _mock_model(_completion_with_usage(_usage_with(cost=0.00042)))
+
+    output = await model.generate("hello")
+
+    assert output.metadata is not None
+    assert output.metadata["openrouter_cost"] == 0.00042
+    assert "num_search_queries" not in output.metadata
+
+
+async def test_generate_streamed_records_reported_cost() -> None:
+    response = _completion("ok")
+    usage_chunk = _chunk(response, {}) | {
+        "choices": [],
+        "usage": _usage_with(cost=0.00042),
+    }
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        choice = response["choices"][0]
+        return _sse(
+            [
+                _chunk(
+                    response,
+                    {k: v for k, v in choice.items() if k != "message"}
+                    | {"delta": choice["message"]},
+                ),
+                usage_chunk,
+            ]
+        )
+
+    output = await _streaming_model(handler).generate("hello")
+
+    assert output.metadata is not None
+    assert output.metadata["openrouter_cost"] == 0.00042
+
+
+async def test_gemini_block_records_reported_cost() -> None:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        body = {
+            "error": {"code": 400, "message": _GEMINI_BLOCK},
+            "usage": _usage_with(cost=0.0001),
+        }
+        return httpx2.Response(200, json=body)
+
+    async with _gemini_model(handler) as model:
+        output = await model.generate("hello", config=GenerateConfig(max_retries=1))
+
+    assert output.metadata is not None
+    assert output.metadata["openrouter_cost"] == 0.0001
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        _usage_with(),
+        _usage_with(cost=None),
+        _usage_with(cost=True),
+        _usage_with(cost="0.001"),
+    ],
+    ids=["missing", "null", "bool", "string"],
+)
+async def test_generate_without_usable_cost_records_nothing(
+    usage: dict[str, Any],
+) -> None:
+    output = await _mock_model(_completion_with_usage(usage)).generate("hello")
+
+    assert "openrouter_cost" not in (output.metadata or {})

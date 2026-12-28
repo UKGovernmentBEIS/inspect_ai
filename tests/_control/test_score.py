@@ -731,11 +731,13 @@ class _CopyingSidecars:
 
     def __init__(self) -> None:
         self.copied: list[tuple[str, int]] = []
+        self.closing: list[bool] = []
 
     async def copy_monitor_state(
-        self, sample_uuid: str, attempt_number: int, store: Any
+        self, sample_uuid: str, attempt_number: int, store: Any, final: bool = False
     ) -> None:
         self.copied.append((sample_uuid, attempt_number))
+        self.closing.append(final)
         store.set("Watch:count", 3)
 
 
@@ -783,6 +785,8 @@ async def test_score_pass_copies_sidecar_monitor_state_before_scoring(
     assert row["outcome"] == "scored"
     assert active.live_state is not None
     assert sidecars.copied == [(active.live_state.uuid, 1)]
+    # scored from outside while the sample runs, so the attempt isn't closed
+    assert sidecars.closing == [False]
     assert seen["count"] == 3
 
 
@@ -790,7 +794,7 @@ class _ConflictingSidecars(_CopyingSidecars):
     """Sidecars whose copy fails because a sentinel inside Inspect keeps the same key."""
 
     async def copy_monitor_state(
-        self, sample_uuid: str, attempt_number: int, store: Any
+        self, sample_uuid: str, attempt_number: int, store: Any, final: bool = False
     ) -> None:
         from inspect_ai._sentinel._sidecar._endpoint import SentinelProxyError
 

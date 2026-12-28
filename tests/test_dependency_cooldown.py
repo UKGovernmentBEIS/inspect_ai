@@ -64,13 +64,22 @@ INSTALL_CALLS = {
             "project-install": "skip",
         },
     ],
+    ("build.yml", "log-formats"): [
+        {"versions": "locked"},
+        {
+            "versions": "hashed-requirements",
+            "requirements-file": "scripts/log-formats/requirements.txt",
+            "environment-dir": "${{ runner.temp }}/validators",
+            "package-format": "wheels-only",
+            "project-uv-settings": "ignore",
+        },
+    ],
     ("log_viewer.yml", "check-schema-and-types"): [{"versions": "locked"}],
     ("sandbox-tools-build.yml", "validate"): [{"versions": "locked"}],
     ("sync_model_data.yml", "generate"): [
         {
             "versions": "locked",
             "script": "src/inspect_ai/model/_model_data/sync_models.py",
-            "project-uv-settings": "ignore",
         }
     ],
 }
@@ -444,8 +453,7 @@ def test_pinned_uv_versions_meet_required_version() -> None:
     # Removing the local pins keeps one source of truth for the uv version per
     # install path. So, before a required-version increase, the shared
     # setup-uv action must release a uv that meets it. This test does not
-    # check that. The sync_model_data generate job also does not catch a miss:
-    # it runs uv with --no-config, so uv does not read required-version there.
+    # check that.
     pin = yaml.safe_load((WORKFLOWS / "build.yml").read_text())["env"]["UV_VERSION"]
     assert version(pin) >= version(required[1]), f"build.yml: uv {pin}"
     for workflow in [

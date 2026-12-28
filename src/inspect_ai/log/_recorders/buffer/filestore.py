@@ -8,16 +8,26 @@ import weakref
 from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass
+from functools import partial
+from io import BytesIO
 from logging import getLogger
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Annotated, Any, Literal, TypeAlias
 from urllib.parse import urlparse
 from zipfile import ZipFile
 
+import anyio
 from pydantic import BaseModel, ConfigDict, Field
 from typing_extensions import NotRequired, TypedDict, override
 
 from inspect_ai._display.core.display import TaskDisplayMetric
+from inspect_ai._util._async import tg_collect, unwrap_exception_group
+from inspect_ai._util.asyncfiles import (
+    AsyncFilesystem,
+    _run_on_fsspec_loop,
+    is_s3_filename,
+    s3_bucket_and_key,
+)
 from inspect_ai._util.constants import DEFAULT_LOG_SHARED, EVAL_LOG_FORMAT
 from inspect_ai._util.file import FileSystem, basename, dirname, filesystem, open_file
 from inspect_ai._util.json import to_json_safe, to_json_str_safe
@@ -39,6 +49,18 @@ if TYPE_CHECKING:
 
 
 logger = getLogger(__name__)
+
+
+async def _s3fs_cat(s3: Any, path: str) -> bytes:
+    """Read the whole of `path` with s3fs's own `_cat_file`.
+
+    s3fs splits `path` into bucket and key itself, so access point ARNs and
+    keys with a literal '#' or '?' read correctly. The `AsyncFilesystem` read
+    parses `path` as a URL, which mis-splits an access point ARN and drops a
+    '#' or '?' and what follows it.
+    """
+    data: bytes = await _run_on_fsspec_loop(s3, s3._cat_file(path))
+    return data
 
 
 class Segment(TypedDict):
@@ -169,6 +191,49 @@ def segments_for_sample_cursor(
 
 
 @dataclass(frozen=True)
+class _SampleCursor:
+    after_event_id: int | None
+    after_attachment_id: int | None
+    after_message_pool_id: int | None
+    after_call_pool_id: int | None
+
+    def segments(
+        self, manifest: Manifest | None, id: str | int, epoch: int
+    ) -> list[Segment] | None:
+        if manifest is None:
+            return None
+        sample = _find_sample(manifest, id, epoch)
+        if sample is None:
+            return None
+        return segments_for_sample_cursor(
+            manifest,
+            sample,
+            after_event_id=self.after_event_id,
+            after_attachment_id=self.after_attachment_id,
+            after_message_pool_id=self.after_message_pool_id,
+            after_call_pool_id=self.after_call_pool_id,
+        )
+
+    def merge(self, parts: Iterable[SampleData]) -> SampleData:
+        # A segment qualifies if *any* cursor advanced. Drop already-seen
+        # rows independently for each of the four tables.
+        data = merge_sample_data(parts)
+        events = self.after_event_id if self.after_event_id is not None else -1
+        attachments = (
+            self.after_attachment_id if self.after_attachment_id is not None else -1
+        )
+        messages = (
+            self.after_message_pool_id if self.after_message_pool_id is not None else -1
+        )
+        calls = self.after_call_pool_id if self.after_call_pool_id is not None else -1
+        data.events = [e for e in data.events if e.id > events]
+        data.attachments = [a for a in data.attachments if a.id > attachments]
+        data.message_pool = [m for m in data.message_pool if m.id > messages]
+        data.call_pool = [c for c in data.call_pool if c.id > calls]
+        return data
+
+
+@dataclass(frozen=True)
 class SegmentLocation:
     """Location of a segment zip and the member to read from it."""
 
@@ -185,6 +250,10 @@ class PendingSampleSegments:
     has_more: bool
     complete: bool
 
+
+# Match the control CLI's segment limit, leaving room for other requests
+# in AsyncFilesystem's shared 50-connection S3 pool.
+_MAX_CONCURRENT_SEGMENTS = 32
 
 MANIFEST = "manifest.json"
 SAMPLE_METADATA_IN_SUMMARY = "summary"
@@ -348,12 +417,39 @@ class SampleBufferFilestore(SampleBuffer):
         except FileNotFoundError:
             return None
 
+    async def read_manifest_async(
+        self, fs: AsyncFilesystem | None = None
+    ) -> Manifest | None:
+        """Read the manifest, returning None if the buffer disappeared."""
+        if self._local is not None:
+            return self._local.read_manifest()
+        try:
+            contents = await self._read_file(self._manifest_file(), fs)
+        except FileNotFoundError:
+            return None
+        return Manifest.model_validate_json(contents)
+
     def read_segment_data(
         self, id: int, sample_id: str | int, epoch_id: int
     ) -> SampleData:
         segment_file = f"{self._dir}{segment_name(id)}"
         with open_file(segment_file, "rb") as f:
             return segment_sample_data(f, sample_id, epoch_id)
+
+    async def read_segment_data_async(
+        self,
+        id: int,
+        sample_id: str | int,
+        epoch_id: int,
+        fs: AsyncFilesystem | None = None,
+    ) -> SampleData:
+        """Read one sample's rows from a segment zip."""
+        # A local zip can seek straight to the member without reading the
+        # other samples batched into the segment.
+        if self._fs.is_local():
+            return self.read_segment_data(id, sample_id, epoch_id)
+        contents = await self._read_file(f"{self._dir}{segment_name(id)}", fs)
+        return segment_sample_data(BytesIO(contents), sample_id, epoch_id)
 
     def read_sample_metadata(
         self,
@@ -514,62 +610,65 @@ class SampleBufferFilestore(SampleBuffer):
         after_message_pool_id: int | None = None,
         after_call_pool_id: int | None = None,
     ) -> SampleData | None:
-        # read the manifest
-        manifest = self.read_manifest()
-        if manifest is None:
-            return None
-
-        # find this sample in the manifest
-        sample = _find_sample(manifest, id, epoch)
-        if sample is None:
-            return None
-
-        segments = segments_for_sample_cursor(
-            manifest,
-            sample,
+        cursor = _SampleCursor(
             after_event_id=after_event_id,
             after_attachment_id=after_attachment_id,
             after_message_pool_id=after_message_pool_id,
             after_call_pool_id=after_call_pool_id,
         )
+        segments = cursor.segments(self.read_manifest(), id, epoch)
+        if segments is None:
+            return None
 
-        # defaults for the per-item post-filter below
-        after_event_id = after_event_id if after_event_id is not None else -1
-        after_attachment_id = (
-            after_attachment_id if after_attachment_id is not None else -1
-        )
-        after_message_pool_id = (
-            after_message_pool_id if after_message_pool_id is not None else -1
-        )
-        after_call_pool_id = (
-            after_call_pool_id if after_call_pool_id is not None else -1
-        )
-
-        # collect data from the segments
         try:
-            sample_data = merge_sample_data(
+            return cursor.merge(
                 self.read_segment_data(segment["id"], id, epoch) for segment in segments
             )
         except FileNotFoundError:
-            # the sample might complete while this is running, in which case
-            # we'll just return None
+            # The sample may have completed since we read the manifest.
             return None
 
-        # The segment-level OR-filter above includes entire segments when any
-        # cursor type has new data, so individual items already seen by the
-        # client may be included. Post-filter to exclude them.
-        sample_data.events = [e for e in sample_data.events if e.id > after_event_id]
-        sample_data.attachments = [
-            a for a in sample_data.attachments if a.id > after_attachment_id
-        ]
-        sample_data.message_pool = [
-            m for m in sample_data.message_pool if m.id > after_message_pool_id
-        ]
-        sample_data.call_pool = [
-            c for c in sample_data.call_pool if c.id > after_call_pool_id
-        ]
+    @override
+    async def get_sample_data_async(
+        self,
+        id: str | int,
+        epoch: int,
+        after_event_id: int | None = None,
+        after_attachment_id: int | None = None,
+        after_message_pool_id: int | None = None,
+        after_call_pool_id: int | None = None,
+    ) -> SampleData | None:
+        cursor = _SampleCursor(
+            after_event_id=after_event_id,
+            after_attachment_id=after_attachment_id,
+            after_message_pool_id=after_message_pool_id,
+            after_call_pool_id=after_call_pool_id,
+        )
+        async with AsyncFilesystem() as fs:
+            segments = cursor.segments(await self.read_manifest_async(fs), id, epoch)
+            if segments is None:
+                return None
 
-        return sample_data
+            limiter = anyio.CapacityLimiter(_MAX_CONCURRENT_SEGMENTS)
+
+            async def read(segment: Segment) -> SampleData:
+                async with limiter:
+                    return await self.read_segment_data_async(
+                        segment["id"], id, epoch, fs
+                    )
+
+            # A missing segment cancels sibling reads. Keep concurrent errors
+            # visible even if the missing segment failed first.
+            with unwrap_exception_group():
+                try:
+                    parts = await tg_collect(
+                        (partial(read, segment) for segment in segments),
+                        exception_group=True,
+                    )
+                except* FileNotFoundError:
+                    parts = None
+
+            return cursor.merge(parts) if parts is not None else None
 
     @override
     def get_sample_metadata(self, id: str | int, epoch: int) -> dict[str, Any] | None:
@@ -681,6 +780,16 @@ class SampleBufferFilestore(SampleBuffer):
             has_more=has_more,
             complete=sample.summary.completed or False,
         )
+
+    async def _read_file(self, path: str, fs: AsyncFilesystem | None) -> bytes:
+        if is_s3_filename(path):
+            s3 = self._fs.fs
+            if s3.split_path(path)[:2] != s3_bucket_and_key(path):
+                return await _s3fs_cat(s3, path)
+        if fs is not None:
+            return await fs.read_file(path)
+        async with AsyncFilesystem() as afs:
+            return await afs.read_file(path)
 
     def _manifest_file(self) -> str:
         return f"{self._dir}{MANIFEST}"

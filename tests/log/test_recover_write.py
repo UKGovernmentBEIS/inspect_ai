@@ -20,7 +20,7 @@ from inspect_ai._util.constants import LOG_SCHEMA_VERSION
 from inspect_ai._util.content import ContentImage
 from inspect_ai._util.error import EvalError
 from inspect_ai._util.file import filesystem
-from inspect_ai._util.hash import mm3_hash
+from inspect_ai._util.hash import content_key
 from inspect_ai._util.zipfile import zipfile_compress_kwargs
 from inspect_ai.dataset import Sample
 from inspect_ai.event import ModelEvent, SampleInitEvent, ScoreEvent
@@ -256,14 +256,14 @@ async def test_write_recovered_eval_log_keeps_genuine_references() -> None:
     """Condensed flushed and buffer samples keep their references, and literals stay literal."""
     image = "data:image/png;base64," + ("B" * 120)
     long_text = "genuine long text " * 10
-    literal = "attachment://" + mm3_hash(long_text)
-    escaped = f"{ATTACHMENT_PROTOCOL}{mm3_hash(literal)}"
-    image_ref = f"{ATTACHMENT_PROTOCOL}{mm3_hash(image)}"
-    text_ref = f"{ATTACHMENT_PROTOCOL}{mm3_hash(long_text)}"
+    literal = "attachment://" + content_key(long_text)
+    escaped = f"{ATTACHMENT_PROTOCOL}{content_key(literal)}"
+    image_ref = f"{ATTACHMENT_PROTOCOL}{content_key(image)}"
+    text_ref = f"{ATTACHMENT_PROTOCOL}{content_key(long_text)}"
     attachments = {
-        mm3_hash(image): image,
-        mm3_hash(long_text): long_text,
-        mm3_hash(literal): literal,
+        content_key(image): image,
+        content_key(long_text): long_text,
+        content_key(literal): literal,
     }
 
     def condensed_sample(id: int) -> EvalSample:

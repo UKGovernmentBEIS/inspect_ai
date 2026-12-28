@@ -29,6 +29,7 @@ from test_helpers.litellm_proxy.proxy import (
     UpstreamExchange,
     isolate_model_info,
     run_litellm_proxy,
+    shared_litellm_proxy,
     skip_if_no_litellm_proxy,
     upstream_exchange,
 )
@@ -646,8 +647,9 @@ def known_gap(
         redacted: The provider returns redacted thinking.
         checked: Replayed reasoning is compared with the response (live
             streaming runs only check that the provider accepts the turn).
-        text_with_tools: The model may write text before its tool calls
-            (Gemini 2.5 then signs the text part rather than the call).
+        text_with_tools: The model may write text before its tool calls and
+            then signs the text part rather than the call (Gemini 2.5 does,
+            Gemini 3 signs the call).
     """
     if family == "bedrock" and redacted:
         # when redacted blocks sit between signed ones, Bedrock also rejects
@@ -844,6 +846,9 @@ class LiveProvider(NamedTuple):
     gap: Gap | None = None
     """A failure specific to this deployment, for every case."""
 
+    text_with_tools: bool = False
+    """The model signs text it writes before its tool calls, not the calls."""
+
 
 AWS_ENV = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_DEFAULT_REGION")
 
@@ -888,6 +893,7 @@ LIVE_PROVIDERS = [
             "api_key": "os.environ/GOOGLE_API_KEY",
         },
         check=check_gemini_replay,
+        text_with_tools=True,
     ),
     LiveProvider(
         name="bedrock-claude-sonnet-4-5",
@@ -1055,11 +1061,12 @@ def live_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LiteLLMProx
         ]
     }
     env_vars = sorted({name for p in available for name in p.env})
-    with run_litellm_proxy(
-        tmp_path_factory.mktemp("litellm-live"),
-        config,
-        capture=True,
-        env_vars=env_vars,
+    # an xdist worker's temp directory is inside the run's, which the workers share
+    run_dir = tmp_path_factory.getbasetemp()
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        run_dir = run_dir.parent
+    with shared_litellm_proxy(
+        run_dir / "litellm-live", config, env_vars=env_vars
     ) as proxy:
         yield proxy
 
@@ -1073,7 +1080,7 @@ def _live_param(
         "tool_loop" if scenario == "redacted_tool_loop" else scenario,
         redacted=scenario == "redacted_tool_loop",
         checked=not stream,
-        text_with_tools=True,
+        text_with_tools=provider.text_with_tools,
     )
     marks: list[Any] = [
         pytest.mark.api,

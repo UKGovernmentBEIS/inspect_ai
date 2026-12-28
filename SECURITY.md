@@ -61,6 +61,8 @@ When you evaluate an adversarial model, the sandbox is the security boundary. Wi
 
 ## Disclosure
 
-We publish fixes as a GitHub security advisory on this repository and request a CVE where one applies. We will credit you by name unless you ask us not to.
+We fix most reports with an ordinary pull request and release, usually within days. The pull request and release notes describe the corrected behavior, not how to exploit it. When a vulnerability is serious enough that users need to upgrade urgently, we also publish a GitHub security advisory on this repository and request a CVE where one applies.
 
-Please keep the details private until the advisory is published.
+If you would like credit, tell us the name or handle to use and we will credit you in the pull request that fixes the issue. When the fix has no public pull request, we will credit you in the advisory or in a public follow-up.
+
+Please keep the details private until the fix is available in a stable release of each affected package (`inspect_ai` on PyPI and `@meridianlabs/log-viewer` on npm). If any part of the fix falls outside those packages, please also wait for us to confirm that part is in place.

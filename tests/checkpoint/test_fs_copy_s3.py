@@ -574,18 +574,15 @@ async def test_delete_sample_checkpoints_dir_on_s3_clears_staging(
     )
     root = f"{S3_BUCKET}/{uuid4().hex}"
     eval_dir = f"{root}/a.checkpoints"
-    log_location = f"{root}/a.eval"
     sibling = f"{eval_dir}/s2__1/ckpt-00001.json"
-    staging = Path(staging_dir_module.sample_staging_dir(log_location, "s1", 1))
+    staging = Path(staging_dir_module.sample_staging_dir(eval_dir, "s1", 1))
     staging.mkdir(parents=True)
     (staging / "ckpt-00001.json").write_text("{}")
 
     async with AsyncFilesystem() as fs:
         for uri in (f"{eval_dir}/s1__1/ckpt-00001.json", sibling):
             await _put(fs, uri, b"x")
-        await delete_sample_checkpoints_dir(
-            eval_dir, "s1", 1, log_location=log_location
-        )
+        await delete_sample_checkpoints_dir(eval_dir, "s1", 1)
         remaining = [uri async for uri in fs.iter_files(eval_dir, recursive=True)]
 
     assert remaining == [sibling]

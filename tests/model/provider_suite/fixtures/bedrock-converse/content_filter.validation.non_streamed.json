@@ -1,0 +1,21 @@
+{
+  "wire": "bedrock-converse",
+  "case": "content_filter",
+  "mode": "non_streamed",
+  "source": {
+    "kind": "documented",
+    "date": "2026-12-26",
+    "url": "https://docs.aws.amazon.com/nova/latest/userguide/text-error-handing.html",
+    "evidence": "Amazon Nova 'Error handling' documents input content-filter deflection as a ValidationException (HTTP 400) with the verbatim message 'This request has been blocked by our content filters. Please adjust your text prompt to submit a new request.'. The error type is sent in the x-amzn-errortype header and the JSON body holds the message, as the restJson1 protocol serializes an error (https://smithy.io/2.0/aws/protocols/aws-restjson1-protocol.html#operation-error-serialization)."
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "x-amzn-errortype": "ValidationException"
+    },
+    "body": {
+      "message": "This request has been blocked by our content filters. Please adjust your text prompt to submit a new request."
+    }
+  }
+}

@@ -167,8 +167,10 @@ class CheckpointConfig(CheckpointSampleConfig):
     dir lands. ``None`` = sibling of the eval log file. When set,
     inspect places ``<log-base>.checkpoints/`` under this root.
     Supports a local path (plain, ``file://`` or ``local://``) or an
-    ``s3://`` location; checkpointing to any other location fails. Eval-wide
-    — settable only at the task or eval layer."""
+    ``s3://`` location. Any other location is used as given: fsspec
+    writes the checkpoint files and restic the snapshot repositories, so
+    it works only when both accept that location, and it is not checked
+    for links. Eval-wide — settable only at the task or eval layer."""
 
     retention: Literal["delete", "retain"] | None = None
     """Controls when checkpoint data is deleted after eval completion.

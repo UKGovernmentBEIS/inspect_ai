@@ -405,7 +405,7 @@ def hf_dataset(
             # which another process may be replacing
             dataset = dataset.shuffle(seed=resolved_shuffle.seed, keep_in_memory=True)
         if limit is not None:
-            dataset = dataset.select(range(limit))
+            dataset = dataset.select(range(min(limit, len(dataset))))
         records = dataset.to_list()
         if recover_ids:
             # pop the tag so it can't leak into sample metadata

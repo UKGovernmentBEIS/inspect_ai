@@ -32,12 +32,11 @@ jobs:
       # the file. actions-cache none: this job holds API keys, so it restores
       # no cache (tests/test_workflow_cache.py).
       - name: Install Python dependencies
-        uses: meridianlabs-ai/actions/install-python-dependencies@718f496c803e9025b9b92159171ef996c5f01be7 # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@3600437e862510966101566e3d02213d6f7e7fc7 # main, 2026-11-02
         with:
           versions: locked
           python-version: "3.11"
           script: src/inspect_ai/model/_model_data/sync_models.py
-          project-uv-settings: ignore
           actions-cache: none
 
       # The script's dependencies come from its committed lockfile (--locked
@@ -97,7 +96,7 @@ jobs:
           done
 
       - name: Create pull request
-        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
         with:
           add-paths: |
             src/inspect_ai/model/_model_data/together.yml

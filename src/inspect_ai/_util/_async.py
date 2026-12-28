@@ -361,7 +361,7 @@ def _anyio_run_released(func: Callable[[], Awaitable[T]]) -> T:
     result, which is our coroutine's return value. Popping the dead loop's
     entry after the run breaks the cycle so everything can be collected.
     """
-    from anyio.lowlevel import _run_vars
+    from anyio.lowlevel import _run_vars  # noqa: PLC2701  # anyio has no public way to drop a finished loop's run-vars entry; without it the loop and the coroutine's result are never collected
 
     loop: asyncio.AbstractEventLoop | None = None
 

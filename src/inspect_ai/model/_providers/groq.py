@@ -75,6 +75,7 @@ from inspect_ai.model._reasoning import (
     reasoning_to_think_tag,
 )
 from inspect_ai.tool import ToolCall, ToolChoice, ToolFunction, ToolInfo
+from inspect_ai.tool._tool_info import tool_function_dump
 from inspect_ai.util._json import json_schema_dump
 from inspect_ai.util._limit import usage_reported
 
@@ -858,7 +859,9 @@ async def as_chat_completion_part(
 
 
 def chat_tools(tools: List[ToolInfo]) -> List[Dict[str, Any]]:
-    return [{"type": "function", "function": json_schema_dump(tool)} for tool in tools]
+    return [
+        {"type": "function", "function": tool_function_dump(tool)} for tool in tools
+    ]
 
 
 def chat_tool_choice(tool_choice: ToolChoice) -> str | Dict[str, Any]:

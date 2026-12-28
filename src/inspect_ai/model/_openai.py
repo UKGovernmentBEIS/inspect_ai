@@ -62,6 +62,7 @@ from inspect_ai._util.content import (
     ContentImage,
     ContentReasoning,
     ContentText,
+    ContentVideo,
 )
 from inspect_ai._util.http import (
     is_retryable_http_status,
@@ -141,11 +142,16 @@ def supports_explicit_prompt_cache(model_name: str) -> bool:
     return version is not None and version >= (5, 6)
 
 
-# Roles this provider actually emits `prompt_cache_breakpoint` for (user,
-# system/developer). Keep in sync with `_openai_system_content` and
-# `_openai_responses_content_param` — `resolve_explicit_prompt_cache` uses
-# this to detect a mark in an unsupported position.
+# Roles this provider emits `prompt_cache_breakpoint` for in Chat Completions
+# (user, system/developer). Keep in sync with `_openai_system_content` and
+# `openai_chat_completion_part`; `resolve_explicit_prompt_cache` uses this to
+# detect a mark in an unsupported position.
 _CACHE_BREAKPOINT_SUPPORTED_ROLES = {"user", "system"}
+# Responses API also emits `prompt_cache_breakpoint` on tool-result text parts
+# (`_openai_responses_function_call_output`, `_openai_responses_custom_tool_call_output`);
+# tool errors and native-replay bypasses are excluded separately in
+# `resolve_explicit_prompt_cache` and `has_bypassed_cache_breakpoint`.
+_RESPONSES_CACHE_BREAKPOINT_SUPPORTED_ROLES = {"user", "system", "tool"}
 
 
 def _cache_breakpoint(block: ContentText) -> bool:
@@ -189,15 +195,19 @@ def resolve_explicit_prompt_cache(
     messages: list[ChatMessage],
     model_name: str,
     cache_prompt: Literal["auto"] | bool | None,
+    *,
+    responses_api: bool = False,
 ) -> bool:
     """Whether `messages` should switch this request to OpenAI's explicit prompt-cache mode.
 
     True only when every `ContentText.cache_breakpoint` mark in `messages` is
-    in a supported position (non-empty user/system text blocks), the model
-    is gpt-5.6+, and `cache_prompt` hasn't disabled caching. Any mark in an
-    unsupported position (assistant, tool content, empty text block) forces
-    the whole request back to normal implicit caching, rather than honoring
-    some marks and silently dropping others.
+    in a supported position (non-empty user/system text blocks, plus non-error
+    tool result text blocks when `responses_api` is True), the model is
+    gpt-5.6+, and `cache_prompt` hasn't disabled caching. Any mark in an
+    unsupported position (assistant, tool content on Chat Completions, errored
+    tool result, empty text block) forces the whole request back to normal
+    implicit caching, rather than honoring some marks and silently dropping
+    others.
 
     No cap is applied on the number of marks: OpenAI documents a per-request
     write budget but not a hard limit on `prompt_cache_breakpoint` count.
@@ -209,8 +219,22 @@ def resolve_explicit_prompt_cache(
     total_marks = count_cache_breakpoints(messages)
     if total_marks == 0:
         return False
+    supported_roles = (
+        _RESPONSES_CACHE_BREAKPOINT_SUPPORTED_ROLES
+        if responses_api
+        else _CACHE_BREAKPOINT_SUPPORTED_ROLES
+    )
+    representable_messages = (
+        [
+            m
+            for m in messages
+            if not (isinstance(m, ChatMessageTool) and m.error is not None)
+        ]
+        if responses_api
+        else messages
+    )
     representable_marks = count_cache_breakpoints(
-        messages, roles=_CACHE_BREAKPOINT_SUPPORTED_ROLES, require_text=True
+        representable_messages, roles=supported_roles, require_text=True
     )
     return representable_marks == total_marks
 
@@ -424,6 +448,9 @@ async def openai_chat_message(
     reasoning_handler: Callable[[ContentReasoning], dict[str, JsonValue] | str]
     | None = None,
     cache_breakpoints: bool = False,
+    *,
+    video_handler: Callable[[ContentVideo], ChatCompletionContentPartParam]
+    | None = None,
 ) -> ChatCompletionMessageParam:
     if message.role == "system":
         match system_role:
@@ -449,7 +476,9 @@ async def openai_chat_message(
                 message.content
                 if isinstance(message.content, str)
                 else [
-                    await openai_chat_completion_part(content, cache_breakpoints)
+                    video_handler(content)
+                    if isinstance(content, ContentVideo) and video_handler is not None
+                    else await openai_chat_completion_part(content, cache_breakpoints)
                     for content in message.content
                 ]
             ),
@@ -1882,7 +1911,7 @@ def openai_media_filter(key: JsonValue | None, value: JsonValue) -> JsonValue:
         for v in value:
             if isinstance(v, dict) and "image_url" in v:
                 v.update(image_url=BASE_64_DATA_REMOVED)
-    if key == "image_url" and isinstance(value, dict) and "url" in value:
+    if key in ("image_url", "video_url") and isinstance(value, dict) and "url" in value:
         url = str(value.get("url"))
         if url.startswith("data:"):
             value = copy(value)

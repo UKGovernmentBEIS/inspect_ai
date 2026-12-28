@@ -269,6 +269,11 @@ class ModelUsageData:
     call's other attempts, are not counted -- so this plus the number of
     `on_model_retry` firings is not the call's total.
     """
+    event_id: str | None = None
+    """The `uuid` of the `ModelEvent` for the call attempt that reported this usage.
+
+    Each attempt of a retried call has its own event; this is the successful one's.
+    """
 
 
 @dataclass(frozen=True)
@@ -1040,7 +1045,11 @@ async def emit_sample_attempt_end(
 
 
 async def emit_model_usage(
-    model_name: str, usage: ModelUsage, call_duration: float, retries: int
+    model_name: str,
+    usage: ModelUsage,
+    call_duration: float,
+    retries: int,
+    event_id: str | None = None,
 ) -> None:
     from inspect_ai.log._samples import sample_active
 
@@ -1065,6 +1074,7 @@ async def emit_model_usage(
         eval_id=eval_id,
         task_name=task_name,
         retries=retries,
+        event_id=event_id,
     )
     await _emit_to_all(lambda hook: hook.on_model_usage(data))
 

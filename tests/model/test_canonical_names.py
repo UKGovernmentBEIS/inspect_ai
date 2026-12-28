@@ -277,6 +277,16 @@ class TestAnthropicCanonicalName:
                 "Claude Opus 5.5",
             ),
             (
+                "global.anthropic.claude-opus-5-6",
+                "anthropic/anthropic.claude-opus-5-6",
+                "Claude Opus 5.6",
+            ),
+            (
+                "us.anthropic.claude-sonnet-5-6",
+                "anthropic/anthropic.claude-sonnet-5-6",
+                "Claude Sonnet 5.6",
+            ),
+            (
                 "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
                 "anthropic/anthropic.claude-sonnet-4-5-20250929-v1:0",
                 "Claude Sonnet 4.5",

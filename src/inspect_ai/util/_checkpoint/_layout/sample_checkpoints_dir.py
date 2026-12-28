@@ -226,7 +226,7 @@ async def _read_checkpoint_file(
 
 
 async def delete_sample_checkpoints_dir(
-    eval_dir: str, sample_id: int | str, epoch: int, *, log_location: str
+    eval_dir: str, sample_id: int | str, epoch: int
 ) -> None:
     """Delete a sample's checkpoints dir and its staging dir (idempotent).
 
@@ -240,7 +240,7 @@ async def delete_sample_checkpoints_dir(
     a local ``eval_dir`` has no staging dir to clear.
     """
     if is_remote_destination(eval_dir):
-        await clear_sample_staging_dir(log_location, sample_id, epoch)
+        await clear_sample_staging_dir(eval_dir, sample_id, epoch)
     await _delete_tree_checkpoints_first(
         sample_checkpoints_dir(local_path(eval_dir), sample_id, epoch),
         eval_dir=False,

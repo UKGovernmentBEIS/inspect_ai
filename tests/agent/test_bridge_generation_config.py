@@ -1836,6 +1836,64 @@ async def test_google_any_undeclared_allowed_function_names_rejected(
     assert called == [], "request must be rejected before the model is called"
 
 
+async def _google_request_config(generation_config: dict[str, Any]) -> GenerateConfig:
+    from inspect_ai.agent._agent import AgentState
+    from inspect_ai.agent._bridge.google_api_impl import (
+        inspect_google_api_request_impl,
+    )
+    from inspect_ai.agent._bridge.types import AgentBridge
+    from inspect_ai.model._chat_message import ChatMessageUser
+    from inspect_ai.model._model import get_model
+    from inspect_ai.model._model_output import ModelOutput
+
+    configs: list[GenerateConfig] = []
+
+    def _capture(input, tools, tool_choice, config):
+        configs.append(config)
+        return ModelOutput.from_content(model="mockllm/model", content="ok")
+
+    model = get_model("mockllm/model", custom_outputs=_capture)
+    bridge = AgentBridge(
+        state=AgentState(messages=[ChatMessageUser(content="hi")]),
+        model=str(model),
+    )
+    bridge.model_aliases = {"gemini-3-pro": model}
+
+    await inspect_google_api_request_impl(
+        json_data={
+            "model": "gemini-3-pro",
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+            "generationConfig": generation_config,
+        },
+        web_search_providers=None,
+        code_execution_providers=None,
+        bridge=bridge,
+    )
+    assert len(configs) == 1
+    return configs[0]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "generation_config,seed",
+    [({"temperature": 0.8, "seed": 42}, 42), ({"temperature": 0.8}, None)],
+)
+async def test_google_seed_forwarded_on_request_path(
+    generation_config: dict[str, Any], seed: int | None
+):
+    """`seed` is structural, so it reaches the model even when generation params are dropped."""
+    config = await _google_request_config(generation_config)
+    assert config.seed == seed
+    assert config.temperature is None
+
+
+@pytest.mark.anyio
+async def test_google_invalid_seed_rejected_on_request_path():
+    with pytest.raises(BridgePolicyError, match="seed") as ex:
+        await _google_request_config({"seed": "not-an-int"})
+    assert provider_error_payload(ex.value)["status"] == 400
+
+
 def test_google_generation_config_fields_the_provider_sends_are_all_read():
     """Every `generationConfig` field the Google provider sends must be read.
 
@@ -1908,6 +1966,55 @@ def test_google_usage_metadata_reports_thinking_tokens():
     assert "thoughtsTokenCount" not in without
     # nothing to subtract, so output_tokens passes straight through
     assert without["candidatesTokenCount"] == 40
+
+
+def test_google_usage_metadata_counts_cached_prompt_tokens():
+    from inspect_ai.agent._bridge.google_api_impl import gemini_usage_metadata
+    from inspect_ai.model._model_output import ModelUsage
+
+    cached = gemini_usage_metadata(
+        ModelUsage(
+            input_tokens=70,
+            input_tokens_cache_read=20,
+            output_tokens=5,
+            total_tokens=95,
+        )
+    )
+    assert cached["promptTokenCount"] == 90
+    assert cached["cachedContentTokenCount"] == 20
+    assert (
+        cached["promptTokenCount"] + cached["candidatesTokenCount"]
+        == cached["totalTokenCount"]
+    )
+
+    # absent rather than zeroed, so "no cache hit" and "not reported" stay distinct
+    uncached = gemini_usage_metadata(
+        ModelUsage(input_tokens=70, output_tokens=5, total_tokens=75)
+    )
+    assert uncached["promptTokenCount"] == 70
+    assert "cachedContentTokenCount" not in uncached
+
+
+def test_openai_responses_usage_round_trips_cached_prompt_tokens():
+    from inspect_ai.model._model_output import ModelUsage
+    from inspect_ai.model._openai_responses import (
+        model_usage_from_response_usage,
+        responses_model_usage,
+    )
+
+    usage = ModelUsage(
+        input_tokens=70, input_tokens_cache_read=20, output_tokens=5, total_tokens=95
+    )
+    bridged = responses_model_usage(usage)
+    assert bridged is not None
+    assert bridged.input_tokens == 90
+    assert bridged.input_tokens_details.cached_tokens == 20
+    assert bridged.input_tokens + bridged.output_tokens == bridged.total_tokens
+
+    round_trip = model_usage_from_response_usage(bridged)
+    assert round_trip is not None
+    assert round_trip.input_tokens == usage.input_tokens
+    assert round_trip.input_tokens_cache_read == usage.input_tokens_cache_read
 
 
 @pytest.fixture

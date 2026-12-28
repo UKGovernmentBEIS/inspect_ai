@@ -167,7 +167,7 @@ Stop after the spike and review the results with the user before building.
   `emulate_tools` is off. Existing `maybe_web_search_tool(model_family, …)` then
   applies unchanged. Stream Responses for these routes (#43010 is Anthropic
   only).
-- **Nothing claims it:** if no external key (tavily/exa/google) either, raise a
+- **Nothing claims it:** if no external key (tavily/exa) either, raise a
   `PrerequisiteError` before sending. The message names the reason (Bedrock
   drops hosted tools, the vendor has no built-in search, `responses_api=false`
   for OpenAI, `internal_tools=False`) and the fix (`web_search("tavily")` or a

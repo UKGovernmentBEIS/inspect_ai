@@ -1,5 +1,65 @@
 # Changelog
 
+## [0.3.298](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.297...0.3.298) (2026-12-16)
+
+
+### Security
+
+* Hugging Face eval.yaml tasks accept only plain data arguments for their solvers and scorers ([#7334](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7334)) ([4bfd494](https://github.com/UKGovernmentBEIS/inspect_ai/commit/4bfd49479a0ba825f77c2a573a21ac1eda8ab536))
+* npm publish refuses extra or misplaced tarball members and always uses the npm registry ([#7369](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7369)) ([1945faf](https://github.com/UKGovernmentBEIS/inspect_ai/commit/1945faf131a0ba265ade405a9a316011bf4568c7))
+
+
+### Features
+
+* **eval-set:** external runners can use eval_set's completion verdicts ([#6460](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6460)) ([631cf46](https://github.com/UKGovernmentBEIS/inspect_ai/commit/631cf4659349481f32461847f4453c05b3d6f831))
+* **eval-set:** keep an explicit ACP transport in selection mode ([#6462](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6462)) ([935d18c](https://github.com/UKGovernmentBEIS/inspect_ai/commit/935d18cb5d9685d85147f8be2e03532880051c8f))
+* **hooks:** on_model_usage tells a hook which ModelEvent its usage belongs to ([#7390](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7390)) ([6cb5b63](https://github.com/UKGovernmentBEIS/inspect_ai/commit/6cb5b639a2ab216d9cd1d9cfb99e9bcb06410ace))
+* **openai:** support GPT-6.3 Astra ([#7331](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7331)) ([41bccc8](https://github.com/UKGovernmentBEIS/inspect_ai/commit/41bccc80779ba2d7c9ad32d93f3a02277439989f))
+* **sentinel:** a sentinel's monitors can call named HTTP endpoints, recorded in the log ([#7338](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7338)) ([352c10f](https://github.com/UKGovernmentBEIS/inspect_ai/commit/352c10fec51d92c53f9cac6f49b5a08277e1ffc5))
+* **sentinel:** word the sidecar's `ended_by_sentinel` cause, keeping `run_ended` ([#7397](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7397)) ([6d6c38e](https://github.com/UKGovernmentBEIS/inspect_ai/commit/6d6c38eb54021d522c1ee252ec4d21c04a34dfcd))
+* tamper-evident logs can use an HTTP append-only store, served by inspect log tamper-store serve ([#7362](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7362)) ([bbe4fee](https://github.com/UKGovernmentBEIS/inspect_ai/commit/bbe4fee3284a227df611133be277e235b6c04316))
+
+
+### Bug Fixes
+
+* a Claude release Inspect doesn't list yet takes `reasoning_effort` on Bedrock, as on the anthropic provider ([#7300](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7300)) ([1bd9d17](https://github.com/UKGovernmentBEIS/inspect_ai/commit/1bd9d17ec40cc4fccc79234c59e7023914c6cb68))
+* **agent:** honor allowedFunctionNames for Google mode ANY ([#7121](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7121)) ([6e6e59a](https://github.com/UKGovernmentBEIS/inspect_ai/commit/6e6e59a42a81edf67075585a0d3e16c0135f1efe))
+* Anthropic agent bridge keeps defer_loading on tools Claude Code loads through tool search ([#7350](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7350)) ([7a0296e](https://github.com/UKGovernmentBEIS/inspect_ai/commit/7a0296e0f35fd2f2deafdfc74933874698e05442))
+* **anthropic:** report `model_length`, not `unknown`, when a response stops at the context window ([#7288](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7288)) ([593bf3c](https://github.com/UKGovernmentBEIS/inspect_ai/commit/593bf3c862213291b4837ab83c5864d54c00160e))
+* **anthropic:** tailor refusal warning for reasoning_extraction ([#7354](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7354)) ([f388a12](https://github.com/UKGovernmentBEIS/inspect_ai/commit/f388a126fe5c24d6b3d0ca2c416bb3bae9d402c4))
+* bash_session() timeout examples in the docs raise ValueError ([#6831](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6831)) ([c53f9cf](https://github.com/UKGovernmentBEIS/inspect_ai/commit/c53f9cf703676d3063f93758333749c0c7ed20c9))
+* **bedrock:** Mistral Large 3 is no longer stopped at 8,192 output tokens by default, and Llama 3.3 70B and Llama 3.1 8B and 70B default to 8,192 ([#7322](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7322)) ([5abe6f4](https://github.com/UKGovernmentBEIS/inspect_ai/commit/5abe6f402a8167e3df27de26f68c837bfb45c423))
+* **bedrock:** Nova prompts over the context window stop with model_length instead of failing the sample ([#7307](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7307)) ([7c13d26](https://github.com/UKGovernmentBEIS/inspect_ai/commit/7c13d261098a6e13254e0558b15d09fee7f1259f))
+* **bedrock:** retry a stream that is cut off or ends early ([#7309](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7309)) ([cc950fc](https://github.com/UKGovernmentBEIS/inspect_ai/commit/cc950fcdec4c1c0de1070ad45fcb9fbb3309c952))
+* checkpoint staging and snapshot copies no longer follow symbolic links ([#7311](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7311)) ([afb2ac8](https://github.com/UKGovernmentBEIS/inspect_ai/commit/afb2ac84ca996099b6ed2dca0857053f2fae5f32))
+* **dataset:** clamp limit to dataset length in hf_dataset ([#7290](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7290)) ([5b0fd59](https://github.com/UKGovernmentBEIS/inspect_ai/commit/5b0fd593b6977e9a2ef33915256254cabd96cf79))
+* **dataset:** keep csv_dataset name instead of last column ([#7233](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7233)) ([de08dd6](https://github.com/UKGovernmentBEIS/inspect_ai/commit/de08dd60517b14184c682d5820fedf1bae8379cc))
+* evals_df() keeps every scorer's value when scorers report the same score name ([#7235](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7235)) ([fc93282](https://github.com/UKGovernmentBEIS/inspect_ai/commit/fc93282fd23eb2c9e09e9dfa7212f96a43c7ebb9))
+* Google SDK clients can parse reasoning signatures from Gemini models served via OpenRouter ([#7249](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7249)) ([02535c9](https://github.com/UKGovernmentBEIS/inspect_ai/commit/02535c945630cec89ee9c5376c7f51382fc09fde))
+* **groq:** price cached prompt tokens at the cache rate and record reasoning tokens ([#7323](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7323)) ([9e2ee5f](https://github.com/UKGovernmentBEIS/inspect_ai/commit/9e2ee5fe7c71560a2aa466558878d10f51534b59))
+* hedged multiple-choice answers like "ANSWER: A/B" no longer score CORRECT against the first choice ([#7238](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7238)) ([8de4b92](https://github.com/UKGovernmentBEIS/inspect_ai/commit/8de4b925552b6d4bc92053d11ae78fe5f1d67dc1))
+* in-place streamed log convert no longer replaces the input with a partial log ([#7171](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7171)) ([f77060b](https://github.com/UKGovernmentBEIS/inspect_ai/commit/f77060bd1c9bfc3f504bab083e482dd04e383dd8))
+* keep client tool input_schema intact through the anthropic agent bridge ([#7175](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7175)) ([149b459](https://github.com/UKGovernmentBEIS/inspect_ai/commit/149b459279888378ccc0589c1f22be6a184b1a4e))
+* krippendorff_alpha() treats NaN ratings as missing ([#7393](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7393)) ([686c756](https://github.com/UKGovernmentBEIS/inspect_ai/commit/686c756ca62b6766d89516ff4ab730b77ae59537))
+* **litellm-proxy:** send `xhigh` to Grok for a `max` reasoning effort, as the grok provider does ([#7285](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7285)) ([0d05dbe](https://github.com/UKGovernmentBEIS/inspect_ai/commit/0d05dbe266499082a23936fd4fb934d9a28503a2))
+* log listing and dataframes respect log directory changes after import ([#7278](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7278)) ([91fd2f8](https://github.com/UKGovernmentBEIS/inspect_ai/commit/91fd2f8b21ed99d63f54105a70b1f8987c44ee3c))
+* log_viewer fails on Windows paths with backslashes ([#7065](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7065)) ([5887841](https://github.com/UKGovernmentBEIS/inspect_ai/commit/5887841e7f402f835d315eddb6c96fcfa330b975))
+* long non-streaming OpenAI requests retry forever after the 10-minute read timeout ([#7254](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7254)) ([1ca25ef](https://github.com/UKGovernmentBEIS/inspect_ai/commit/1ca25ef7c89cef3a64d4be09724ed19add7689d6))
+* match(numeric=True) no longer treats integers that differ after five significant digits as equal ([#7325](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7325)) ([634e1c2](https://github.com/UKGovernmentBEIS/inspect_ai/commit/634e1c2f09f46697fbfc3d314d1ea509d03022f2))
+* messages_from_openai() and the Chat Completions agent bridge now read 'file' (PDF) content parts ([#7214](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7214)) ([fee06b7](https://github.com/UKGovernmentBEIS/inspect_ai/commit/fee06b75faaf7874bbd2f79e602b57f9ac4959ed))
+* model_graded_fact() and model_graded_qa() show the grader multiple targets on separate lines ([#7267](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7267)) ([afb9898](https://github.com/UKGovernmentBEIS/inspect_ai/commit/afb9898737d10bb0749c8b7974f52577f0437032))
+* **nnterp:** support greedy decoding and temperature=0 ([#7347](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7347)) ([897321c](https://github.com/UKGovernmentBEIS/inspect_ai/commit/897321ce28bf89785ae7560f03a35ba941ca330f))
+* on_model_usage hook always reporting 0 HTTP retries ([#5255](https://github.com/UKGovernmentBEIS/inspect_ai/issues/5255)) ([21fb9bf](https://github.com/UKGovernmentBEIS/inspect_ai/commit/21fb9bfcd8cbcf7686c14062983bd8e846c166b7))
+* preserve TaskState.tools when assigned from itself or a view over it ([#7282](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7282)) ([9e50b0b](https://github.com/UKGovernmentBEIS/inspect_ai/commit/9e50b0b7f05b6874d614e37a56dcea8e429c6e24))
+* resolve attachments for in-memory eval logs in dataframes ([#7253](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7253)) ([455b3e9](https://github.com/UKGovernmentBEIS/inspect_ai/commit/455b3e9a97e881f31f53037a145111cc9dfc05de))
+* **score:** preserve GenerateConfig precedence when rescoring with evaluated model ([#7241](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7241)) ([b0a4953](https://github.com/UKGovernmentBEIS/inspect_ai/commit/b0a495330a9284fb6a43ef1924a3351f98c99f13))
+* **scorer:** exact() and f1() match "A" and other article-only targets again ([#7320](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7320)) ([9090cbc](https://github.com/UKGovernmentBEIS/inspect_ai/commit/9090cbc850c06f0eeba24b4dfa8ec0551e16717a))
+* tamper-check no longer stops on one unreadable record; it reports the record and checks the other evals ([#7359](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7359)) ([5205035](https://github.com/UKGovernmentBEIS/inspect_ai/commit/5205035eeb8a018cb37b68105f8f5a876d4c5bdf))
+* **transformer_lens:** apply tokenizer chat templates ([#7049](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7049)) ([5b05d6d](https://github.com/UKGovernmentBEIS/inspect_ai/commit/5b05d6d5eded8dae55de2e7e2775713f8f3b64ab))
+* **view:** log viewer no longer answers 403 for a log dir given with ".." ([#7319](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7319)) ([78c24bd](https://github.com/UKGovernmentBEIS/inspect_ai/commit/78c24bde9e25db34226531e736c9a06189fdf3c5))
+* vllm evals no longer fail every sample with AttributeError '_client_requests' ([#7280](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7280)) ([3a53272](https://github.com/UKGovernmentBEIS/inspect_ai/commit/3a532726956c68ad3099dffba0722092b87a6bca))
+* warn when a sentinel sidecar bypasses the model output cache ([#7284](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7284)) ([58b31da](https://github.com/UKGovernmentBEIS/inspect_ai/commit/58b31da32653c0d28306f13d0e61ff42b3145c2c))
+
 ## [0.3.297](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.296...0.3.297) (2026-12-09)
 
 

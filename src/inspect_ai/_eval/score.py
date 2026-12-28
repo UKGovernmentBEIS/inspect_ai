@@ -35,6 +35,7 @@ from inspect_ai._eval.loader import (
 from inspect_ai._eval.task.task import resolve_scorer, resolve_scorer_metrics
 from inspect_ai._sentinel._scope import sentinel_scope
 from inspect_ai._util._async import configured_async_backend, run_coroutine, tg_collect
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.platform import platform_init, running_in_notebook
 from inspect_ai._util.redact import redact_url
 from inspect_ai._util.registry import (
@@ -53,16 +54,17 @@ from inspect_ai._util.rich import escape_control_characters
 from inspect_ai.event._event import Event
 from inspect_ai.event._info import InfoEvent
 from inspect_ai.event._score import ScoreEvent
+from inspect_ai.event._span import SpanBeginEvent, SpanEndEvent
 from inspect_ai.event._tree import (
     EventTreeSpan,
     event_sequence,
     event_tree,
-    walk_node_spans,
 )
 from inspect_ai.log import (
     EvalLog,
 )
 from inspect_ai.log._condense import (
+    AttachmentKeyConflictError,
     attachment_refs_from_object,
     attachment_state,
     escape_literal_event_refs,
@@ -105,6 +107,7 @@ from inspect_ai.scorer._reducer import (
 )
 from inspect_ai.scorer._scorer import ScorerSpec, as_scorer_spec, unique_scorer_name
 from inspect_ai.solver import TaskState
+from inspect_ai.tool._mcp._config import redacted_mcp_server_names
 from inspect_ai.util._display import (
     DisplayType,
     display_type,
@@ -114,6 +117,7 @@ from inspect_ai.util._display import (
 from inspect_ai.util._span import SCORER_SPAN_TYPE, SCORERS_SPAN_NAME, span
 from inspect_ai.util._store import init_subtask_store
 
+from .task.hf import HF_SCORER_METADATA, hf_scorer_from_log
 from .task.log import resolve_eval_scorers
 from .task.results import ScorerInfo, eval_results
 
@@ -161,7 +165,7 @@ def score(
        action: Whether to append or overwrite this score
        display: Progress/status display
        copy: Whether to deepcopy the log before scoring.
-       tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`) of a
+       tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`, or `http(s)://host:port/store` with a token in `INSPECT_TAMPER_EVIDENT_TOKEN`) of a
            tamper-evident log, as `eval()` takes it. The rescore writes its
            new scores and events there, so tamper-check finds no
            evidence of tampering in the rescored log.
@@ -236,39 +240,96 @@ def _get_updated_scores(
 def _get_updated_events(
     sample: EvalSample, new_events: Sequence[Event], action: ScoreAction
 ) -> list[Event]:
+    """Return `sample.events` updated with `new_events` while preserving flat event order.
+
+    Edits the flat `sample.events` list around the final scorers span instead of
+    flattening `event_tree(sample.events)` back via `event_sequence()`, which
+    would reorder unrelated events whose recorded position differs from
+    depth-first span traversal (e.g. a tool event recorded inside a tool span
+    with its parent's `span_id`).
+
+    An append drops the begin and end of the new scorers span, so the events
+    that pointed directly at it are copied to point at the final scorers span.
+    An overwrite gives a copy of the new scorers span's begin the parent of the
+    span it replaces.
+    """
     sample_event_tree = event_tree(sample.events)
     final_scorers_node = _find_scorers_span(sample_event_tree)
 
     if final_scorers_node is None:
         return [*sample.events, *new_events]
 
-    (new_scorers_tree,) = event_tree(new_events)
-    assert isinstance(new_scorers_tree, EventTreeSpan)
+    if action == "append" and not new_events:
+        return list(sample.events)
+    new_scorers_node = next(
+        (
+            node
+            for node in event_tree(new_events)
+            if isinstance(node, EventTreeSpan)
+            and node.type == SCORERS_SPAN_NAME
+            and node.name == SCORERS_SPAN_NAME
+        ),
+        None,
+    )
+
     if action == "append":
-        # Add the new score nodes to the existing scorer node's children
-        for child in new_scorers_tree.children:
-            if isinstance(child, EventTreeSpan):
-                child.parent_id = final_scorers_node.id
-        final_scorers_node.children.extend(new_scorers_tree.children)
-    else:
-        # Entirely replace the existing scorer node and its children, which will
-        # also mean updating the timestamps associated with the scorers span
-        if final_scorers_node.parent_id is None:
-            siblings = sample_event_tree
+        if new_scorers_node is None:
+            raise ValueError("Expected a top-level 'scorers' span in new_events.")
+        new_children = [
+            _reparented(ev, new_scorers_node.id, final_scorers_node.id)
+            for ev in new_events
+            if ev is not new_scorers_node.begin and ev is not new_scorers_node.end
+        ]
+        if final_scorers_node.end is not None:
+            insert_idx = next(
+                i for i, ev in enumerate(sample.events) if ev is final_scorers_node.end
+            )
         else:
-            scorer_insert_point = None
-            for node in walk_node_spans(sample_event_tree):
-                if node.id == final_scorers_node.parent_id:
-                    scorer_insert_point = node
-                    break
+            scorers_event_ids = {id(ev) for ev in event_sequence(final_scorers_node)}
+            insert_idx = (
+                max(
+                    i
+                    for i, ev in enumerate(sample.events)
+                    if id(ev) in scorers_event_ids
+                )
+                + 1
+            )
+        return [
+            *sample.events[:insert_idx],
+            *new_children,
+            *sample.events[insert_idx:],
+        ]
 
-            assert scorer_insert_point is not None
-            siblings = scorer_insert_point.children
+    replacement = [
+        ev.model_copy(update={"parent_id": final_scorers_node.parent_id})
+        if new_scorers_node is not None and ev is new_scorers_node.begin
+        else ev
+        for ev in new_events
+    ]
+    scorers_event_ids = {id(ev) for ev in event_sequence(final_scorers_node)}
+    updated: list[Event] = []
+    replaced = False
+    for ev in sample.events:
+        if ev is final_scorers_node.begin and not replaced:
+            updated.extend(replacement)
+            replaced = True
+        elif id(ev) not in scorers_event_ids:
+            updated.append(ev)
+    return updated
 
-        idx_scorer_event = siblings.index(final_scorers_node)
-        siblings[idx_scorer_event] = new_scorers_tree
-        new_scorers_tree.parent_id = final_scorers_node.parent_id
-    return list(event_sequence(sample_event_tree))
+
+def _reparented(event: Event, old_span_id: str, new_span_id: str) -> Event:
+    """A copy of `event` pointing at span `new_span_id` if it points directly at `old_span_id`, else `event` itself.
+
+    A span begin points at its parent span with `parent_id`; any other event
+    except a span end points at its span with `span_id`.
+    """
+    if isinstance(event, SpanBeginEvent):
+        if event.parent_id == old_span_id:
+            return event.model_copy(update={"parent_id": new_span_id})
+    elif not isinstance(event, SpanEndEvent) and event.span_id == old_span_id:
+        return event.model_copy(update={"span_id": new_span_id})
+    return event
 
 
 async def score_async(
@@ -319,7 +380,7 @@ async def score_async(
          Function to read samples from the log, which accepts the
          sample index and async yields an EvalSample. Can be used to
          stream samples without loading the entire log into memory.
-       tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`) of a
+       tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`, or `http(s)://host:port/store` with a token in `INSPECT_TAMPER_EVIDENT_TOKEN`) of a
          tamper-evident log, as `eval()` takes it. The rescore writes its new
          scores and events there before each sample is yielded back, so
          tamper-check finds no evidence of tampering in the rescored log.
@@ -471,6 +532,10 @@ async def score_async(
         # completed_samples exactly rather than falling back to len(scores)
         sample_completed: list[bool] = [False] * total_samples
         sample_held_scores: list[bool] = [False] * total_samples
+        held_score_names: set[str] = set()
+        # whether an earlier scoring pass shows in each sample's events
+        # (None when the sample carries no events to tell from)
+        sample_scoring_ran: list[bool | None] = [None] * total_samples
 
         async def _score_sample(idx_sample: int) -> None:
             nonlocal scorer_names
@@ -478,6 +543,8 @@ async def score_async(
 
             async with samples(idx_sample) as sample:
                 sample_held_scores[idx_sample] = bool(sample.scores)
+                held_score_names.update(sample.scores or {})
+                sample_scoring_ran[idx_sample] = _scoring_ran(sample)
                 # run the task, capturing the resulting sample scores
                 # and sample names for later use. The sample scores
                 # returned here are only the _newly created_ scores
@@ -549,31 +616,46 @@ async def score_async(
         # that subsequent recompute_metrics() (which derives ScorerInfo from
         # this header list) operates on the right entries.
         applied_eval_scorers = (
-            resolve_eval_scorers([as_scorer_spec(s) for s in resolved_scorers]) or []
+            resolve_eval_scorers(
+                [as_scorer_spec(s) for s in resolved_scorers], score_names
+            )
+            or []
         )
-        if score_names is not None:
-            applied_eval_scorers = [
-                _with_score_name(eval_scorer, score_name)
-                for eval_scorer, score_name in zip(
-                    applied_eval_scorers, score_names, strict=True
-                )
-            ]
 
         # Since the metrics calculation above is only be done using the scorers
         # and scores that were generated during this scoring run, we need to process
         # the results carefully, depending upon whether the action was "append" or "overwrite"
-        # A header that records names was written by score(): its scorers may
-        # have run without leaving a score, so an append never replaces it.
+        # Named scores replace the header of a log that held no scores: its
+        # scorers were only planned (an eval run without scoring). A header
+        # that records names may instead be one whose scorers were applied
+        # without leaving a score, and that one is kept. The samples' events
+        # tell the two apart: a scoring pass leaves its mark in every sample
+        # it visits. A sample without events can't say, and then the header
+        # is kept.
         replace_header = (
             bool(score_names)
-            and not records_names
+            and (not records_names or _never_scored(sample_scoring_ran))
             and _held_no_scores(log, sample_held_scores)
         )
-        if action == "overwrite" or log.results is None or replace_header:
+        if action == "overwrite" or replace_header:
             # Completely replace the results (and reductions) with the new ones
             log.reductions = reductions
             log.results = results
             log.eval.scorers = applied_eval_scorers
+        elif log.results is None:
+            # No results to add to (a run that failed part way). Samples may
+            # still hold scores under names the task chose: keep the header
+            # entries behind those, since a chosen name (unlike a generated
+            # one) can't be traced back to its scorer and metrics without them.
+            kept_eval_scorers = [
+                eval_scorer
+                for eval_scorer in log.eval.scorers or []
+                if eval_scorer.score_name is not None
+                and eval_scorer.score_name in held_score_names
+            ]
+            log.reductions = reductions
+            log.results = results
+            log.eval.scorers = kept_eval_scorers + applied_eval_scorers
         else:
             # Only update the results with the new scores, leaving the rest
             # of the results as they were. The reductions computed here cover
@@ -802,11 +884,11 @@ async def _run_score_task(
         if attachment_state(sample) == "condensed":
             new_events = escape_literal_event_refs(new_events, attachments)
         call_refs = attachment_refs_from_object(new_events)
-        attachments.update(
-            (hash, value)
-            for hash, value in scoring_transcript.attachments.items()
-            if hash in call_refs
-        )
+        for hash, value in scoring_transcript.attachments.items():
+            if hash in call_refs and attachments.setdefault(hash, value) != value:
+                raise AttachmentKeyConflictError(
+                    f"Attachment key {hash} is already stored with different content."
+                )
         sample.attachments = attachments
 
     if tamper_evident is not None:
@@ -1114,7 +1196,8 @@ def resolve_scorers(
 
     Scorer names recorded in the log are looked up in the registry only, never
     as paths. A recorded name or bare `scorer` name the registry cannot build
-    falls back to importing the log's task file.
+    falls back to importing the log's task file. Recorded scorers that a
+    Hugging Face task built from its `eval.yaml` are rebuilt with the same rules.
 
     Args:
         log: EvalLog object containing evaluation configuration and results
@@ -1136,10 +1219,27 @@ def resolve_scorers(
                 **(scorer_args or {}),
             )
         ]
-    # See if we can create scorers from the eval itself
-    elif log.eval.scorers is not None:
+    recorded_args = (
+        [score.options or {} for score in log.eval.scorers]
+        if log.eval.scorers is not None
+        else [score.params for score in log.results.scores]
+        if log.results
+        else []
+    )
+    redacted_servers = redacted_mcp_server_names(recorded_args)
+    if redacted_servers:
+        names = ", ".join(dict.fromkeys(redacted_servers))
+        raise PrerequisiteError(
+            f"The scorers of '{log.eval.task}' can't be rebuilt from its log: the "
+            f"credentials of their MCP servers are redacted ({names}). Pass the "
+            "scorer to score with its arguments instead."
+        )
+
+    if log.eval.scorers is not None:
         return [
-            scorer_from_log_name(score.name, task_path, **(score.options or {}))
+            hf_scorer_from_log(log.eval.task, score.name, score.options or {})
+            if (score.metadata or {}).get(HF_SCORER_METADATA) is True
+            else scorer_from_log_name(score.name, task_path, **(score.options or {}))
             for score in log.eval.scorers
         ]
 
@@ -1216,11 +1316,6 @@ def resolve_scorers_info(
     ]
 
 
-def _with_score_name(eval_scorer: EvalScorer, score_name: str) -> EvalScorer:
-    """Record a score name on a log header scorer."""
-    return eval_scorer.model_copy(update={"score_name": score_name})
-
-
 def _score_name(eval_scorer: EvalScorer) -> str | None:
     """Score name recorded on a log header scorer, if any.
 
@@ -1270,6 +1365,36 @@ def _header_score_names(eval_scorers: list[EvalScorer]) -> list[str]:
             f"Log header records duplicate score names: {', '.join(duplicates)}."
         )
     return score_names
+
+
+def _scoring_ran(sample: EvalSample) -> bool | None:
+    """Whether a scoring pass shows in `sample`'s events, or None when it has none.
+
+    A scorer that runs opens a span of its own, as shard merging looks for, even
+    when it returns no score. A pass that applied no scorer to the sample because
+    its monitor state was missing says so in an event instead.
+    """
+    if not sample.events:
+        return None
+    return any(
+        (isinstance(event, SpanBeginEvent) and event.type == SCORER_SPAN_TYPE)
+        or (
+            isinstance(event, InfoEvent)
+            and isinstance(event.data, dict)
+            and "not_scored" in event.data
+        )
+        for event in sample.events
+    )
+
+
+def _never_scored(sample_scoring_ran: list[bool | None]) -> bool:
+    """Whether the samples show that no scoring pass was applied to the log.
+
+    True only when every sample had events to read and none shows a pass. With no
+    samples, or one without events, there is nothing to tell from, and the answer
+    is False so that no scorer definition is dropped on a guess.
+    """
+    return bool(sample_scoring_ran) and all(ran is False for ran in sample_scoring_ran)
 
 
 def _held_no_scores(log: EvalLog, sample_held_scores: list[bool]) -> bool:

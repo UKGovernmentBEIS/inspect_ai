@@ -14,6 +14,18 @@ def mm3_hash(message: str) -> str:
     return f"{h1 & 0xFFFFFFFFFFFFFFFF:016x}{h2 & 0xFFFFFFFFFFFFFFFF:016x}"
 
 
+def content_key(text: str) -> str:
+    """Key for content a log stores once and refers to by key.
+
+    Attachments and the message and call pools store each distinct content
+    once under this key, so two contents must never share one: a SHA-256
+    digest, truncated to 128 bits (32 hex characters, the width of the keys
+    in existing logs). ``surrogatepass`` encodes lone surrogates losslessly,
+    so distinct strings never encode to the same bytes.
+    """
+    return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()[:32]
+
+
 def base57_id_hash(content: str) -> str:
     """Generate base67 hash for content.
 
