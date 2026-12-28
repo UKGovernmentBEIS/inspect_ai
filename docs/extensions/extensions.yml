@@ -531,3 +531,9 @@
     Model API provider (sparkray/<model>) and read-only catalog and USD quoting tools for SparkRay's OpenAI-compatible inference endpoint and multimodal API, with direct USD pay-as-you-go metering.
   author: "[SparkRay](https://sparkray.ai)"
   categories: ["Tooling"]
+
+- name: "[Sidehop Sandbox](https://github.com/SidehopAI/inspect-sidehop)"
+  description: |
+    Runs each sample in its own Sidehop sandbox (`inspect-sidehop`), a CPU virtual machine or a container with a GPU, billed by the second and stopped when the sample ends.
+  author: "[Sidehop](https://sidehop.com)"
+  categories: ["Sandboxes"]
