@@ -620,11 +620,8 @@ def test_stream_convert_remote_in_place_is_refused(
     [
         "s3://test-bucket//{root}",
         "s3://test-bucket///{root}/",
-        "s3://test-bucket/{root}/log.eval#",
-        "s3://test-bucket/{root}/log.eval?",
-        "s3://test-bucket/{root}/log.eval?x=1",
     ],
-    ids=["double-slash", "triple-slash", "fragment", "empty-query", "query"],
+    ids=["double-slash", "triple-slash"],
 )
 def test_stream_convert_s3_in_place_through_other_spellings_is_refused(
     mock_s3: None, output_dir: str
@@ -632,8 +629,8 @@ def test_stream_convert_s3_in_place_through_other_spellings_is_refused(
     import boto3
     import shortuuid
 
-    # inspect's S3 reads and writes drop the slashes at the start of a key and
-    # any query or fragment, so each output here replaces the input object
+    # inspect's S3 reads and writes drop the slashes at the start of a key,
+    # so each output here replaces the input object
     root = f"convert-{shortuuid.uuid()}"
     source_file = f"s3://test-bucket/{root}/log.eval"
     _write_four_sample_log(source_file)
@@ -662,6 +659,46 @@ def test_stream_convert_s3_in_place_through_other_spellings_is_refused(
 
 
 @pytest.mark.parametrize(
+    "suffix",
+    ["#", "?", "?x=1"],
+    ids=["fragment", "empty-query", "query"],
+)
+def test_stream_convert_s3_to_another_key_keeps_both(
+    mock_s3: None, suffix: str
+) -> None:
+    """`#` and `?` in an S3 output directory name a different key from the input."""
+    import boto3
+    import shortuuid
+
+    root = f"convert-{shortuuid.uuid()}"
+    source_file = f"s3://test-bucket/{root}/log.eval"
+    _write_four_sample_log(source_file)
+    s3 = boto3.client("s3")
+
+    def object_bytes(key: str) -> bytes:
+        response = s3.get_object(Bucket="test-bucket", Key=key)
+        return bytes(response["Body"].read())
+
+    original = object_bytes(f"{root}/log.eval")
+    converted_key = f"{root}/log.eval{suffix}/log.eval"
+
+    convert_eval_logs(
+        source_file,
+        "eval",
+        f"s3://test-bucket/{root}/log.eval{suffix}",
+        overwrite=True,
+        stream=1,
+    )
+
+    assert object_bytes(f"{root}/log.eval") == original
+    assert object_bytes(converted_key) != original
+    listed = s3.list_objects_v2(Bucket="test-bucket", Prefix=f"{root}/")["Contents"]
+    assert sorted(item["Key"] for item in listed) == sorted(
+        [f"{root}/log.eval", converted_key]
+    )
+
+
+@pytest.mark.parametrize(
     "input_file,output_file,same",
     [
         ("s3://bucket/logs/log.eval", "s3a://bucket/logs/log.eval", True),
@@ -669,6 +706,8 @@ def test_stream_convert_s3_in_place_through_other_spellings_is_refused(
         ("s3://bucket/logs/log.eval", "s3://other/logs/log.eval", False),
         ("s3://bucket/logs/log.eval", "s3://bucket//logs/log.eval", True),
         ("s3://bucket/logs/log.eval", "s3://bucket/logs//log.eval", True),
+        ("s3://bucket/logs/log.eval", "s3://bucket/logs/log.eval#copy", False),
+        ("s3://bucket/logs/log.eval", "s3://bucket/logs/log.eval?copy", False),
         ("memory://bucket/logs/log.eval", "s3://bucket/logs/log.eval", False),
     ],
     ids=[
@@ -677,6 +716,8 @@ def test_stream_convert_s3_in_place_through_other_spellings_is_refused(
         "different-bucket",
         "leading-key-slash",
         "inner-key-slash",
+        "different-fragment",
+        "different-query",
         "different-store",
     ],
 )
@@ -2114,18 +2155,32 @@ def test_output_dir_with_trailing_backslash_on_posix(
 
 @pytest.mark.parametrize(
     "converter,output_dir,stem",
-    [(converter, "s3://test-bucket/out?x", "log") for converter in ("atif", "eee")]
-    + [(converter, "s3://test-bucket/out#x", "log") for converter in ("atif", "eee")]
+    [
+        (converter, "s3://test-bucket/{root}/out?x", "log")
+        for converter in ("atif", "eee")
+    ]
+    + [
+        (converter, "s3://test-bucket/{root}/out#x", "log")
+        for converter in ("atif", "eee")
+    ]
     # an ATIF directory is named from the log stem; EEE paths do not use it
     + [
-        ("atif", "s3://test-bucket/out", "run?1"),
-        ("atif", "s3://test-bucket/out", "run#1"),
+        ("atif", "s3://test-bucket/{root}/out", "run?1"),
+        ("atif", "s3://test-bucket/{root}/out", "run#1"),
     ],
 )
-def test_s3_destination_whose_key_changes_is_refused(
-    tmp_path: pathlib.Path, mock_s3: None, converter: str, output_dir: str, stem: str
+def test_s3_destination_with_hash_or_query_uses_its_key(
+    tmp_path: pathlib.Path,
+    mock_s3: None,
+    converter: str,
+    output_dir: str,
+    stem: str,
 ) -> None:
-    """S3 would read `?`, `#` and the text after it as URL delimiters."""
+    """`#` and `?` in an S3 output path stay in the keys written."""
+    import shortuuid
+
+    root = f"convert-out-{shortuuid.uuid()}"
+    output_dir = output_dir.format(root=root)
     log = inspect_eval(
         Task(dataset=[Sample(input="hi", target="x")]),
         model="mockllm/model",
@@ -2135,19 +2190,32 @@ def test_s3_destination_whose_key_changes_is_refused(
     assert log.location
     location = tmp_path / f"{stem}.eval"
     shutil.copy(log.location, location)
-    with pytest.raises(ValueError, match="cannot be used"):
-        if converter == "atif":
-            write_atif(str(location), output_dir)
-        else:
-            write_eee(
-                str(location),
-                output_dir,
-                EEEOptions(
-                    organization_name="Acme",
-                    evaluator_relationship="other",
-                    model_developer="Mock",
-                ),
-            )
+    if converter == "atif":
+        written = write_atif(str(location), output_dir)
+        expected_prefix = f"{root}/{output_dir.rsplit('/', 1)[1]}/{stem}/"
+    else:
+        files = write_eee(
+            str(location),
+            output_dir,
+            EEEOptions(
+                organization_name="Acme",
+                evaluator_relationship="other",
+                model_developer="Mock",
+            ),
+        )
+        written = [p for p in (files.aggregate, files.instances) if p]
+        expected_prefix = f"{root}/{output_dir.rsplit('/', 1)[1]}/data/"
+    assert written
+    assert all(
+        path.startswith(f"s3://test-bucket/{expected_prefix}") for path in written
+    )
+    s3 = boto3.client("s3")
+    for path in written:
+        s3.head_object(Bucket="test-bucket", Key=path.removeprefix("s3://test-bucket/"))
+    listed = s3.list_objects_v2(Bucket="test-bucket", Prefix=f"{root}/")["Contents"]
+    keys = sorted(item["Key"] for item in listed)
+    assert keys
+    assert all(key.startswith(expected_prefix) for key in keys)
 
 
 @pytest.mark.parametrize("slash", ["", "/"])
@@ -2186,47 +2254,43 @@ def test_s3_bucket_root_converts(
 
 @pytest.mark.parametrize("log_format", ["eval", "json"])
 @pytest.mark.parametrize("converter", ["atif", "eee"])
-def test_s3_source_whose_key_changes_is_refused(
+@pytest.mark.parametrize("marker", ["#copy", "?copy"], ids=["fragment", "query"])
+def test_s3_source_with_hash_or_query_is_read_literally(
     tmp_path: pathlib.Path,
     mock_s3: None,
     converter: str,
     log_format: Literal["eval", "json"],
+    marker: str,
 ) -> None:
-    """S3 would read `run.eval#copy.eval` as the other object, `run.eval`."""
-    logs = inspect_eval(
-        [
-            Task(dataset=[Sample(input="hi", target="x")], name=name)
-            for name in ("run", "copy")
-        ],
+    """A log named `run#copy.eval` or `run?copy.eval` is not read as `run.eval`."""
+    log = inspect_eval(
+        Task(dataset=[Sample(input="hi", target="x")], name="run"),
         model="mockllm/model",
         log_dir=str(tmp_path / "logs"),
         log_format=log_format,
         display="none",
-    )
-    prefix = f"{tmp_path.name}-{converter}-{log_format}"
-    keys = [
-        f"{prefix}/run.{log_format}",
-        f"{prefix}/run.{log_format}#copy.{log_format}",
-    ]
-    for log, key in zip(logs, keys):
-        assert log.location
-        boto3.client("s3").upload_file(log.location, "test-bucket", key)
-    sources = [f"s3://test-bucket/{key}" for key in keys]
-    output_dir = str(tmp_path / "out")
-    with pytest.raises(ValueError, match="cannot be used"):
-        if converter == "atif":
-            write_atif(sources[1], output_dir)
-        else:
-            write_eee(
-                sources[1],
-                output_dir,
-                EEEOptions(
-                    organization_name="Acme",
-                    evaluator_relationship="other",
-                    model_developer="Mock",
-                ),
-            )
-    assert not (tmp_path / "out").exists()
+    )[0]
+    assert log.location
+    key = f"{tmp_path.name}-{converter}-{log_format}/run{marker}.{log_format}"
+    boto3.client("s3").upload_file(log.location, "test-bucket", key)
+    source = f"s3://test-bucket/{key}"
+    output_dir = tmp_path / "out"
+    if converter == "atif":
+        written = write_atif(source, str(output_dir))
+    else:
+        files = write_eee(
+            source,
+            str(output_dir),
+            EEEOptions(
+                organization_name="Acme",
+                evaluator_relationship="other",
+                model_developer="Mock",
+            ),
+        )
+        written = [p for p in (files.aggregate, files.instances) if p]
+    assert written
+    assert all(pathlib.Path(path).exists() for path in written)
+    assert boto3.client("s3").head_object(Bucket="test-bucket", Key=key)
 
 
 @pytest.mark.parametrize("converter", ["atif", "eee"])

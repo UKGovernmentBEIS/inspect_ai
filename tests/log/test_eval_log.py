@@ -3918,3 +3918,52 @@ def test_log_without_description_reads(log_file: str) -> None:
     assert log.samples
     assert all(sample.description is None for sample in log.samples)
     assert all(sample.summary().description is None for sample in log.samples)
+
+
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+@pytest.mark.parametrize("marker", ["#", "?"], ids=["hash", "query"])
+def test_s3_log_names_with_hash_or_query(
+    tmp_path: Path,
+    mock_s3: None,
+    log_format: Literal["eval", "json"],
+    marker: str,
+) -> None:
+    """Task and log directory names keep `#` and `?` in the written key."""
+    import boto3
+
+    from inspect_ai.log import list_eval_logs_async
+
+    root = f"s3-logs-{uuid.uuid4().hex}"
+    log_dir = f"s3://test-bucket/{root}/run{marker}dir"
+    task_name = f"issue{marker}12"
+    log = eval(
+        Task(dataset=[Sample(id=1, input="hi", target="hi")], name=task_name),
+        model="mockllm/model",
+        log_dir=log_dir,
+        log_format=log_format,
+        display="none",
+    )[0]
+    assert log.status == "success"
+    assert log.location
+    assert f"{root}/run{marker}dir/" in log.location
+    assert f"issue{marker}12" in log.location
+
+    listed = list_eval_logs(log_dir, formats=[log_format])
+    assert [entry.name for entry in listed] == [log.location]
+
+    async def list_async() -> list[str]:
+        entries = await list_eval_logs_async(log_dir, formats=[log_format])
+        return [entry.name for entry in entries]
+
+    assert anyio.run(list_async) == [log.location]
+
+    keys = [
+        obj["Key"]
+        for obj in boto3.client("s3").list_objects_v2(
+            Bucket="test-bucket", Prefix=f"{root}/"
+        )["Contents"]
+    ]
+    assert keys
+    assert all(key.startswith(f"{root}/run{marker}dir/") for key in keys)
+    assert any(f"issue{marker}12" in key for key in keys)
+    assert read_eval_log(log.location).eval.task == task_name

@@ -54,10 +54,9 @@ logger = getLogger(__name__)
 async def _s3fs_cat(s3: Any, path: str) -> bytes:
     """Read the whole of `path` with s3fs's own `_cat_file`.
 
-    s3fs splits `path` into bucket and key itself, so access point ARNs and
-    keys with a literal '#' or '?' read correctly. The `AsyncFilesystem` read
-    parses `path` as a URL, which mis-splits an access point ARN and drops a
-    '#' or '?' and what follows it.
+    `_read_file` uses this when s3fs's own split of `path` differs from
+    `s3_bucket_and_key()`: access point ARNs, keys containing `?versionId=`,
+    and `//` after the bucket.
     """
     data: bytes = await _run_on_fsspec_loop(s3, s3._cat_file(path))
     return data

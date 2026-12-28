@@ -3184,6 +3184,122 @@ async def test_copy_file_s3_to_s3(mock_s3: None) -> None:
 
 
 # =============================================================================
+# Tests for S3 bucket and key parsing
+# =============================================================================
+
+
+@pytest.mark.parametrize(
+    "url,bucket,key",
+    [
+        ("s3://bucket/key", "bucket", "key"),
+        ("s3://bucket/a#b", "bucket", "a#b"),
+        ("s3://bucket/a?b", "bucket", "a?b"),
+        ("s3://bucket/a#b?c", "bucket", "a#b?c"),
+        ("s3://bucket/a%23b", "bucket", "a%23b"),
+        ("s3://bucket/a b", "bucket", "a b"),
+        ("s3://bucket/caf\u00e9", "bucket", "caf\u00e9"),
+        ("s3://bucket/a/b/", "bucket", "a/b/"),
+        ("s3://bucket", "bucket", ""),
+        ("s3://bucket/", "bucket", ""),
+        ("s3://bucket//a", "bucket", "a"),
+        ("s3://bucket/tab\there", "bucket", "tab\there"),
+        ("s3://bucket/line\nhere", "bucket", "line\nhere"),
+        ("s3://bucket/cr\rhere", "bucket", "cr\rhere"),
+    ],
+    ids=[
+        "key",
+        "fragment",
+        "query",
+        "both",
+        "percent",
+        "space",
+        "unicode",
+        "trailing-slash",
+        "bucket-root",
+        "bucket-root-slash",
+        "leading-key-slash",
+        "tab",
+        "line-feed",
+        "carriage-return",
+    ],
+)
+def test_s3_bucket_and_key_preserves_key_characters(
+    url: str, bucket: str, key: str
+) -> None:
+    assert s3_bucket_and_key(url) == (bucket, key)
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["bucket/key", "s3:/bucket/key", "://bucket/key", "bucket/key://x", ""],
+    ids=["no-scheme", "one-slash", "empty-scheme", "scheme-with-slash", "empty"],
+)
+def test_s3_bucket_and_key_rejects_a_non_url(url: str) -> None:
+    with pytest.raises(ValueError, match="is not a URL"):
+        s3_bucket_and_key(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "s3://?x/run.eval",
+        "s3://#x/run.eval",
+        "s3://bucket?x/run.eval",
+        "s3://bucket#x/run.eval",
+        "s3://bucket\t/run.eval",
+        "s3://bucket\n/run.eval",
+        "s3://bucket\r/run.eval",
+        "s3://bucket /run.eval",
+        "s3:///key",
+        "s3://",
+    ],
+    ids=[
+        "query-bucket",
+        "fragment-bucket",
+        "query-in-bucket",
+        "fragment-in-bucket",
+        "tab-in-bucket",
+        "line-feed-in-bucket",
+        "carriage-return-in-bucket",
+        "space-in-bucket",
+        "empty-bucket",
+        "bucket-root-empty",
+    ],
+)
+def test_s3_bucket_and_key_rejects_an_invalid_bucket(url: str) -> None:
+    with pytest.raises(ValueError, match="is not an S3 URL"):
+        s3_bucket_and_key(url)
+
+
+async def test_s3_keys_keep_hash_and_query(mock_s3: None) -> None:
+    base = f"{S3_BUCKET}/keychars-{uuid.uuid4().hex}"
+    payloads = {
+        f"{base}/o/a": b"plain",
+        f"{base}/o/a#b.txt": b"hash",
+        f"{base}/o/a?b.txt": b"query",
+        f"{base}/r/c#d.txt": b"hash-read",
+        f"{base}/r/c?d.txt": b"query-read",
+        f"{base}/r/c#d?e.txt": b"both",
+        f"{base}/r/lit%23eral.txt": b"percent",
+        f"{base}/r/tab\there.txt": b"tab",
+        f"{base}/r/cr\rhere.txt": b"cr",
+    }
+    async with AsyncFilesystem() as fs:
+        for uri, data in payloads.items():
+            await fs.write_file(uri, data)
+        for uri, data in payloads.items():
+            assert await fs.exists(uri)
+            assert await fs.read_file(uri) == data
+        listed = sorted([uri async for uri in fs.iter_files(base, recursive=True)])
+        assert listed == sorted(payloads)
+
+        await fs.delete_file(f"{base}/o/a#b.txt")
+        assert not await fs.exists(f"{base}/o/a#b.txt")
+        assert await fs.read_file(f"{base}/o/a") == b"plain"
+        assert await fs.read_file(f"{base}/o/a?b.txt") == b"query"
+
+
+# =============================================================================
 # Tests for write_file_conditional() and get_file_if_match()
 # =============================================================================
 
