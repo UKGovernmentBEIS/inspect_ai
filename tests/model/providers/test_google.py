@@ -4578,19 +4578,22 @@ async def test_google_oauth_concurrent_refresh_single_flight() -> None:
 @pytest.mark.anyio
 async def test_google_oauth_refresh_cancellable() -> None:
     """A cancelled waiter must not be shielded until the refresh thread finishes."""
+    started = threading.Event()
     release = threading.Event()
 
     class _BlockedCreds(_FakeCreds):
         def refresh(self, request: Any) -> None:
-            release.wait(timeout=30)
+            started.set()
+            release.wait(timeout=5)
             super().refresh(request)
 
     creds = _BlockedCreds(valid=False)
     api = _adc_api(creds)
     try:
-        with pytest.raises(TimeoutError):
-            with anyio.fail_after(0.1):
-                await api._ensure_oauth_token()
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(api._ensure_oauth_token)
+            assert await anyio.to_thread.run_sync(started.wait, 5)
+            tg.cancel_scope.cancel()
         # The refresh cannot finish until `release` is set, so a waiter that
         # returned here was not shielded until the refresh thread finished.
         assert creds.refresh_calls == 0
