@@ -219,7 +219,7 @@ def test_build_packs_the_version_it_is_passed(tmp_path: pathlib.Path, tag: str) 
     for tool in ("git", "npm"):
         fake = bin_dir / tool
         fake.write_text(
-            f'#!/bin/bash\necho "{tool} $*" >> "{calls}"\n'
+            f'#!/bin/bash\necho "{tool} $*" >> calls\n'
             + ("echo 0.3.297\n" if tool == "git" else "")
         )
         fake.chmod(0o755)
