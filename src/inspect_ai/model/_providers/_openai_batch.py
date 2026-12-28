@@ -58,12 +58,22 @@ class OpenAIBatcher(FileBatcher[ResponseT, CompletedBatchInfo], Generic[Response
     def _jsonl_line_for_request(
         self, request: BatchRequest[ResponseT], custom_id: str
     ) -> dict[str, pydantic.JsonValue]:
-        """Format request as OpenAI JSONL entry."""
+        """Format request as OpenAI JSONL entry.
+
+        `extra_body` is an SDK argument, not a request field: its fields are
+        merged into the body root, where the SDK puts them on a direct request.
+        """
+        body = {
+            k: v
+            for k, v in request.request.items()
+            if v is not NOT_GIVEN and k != "extra_body"
+        }
+        body.update(request.request.get("extra_body") or {})
         return {
             "custom_id": custom_id,
             "method": "POST",
             "url": self.endpoint,
-            "body": {k: v for k, v in request.request.items() if v is not NOT_GIVEN},
+            "body": body,
         }
 
     @override
