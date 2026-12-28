@@ -9,6 +9,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import patch
+from uuid import uuid4
 
 import anyio
 import pytest
@@ -26,7 +27,12 @@ from inspect_ai._control.eval_state import get_eval_state
 from inspect_ai._util.file import local_path
 from inspect_ai.dataset import Sample
 from inspect_ai.event import InfoEvent
-from inspect_ai.log import EvalLog, list_eval_logs, read_eval_log_async
+from inspect_ai.log import (
+    EvalLog,
+    list_eval_logs,
+    read_eval_log_async,
+    write_eval_log_async,
+)
 from inspect_ai.log._samples import sample_active
 from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
 from inspect_ai.solver import Generate, Solver, TaskState, solver
@@ -1384,6 +1390,38 @@ async def test_retry_refuses_link_in_prior_checkpoints_before_the_solver(
     assert sorted(p.name for p in outside.iterdir()) == ["keep"]
 
 
+async def test_startup_copy_error_leaves_out_the_prior_location(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failed startup copy does not quote the prior log's location.
+
+    A location URL can carry a password, which must not reach the log.
+    """
+    attempts_file = tmp_path / "attempts.txt"
+    log_dir = str(tmp_path / "logs")
+    (log,) = await eval_async(
+        _checkpoint_store_task(str(attempts_file), ["s"], ["s"]),
+        model="mockllm/model",
+        log_dir=log_dir,
+    )
+    prior = f"memory://user:pw-placeholder@host/{uuid4().hex}/prior.eval"
+    await write_eval_log_async(log, prior)
+    loaded = await read_eval_log_async(prior)
+
+    async def failing_copy(source_eval_dir: str, destination_eval_dir: str) -> None:
+        raise RuntimeError("copy refused")
+
+    monkeypatch.setattr(task_run_module, "copy_resume_payloads", failing_copy)
+    with caplog.at_level(logging.DEBUG):
+        (retried,) = await eval_retry_async(loaded, log_dir=log_dir)
+    assert retried.status == "error" and retried.error is not None
+    assert "checkpoint startup copy failed" in retried.error.message
+    assert "copy refused" in retried.error.message
+    assert "pw-placeholder" not in retried.error.message
+    assert "pw-placeholder" not in retried.error.traceback
+    assert "pw-placeholder" not in caplog.text
+
+
 @solver
 def _fail_first_run(attempts_file: str) -> Solver:
     """Fail a sample's first run before any checkpoint; later runs succeed."""
@@ -1906,11 +1944,11 @@ def _checkpoint_then_plant_link(
 async def test_same_log_resume_refuses_link_in_sample_dir(
     tmp_path: Path, mode: str, plant: str
 ) -> None:
-    """A sample retry or requeue checks the dir it reuses before restic uses it.
+    """A sample retry or requeue checks its sample dir before restic uses it.
 
     A requeue is refused by its resume lookup; a retry fails the sample.
-    ``fresh`` is a sample retry before the first checkpoint: it starts over
-    in the same dir.
+    ``fresh`` is a sample retry before the first checkpoint: its resume
+    lookup refuses the link before the dir would be cleared and recreated.
     """
     from inspect_ai._control.eval_state import get_eval_states
     from inspect_ai._control.requeue import requeue_sample

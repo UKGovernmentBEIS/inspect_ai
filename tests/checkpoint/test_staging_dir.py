@@ -448,10 +448,11 @@ async def test_staging_refuses_a_name_that_is_not_one_component(
 async def test_fresh_hydrate_refuses_unsafe_entry_in_reused_dir(
     tmp_path: Path, outside: Path, entry: str
 ) -> None:
-    """A fresh sample reusing an earlier attempt's dir checks it before use.
+    """A fresh sample finding a sample dir already in place checks it before use.
 
-    The sample dir of a ``retry_on_error`` attempt that failed before its
-    first checkpoint is reused as is.
+    Such a dir can be left in an existing checkpoints dir that a new log's
+    name reuses. (A ``retry_on_error`` attempt with no committed checkpoint
+    has its dir cleared and recreated instead.)
     """
     log_location = str(tmp_path / "logs" / "foo.eval")
     sample_root = tmp_path / "logs" / "foo.checkpoints" / "s1__0"

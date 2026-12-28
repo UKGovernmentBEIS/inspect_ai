@@ -166,11 +166,15 @@ class CheckpointConfig(CheckpointSampleConfig):
     """Override the parent directory under which the eval checkpoints
     dir lands. ``None`` = sibling of the eval log file. When set,
     inspect places ``<log-base>.checkpoints/`` under this root.
-    Supports a local path (plain, ``file://`` or ``local://``) or an
-    ``s3://`` location. Any other location is used as given: fsspec
-    writes the checkpoint files and restic the snapshot repositories, so
-    it works only when both accept that location, and it is not checked
-    for links. Eval-wide — settable only at the task or eval layer."""
+    Supports a local path (plain or ``file://``) or an ``s3://``
+    location. A ``local://`` location is read differently by different
+    parts of checkpointing (fsspec strips the prefix; the startup copy,
+    deletion and link checks do not), so a retry may not resume from it.
+    Any other location is used as given: fsspec writes the checkpoint
+    files and restic the snapshot repositories, so it works only when both
+    accept that location. It is not checked for links, and retention and
+    the deletion of a re-run sample's checkpoints do not remove its data.
+    Eval-wide — settable only at the task or eval layer."""
 
     retention: Literal["delete", "retain"] | None = None
     """Controls when checkpoint data is deleted after eval completion.

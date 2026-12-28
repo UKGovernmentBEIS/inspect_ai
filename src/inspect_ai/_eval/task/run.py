@@ -1386,10 +1386,8 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                     destination_eval_dir=eval_checkpoints_dir,
                 )
         except Exception as ex:
-            raise RuntimeError(
-                "checkpoint startup copy failed (from "
-                f"{sample_source.prior_log_location}): {ex}"
-            ) from ex
+            # the prior location is left out: a URL can carry a password
+            raise RuntimeError(f"checkpoint startup copy failed: {ex}") from ex
 
     # bounds run_sample's per-sample checkpoint probes and deletes: every
     # planned sample's run_sample starts at once, and on a remote checkpoint

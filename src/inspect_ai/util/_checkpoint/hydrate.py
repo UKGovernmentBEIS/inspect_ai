@@ -311,7 +311,9 @@ async def hydrate(
         sample_staging = None
         sample_root = new_sample_checkpoints_dir
     # restic and the snapshot strategies use the tree by path; a fresh
-    # sample can reuse one an earlier attempt left (`retry_on_error`)
+    # sample can find one already there (an existing checkpoints dir a new
+    # log's name reuses). A `retry_on_error` attempt with no committed
+    # checkpoint has its dir cleared and recreated before this.
     await anyio.to_thread.run_sync(check_checkpoint_tree, sample_root)
     sample_context_dir = await ensure_context_dir(
         sample_root, private=sample_staging is not None
