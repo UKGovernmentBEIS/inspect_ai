@@ -85,6 +85,8 @@ jobs:
             --created-tag "$CREATED_TAG" --requested-tag "$REQUESTED_TAG")
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
+      # A fork's branch can have the same name; only this repository's is the
+      # release PR.
       - name: Find open release PR
         id: pr
         if: ${{ !inputs.tag }}
@@ -92,7 +94,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           COUNT=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$RELEASE_BRANCH" \
-            --base main --state open --json number --jq length)
+            --base main --state open --json isCrossRepository \
+            --jq 'map(select(.isCrossRepository | not)) | length')
           if [ "$COUNT" -gt 0 ]; then OPEN=true; else OPEN=false; fi
           echo "open=$OPEN" >> "$GITHUB_OUTPUT"
 

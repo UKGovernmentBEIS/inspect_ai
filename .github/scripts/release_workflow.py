@@ -23,7 +23,8 @@
                    branch's current head commit. Safe to repeat: workflows
                    that already ran (or are running) on that commit are
                    skipped, and every workflow is attempted even if an
-                   earlier dispatch fails.
+                   earlier dispatch fails. Does nothing if the branch does
+                   not exist (the release PR merged).
   breaking-changes-heading
                    Renames Release Please's "### ⚠ BREAKING CHANGES"
                    heading to "### Breaking Changes" in the open release PR's
@@ -294,12 +295,17 @@ def dispatch_checks(
 ) -> list[str]:
     """Dispatch workflows with no run on the branch head; return those dispatched.
 
+    Dispatches nothing if the branch does not exist.
+
     Raises:
-        ReleaseError: If any lookup or dispatch failed (after trying all).
+        LookupFailed: If the branch could not be read.
+        ReleaseError: If any run lookup or dispatch failed (after trying all).
     """
-    sha = run_(
-        ["gh", "api", f"repos/{repo}/branches/{branch}", "--jq", ".commit.sha"]
-    ).strip()
+    head = _api(run_, f"repos/{repo}/branches/{branch}", "--jq", ".commit.sha")
+    if head is None:
+        print(f"No branch {branch}; no checks to dispatch")
+        return []
+    sha = head.strip()
     dispatched: list[str] = []
     failed: list[str] = []
     for workflow in workflows:
