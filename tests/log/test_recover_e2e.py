@@ -13,7 +13,7 @@ from test_helpers.buffer import simulate_crashed_buffer_db
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.constants import LOG_SCHEMA_VERSION
 from inspect_ai._util.content import Content, ContentImage, ContentText
-from inspect_ai._util.hash import mm3_hash
+from inspect_ai._util.hash import content_key
 from inspect_ai._util.json import JsonChange
 from inspect_ai.dataset._dataset import Sample
 from inspect_ai.event._event import Event
@@ -2118,7 +2118,7 @@ async def test_recovery_keeps_literal_reference_text(
     its `SampleInitEvent` and its call from the buffered call.
     """
     prompt = "You are a careful assistant who answers in full. " * 4
-    literal = f"{protocol}{mm3_hash(prompt)}"
+    literal = f"{protocol}{content_key(prompt)}"
     input: list[ChatMessage] = [
         ChatMessageSystem(content=prompt),
         ChatMessageUser(content=literal),
@@ -2149,6 +2149,7 @@ async def test_recovery_keeps_literal_reference_text(
         await model.generate(input)
     finally:
         _transcript.reset(token)
+    assert call_attachments[content_key(prompt)] == prompt
 
     async with AsyncFilesystem():
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -2189,7 +2190,17 @@ async def test_recovery_keeps_literal_reference_text_in_summary_input(
     records the event, so recovery takes the input from the buffered summary.
     """
     prompt = "You are a careful assistant who answers in full. " * 4
-    literal = f"{protocol}{mm3_hash(prompt)}"
+    literal = f"{protocol}{content_key(prompt)}"
+
+    def assert_prompt_pooled(buffer: SampleBufferDatabase) -> None:
+        import sqlite3
+
+        with sqlite3.connect(buffer.db_path) as conn:
+            rows = conn.execute(
+                "SELECT content FROM attachments WHERE sample_id = ? AND hash = ?",
+                ("s1", content_key(prompt)),
+            ).fetchall()
+        assert rows == [(prompt,)]
 
     async with AsyncFilesystem():
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -2202,6 +2213,7 @@ async def test_recovery_keeps_literal_reference_text_in_summary_input(
                     ChatMessageSystem(content=prompt),
                     ChatMessageUser(content=literal),
                 ],
+                before_crash=assert_prompt_pooled,
             )
             recovered = await read_eval_log_async(output_path, resolve_attachments=True)
 

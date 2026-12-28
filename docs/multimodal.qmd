@@ -19,6 +19,7 @@ The following providers currently have support for multimodal inputs:
 | Bedrock   |   •    |       |       |     |
 | AzureAI   |   •    |       |       |     |
 | Groq      |   •    |       |       |     |
+| vLLM      |   •    |   •   |   •   |     |
 
 : {tbl-colwidths=\[40,20,20,20\]}
 
@@ -186,6 +187,7 @@ As demonstrated above, you should specify the format explicitly when including a
 The following models currently support video inputs:
 
 -   Google: All Gemini models.
+-   [vLLM](providers.qmd#vllm): Models that support [video inputs](https://docs.vllm.ai/en/stable/features/multimodal_inputs/#video-inputs) through the Chat Completions API. Inspect sends each video as an inline data URL in a `video_url` part, so the vLLM server does not need access to the dataset files.
 
 To include video in a [dataset](datasets.qmd) you should use JSON input format (either standard JSON or JSON Lines). For example, here we include video alongside some text content:
 
@@ -337,6 +339,8 @@ for content in output.choices[0].message.content:
 When using audio and video with the Google Gemini API, media is first uploaded using the [File API](https://ai.google.dev/gemini-api/docs/files) and then the URL to the uploaded file is referenced in the chat message. This results in much faster performance for subsequent uses of the media file.
 
 The File API lets you store up to 20GB of files per project, with a per-file maximum size of 2GB. Files are stored for 48 hours. They can be accessed in that period with your API key, but cannot be downloaded from the API. The File API is available at no cost in all regions where the Gemini API is available.
+
+Documents (such as PDFs) whose base64-encoded bytes are at most 20 MB are sent inline with the request, and documents are always sent inline on Vertex AI (which has no File API). Larger documents on the Gemini Developer API are uploaded using the File API. This 20 MB threshold is per document, not a limit on the request as a whole.
 
 ## Logging
 

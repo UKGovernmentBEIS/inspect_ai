@@ -2,7 +2,11 @@
 
 Covers .github/scripts/release_workflow.py with a fake `gh`/`git`, the parts
 of release.yml and the publish steps that make re-runs safe, Changelog Lint
-(run against real git diffs) and the Release Please configuration. The PyPI
+(run against real git diffs), the viewer bundle check of check-viewer-dist and
+build-dist (run against real git repositories, with a stand-in for the viewer
+build; the comparison it shares with dist-validation is tested in
+tests/test_log_viewer_workflow.py)
+and the Release Please configuration. The PyPI
 skip-already-published step is tested with the other pypi-release.py tests in
 tests/tools/sandbox_tools_utils/test_sandbox_tools_digests.py.
 """
@@ -17,9 +21,10 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from email.message import Message
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, NamedTuple, Sequence
 
 import pytest
 import yaml
@@ -1330,6 +1335,933 @@ def test_changelog_lint_does_not_exempt_a_fork_branch_named_like_the_release_pr(
 ) -> None:
     result = _lint(tmp_path, edit=True, branch=BRANCH, head_repo="someone/inspect_ai")
     assert result.returncode == 1
+
+
+# ---------------------------------------------------------------------------
+# Viewer bundle check: the committed bundle is a build of the pinned ts-mono
+# ---------------------------------------------------------------------------
+
+BUILD_DIST = ".github/actions/build-dist/action.yml"
+CHECK_VIEWER = ".github/actions/check-viewer-dist/action.yml"
+VIEWER_SCRIPT = REPO / "scripts" / "build-dist" / "viewer-dist.sh"
+VIEWER_DIST = "src/inspect_ai/_view/dist"
+VIEWER_SUBMODULE = "src/inspect_ai/_view/ts-mono"
+EXPORT_STEP = "Export pinned viewer source"
+VIEWER_BUILD_STEP = "Build viewer from pinned source"
+VIEWER_CHECK_STEP = "Check committed viewer bundle"
+PACKAGED_STEP = "Check viewer bundle files"
+PREPARE_STEP = "Download and verify sandbox tools"
+BUNDLE = {
+    "index.html": "<html></html>\n",
+    "assets/index.js": "console.log(1);\n",
+}
+OTHER_BUNDLE = {**BUNDLE, "assets/index.js": "console.log(2);\n"}
+PINNED_MANIFEST = '{"packageManager": "pnpm@1.0.0"}\n'
+# Every job that calls build-dist, with the checkout it builds. In each of
+# these workflows the job VIEWER_JOB calls check-viewer-dist on that checkout.
+BUILD_DIST_CALLERS = [
+    ("release.yml", "build", "."),
+    ("publish.yml", "build", "."),
+    ("release-pr-checks.yml", "checks", "."),
+    ("publish-parity.yml", "parity", "release-source"),
+]
+VIEWER_JOB = "viewer"
+
+needs_viewer_tools = pytest.mark.skipif(
+    os.name == "nt" or shutil.which("bash") is None, reason="needs bash on POSIX"
+)
+
+
+def _write_files(root: Path, files: dict[str, str]) -> None:
+    for name, content in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+
+
+def _viewer_checkout(
+    root: Path,
+    *,
+    committed: dict[str, str] | None,
+    source: dict[str, str],
+    stale_output: dict[str, str] | None = None,
+) -> Path:
+    """Create a checkout whose ts-mono submodule builds `source`.
+
+    The stand-in viewer source keeps its bundle in apps/inspect/bundle, which
+    the fake pnpm in `_run_viewer_steps` copies to apps/inspect/dist. The
+    checkout commits `committed` as its viewer bundle (None: no bundle). The
+    pinned source commits `stale_output` in its build output directory.
+    """
+    origin = root.parent / f"{root.name}-ts-mono"
+    origin.mkdir(parents=True)
+    _git(origin, "init", "-q", "-b", "main")
+    _write_files(origin, {"package.json": PINNED_MANIFEST})
+    _write_files(origin / "apps" / "inspect" / "bundle", source)
+    if stale_output is not None:
+        _write_files(origin / "apps" / "inspect" / "dist", stale_output)
+    _git(origin, "add", ".")
+    _git(origin, "commit", "-qm", "viewer source")
+
+    root.mkdir(parents=True)
+    _git(root, "init", "-q", "-b", "main")
+    _write_files(root, {"pyproject.toml": "[project]\n"})
+    if committed is not None:
+        _write_files(root / VIEWER_DIST, committed)
+    _git(root, "clone", "-q", str(origin), VIEWER_SUBMODULE)
+    # Adding a repository records it as a gitlink, as a submodule is.
+    _git(root, "add", ".")
+    _git(root, "commit", "-qm", "checkout")
+    return root
+
+
+def _viewer_script(
+    checkout: Path, command: str, *args: Path | str
+) -> subprocess.CompletedProcess[str]:
+    temp = checkout.parent / "runner-temp"
+    temp.mkdir(exist_ok=True)
+    return subprocess.run(
+        ["bash", str(VIEWER_SCRIPT), command, *map(str, args)],
+        cwd=checkout,
+        env={**os.environ, "RUNNER_TEMP": str(temp)},
+        capture_output=True,
+        text=True,
+    )
+
+
+def _tree(root: Path) -> dict[str, str]:
+    return {
+        str(path.relative_to(root)): path.read_text()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+@needs_viewer_tools
+def test_viewer_export_writes_the_pinned_commit(tmp_path: Path) -> None:
+    checkout = _viewer_checkout(tmp_path / "repo", committed=BUNDLE, source=BUNDLE)
+    submodule = checkout / VIEWER_SUBMODULE
+    # Neither uncommitted changes nor untracked files reach the export.
+    _write_files(submodule / "apps" / "inspect" / "bundle", OTHER_BUNDLE)
+    _write_files(submodule, {"untracked.js": "x\n"})
+    before = [_git(repo, "status", "--porcelain") for repo in (checkout, submodule)]
+    export = tmp_path / "export"
+    result = _viewer_script(checkout, "export", export)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _tree(export) == {
+        "package.json": PINNED_MANIFEST,
+        **{f"apps/inspect/bundle/{name}": text for name, text in BUNDLE.items()},
+    }
+    # The checkout's and the submodule's indexes and files are left alone.
+    assert before == [
+        _git(repo, "status", "--porcelain") for repo in (checkout, submodule)
+    ]
+    assert _tree(submodule / "apps" / "inspect" / "bundle") == OTHER_BUNDLE
+
+
+@needs_viewer_tools
+@pytest.mark.parametrize(
+    "state", ["not checked out", "other commit", "not a submodule"]
+)
+def test_viewer_export_fails_unless_the_submodule_is_at_the_pinned_commit(
+    tmp_path: Path, state: str
+) -> None:
+    checkout = _viewer_checkout(tmp_path / "repo", committed=BUNDLE, source=BUNDLE)
+    submodule = checkout / VIEWER_SUBMODULE
+    if state == "not checked out":
+        # What a checkout without submodules leaves: an empty directory.
+        shutil.rmtree(submodule)
+        submodule.mkdir()
+        message = "is not checked out"
+    elif state == "other commit":
+        _write_files(submodule, {"package.json": '{"name": "other"}\n'})
+        _git(submodule, "commit", "-qam", "unpinned")
+        message = "but the commit pins"
+    else:
+        shutil.rmtree(submodule)
+        _git(checkout, "rm", "-q", "--cached", VIEWER_SUBMODULE)
+        _write_files(submodule, {"package.json": "{}\n"})
+        _git(checkout, "add", ".")
+        _git(checkout, "commit", "-qm", "vendored source")
+        message = "is missing or not a submodule in the commit"
+    export = tmp_path / "export"
+    result = _viewer_script(checkout, "export", export)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert message in result.stdout
+    assert not export.exists() or not any(export.iterdir())
+
+
+# The stand-in for the viewer's build: the bundle is the exported source's
+# apps/inspect/bundle, plus a source map. PNPM_BUILD_ALSO is a command the
+# build runs as well, as code in the viewer's dependencies could.
+FAKE_PNPM = """#!/bin/bash
+set -e
+echo "$PWD|$*" >> "$PNPM_LOG"
+if [ "$1" = "--filter" ] && [ -z "$PNPM_BUILDS_NOTHING" ]; then
+  mkdir -p apps/inspect/dist
+  cp -R apps/inspect/bundle/. apps/inspect/dist/
+  echo '{}' > apps/inspect/dist/assets/index.js.map
+  eval "$PNPM_BUILD_ALSO"
+fi
+"""
+
+
+def _viewer_workspace(
+    workspace: Path,
+    source: str,
+    *,
+    committed: dict[str, str],
+    other: dict[str, str],
+    stale_output: dict[str, str] | None = None,
+) -> Path:
+    """Create the checkout a job checks or builds; return it.
+
+    Its pinned viewer source builds BUNDLE.
+
+    With a `source` other than the workspace (publish-parity.yml), the
+    workspace is the checkout that supplies the actions, and commits `other`
+    as its bundle, so a check of the wrong checkout gives the wrong result.
+    """
+    if source != ".":
+        _viewer_checkout(workspace, committed=other, source=BUNDLE)
+    return _viewer_checkout(
+        workspace / source,
+        committed=committed,
+        source=BUNDLE,
+        stale_output=stale_output,
+    )
+
+
+class ActionSteps(NamedTuple):
+    ran: list[str]
+    result: subprocess.CompletedProcess[str]
+    outputs: dict[str, str]
+    pnpm_manifest: Path | None
+    pnpm_calls: list[str]
+
+    @property
+    def export(self) -> Path:
+        return Path(self.outputs["dir"])
+
+
+def _run_action_steps(
+    action: str,
+    workspace: Path,
+    inputs: dict[str, str],
+    *,
+    only: str | None = None,
+    pnpm_builds: bool = True,
+    build_also: str = "",
+) -> ActionSteps:
+    """Run a composite action's `run` steps as the runner would, with a fake pnpm.
+
+    Runs the steps (or the one named `only`) in order, in their working
+    directories and with their environments, and stops at the first failure.
+    The setup-pnpm and setup-node steps are skipped; `pnpm_manifest` is the
+    file the setup-pnpm step would read. `outputs` holds every output the
+    steps wrote.
+    """
+    scratch = workspace.parent
+    bin_dir = scratch / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    pnpm = bin_dir / "pnpm"
+    pnpm.write_text(FAKE_PNPM)
+    pnpm.chmod(0o755)
+    pnpm_log = scratch / "pnpm-log"
+    pnpm_log.write_text("")
+    runner_temp = scratch / "runner-temp"
+    runner_temp.mkdir(exist_ok=True)
+
+    steps = _load(action)["runs"]["steps"]
+    if only is not None:
+        steps = [s for s in steps if s.get("name") == only]
+        assert len(steps) == 1
+    values = {
+        "github.action_path": str((REPO / action).parent),
+        **{f"inputs.{name}": value for name, value in inputs.items()},
+    }
+
+    def evaluate(text: str) -> str:
+        for expression, value in values.items():
+            text = text.replace("${{ " + expression + " }}", value)
+        assert "${{" not in text, text
+        return text
+
+    ran: list[str] = []
+    result: subprocess.CompletedProcess[str] | None = None
+    outputs: dict[str, str] = {}
+    pnpm_manifest: Path | None = None
+    for step in steps:
+        if step.get("uses", "").startswith("pnpm/action-setup@"):
+            # The action joins its input to the workspace, without resolving
+            # symlinks (path.join in Node).
+            manifest = evaluate(step["with"]["package_json_file"])
+            assert not os.path.isabs(manifest), manifest
+            pnpm_manifest = Path(os.path.normpath(os.path.join(workspace, manifest)))
+        if "run" not in step:
+            continue
+        output = scratch / "github-output"
+        output.write_text("")
+        env = {
+            **os.environ,
+            # The runner has python3, which check-viewer-dist uses.
+            "PATH": os.pathsep.join(
+                [str(bin_dir), str(Path(sys.executable).parent), os.environ["PATH"]]
+            ),
+            "PNPM_LOG": str(pnpm_log),
+            "PNPM_BUILDS_NOTHING": "" if pnpm_builds else "1",
+            "PNPM_BUILD_ALSO": build_also,
+            "RUNNER_TEMP": str(runner_temp),
+            "GITHUB_WORKSPACE": str(workspace),
+            "GITHUB_OUTPUT": str(output),
+            **{k: evaluate(v) for k, v in step.get("env", {}).items()},
+        }
+        assert step["shell"] == "bash"
+        # The runner's command for `shell: bash`.
+        result = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+            cwd=workspace / evaluate(step["working-directory"]),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        ran.append(step["name"])
+        # The runner keeps a failed step's outputs too.
+        for key, value in _parse_github_output(output.read_text()).items():
+            values[f"steps.{step['id']}.outputs.{key}"] = value
+            outputs[key] = value
+        if result.returncode != 0:
+            break
+    assert result is not None
+    return ActionSteps(
+        ran, result, outputs, pnpm_manifest, pnpm_log.read_text().splitlines()
+    )
+
+
+def _run_viewer_steps(
+    workspace: Path, source: str, *, pnpm_builds: bool = True, build_also: str = ""
+) -> ActionSteps:
+    """Run check-viewer-dist, as the job that checks the viewer bundle does."""
+    return _run_action_steps(
+        CHECK_VIEWER,
+        workspace,
+        {"source": source},
+        pnpm_builds=pnpm_builds,
+        build_also=build_also,
+    )
+
+
+def _run_packaged_step(
+    workspace: Path, source: str, viewer_commit: str
+) -> subprocess.CompletedProcess[str]:
+    """Run build-dist's viewer step, as the job that builds the distributions does."""
+    return _run_action_steps(
+        BUILD_DIST,
+        workspace,
+        {"source": source, "viewer-commit": viewer_commit},
+        only=PACKAGED_STEP,
+    ).result
+
+
+@needs_viewer_tools
+@pytest.mark.parametrize("source", [".", "release-source"])
+def test_release_build_passes_when_the_committed_bundle_is_the_pinned_build(
+    tmp_path: Path, source: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    checkout = _viewer_workspace(
+        workspace, source, committed=BUNDLE, other=OTHER_BUNDLE
+    )
+    steps = _run_viewer_steps(workspace, source)
+    assert steps.result.returncode == 0, steps.result.stdout + steps.result.stderr
+    assert steps.ran == [EXPORT_STEP, VIEWER_BUILD_STEP, VIEWER_CHECK_STEP]
+    assert f"{VIEWER_DIST} matches the build" in steps.result.stdout
+    # The viewer is installed and built in the export, outside the checkout.
+    assert checkout not in steps.export.parents
+    assert steps.pnpm_calls == [
+        f"{steps.export}|install --frozen-lockfile",
+        f"{steps.export}|--filter @meridianlabs/log-viewer --fail-if-no-match build",
+    ]
+    assert _git(checkout, "status", "--porcelain", "--ignored") == ""
+    assert _git(checkout / VIEWER_SUBMODULE, "status", "--porcelain", "--ignored") == ""
+
+    # The job that builds the distributions accepts a checkout of the commit
+    # this job reports.
+    assert steps.outputs["commit"] == _git(checkout, "rev-parse", "HEAD").strip()
+    packaged = _run_packaged_step(workspace, source, steps.outputs["commit"])
+    assert packaged.returncode == 0, packaged.stdout + packaged.stderr
+    assert f"{VIEWER_DIST} in the checkout is the committed bundle" in packaged.stdout
+
+
+@needs_viewer_tools
+@pytest.mark.parametrize("source", [".", "release-source"])
+@pytest.mark.parametrize("checked", ["an earlier commit", "no commit"])
+def test_release_build_fails_unless_the_viewer_check_covered_its_commit(
+    tmp_path: Path, source: str, checked: str
+) -> None:
+    """The bundle is checked in one job and packaged from another's checkout."""
+    workspace = tmp_path / "workspace"
+    checkout = _viewer_workspace(
+        workspace, source, committed=BUNDLE, other=OTHER_BUNDLE
+    )
+    earlier = _git(checkout, "rev-parse", "HEAD").strip()
+    _write_files(checkout, {"pyproject.toml": "[project]\nname = 'later'\n"})
+    _git(checkout, "commit", "-qam", "later")
+    commit = earlier if checked == "an earlier commit" else ""
+    packaged = _run_packaged_step(workspace, source, commit)
+    assert packaged.returncode == 1, packaged.stdout + packaged.stderr
+    assert "::error::The viewer bundle check covered" in packaged.stdout
+    assert f"{VIEWER_DIST} in the checkout is" not in packaged.stdout
+
+
+@needs_viewer_tools
+def test_viewer_commit_is_recorded_before_the_viewer_code_runs(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    checkout = _viewer_workspace(workspace, ".", committed=BUNDLE, other=OTHER_BUNDLE)
+    shutil.rmtree(checkout / VIEWER_SUBMODULE)
+    (checkout / VIEWER_SUBMODULE).mkdir()
+    steps = _run_viewer_steps(workspace, ".")
+    # The export failed, and the commit was written before it started.
+    assert steps.ran == [EXPORT_STEP]
+    assert steps.result.returncode == 1
+    assert steps.outputs == {"commit": _git(checkout, "rev-parse", "HEAD").strip()}
+    action = _load(CHECK_VIEWER)
+    assert action["outputs"]["commit"]["value"] == "${{ steps.viewer.outputs.commit }}"
+    export = action["runs"]["steps"][0]
+    assert (export["name"], export["id"]) == (EXPORT_STEP, "viewer")
+    assert export["run"].splitlines()[0] == (
+        'echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"'
+    )
+
+
+@needs_viewer_tools
+@pytest.mark.parametrize("source", [".", "release-source"])
+def test_viewer_check_compares_with_the_commit_recorded_before_the_build(
+    tmp_path: Path, source: str
+) -> None:
+    """The build cannot have the check compare another commit than the one reported."""
+    workspace = tmp_path / "workspace"
+    checkout = _viewer_workspace(
+        workspace, source, committed=OTHER_BUNDLE, other=BUNDLE
+    )
+    reported = _git(checkout, "rev-parse", "HEAD")
+    # A later commit's bundle is the pinned build; the checked-out one's is not.
+    _write_files(checkout / VIEWER_DIST, BUNDLE)
+    _git(checkout, "commit", "-qam", "matching bundle")
+    _git(checkout, "branch", "matching")
+    _git(checkout, "reset", "-q", "--hard", reported)
+    steps = _run_viewer_steps(
+        workspace, source, build_also=f"git -C '{checkout}' checkout -q matching"
+    )
+    assert steps.ran == [EXPORT_STEP, VIEWER_BUILD_STEP, VIEWER_CHECK_STEP]
+    assert _git(checkout, "rev-parse", "HEAD") != reported
+    assert steps.outputs["commit"] == reported
+    assert steps.result.returncode == 1, steps.result.stdout + steps.result.stderr
+    assert f"::error::{VIEWER_DIST} is out of sync" in steps.result.stdout
+
+
+@needs_viewer_tools
+@pytest.mark.parametrize("commit", ["", "0123456789abcdef0123456789abcdef01234567"])
+def test_viewer_check_fails_for_a_commit_the_checkout_does_not_have(
+    tmp_path: Path, commit: str
+) -> None:
+    checkout = _viewer_checkout(tmp_path / "repo", committed=BUNDLE, source=BUNDLE)
+    build = tmp_path / "build"
+    _write_files(build, BUNDLE)
+    # Without a commit, as dist-validation runs it, the check reads HEAD.
+    assert _viewer_script(checkout, "check", build).returncode == 0
+    result = _viewer_script(checkout, "check", build, commit)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert f"::error::'{commit}' is not a commit" in result.stdout
+
+
+@needs_viewer_tools
+@pytest.mark.parametrize("source", [".", "release-source"])
+def test_release_build_sets_up_pnpm_from_the_exported_manifest(
+    tmp_path: Path, source: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    checkout = _viewer_workspace(
+        workspace, source, committed=BUNDLE, other=OTHER_BUNDLE
+    )
+    # An uncommitted edit leaves the submodule at the pinned commit.
+    _write_files(
+        checkout / VIEWER_SUBMODULE, {"package.json": '{"packageManager": "other"}\n'}
+    )
+    steps = _run_viewer_steps(workspace, source)
+    assert steps.result.returncode == 0, steps.result.stdout + steps.result.stderr
+    assert steps.pnpm_manifest is not None
+    assert steps.pnpm_manifest == steps.export / "package.json"
+    assert steps.pnpm_manifest.read_text() == PINNED_MANIFEST
+
+
+NOT_COMMITTED_FILES = f"::error::{VIEWER_DIST} in the checkout is not the committed"
+NOT_A_CHECKOUT_DIRECTORY = (
+    f"::error::{VIEWER_DIST} is missing or not a directory in the"
+)
+ATTRIBUTES_APPLY = f"::error::Git attributes apply to {VIEWER_DIST}"
+PACKAGED_CHANGES = {
+    "ignored file added": NOT_COMMITTED_FILES,
+    "file changed": NOT_COMMITTED_FILES,
+    "file removed": NOT_COMMITTED_FILES,
+    "symlink": NOT_A_CHECKOUT_DIRECTORY,
+    "line endings, converted by config": NOT_COMMITTED_FILES,
+    "line endings, converted by configured attributes": NOT_COMMITTED_FILES,
+    "line endings, converted by the bundle's attributes": ATTRIBUTES_APPLY,
+    "line endings, converted by the repository's attributes": ATTRIBUTES_APPLY,
+}
+
+
+@needs_viewer_tools
+@pytest.mark.parametrize("source", [".", "release-source"])
+@pytest.mark.parametrize("change", PACKAGED_CHANGES)
+def test_release_build_fails_when_the_packaged_bundle_is_not_the_committed_one(
+    tmp_path: Path, source: str, change: str
+) -> None:
+    """The distributions package the checkout's files, which the commit does not fix."""
+    bundle = BUNDLE
+    if change == "line endings, converted by the bundle's attributes":
+        bundle = {**BUNDLE, ".gitattributes": "* text\n"}
+    workspace = tmp_path / "workspace"
+    checkout = _viewer_workspace(
+        workspace, source, committed=bundle, other=OTHER_BUNDLE
+    )
+    dist = checkout / VIEWER_DIST
+    if change == "ignored file added":
+        # As the repository ignores the bundle's source maps.
+        (checkout / ".git" / "info" / "exclude").write_text("*.map\n")
+        _write_files(dist, {"assets/index.js.map": "{}\n"})
+        assert _git(checkout, "status", "--porcelain") == ""
+    elif change == "file changed":
+        _write_files(dist, {"assets/index.js": "console.log(2);\n"})
+    elif change == "file removed":
+        (dist / "index.html").unlink()
+    elif change == "symlink":
+        moved = checkout.parent / "moved-bundle"
+        dist.rename(moved)
+        dist.symlink_to(moved, target_is_directory=True)
+    else:
+        # git reads the file as its committed content, which the
+        # distributions would not package.
+        if change == "line endings, converted by config":
+            _git(checkout, "config", "core.autocrlf", "input")
+        elif change == "line endings, converted by configured attributes":
+            attributes = checkout.parent / "attributes"
+            attributes.write_text("* text\n")
+            _git(checkout, "config", "core.attributesFile", str(attributes))
+        elif change == "line endings, converted by the repository's attributes":
+            (checkout / ".git" / "info" / "attributes").write_text("* text\n")
+        (dist / "index.html").write_bytes(b"<html></html>\r\n")
+    # The checkout is at the commit the viewer check covered; only its files
+    # differ.
+    head = _git(checkout, "rev-parse", "HEAD").strip()
+    packaged = _run_packaged_step(workspace, source, head)
+    assert packaged.returncode == 1, packaged.stdout + packaged.stderr
+    assert PACKAGED_CHANGES[change] in packaged.stdout
+
+
+@needs_viewer_tools
+def test_release_build_compares_only_the_output_of_its_own_build(
+    tmp_path: Path,
+) -> None:
+    # The pinned source commits build output that the committed bundle
+    # matches, and its build writes nothing.
+    stale = {**BUNDLE, "assets/stale.js": "console.log(0);\n"}
+    workspace = tmp_path / "workspace"
+    _viewer_workspace(
+        workspace, ".", committed=stale, other=OTHER_BUNDLE, stale_output=stale
+    )
+    steps = _run_viewer_steps(workspace, ".", pnpm_builds=False)
+    assert steps.ran == [EXPORT_STEP, VIEWER_BUILD_STEP, VIEWER_CHECK_STEP]
+    assert steps.result.returncode == 1, steps.result.stdout + steps.result.stderr
+    assert "::error::Viewer build output" in steps.result.stdout
+
+
+@needs_viewer_tools
+@pytest.mark.parametrize("source", [".", "release-source"])
+@pytest.mark.parametrize("bundle", ["differs", "built from unpinned source"])
+def test_release_build_fails_when_the_committed_bundle_is_not_the_pinned_build(
+    tmp_path: Path, source: str, bundle: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    checkout = _viewer_workspace(
+        workspace, source, committed=OTHER_BUNDLE, other=BUNDLE
+    )
+    if bundle == "built from unpinned source":
+        # The submodule's files, but not its pinned commit, give the bundle.
+        _write_files(
+            checkout / VIEWER_SUBMODULE / "apps" / "inspect" / "bundle", OTHER_BUNDLE
+        )
+    steps = _run_viewer_steps(workspace, source)
+    assert steps.ran == [EXPORT_STEP, VIEWER_BUILD_STEP, VIEWER_CHECK_STEP]
+    # The job fails, so the job that builds the distributions, which needs
+    # it, does not run (test_distributions_are_built_only_after_the_viewer_check).
+    assert steps.result.returncode == 1, steps.result.stdout + steps.result.stderr
+    assert f"::error::{VIEWER_DIST} is out of sync" in steps.result.stdout
+
+
+@needs_viewer_tools
+def test_release_build_fails_when_the_submodule_is_not_checked_out(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    checkout = _viewer_checkout(workspace, committed=BUNDLE, source=BUNDLE)
+    shutil.rmtree(checkout / VIEWER_SUBMODULE)
+    (checkout / VIEWER_SUBMODULE).mkdir()
+    steps = _run_viewer_steps(workspace, ".")
+    assert steps.ran == [EXPORT_STEP]
+    assert steps.result.returncode == 1
+    assert "is not checked out" in steps.result.stdout
+    assert steps.pnpm_calls == []
+
+
+def _step_index(steps: list[dict[str, Any]], key: str) -> int:
+    return next(
+        i
+        for i, s in enumerate(steps)
+        if s.get("name") == key or s.get("uses", "").startswith(key)
+    )
+
+
+def test_check_viewer_dist_builds_the_pinned_source_and_compares() -> None:
+    action_dir = (REPO / CHECK_VIEWER).parent
+    steps = _load(CHECK_VIEWER)["runs"]["steps"]
+    assert [s.get("name") or s["uses"].split("@")[0] for s in steps] == [
+        EXPORT_STEP,
+        "pnpm/action-setup",
+        "Set up Node.js",
+        VIEWER_BUILD_STEP,
+        VIEWER_CHECK_STEP,
+    ]
+    export, pnpm, node, build, check = steps
+
+    # The action's own revision supplies the script, wherever the source is,
+    # and the script runs in the source.
+    for step in (export, check):
+        path = step["env"]["VIEWER_SCRIPT"].replace(
+            "${{ github.action_path }}", str(action_dir)
+        )
+        assert Path(path).resolve() == VIEWER_SCRIPT
+        assert step["working-directory"] == "${{ inputs.source }}"
+    assert 'bash "$VIEWER_SCRIPT" export "$dir"' in export["run"]
+    # The comparison names the commit recorded before the build.
+    assert (
+        check["run"] == 'bash "$VIEWER_SCRIPT" check "$VIEWER_BUILD" "$VIEWER_COMMIT"'
+    )
+    assert check["env"]["VIEWER_COMMIT"] == "${{ steps.viewer.outputs.commit }}"
+    assert check["env"]["VIEWER_BUILD"] == (
+        "${{ steps.viewer.outputs.dir }}/apps/inspect/dist"
+    )
+
+    # The viewer is built in the export of the pinned commit.
+    assert build["working-directory"] == "${{ steps.viewer.outputs.dir }}"
+    # A filter that selects no package fails instead of building nothing.
+    assert [line for line in build["run"].splitlines() if not line.startswith("#")] == [
+        "pnpm install --frozen-lockfile",
+        "rm -rf apps/inspect/dist",
+        "pnpm --filter @meridianlabs/log-viewer --fail-if-no-match build",
+    ]
+
+    # The same pnpm and Node setup as dist-validation, with no cache.
+    validation = _load(".github/workflows/log_viewer.yml")["jobs"]["dist-validation"][
+        "steps"
+    ]
+    assert pnpm["uses"] == validation[_step_index(validation, "pnpm/")]["uses"]
+    assert pnpm["with"] == {"package_json_file": "${{ steps.viewer.outputs.manifest }}"}
+    validation_node = validation[_step_index(validation, "actions/setup-node@")]
+    assert node["uses"] == validation_node["uses"]
+    assert node["with"] == validation_node["with"]
+    assert node["with"] == {"node-version": "22.x", "package-manager-cache": False}
+
+
+def test_build_dist_runs_no_viewer_build() -> None:
+    action = _load(BUILD_DIST)
+    steps = action["runs"]["steps"]
+    # No Node toolchain is set up and no npm code runs where the sdist and
+    # wheel are built.
+    assert [s["uses"].split("@")[0] for s in steps if "uses" in s] == [
+        "actions/setup-python"
+    ]
+    for step in steps:
+        assert not re.search(
+            r"\b(pnpm|npm|npx|node|yarn|corepack)\b", step.get("run", "")
+        )
+
+    # The checkout's bundle files and commit are checked, then the sandbox
+    # tools are packaged right after their digest gate.
+    packaged = _step_index(steps, PACKAGED_STEP)
+    assert [s["name"] for s in steps[packaged : packaged + 3]] == [
+        PACKAGED_STEP,
+        PREPARE_STEP,
+        "Build",
+    ]
+    assert steps[packaged + 1]["run"] == 'python "$RELEASE_SCRIPT" prepare'
+    assert steps[packaged + 2]["run"].startswith("python -m build ")
+
+    # The action's own revision supplies the script, which runs in the source
+    # with the commit the caller passes.
+    step = steps[packaged]
+    path = step["env"]["VIEWER_SCRIPT"].replace(
+        "${{ github.action_path }}", str((REPO / BUILD_DIST).parent)
+    )
+    assert Path(path).resolve() == VIEWER_SCRIPT
+    assert step["working-directory"] == "${{ inputs.source }}"
+    assert step["run"] == 'bash "$VIEWER_SCRIPT" packaged "$VIEWER_COMMIT"'
+    assert step["env"]["VIEWER_COMMIT"] == "${{ inputs.viewer-commit }}"
+    assert action["inputs"]["viewer-commit"]["required"] is True
+    assert "default" not in action["inputs"]["viewer-commit"]
+
+
+def _source_checkout(steps: list[dict[str, Any]], source: str) -> dict[str, Any]:
+    (checkout,) = [
+        s
+        for s in steps
+        if s.get("uses", "").startswith("actions/checkout@")
+        and s.get("with", {}).get("path", ".") == source
+    ]
+    return checkout
+
+
+@pytest.mark.parametrize("workflow,job_name,source", BUILD_DIST_CALLERS)
+def test_distributions_are_built_only_after_the_viewer_check(
+    workflow: str, job_name: str, source: str
+) -> None:
+    """The viewer build's npm code runs in a job apart from the packaging job."""
+    jobs = _load(f".github/workflows/{workflow}")["jobs"]
+    job, viewer = jobs[job_name], jobs[VIEWER_JOB]
+
+    # The viewer job checks the bundle of the source, with no cache, no
+    # credentials and nothing to hand on but its result and its `commit`.
+    assert viewer["permissions"] == {"contents": "read"}
+    assert viewer["cache-mode"] == "none"
+    assert "secrets." not in json.dumps(viewer)
+    assert "environment" not in viewer
+    assert viewer["outputs"]["commit"] == "${{ steps.check.outputs.commit }}"
+    # release.yml's viewer job also reports the commit it read the tag at
+    # (test_release_builds_only_the_commit_the_viewer_job_read_the_tag_at).
+    taken = {"commit", "tag-commit"} if workflow == "release.yml" else {"commit"}
+    assert set(viewer["outputs"]) == taken
+    check = next(s for s in viewer["steps"] if s.get("id") == "check")
+    assert check["uses"] == "./.github/actions/check-viewer-dist"
+    assert check.get("with", {}).get("source", ".") == source
+    assert {s["uses"].split("@")[0] for s in viewer["steps"] if "uses" in s} == {
+        "actions/checkout",
+        check["uses"],
+    }
+    viewer_checkout = _source_checkout(viewer["steps"], source)
+    assert viewer_checkout["with"]["submodules"] is True
+    assert viewer_checkout["with"]["persist-credentials"] is False
+
+    # The packaging job runs only if the viewer job succeeded, on a checkout
+    # of its own of the same ref, and passes build-dist the commit that job
+    # checked. Nothing else comes from the viewer job.
+    needs = job["needs"]
+    assert VIEWER_JOB in ([needs] if isinstance(needs, str) else needs)
+    assert not re.search("always|cancelled|failure", job.get("if", ""))
+    steps = job["steps"]
+    call = steps[_step_index(steps, "./.github/actions/build-dist")]
+    assert call["with"].get("source", ".") == source
+    assert call["with"]["viewer-commit"] == "${{ needs.viewer.outputs.commit }}"
+    references = re.findall(r"needs\.viewer\.([\w.-]+)", json.dumps(job))
+    assert sorted(references) == sorted(f"outputs.{name}" for name in taken)
+    checkout = _source_checkout(steps[: steps.index(call)], source)
+    assert checkout["with"].get("ref") == viewer_checkout["with"].get("ref")
+    assert "needs.viewer." not in checkout["with"].get("ref", "")
+    uses = [s.get("uses", "") for s in steps]
+    assert not any(
+        u.startswith(("pnpm/", "actions/setup-node@", "actions/download-artifact@"))
+        for u in uses
+    )
+
+    # The checkout build-dist builds has the submodule, with the history and
+    # tags the sdist and wheel build needs, and leaves no token behind.
+    assert checkout["with"]["submodules"] is True
+    assert checkout["with"]["fetch-depth"] == 0
+    assert checkout["with"]["persist-credentials"] is False
+
+    assert job["permissions"] == {"contents": "read"}
+    assert "secrets." not in json.dumps(job)
+    assert "environment" not in job
+
+
+def test_every_build_dist_caller_is_covered() -> None:
+    callers: dict[str, list[tuple[str, str]]] = {
+        "build-dist": [],
+        "check-viewer-dist": [],
+    }
+    for path in sorted((REPO / ".github" / "workflows").glob("*.yml")):
+        for job_name, job in yaml.safe_load(path.read_text())["jobs"].items():
+            for step in job.get("steps", []):
+                action = step.get("uses", "").rpartition(".github/actions/")[2]
+                if action in callers:
+                    callers[action].append((path.name, job_name))
+    assert sorted(callers["build-dist"]) == sorted(
+        (w, j) for w, j, _ in BUILD_DIST_CALLERS
+    )
+    assert sorted(callers["check-viewer-dist"]) == sorted(
+        (w, VIEWER_JOB) for w, _, _ in BUILD_DIST_CALLERS
+    )
+
+
+def test_release_checks_the_viewer_bundle_with_the_tags_own_steps() -> None:
+    """A recovery run can build a tag from before the check (see the design doc)."""
+    jobs = _load(".github/workflows/release.yml")["jobs"]
+    viewer = jobs[VIEWER_JOB]
+    assert viewer["if"] == jobs["build"]["if"]
+    checkout, _, check, report = viewer["steps"]
+    assert (
+        checkout["with"]["ref"] == "refs/tags/${{ needs.release-please.outputs.tag }}"
+    )
+    assert "path" not in checkout["with"]
+    # Skipped only when the tag has no check. A tag that has it also has a
+    # build-dist that fails without the checked commit
+    # (test_release_build_fails_unless_the_viewer_check_covered_its_commit).
+    assert check["if"] == (
+        "hashFiles('.github/actions/check-viewer-dist/action.yml') != ''"
+    )
+    assert (REPO / CHECK_VIEWER).is_file()
+    assert report["if"] == "steps.check.conclusion == 'skipped'"
+    assert "::notice::" in report["run"]
+    for workflow in ("publish.yml", "release-pr-checks.yml", "publish-parity.yml"):
+        steps = _load(f".github/workflows/{workflow}")["jobs"][VIEWER_JOB]["steps"]
+        assert not any("if" in s for s in steps), workflow
+
+
+def _run_workflow_step(
+    step: dict[str, Any], cwd: Path, env: dict[str, str]
+) -> tuple[subprocess.CompletedProcess[str], dict[str, str]]:
+    """Run a workflow `run` step as the runner would; return it and its outputs."""
+    assert "shell" not in step and not any("${{" in v for v in env.values())
+    output = cwd.parent / "github-output"
+    output.write_text("")
+    result = subprocess.run(
+        # The runner's command for a step with no `shell`.
+        ["bash", "-e", "-c", step["run"]],
+        cwd=cwd,
+        env={**os.environ, **env, "GITHUB_OUTPUT": str(output)},
+        capture_output=True,
+        text=True,
+    )
+    return result, _parse_github_output(output.read_text())
+
+
+@needs_viewer_tools
+@pytest.mark.parametrize("tag", ["where the viewer job read it", "moved", "not read"])
+def test_release_builds_only_the_commit_the_viewer_job_read_the_tag_at(
+    tmp_path: Path, tag: str
+) -> None:
+    """Both jobs check the tag out by name, and a tag can be moved in between.
+
+    The workflow compares the commits itself: build-dist comes from the tag,
+    and at a commit from before the viewer check it does not compare them.
+    """
+    jobs = _load(".github/workflows/release.yml")["jobs"]
+    viewer, build = jobs[VIEWER_JOB], jobs["build"]
+
+    # The viewer job records the commit in a step of the workflow, right
+    # after the checkout: before any step from the tag, and whether or not
+    # the tag has the check.
+    record = viewer["steps"][1]
+    assert viewer["steps"][0]["uses"].startswith("actions/checkout@")
+    assert "if" not in record and "uses" not in record
+    assert viewer["outputs"]["tag-commit"] == "${{ steps.tag.outputs.commit }}"
+    assert record["id"] == "tag"
+
+    # The build job compares in a step of the workflow, before build-dist.
+    steps = build["steps"]
+    check = steps[_step_index(steps, "Check release tag")]
+    assert steps.index(check) < _step_index(steps, "./.github/actions/build-dist")
+    assert "if" not in check
+    assert check["env"] == {
+        "TAG": "${{ needs.release-please.outputs.tag }}",
+        "VIEWER_TAG_COMMIT": "${{ needs.viewer.outputs.tag-commit }}",
+    }
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _write_files(repo, {"pyproject.toml": "[project]\n"})
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "before the viewer check")
+    _write_files(repo, {"pyproject.toml": "[project]\nname = 'release'\n"})
+    _git(repo, "commit", "-qam", "release")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    result, outputs = _run_workflow_step(record, repo, {})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert outputs == {"commit": _git(repo, "rev-parse", "HEAD")}
+
+    read_at = outputs["commit"]
+    if tag == "moved":
+        # To an earlier commit on main, which passes the ancestry check.
+        _git(repo, "checkout", "-q", "HEAD~1")
+    elif tag == "not read":
+        read_at = ""
+    result, _ = _run_workflow_step(
+        check, repo, {"TAG": "1.2.3", "VIEWER_TAG_COMMIT": read_at}
+    )
+    if tag == "where the viewer job read it":
+        assert result.returncode == 0, result.stdout + result.stderr
+    else:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "::error::Tag 1.2.3 is at" in result.stdout
+        assert f"read it at '{read_at}'" in result.stdout
+
+
+@pytest.mark.parametrize("workflow", ["publish.yml", "release-pr-checks.yml"])
+def test_jobs_on_the_event_revision_check_out_the_same_commit(workflow: str) -> None:
+    """Without a `ref`, a checkout is of the run's own commit, which cannot move.
+
+    The run's workflow and its build-dist come from that commit too, so these
+    workflows need no comparison of their own before build-dist's.
+    """
+    for job in _load(f".github/workflows/{workflow}")["jobs"].values():
+        for step in job.get("steps", []):
+            if step.get("uses", "").startswith("actions/checkout@"):
+                assert "ref" not in step.get("with", {})
+                assert "repository" not in step.get("with", {})
+            if ".github/actions/" in step.get("uses", ""):
+                assert step["uses"].startswith("./.github/actions/")
+
+
+def test_parity_jobs_rebuild_the_version_resolved_before_the_viewer_check() -> None:
+    jobs = _load(".github/workflows/publish-parity.yml")["jobs"]
+    version = jobs["version"]
+    assert "needs" not in version
+    assert version["permissions"] == {}
+    assert not any("uses" in s for s in version["steps"])
+    assert version["outputs"] == {"version": "${{ steps.version.outputs.version }}"}
+    ref = "refs/tags/${{ needs.version.outputs.version }}"
+    for name in (VIEWER_JOB, "parity"):
+        assert "version" in jobs[name]["needs"]
+        assert (
+            _source_checkout(jobs[name]["steps"], "release-source")["with"]["ref"]
+            == ref
+        )
+
+
+def test_dist_validation_keeps_its_check_and_shares_the_comparison() -> None:
+    workflow = _load(".github/workflows/log_viewer.yml")
+    assert workflow[True] == {
+        "push": {"branches": ["main"]},
+        "pull_request": {"branches": ["*"]},
+    }
+    # The status check's name is the job id: the job has no `name`.
+    job = workflow["jobs"]["dist-validation"]
+    assert "name" not in job and "strategy" not in job and "if" not in job
+    steps = job["steps"]
+    names = [s.get("name") for s in steps]
+    assert names[-2:] == ["Build", "Check dist is up-to-date"]
+    # The viewer is built in the submodule, and compared by the script the
+    # release build uses.
+    assert steps[-2]["working-directory"] == VIEWER_SUBMODULE
+    assert steps[-2]["run"] == "pnpm --filter @meridianlabs/log-viewer build"
+    assert steps[-1]["run"] == (
+        f"bash {VIEWER_SCRIPT.relative_to(REPO)} check "
+        f"{VIEWER_SUBMODULE}/apps/inspect/dist"
+    )
+    assert steps[-1]["if"] == steps[-2]["if"]
 
 
 # ---------------------------------------------------------------------------

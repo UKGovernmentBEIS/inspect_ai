@@ -28,7 +28,7 @@ from inspect_ai._util.content import (
     ContentToolUse,
     ContentVideo,
 )
-from inspect_ai._util.hash import mm3_hash
+from inspect_ai._util.hash import content_key
 from inspect_ai._util.json import JsonChange, exceeds_max_depth, to_json_safe
 from inspect_ai._util.lineage import PrefixLineages
 from inspect_ai._util.url import is_data_uri
@@ -351,16 +351,24 @@ def condense_sample(sample: EvalSample, log_images: bool = True) -> EvalSample:
     existing_attachments = dict(sample.attachments)
     attachments = dict(existing_attachments)
     rewritten_attachments: set[str] = set()
-    events_policy = events_attachment_fn(attachments, log_images, escape_refs=True)
-    messages_policy = messages_attachment_fn(attachments, log_images, escape_refs=True)
+    existing_keys = {value: hash for hash, value in existing_attachments.items()}
+    events_policy = events_attachment_fn(
+        attachments, log_images, escape_refs=True, existing_keys=existing_keys
+    )
+    messages_policy = messages_attachment_fn(
+        attachments, log_images, escape_refs=True, existing_keys=existing_keys
+    )
     condensed_fn = existing_attachments_content_fn(
-        existing_attachments.get, rewritten_attachments, events_policy
+        existing_attachments.get, rewritten_attachments, events_policy, keep_pooled=True
     )
     call_fn = events_policy if state == "full" else condensed_fn
     events_fn = condensed_fn if state == "condensed" else events_policy
     messages_fn = (
         existing_attachments_content_fn(
-            existing_attachments.get, rewritten_attachments, messages_policy
+            existing_attachments.get,
+            rewritten_attachments,
+            messages_policy,
+            keep_pooled=True,
         )
         if state == "condensed"
         else messages_policy
@@ -727,6 +735,7 @@ def events_attachment_fn(
     attachments: MutableMapping[str, str],
     log_images: bool = True,
     escape_refs: bool = False,
+    existing_keys: Mapping[str, str] | None = None,
 ) -> Callable[[str], str]:
     """Content function for events: strip images when requested and pool text over 100 characters.
 
@@ -737,8 +746,9 @@ def events_attachment_fn(
             `tc://` as an attachment of its own, so it reads back as written.
             Only for raw values: a reference already in the input would be
             stored as literal text.
+        existing_keys: As for `attachment_fn`.
     """
-    create_attachment = attachment_fn(attachments)
+    create_attachment = attachment_fn(attachments, existing_keys)
 
     def fn(text: str) -> str:
         if not log_images and is_data_uri(text):
@@ -755,6 +765,7 @@ def messages_attachment_fn(
     attachments: MutableMapping[str, str],
     log_images: bool = True,
     escape_refs: bool = False,
+    existing_keys: Mapping[str, str] | None = None,
 ) -> Callable[[str], str]:
     """Content function for messages: pool or strip images, keep text inline.
 
@@ -763,8 +774,9 @@ def messages_attachment_fn(
         log_images: Pool base64 images as attachments (otherwise they are
             removed).
         escape_refs: As for `events_attachment_fn`.
+        existing_keys: As for `attachment_fn`.
     """
-    create_attachment = attachment_fn(attachments)
+    create_attachment = attachment_fn(attachments, existing_keys)
 
     def fn(text: str) -> str:
         if is_data_uri(text):
@@ -785,6 +797,7 @@ def existing_attachments_content_fn(
     rewritten_attachments: set[str],
     content_fn: Callable[[str], str],
     keep_missing: bool = False,
+    keep_pooled: bool = False,
 ) -> Callable[[str], str]:
     """Apply a content policy to values referenced by existing attachments.
 
@@ -802,6 +815,9 @@ def existing_attachments_content_fn(
             `tc://` as it is when it names no existing attachment. For
             content in which every such string is a reference (a model call
             a transcript condensed).
+        keep_pooled: Keep a reference as it is when the policy keeps its
+            value as an attachment. For a policy that writes to a map holding
+            the existing attachments, where one value can have several keys.
     """
 
     def fn(text: str) -> str:
@@ -810,6 +826,8 @@ def existing_attachments_content_fn(
             value = existing(hash)
             if value is not None:
                 rewritten = content_fn(value)
+                if keep_pooled and rewritten.startswith(ATTACHMENT_PROTOCOL):
+                    return text
                 if rewritten != text:
                     rewritten_attachments.add(hash)
                 return rewritten
@@ -826,9 +844,35 @@ def existing_attachments_content_fn(
     return fn
 
 
-def attachment_fn(attachments: MutableMapping[str, str]) -> Callable[[str], str]:
+class AttachmentKeyConflictError(ValueError):
+    """An attachment key is already stored with different content."""
+
+
+def attachment_fn(
+    attachments: MutableMapping[str, str],
+    existing_keys: Mapping[str, str] | None = None,
+) -> Callable[[str], str]:
+    """Content function storing each string as an attachment.
+
+    Args:
+        attachments: Attachment map the content is written to.
+        existing_keys: Keys of existing attachments by their content. Content
+            already stored keeps its key, which in older logs is not a
+            `content_key`.
+
+    Raises:
+        AttachmentKeyConflictError: The key is already stored in
+            `attachments` with different content (possible when the map
+            holds keys made by an earlier Inspect version).
+    """
+
     def create_attachment(text: str) -> str:
-        hash = mm3_hash(text)
+        hash = (existing_keys or {}).get(text) or content_key(text)
+        stored = attachments.get(hash)
+        if stored is not None and stored != text:
+            raise AttachmentKeyConflictError(
+                f"Attachment key {hash} is already stored with different content."
+            )
         attachments[hash] = text
         return f"{ATTACHMENT_PROTOCOL}{hash}"
 

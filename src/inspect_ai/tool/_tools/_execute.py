@@ -1,3 +1,4 @@
+from inspect_ai._util.format import safe_code_fence
 from inspect_ai.util import sandbox as sandbox_env
 from inspect_ai.util._sandbox.identity import (
     sandbox_identity_cwd,
@@ -17,12 +18,23 @@ def code_viewer(
     title = title or language
 
     def viewer(tool_call: ToolCall) -> ToolCallView:
+        # The code is shown by a `{{param}}` placeholder that the surfaces fill
+        # from the call's arguments. Filling is a single pass, so `{{param}}`
+        # text in the code itself is shown as written and cannot pull an
+        # argument in beside its backticks. The fence is longer than any
+        # backtick run in the code, so the code cannot close the block and
+        # render the rest as markdown.
         code = tool_call.arguments.get(code_param, None)
-        code = str(code or tool_call.function).strip()
+        if code:
+            fence = safe_code_fence(str(code))
+            shown = "{{" + code_param + "}}"
+        else:
+            shown = tool_call.function
+            fence = safe_code_fence(shown)
         call = ToolCallContent(
             title=title,
             format="markdown",
-            content=f"```{language}\n" + code + "\n```\n",
+            content=f"{fence}{language}\n{shown}\n{fence}\n",
         )
         return ToolCallView(call=call)
 

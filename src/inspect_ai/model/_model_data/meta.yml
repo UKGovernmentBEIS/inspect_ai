@@ -14,8 +14,16 @@ meta:
       reasoning_effort_default: max
     # Meta's small model. Standard mode only (no `-contributor` alias) and
     # reasoning is always on, defaulting to `max` effort.
+    # https://research.meta.ai/blog/muse-ember-1-1
     # https://research.meta.ai/blog/muse-ember
     # https://dev.meta.ai/docs/muse-ember
+    muse-ember-1.1:
+      display_name: Muse Ember 1.1
+      release_date: 2026-12-08
+      context_length: 1048576
+      output_tokens: 524288
+      reasoning: True
+      reasoning_effort_default: max
     muse-ember-1.0:
       display_name: Muse Ember 1.0
       release_date: 2026-11-09

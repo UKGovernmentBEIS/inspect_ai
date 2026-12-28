@@ -703,6 +703,10 @@ def _parse_plain_expression(
 ) -> Any | None:
     if "\\" in candidate or re.search(r"\^\s*\{", candidate):
         return None
+    # A base subscript such as "1011_2" is LaTeX, like "1011_{2}"; Python would
+    # read the underscore as a digit separator and parse it as 10112
+    if re.search(r"(?<!\w)\d+_\d{1,2}(?![\d_])", candidate):
+        return None
     # An equation's halves inherit the whole candidate's policy: "z = 1+i" is
     # complex on both sides even though "z" alone does not look complex.
     if policy is None:
@@ -775,7 +779,7 @@ def _parse_latex_expression(
     )
     from latex2sympy2_extended.latex2sympy2 import (  # type: ignore[import-untyped]
         ConversionConfig,
-        _Latex2Sympy,
+        _Latex2Sympy,  # noqa: PLC2701  # latex2sympy2_extended has no public hook for number parsing; the subclass overrides parse_number to read grouped numbers
     )
 
     normalized_candidate = re.sub(
@@ -1228,7 +1232,12 @@ def _score_answer_worker(
         # wrapper such as "42 because ..."), fall back to an expression-valued
         # candidate — the bare last line / last number — that the text masked.
         if not correct and answer.expression is None:
-            fallback = _matching_expression_candidate(candidates, parsed_targets, sympy)
+            try:
+                fallback = _matching_expression_candidate(
+                    candidates, parsed_targets, sympy
+                )
+            except _MathParseError:
+                fallback = None
             if fallback is not None:
                 correct = True
                 answer = fallback
@@ -1288,11 +1297,23 @@ def _status_metadata(status: str) -> dict[str, str]:
 
 @scorer(metrics=[accuracy(), stderr()])
 def math(*, timeout: float = _DEFAULT_TIMEOUT_SECONDS) -> Scorer:
-    """Create a mathematical expression scorer.
+    r"""Create a mathematical expression scorer.
 
     Extracts a bounded final answer from model output, parses it without
     evaluating Python, and compares it to each target under bounded symbolic
     work. Raises a scoring error if none of the reference answers can be parsed.
+
+    When the primary extracted answer is prose that does not match a target,
+    scoring falls back to other expression-valued candidates from the completion,
+    including the last non-empty line and the last number anywhere in the text.
+    A prose answer can therefore score `CORRECT` when the target appears later
+    in the output, with `Score.answer` recording the matched candidate. For
+    strict evals, recommend boxing the final answer as a number or parseable
+    expression in `\boxed{...}`. A bare final line alone can be ambiguous:
+    earlier inline math, such as `$42$` in the reasoning, can take precedence
+    over a bare final line. An answer in words, such as
+    `\boxed{no solution exists}`, can still fall back to a number mentioned
+    elsewhere.
 
     Args:
         timeout: Active-work budget in seconds for each parsing phase (target

@@ -1,5 +1,7 @@
 """Tests for the compaction() factory function."""
 
+import json
+from pathlib import Path
 from typing import Literal
 
 import pytest
@@ -12,6 +14,7 @@ from inspect_ai._util.content import (
     ContentReasoning,
     ContentText,
 )
+from inspect_ai.dataset import json_dataset
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageAssistant,
@@ -1075,17 +1078,26 @@ async def test_compaction_collapses_provider_required_consecutive_messages(
     assert partitioned.conversation == result
 
 
+@pytest.mark.parametrize("value", [False, None, "true"])
+async def test_trim_dataset_question(tmp_path: Path, value: object) -> None:
+    question = {"role": "user", "content": "Question", "metadata": {"summary": value}}
+    path = tmp_path / "questions.jsonl"
+    path.write_text(json.dumps({"input": [question]}))
+    messages = json_dataset(str(path))[0].input
+    assert isinstance(messages, list)
+
+    trimmed, _ = await CompactionTrim(preserve=0).compact(
+        get_model("mockllm/model"), messages + [assistant_msg("Answer", "a")], []
+    )
+    assert trimmed == messages
+
+
 async def test_compaction_collapse_does_not_accumulate_old_summaries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Collapsed summaries remain replaceable on subsequent compactions."""
-    model = get_model(
-        "mockllm/model",
-        custom_outputs=[
-            ModelOutput.from_content("mockllm/model", "SUMMARY1"),
-            ModelOutput.from_content("mockllm/model", "SUMMARY2"),
-        ],
-    )
+    inputs: list[str] = []
+    model = _recording_summarizer(inputs)
     monkeypatch.setattr(model.api, "collapse_user_messages", lambda: True)
 
     compact = compaction(
@@ -1101,8 +1113,11 @@ async def test_compaction_collapse_does_not_accumulate_old_summaries(
     assert len(result) == 1
     assert "SUMMARY1" in result[0].text
 
-    messages = result + [assistant_msg("continuing", "assistant")]
+    messages = result + [
+        ChatMessageAssistant(content="continuing", metadata={"summary": "true"})
+    ]
     result, summary = await compact.compact_input(messages, force=True)
+    assert "SUMMARY1" in inputs[1]
     assert len(result) == 1
     assert result[0] is summary
     assert "SUMMARY1" not in result[0].text
@@ -1752,7 +1767,9 @@ def _recording_summarizer(inputs: list[str]) -> Model:
         config: GenerateConfig,
     ) -> ModelOutput:
         inputs.append("\n".join(m.text for m in input))
-        return ModelOutput.from_content(model="mockllm/model", content="SUMMARY")
+        return ModelOutput.from_content(
+            model="mockllm/model", content=f"SUMMARY{len(inputs)}"
+        )
 
     return get_model("mockllm/model", custom_outputs=generate)
 

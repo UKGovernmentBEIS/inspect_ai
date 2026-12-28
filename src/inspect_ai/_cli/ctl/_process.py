@@ -18,7 +18,10 @@ from inspect_ai._cli.trace import (
     rendered_anomalies,
     trace_anomalies,
 )
-from inspect_ai._control.discovery import DiscoveredControlServer
+from inspect_ai._control.discovery import (
+    DiscoveredControlServer,
+    unavailable_reason,
+)
 from inspect_ai._util.process import pid_alive
 from inspect_ai._util.trace import ActionTraceRecord, inspect_trace_dir, read_trace_file
 
@@ -382,6 +385,8 @@ def _run_process_list(as_json: bool) -> None:
 
     if not rows:
         _echo("No running inspect processes found.")
+        if reason := unavailable_reason():
+            _echo(reason)
         return
 
     table_rows: list[tuple[str, ...]] = []
@@ -611,6 +616,8 @@ def _run_process_anomalies(
                 "exited process's trace file post-mortem (`inspect trace "
                 "list` shows the trace files still on disk)."
             )
+            if reason := unavailable_reason():
+                _echo(reason)
         return
 
     # _sanitize_keep_sgr as a backstop over the already-sanitized rendering:

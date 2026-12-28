@@ -3,6 +3,7 @@ project:
   resources:
     - CNAME
     - listing/
+    - tamper-evident-store-openapi.json
 
 inspect-docs:
   title: Inspect

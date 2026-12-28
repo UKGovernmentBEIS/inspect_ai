@@ -9,19 +9,28 @@ from click.testing import CliRunner, Result
 from pydantic import ValidationError
 
 import inspect_ai._cli.eval as cli_eval
-from inspect_ai import Task, eval, task
+from inspect_ai import Epochs, Task, eval, task
 from inspect_ai._cli.eval import (
     RunConfigInput,
     eval_command,
     eval_retry_command,
     eval_set_command,
+    merge_run_config_params,
 )
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.approval._policy import ApprovalPolicyConfig
+from inspect_ai.dataset import Sample
 from inspect_ai.log import EvalLog
 from inspect_ai.log._file import list_eval_logs, read_eval_log
-from inspect_ai.model import CachePolicy, get_model
-from inspect_ai.solver import solver
+from inspect_ai.model import CachePolicy, GenerateConfig, get_model
+from inspect_ai.solver import (
+    Solver,
+    SolverSpec,
+    chain,
+    generate,
+    solver,
+    system_message,
+)
 from inspect_ai.util._limit import TokenLimit
 
 
@@ -366,6 +375,8 @@ def test_eval_generate_config_cli():
                 config_path("generate_config.yaml"),
                 "--temperature",
                 "0.9",
+                "--max-transient-retries",
+                "2",
                 "--log-dir",
                 log_dir,
                 "--model",
@@ -376,9 +387,109 @@ def test_eval_generate_config_cli():
         log = read_eval_log(list_eval_logs(log_dir)[0])
         # temperature should be overridden by explicit CLI option
         assert log.plan.config.temperature == 0.9
+        assert log.plan.config.max_transient_retries == 2
         # these should come from the config file
         assert log.plan.config.max_tokens == 512
         assert log.plan.config.seed == 42
+
+
+@pytest.mark.parametrize("batch_on", ["eval", "model"])
+def test_eval_with_transient_retry_limit_and_batch_fails_at_first_request(
+    tmp_path: Path, batch_on: str
+) -> None:
+    """The eval starts and writes a log; its sample fails at the first request."""
+    model = get_model(
+        "mockllm/model",
+        config=GenerateConfig(batch=True if batch_on == "model" else None),
+        memoize=False,
+    )
+    [log] = eval(
+        Task(dataset=[Sample(input="hi")]),
+        model=model,
+        max_transient_retries=0,
+        batch=True if batch_on == "eval" else None,
+        log_dir=tmp_path.as_posix(),
+    )
+    assert log.status == "error"
+    assert log.error is not None
+    assert "doesn't apply to batch mode" in log.error.message
+    assert len(list_eval_logs(tmp_path.as_posix())) == 1
+
+
+def test_eval_generate_config_file_transient_retry_limit(tmp_path: Path) -> None:
+    config = tmp_path / "generate.yaml"
+    config.write_text("max_transient_retries: 0\n")
+    result = run_eval_cli(
+        [
+            "tests/test_eval_config.py@eval_config_task",
+            "--model",
+            "mockllm/model",
+            "--generate-config",
+            config.as_posix(),
+            "--log-dir",
+            tmp_path.as_posix(),
+        ]
+    )
+    assert_cli_success(result)
+    log = read_eval_log(list_eval_logs(tmp_path.as_posix())[0])
+    assert log.plan.config.max_transient_retries == 0
+
+
+def test_eval_transient_retry_flag_overrides_config_file(tmp_path: Path) -> None:
+    config = tmp_path / "generate.yaml"
+    config.write_text("max_transient_retries: 3\n")
+    result = run_eval_cli(
+        [
+            "tests/test_eval_config.py@eval_config_task",
+            "--model",
+            "mockllm/model",
+            "--generate-config",
+            config.as_posix(),
+            "--max-transient-retries",
+            "0",
+            "--log-dir",
+            tmp_path.as_posix(),
+        ]
+    )
+    assert_cli_success(result)
+    log = read_eval_log(list_eval_logs(tmp_path.as_posix())[0])
+    assert log.plan.config.max_transient_retries == 0
+
+
+@pytest.mark.parametrize("source", ["flag", "env"])
+def test_eval_retry_cli_overrides_logged_transient_retry_limit(
+    tmp_path: Path, source: str
+) -> None:
+    log_dir = tmp_path.as_posix()
+    assert_cli_success(
+        run_eval_cli(
+            [
+                "tests/test_eval_config.py@eval_config_task",
+                "--model",
+                "mockllm/model",
+                "--max-transient-retries",
+                "1",
+                "--log-dir",
+                log_dir,
+            ]
+        )
+    )
+    [logged] = list_eval_logs(log_dir)
+    if source == "flag":
+        retried = run_eval_retry_cli(
+            [logged.name, "--max-transient-retries", "0", "--log-dir", log_dir]
+        )
+    else:
+        retried = run_eval_retry_cli(
+            [logged.name, "--log-dir", log_dir],
+            env={"INSPECT_EVAL_MAX_TRANSIENT_RETRIES": "0"},
+        )
+    assert_cli_success(retried)
+    limits = {
+        read_eval_log(log).plan.config.max_transient_retries
+        for log in list_eval_logs(log_dir)
+    }
+    assert limits == {0, 1}
 
 
 MODEL_SPECS = [
@@ -632,6 +743,88 @@ eval_config:
         assert log.eval.model_roles["grader"].model == "mockllm/model"
         assert log.eval.model_roles["grader"].config.temperature == 0.5
         assert log.eval.model_roles["grader"].config.max_tokens == 1000
+
+
+@pytest.mark.parametrize(
+    "replace_solver", [False, True], ids=["merge-solver", "replace-solver"]
+)
+@pytest.mark.parametrize(
+    "reducer", [None, "mean"], ids=["keep-reducer", "replace-reducer"]
+)
+def test_merge_run_config_params(replace_solver: bool, reducer: str | None) -> None:
+    file_args = {"prefix": "FROMFILE", "suffix": "kept"}
+    cli_args = {"prefix": "FROMCLI"}
+    file_solver = SolverSpec("file_solver", file_args, file_args)
+    cli_solver = (
+        SolverSpec("cli_solver", cli_args, cli_args) if replace_solver else None
+    )
+    file_epochs = Epochs(3, "max")
+    cli_epochs = Epochs(4, reducer)
+
+    params = merge_run_config_params(
+        {"solver": file_solver, "epochs": file_epochs},
+        {"solver": cli_solver, "epochs": cli_epochs},
+        solver_args=cli_args,
+    )
+
+    merged_args = file_args | cli_args
+    assert params["solver"] == (
+        cli_solver or SolverSpec("file_solver", merged_args, merged_args)
+    )
+    assert params["epochs"].epochs == 4
+    expected_epochs = cli_epochs if reducer is not None else file_epochs
+    assert params["epochs"].reducer == expected_epochs.reducer
+
+
+@solver
+def run_config_message_solver(prefix: str, suffix: str) -> Solver:
+    return chain(system_message(f"{prefix} {suffix}"), generate())
+
+
+def test_eval_run_config_cli_merges_solver_args_and_keeps_reducer(
+    tmp_path: Path,
+) -> None:
+    config = tmp_path / "run.yaml"
+    config.write_text(
+        """
+task: tests/test_eval_config.py@eval_config_task
+model: mockllm/model
+solver:
+  solver: tests/test_eval_config.py@run_config_message_solver
+  args: {prefix: FROMFILE, suffix: kept}
+eval_config: {epochs: 3, epochs_reducer: [max]}
+""",
+        encoding="utf-8",
+    )
+    log_dir = tmp_path / "logs"
+    result = run_eval_cli(
+        [
+            "--run-config",
+            str(config),
+            "--log-dir",
+            str(log_dir),
+            "-S",
+            "prefix=FROMCLI",
+            "--epochs",
+            "4",
+        ],
+        env={
+            "INSPECT_EVAL_EPOCHS_REDUCER": None,
+            "INSPECT_EVAL_NO_EPOCHS_REDUCER": None,
+        },
+    )
+    assert_cli_success(result)
+    log = read_eval_log(list_eval_logs(str(log_dir))[0])
+    assert log.status == "success", log.error
+    assert (log.eval.solver_args, log.eval.config.epochs_reducer) == (
+        {"prefix": "FROMCLI", "suffix": "kept"},
+        ["max"],
+    )
+    assert log.eval.config.epochs == 4
+    assert log.samples is not None
+    message = log.samples[0].messages[0]
+    assert message.role == "system"
+    assert message.text == "FROMCLI kept"
 
 
 def test_eval_run_config_cli_env_var_overridden_by_run_config():

@@ -12,8 +12,10 @@ from typing import (
     IO,
     Any,
     AsyncIterator,
+    BinaryIO,
     Callable,
     Generator,
+    Iterator,
     Literal,
     NamedTuple,
     cast,
@@ -32,6 +34,7 @@ from pydantic import (
 from inspect_ai._util._async import current_async_backend, run_coroutine, tg_collect
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem, get_async_filesystem
+from inspect_ai._util.atomic_write import write_in_place
 from inspect_ai._util.azure import AzureAuthError, is_azure_listing_auth_error
 from inspect_ai._util.constants import ALL_LOG_FORMATS, EVAL_LOG_FORMAT
 from inspect_ai._util.dateutil import UtcDatetimeStr
@@ -43,6 +46,7 @@ from inspect_ai._util.file import (
     file,
     filesystem,
     local_path,
+    open_file,
     url_protocol,
 )
 from inspect_ai._util.json import to_json_safe
@@ -182,7 +186,7 @@ def without_excluded_dirs(
 
 
 def list_eval_logs(
-    log_dir: str = os.environ.get("INSPECT_LOG_DIR", "./logs"),
+    log_dir: str | None = None,
     formats: list[Literal["eval", "json"]] | None = None,
     filter: Callable[[EvalLog], bool] | None = None,
     recursive: bool = True,
@@ -196,7 +200,7 @@ def list_eval_logs(
     names) are not listed.
 
     Args:
-      log_dir (str): Log directory (defaults to INSPECT_LOG_DIR)
+      log_dir (str | None): Log directory (defaults to INSPECT_LOG_DIR)
       formats (Literal["eval", "json"]): Formats to list (default
         to listing all formats)
       filter (Callable[[EvalLog], bool]): Filter to limit logs returned.
@@ -211,6 +215,8 @@ def list_eval_logs(
        List of EvalLog Info.
 
     """
+    if log_dir is None:
+        log_dir = os.environ.get("INSPECT_LOG_DIR", "./logs")
     # don't mix trio and asyncio (guard only the filter path: it reads log
     # headers via the trio-incompatible sync read_eval_log; unfiltered listing
     # is called from async code and only reads headers as a best-effort
@@ -240,7 +246,7 @@ def list_eval_logs(
 
 
 async def list_eval_logs_async(
-    log_dir: str = os.environ.get("INSPECT_LOG_DIR", "./logs"),
+    log_dir: str | None = None,
     formats: list[Literal["eval", "json"]] | None = None,
     filter: Callable[[EvalLog], bool] | None = None,
     recursive: bool = True,
@@ -259,7 +265,7 @@ async def list_eval_logs_async(
     context.
 
     Args:
-      log_dir (str): Log directory (defaults to INSPECT_LOG_DIR)
+      log_dir (str | None): Log directory (defaults to INSPECT_LOG_DIR)
       formats (Literal["eval", "json"]): Formats to list (default
         to listing all formats)
       filter (Callable[[EvalLog], bool]): Filter to limit logs returned.
@@ -274,6 +280,8 @@ async def list_eval_logs_async(
        List of EvalLog Info.
 
     """
+    if log_dir is None:
+        log_dir = os.environ.get("INSPECT_LOG_DIR", "./logs")
     logger.debug(f"Listing eval logs for {log_dir}")
     eval_logs = await _list_eval_logs_async(
         log_dir, formats, recursive, descending, fs_options
@@ -559,6 +567,42 @@ async def write_eval_log_async(
     return WriteEvalLogResult(etag=etag)
 
 
+def write_log_dir_file(path: str, data: bytes, fs_options: dict[str, Any] = {}) -> None:
+    """Write a file that Inspect keeps at a fixed name in a log directory."""
+    with open_log_dir_file(path, fs_options) as f:
+        f.write(data)
+
+
+@contextlib.contextmanager
+def open_log_dir_file(path: str, fs_options: dict[str, Any] = {}) -> Iterator[BinaryIO]:
+    """Open for writing a file that Inspect keeps at a fixed name in a log directory.
+
+    The file is the one `file()` opens. Where that is a local file that is not
+    compressed, it is opened by `write_in_place`: an existing file keeps its
+    owner, group, mode and ACL, and on Linux and macOS a symbolic link at its
+    name is refused and never written through (on Windows it is followed). Any
+    other file is opened as `file()` opens it.
+    """
+    opened = open_file(path, "wb", fs_options=fs_options)
+    fs = opened.fs
+    if (
+        not isinstance(fs, fsspec.implementations.local.LocalFileSystem)
+        or opened.compression is not None
+    ):
+        # closed as `file()` closes it
+        with opened as f:
+            try:
+                yield f
+            finally:
+                f.close()
+        return
+
+    # the path and the parent directory handling of the local filesystem's open
+    local = str(fs._strip_protocol(opened.path))
+    with write_in_place(local, make_parents=fs.auto_mkdir) as f:
+        yield f
+
+
 def write_log_dir_manifest(
     log_dir: str,
     *,
@@ -596,9 +640,7 @@ def write_log_dir_manifest(
     output_dir = output_dir or log_dir
     fs = filesystem(output_dir)
     manifest = f"{output_dir}{fs.sep}{filename}"
-    manifest_json = to_json_safe(manifest_logs)
-    with file(manifest, mode="wb", fs_options=fs_options) as f:
-        f.write(manifest_json)
+    write_log_dir_file(manifest, to_json_safe(manifest_logs), fs_options)
 
 
 def read_eval_log(
@@ -1538,9 +1580,7 @@ def write_log_listing(
     output_dir = output_dir or log_dir
     fs = filesystem(output_dir)
     manifest = f"{output_dir}{fs.sep}{filename}"
-    manifest_json = to_json_safe(file_overviews)
-    with file(manifest, mode="wb", fs_options=fs_options) as f:
-        f.write(manifest_json)
+    write_log_dir_file(manifest, to_json_safe(file_overviews), fs_options)
 
 
 def to_overview(header: EvalLog) -> LogOverview:

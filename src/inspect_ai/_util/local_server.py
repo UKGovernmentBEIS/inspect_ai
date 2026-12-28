@@ -289,7 +289,7 @@ def kill_process_tree(pid: int) -> None:
 
 def launch_server_cmd(
     command: list[str],
-    host: str = "0.0.0.0",
+    host: str = "127.0.0.1",
     port: Optional[int] = None,
     env: Optional[dict[str, str]] = None,
 ) -> Tuple[subprocess.Popen[str], int, list[str]]:

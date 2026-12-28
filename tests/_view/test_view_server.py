@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import threading
 import time
 import urllib.parse
 import zipfile
@@ -17,10 +18,11 @@ from typing import IO, Any, AsyncIterator, ContextManager, Generator, TextIO, ca
 import anyio
 import fastapi.testclient
 import fsspec  # type: ignore
+import httpx
 import pytest
 from starlette.requests import Request
 from starlette.testclient import TestClient
-from test_helpers.utils import skip_if_trio
+from test_helpers.utils import skip_if_trio, symlink_or_skip
 
 import inspect_ai._eval.evalset
 import inspect_ai._eval.task.resolved
@@ -600,6 +602,53 @@ def test_api_log_edit_invalid_tag_returns_400(view_client: ViewTestClient) -> No
         },
     )
     assert resp.status_code == 400
+
+
+def test_api_log_edit_of_a_linked_json_log_returns_400(
+    view_client: ViewTestClient,
+) -> None:
+    # A `.json` log is rewritten whole, which is refused at a symbolic link.
+    # An `.eval` log is edited in place, through the link.
+    edit = {
+        "edits": [{"type": "tags", "tags_add": ["qa_passed"], "tags_remove": []}],
+        "provenance": {"author": "alice"},
+    }
+    eval_name = "2025-01-01T00-00-00+00-00_task_taskid.eval"
+    json_name = "2025-01-01T00-00-00+00-00_task_taskid.json"
+    real_dir = view_client.log_dir / "real"
+    real_eval = Path(write_eval_log(real_dir, eval_name))
+    real_json = real_dir / json_name
+    inspect_ai.log.write_eval_log(
+        inspect_ai.log.read_eval_log(str(real_eval)), str(real_json)
+    )
+    original = real_json.read_bytes()
+    for name in (eval_name, json_name):
+        symlink_or_skip(view_client.log_dir / name, real_dir / name)
+
+    resp = view_client.frontend_request(
+        "POST", view_client.log_url("log-edit", json_name), json=edit
+    )
+
+    assert resp.status_code == 400
+    assert resp.json() == {"detail": "This log is a symbolic link."}
+    assert (view_client.log_dir / json_name).is_symlink()
+    assert real_json.read_bytes() == original
+
+    # the same edit of the regular file is saved
+    resp = view_client.frontend_request(
+        "POST", view_client.log_url("log-edit", f"real/{json_name}"), json=edit
+    )
+    resp.raise_for_status()
+    persisted = inspect_ai.log.read_eval_log(str(real_json), header_only=True)
+    assert persisted.tags == ["qa_passed"]
+
+    resp = view_client.frontend_request(
+        "POST", view_client.log_url("log-edit", eval_name), json=edit
+    )
+    resp.raise_for_status()
+    assert (view_client.log_dir / eval_name).is_symlink()
+    persisted = inspect_ai.log.read_eval_log(str(real_eval), header_only=True)
+    assert persisted.tags == ["qa_passed"]
 
 
 def test_api_log_edit_missing_provenance_returns_422(
@@ -1501,6 +1550,55 @@ def test_api_pending_sample_data_with_buffer(view_client: ViewTestClient) -> Non
     body = resp.json()
     assert len(body["events"]) == 1
     assert body["events"][0]["event"] == {"message": "hello"}
+
+
+async def test_pending_sample_data_uses_middleware_filesystem(
+    mock_s3: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = "s3://test-bucket/logs/pending.eval"
+    _create_multi_segment_sample_buffer(log, 3)
+    shared = AsyncFilesystem()
+    read_file = shared.read_file
+    request_thread = threading.get_ident()
+    reads: list[str] = []
+
+    async def read(path: str) -> bytes:
+        assert threading.get_ident() == request_thread
+        reads.append(path)
+        return await read_file(path)
+
+    monkeypatch.setattr(shared, "read_file", read)
+    app = fastapi_server.AsyncFilesystemMiddleware(
+        fastapi_server.view_server_app(), shared
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.get(
+                "/pending-sample-data",
+                params={"log": log, "id": "sample1", "epoch": 0, "last-event-id": 1},
+            )
+            response.raise_for_status()
+    finally:
+        await shared.close()
+
+    assert [event["id"] for event in response.json()["events"]] == [2, 3]
+    prefix = "s3://test-bucket/logs/.buffer/pending/"
+    assert sorted(reads) == [
+        prefix + name for name in ("manifest.json", "segment.1.zip", "segment.2.zip")
+    ]
+
+
+async def test_pending_sample_data_preserves_literal_s3_key(mock_s3: None) -> None:
+    log = "s3://test-bucket/logs#2/pending.eval"
+    _create_multi_segment_sample_buffer(log, 2)
+    store = inspect_ai.log._recorders.buffer.filestore.SampleBufferFilestore(
+        log, create=False
+    )
+    expected = store.get_sample_data("sample1", 0)
+    assert expected is not None
+    assert await store.get_sample_data_async("sample1", 0) == expected
 
 
 def test_api_pending_sample_data_preserves_non_finite_scores(
@@ -3582,7 +3680,7 @@ def http_log_servers(
     # Async HTTP filesystems are cached and keep the event loop they were
     # created on; each TestClient runs its own loop.
     monkeypatch.setattr(inspect_ai._view.common, "_async_connections", {})
-    fsspec.get_filesystem_class("http").clear_instance_cache()
+    _drop_http_filesystems()
     fname = "2025-01-01T00-00-00+00-00_task_taskid.eval"
     write_eval_log(tmp_path, fname)
     target = _LogHTTPServer(root=tmp_path)
@@ -3590,8 +3688,24 @@ def http_log_servers(
     try:
         yield target, redirector, fname
     finally:
+        _drop_http_filesystems()
         redirector.close()
         target.close()
+
+
+def _drop_http_filesystems() -> None:
+    """Close and forget the cached HTTP filesystems.
+
+    An asynchronous `HTTPFileSystem` does not close its aiohttp session when
+    it is dropped. The garbage collector then logs "Unclosed client session",
+    and the record can land in the transcript of a later test.
+    """
+    http = fsspec.get_filesystem_class("http")
+    for fs in inspect_ai._view.common._async_connections.values():
+        if isinstance(fs, http) and fs._session is not None:
+            http.close_session(None, fs._session)
+    inspect_ai._view.common._async_connections.clear()
+    http.clear_instance_cache()
 
 
 _HTTP_READ_ROUTES = [
@@ -3632,7 +3746,7 @@ def test_http_log_read_redirect_log_omits_url_secrets(
 
     class mapping_policy(FileMappingPolicy):
         async def map(self, request: Request, file: str) -> str:
-            return f"{redirector.url}/{file}?sig=request-secret"
+            return f"{redirector.url}/{file}?sig=request-secret&part=2"
 
         async def unmap(self, request: Request, file: str) -> str:
             return file
@@ -3646,8 +3760,12 @@ def test_http_log_read_redirect_log_omits_url_secrets(
         redirector.close()
     assert resp.status_code == 502
     assert target.requests == []
-    assert "was not followed" in caplog.text
-    assert redirector.url in caplog.text
+    # both URLs keep their parameters, with credentials redacted by name
+    shown_target = target.url.replace("http://", "http://<redacted>@")
+    assert (
+        f"HTTP redirect from {redirector.url}/{fname}?sig=<redacted>&part=2 "
+        f"to {shown_target}/{fname}?sig=<redacted>&part=2 was not followed."
+    ) in caplog.text
     assert "secret" not in caplog.text
 
 
@@ -3693,8 +3811,7 @@ def test_http_log_read_with_double_colon_is_not_a_chain(
         direct.raise_for_status()
         target_requests = len(target.requests)
         # cached HTTP filesystems keep the first client's event loop
-        inspect_ai._view.common._async_connections.clear()
-        fsspec.get_filesystem_class("http").clear_instance_cache()
+        _drop_http_filesystems()
         with _http_view_client(redirector.url) as client:
             redirected = client.get(_http_route(route, fname))
     finally:
@@ -3830,3 +3947,38 @@ def test_view_server_startup_direct(
     log_dir = _view_server_preflight(f"{target.url}/{fname}", monkeypatch)
     assert log_dir == f"{target.url}/{fname}"
     assert target.requests
+
+
+def test_view_server_serves_log_dir_given_with_parent_segments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inspect_ai._view.network import resolve_viewer_network_policy
+
+    # _view_server_preflight() replaces standalone_view_app until teardown
+    standalone_view_app = fastapi_server.standalone_view_app
+    logs = tmp_path / "logs"
+    work = tmp_path / "work"
+    logs.mkdir()
+    work.mkdir()
+    log_file = write_eval_log(logs, "run.eval")
+    monkeypatch.chdir(work)
+
+    # as in `inspect view --log-dir ../logs`
+    log_dir = _view_server_preflight("../logs", monkeypatch)
+    fs = inspect_ai._util.file.filesystem(log_file)
+    assert log_dir == fs.path_as_uri(os.path.realpath(logs))
+
+    app = standalone_view_app(
+        log_dir=log_dir,
+        network_policy=resolve_viewer_network_policy(bind_host="127.0.0.1", port=7575),
+    )
+    with fastapi.testclient.TestClient(app, base_url="http://127.0.0.1:7575") as client:
+        listed_dir = client.get("/api/log-dir")
+        listed_files = client.get("/api/log-files")
+        names = [f["name"] for f in listed_files.json()["files"]]
+        size = client.get(f"/api/log-size/{urllib.parse.quote(names[0], safe='')}")
+
+    assert listed_dir.status_code == 200
+    assert listed_files.status_code == 200
+    assert names == [f"{log_dir}/run.eval"]
+    assert size.status_code == 200

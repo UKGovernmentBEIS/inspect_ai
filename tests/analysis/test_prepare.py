@@ -1,5 +1,9 @@
+import os
+import sys
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from inspect_ai.analysis import (
     evals_df,
@@ -48,6 +52,83 @@ def test_prepare_log_viewer():
         "/test_logs/",
     )
     check_log_viewer(df, {"tests/analysis": "https://logs.example.com"}, "/test_logs/")
+    check_log_viewer(df, {str(LOGS_DIR): "https://logs.example.com"})
+    check_log_viewer(df, {f"{LOGS_DIR}{os.sep}": "https://logs.example.com"})
+    check_log_viewer(
+        df,
+        {str(LOGS_DIR.parent): "https://logs.example.com"},
+        "/test_logs/",
+    )
+
+
+def test_prepare_log_viewer_windows_paths():
+    import pandas as pd
+
+    df = pd.DataFrame(
+        {
+            "log": [
+                "C:/logs/sub/run1.eval",
+                "C:\\logs\\sub\\run2.eval",
+            ]
+        }
+    )
+
+    # a mapping key with backslashes (as passed on Windows) matches both
+    # slash styles in the log column, including nested subdirectories
+    out = prepare(df, log_viewer("eval", {"C:\\logs": "https://logs.example.com"}))
+    assert out["log_viewer"].to_list() == [
+        "https://logs.example.com/#/logs/sub/run1.eval",
+        "https://logs.example.com/#/logs/sub/run2.eval",
+    ]
+
+    # a mapping key with forward slashes matches backslash log paths too
+    out = prepare(df, log_viewer("eval", {"C:/logs": "https://logs.example.com"}))
+    assert out["log_viewer"].to_list() == [
+        "https://logs.example.com/#/logs/sub/run1.eval",
+        "https://logs.example.com/#/logs/sub/run2.eval",
+    ]
+
+    # remote URLs are left untouched
+    df_s3 = pd.DataFrame({"log": ["s3://bucket/logs/run1.eval"]})
+    out = prepare(
+        df_s3, log_viewer("eval", {"s3://bucket/logs": "https://logs.example.com"})
+    )
+    assert out["log_viewer"].to_list() == ["https://logs.example.com/#/logs/run1.eval"]
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="backslash is a path separator on Windows"
+)
+def test_prepare_log_viewer_posix_backslash_paths():
+    import pandas as pd
+
+    # On POSIX a backslash is a literal filename character, so
+    # `logs\archive` and `logs/archive` are distinct paths that must
+    # resolve to different viewer URLs instead of collapsing onto one
+    # mapping key and selecting the wrong URL.
+    df = pd.DataFrame(
+        {
+            "log": [
+                "logs\\archive/run1.eval",
+                "logs/archive/run2.eval",
+            ]
+        }
+    )
+
+    out = prepare(
+        df,
+        log_viewer(
+            "eval",
+            {
+                "logs\\archive": "https://logs.example.com/backslash",
+                "logs/archive": "https://logs.example.com/slash",
+            },
+        ),
+    )
+    assert out["log_viewer"].to_list() == [
+        "https://logs.example.com/backslash/#/logs/run1.eval",
+        "https://logs.example.com/slash/#/logs/run2.eval",
+    ]
 
 
 def test_score_to_float():

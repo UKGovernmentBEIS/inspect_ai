@@ -118,7 +118,7 @@ def partition_messages(messages: list[ChatMessage]) -> PartitionedMessages:
 
 
 def _is_summary_message(message: ChatMessage) -> bool:
-    return "summary" in (message.metadata or {})
+    return (message.metadata or {}).get("summary") is True
 
 
 def strip_citations(messages: list[ChatMessage]) -> list[ChatMessage]:

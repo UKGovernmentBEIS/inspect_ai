@@ -71,6 +71,66 @@ def test_count_text_tokens_with_special_tokens():
     assert result > 0
 
 
+def test_count_text_tokens_without_tiktoken_encoding(monkeypatch):
+    """count_text_tokens falls back to an estimate when o200k_base can't load.
+
+    tiktoken downloads the encoding on first use, so offline hosts with an
+    empty cache raise here; counting must not fail the evaluation.
+    """
+    load_attempts = []
+
+    def raise_connection_error(name):
+        load_attempts.append(name)
+        raise ConnectionError("no egress to download o200k_base")
+
+    monkeypatch.setattr("inspect_ai.model._tokens._o200k_retry_at", None, raising=False)
+    monkeypatch.setattr("tiktoken.get_encoding", raise_connection_error)
+    assert count_text_tokens("") == 1
+    assert count_text_tokens("a" * 300) == 100
+    # CJK characters are 3 UTF-8 bytes each: about one token per character.
+    assert count_text_tokens("你好世界这是一个测试") == 10
+    # The failed load is remembered for a cooldown: later calls estimate
+    # directly instead of retrying a download that times out on every
+    # token count.
+    assert load_attempts == ["o200k_base"]
+
+
+def test_count_text_tokens_recovers_after_cooldown(monkeypatch):
+    """A transient load failure must not disable tokenizer counts forever.
+
+    Once the retry cooldown has elapsed, a loader that has recovered (e.g.
+    connectivity returned) is used again instead of the byte estimate.
+    """
+    import time
+
+    class StubEncoding:
+        def encode(self, text, disallowed_special=()):
+            return [0] * 10
+
+    load_attempts = []
+
+    def fail_once_then_recover(name):
+        load_attempts.append(name)
+        if len(load_attempts) == 1:
+            raise ConnectionError("transient failure downloading o200k_base")
+        return StubEncoding()
+
+    monkeypatch.setattr("inspect_ai.model._tokens._o200k_retry_at", None, raising=False)
+    monkeypatch.setattr("tiktoken.get_encoding", fail_once_then_recover)
+    # First call fails and falls back to the byte estimate.
+    assert count_text_tokens("a" * 300) == 100
+    # Within the cooldown the loader is not retried.
+    assert count_text_tokens("a" * 300) == 100
+    assert load_attempts == ["o200k_base"]
+    # After the cooldown elapses the recovered loader is used again.
+    monkeypatch.setattr(
+        "inspect_ai.model._tokens._o200k_retry_at", time.monotonic() - 1
+    )
+    # Stub encoding yields 10 tokens, plus the 10% buffer.
+    assert count_text_tokens("a" * 300) == 11
+    assert load_attempts == ["o200k_base", "o200k_base"]
+
+
 async def test_count_tool_tokens_enum_default():
     """count_tool_tokens should handle a parameter whose default is an Enum member."""
 

@@ -1,0 +1,40 @@
+{
+  "wire": "bedrock-converse",
+  "case": "max_tokens",
+  "mode": "non_streamed",
+  "source": {
+    "kind": "recorded",
+    "date": "2026-12-10",
+    "model": "amazon.nova-pro-v1:0",
+    "sdk_version": "botocore 1.43.117"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "x-amzn-requestid": "af980dea-2c87-476a-bb87-896d41fcc411"
+    },
+    "body": {
+      "metrics": {
+        "latencyMs": 424
+      },
+      "output": {
+        "message": {
+          "content": [
+            {
+              "text": "Sure, here are the numbers from 1 to"
+            }
+          ],
+          "role": "assistant"
+        }
+      },
+      "stopReason": "max_tokens",
+      "usage": {
+        "inputTokens": 13,
+        "outputTokens": 10,
+        "serverToolUsage": {},
+        "totalTokens": 23
+      }
+    }
+  }
+}

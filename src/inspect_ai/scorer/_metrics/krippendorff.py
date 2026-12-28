@@ -36,10 +36,10 @@ def krippendorff_alpha(
     sample. Each `SampleScore` passed to the metric must have a
     sequence-valued `Score.value`, where each element is one judge's
     rating of that sample; produce these per-judge lists by pairing
-    `multi_scorer()` with the `collect` reducer. NaN ratings (the
-    `Score.unscored()` sentinel) are left out, as epoch reducers leave out
-    unscored values. Samples whose `Score.value` is not a sequence (or
-    contains fewer than two ratings after that) are skipped.
+    `multi_scorer()` with the `collect` reducer. `NaN` ratings (including
+    `NaN` returned by `to_float` for `"ordinal"`/`"interval"`) are treated
+    as missing and omitted; samples whose `Score.value` is not a sequence
+    or has fewer than two non-missing ratings are skipped.
 
     The metric receives unreduced scores, so with epochs each epoch's ratings
     are a separate unit and epoch reducers are not applied.
@@ -114,15 +114,23 @@ def _extract_units(
         if not isinstance(value, (list, tuple)):
             non_sequence += 1
             continue
-        rated = [v for v in value if not _is_unscored(v)]
-        if len(rated) < 2:
+        # NaN marks a missing rating (e.g., from a custom list-valued scorer or
+        # a `to_float` that maps an abstention to NaN); α omits missing values
+        non_missing = [v for v in value if not _is_nan(v)]
+        if len(non_missing) < 2:
             too_few += 1
             continue
-        ratings: list[object] = (
-            rated
-            if level == "nominal"
-            else [_coerce_numeric(v, to_float, level) for v in rated]
-        )
+        if level == "nominal":
+            ratings: list[object] = non_missing
+        else:
+            ratings = []
+            for v in non_missing:
+                coerced = _coerce_numeric(v, to_float, level)
+                if not _is_nan(coerced):
+                    ratings.append(coerced)
+            if len(ratings) < 2:
+                too_few += 1
+                continue
         units.append(ratings)
     if non_sequence:
         logger.warning(
@@ -132,14 +140,14 @@ def _extract_units(
         )
     if too_few:
         logger.warning(
-            "krippendorff_alpha: skipped %d sample(s) with fewer than 2 ratings.",
+            "krippendorff_alpha: skipped %d sample(s) with fewer than 2 "
+            "non-missing ratings.",
             too_few,
         )
     return units
 
 
-def _is_unscored(value: object) -> bool:
-    """Whether a rating is the NaN unscored sentinel."""
+def _is_nan(value: object) -> bool:
     return isinstance(value, float) and math.isnan(value)
 
 

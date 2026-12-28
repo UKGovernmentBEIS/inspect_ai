@@ -59,6 +59,7 @@ from inspect_ai.model._providers.anthropic import (
     anthropic_extra_body_fields,
     assistant_message_blocks,
     content_and_tool_calls_from_assistant_content_blocks,
+    deferred_tool_options,
     is_advisor_tool,
     is_bash_tool,
     is_code_execution_tool,
@@ -97,6 +98,7 @@ from .util import (
     client_request_object,
     client_request_string,
     client_tool_options,
+    drop_client_extra_body_for_google,
     eval_tool_options,
     narrow_max_uses,
     relax_tool_choice_for_withheld,
@@ -180,6 +182,7 @@ async def inspect_anthropic_api_request_impl(
         clear_generation_params(config)
     withhold_client_request_settings(bridge, config, _eval_request_settings(model))
     validate_client_config(config)
+    drop_client_extra_body_for_google(model, config)
     config.extra_headers = headers
     # Hoist the request's `system` value into leading system messages, ONE PER
     # ANTHROPIC BLOCK. Block boundaries are load-bearing: the API consumes a
@@ -406,6 +409,8 @@ def tools_from_anthropic_tools(
 
     An advisor tool declaration is read into a `ToolInfo` that carries it; the
     bridge refuses it before this point (see `inspect_anthropic_api_request_impl`).
+    A client tool that sets `defer_loading` (Claude Code's tool search) keeps it
+    in `ToolInfo.options`, and the Anthropic provider sends it back.
     """
     tools: list[ToolInfo | Tool] = []
 
@@ -418,6 +423,7 @@ def tools_from_anthropic_tools(
                     parameters=ToolParams.model_validate(
                         anthropic_tool["input_schema"]
                     ),
+                    options=deferred_tool_options(anthropic_tool),
                 )
             )
         elif is_text_editor_tool(anthropic_tool):
@@ -676,16 +682,21 @@ def content_block_to_contents(
     | BrowserStateBlockParam,
 ) -> list[Content]:
     if block["type"] == "text":
+        raw_citations = block.get("citations", None)
+        citations = (
+            [
+                citation
+                for cite in raw_citations
+                if (citation := to_inspect_citation(cite)) is not None
+            ]
+            if raw_citations
+            else None
+        )
         return [
             ContentText(
                 text=parsed.text,
                 internal=parsed.internal,
-                citations=[
-                    to_inspect_citation(cite)
-                    for cite in block.get("citations", []) or []
-                ]
-                if block.get("citations", None) is not None
-                else None,
+                citations=list(citations) if citations else None,
             )
             for parsed in parse_content_with_internal_blocks(
                 block["text"], CONTENT_INTERNAL_TAG

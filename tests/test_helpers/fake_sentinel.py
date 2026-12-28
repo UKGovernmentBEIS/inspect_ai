@@ -16,7 +16,9 @@ escalations. There are no compositions (`observe_only`, `threshold`,
 """
 
 import inspect
+import json
 import os
+import re
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -43,7 +45,9 @@ from typing import (
 )
 
 import pytest
+import yaml
 from anyio import get_cancelled_exc_class
+from anyio.lowlevel import checkpoint
 
 from inspect_ai._sentinel._config import (
     SENTINEL_MIN_VERSION,
@@ -147,6 +151,124 @@ class Reported(Generic[R]):
 
 
 Escalations: TypeAlias = tuple[Reported[Decision], ...]
+
+
+@dataclass(frozen=True)
+class Fetched:
+    """One call a function made through `Host.fetch`, as inspect_sentinel's runner passes it in a record's times."""
+
+    endpoint: str
+    method: str
+    status: int | None
+    error: str | None
+    attempts: int
+    time: float
+
+
+class FetchError(Exception):
+    def __init__(self, message: str, *, kind: str, attempts: int = 0) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.attempts = attempts
+
+
+@dataclass(frozen=True)
+class HostResponse:
+    status: int
+    headers: Mapping[str, str]
+    text: str
+    attempts: int = 1
+
+    def json(self) -> Any:
+        return json.loads(self.text)
+
+
+def read_endpoints(path: str) -> dict[str, Any]:
+    with open(path) as file:
+        content = yaml.safe_load(file)
+    if not isinstance(content, dict):
+        raise ValueError(f"{path}: endpoints are a mapping of names to endpoints.")
+    return cast(dict[str, Any], content)
+
+
+_VARIABLE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+class HostEndpoints:
+    """Records each endpoint as `inspect_sentinel`'s would describe it, and each call made to it, without sending any."""
+
+    def __init__(
+        self,
+        endpoints: str | Mapping[str, Any] | None = None,
+        *,
+        environ: Mapping[str, str] | None = None,
+    ) -> None:
+        environ = os.environ if environ is None else environ
+        if isinstance(endpoints, str):
+            endpoints = read_endpoints(endpoints)
+        self._described: dict[str, dict[str, Any]] = {}
+        for name, value in (endpoints or {}).items():
+            fields: dict[str, Any] = (
+                {"url": value} if isinstance(value, str) else dict(value)
+            )
+            texts = [fields["url"], *fields.get("headers", {}).values()]
+            for text in texts:
+                for variable in _VARIABLE.findall(text):
+                    if variable not in environ:
+                        raise ValueError(
+                            f"endpoint '{name}': the environment variable {variable} is not set."
+                        )
+            self._described[name] = {
+                "url": fields["url"],
+                "methods": fields.get("methods", ["POST"]),
+                "timeout": fields.get("timeout", 30),
+                "max_retries": fields.get("max_retries", 2),
+                "idempotent": fields.get("idempotent", False),
+                "headers": sorted(fields.get("headers", {})),
+            }
+        self.fetched: list[dict[str, Any]] = []
+        self.closed = False
+        host_endpoints.append(self)
+
+    def described(self) -> dict[str, dict[str, Any]]:
+        return self._described
+
+    async def fetch(
+        self,
+        endpoint: str,
+        *,
+        method: str = "POST",
+        json: Any = None,
+        params: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> HostResponse:
+        if endpoint not in self._described:
+            raise FetchError(
+                f"No endpoint named {endpoint!r} is configured.",
+                kind="unknown_endpoint",
+            )
+        self.fetched.append(
+            {
+                "endpoint": endpoint,
+                "method": method,
+                "json": json,
+                "params": params,
+                "headers": headers,
+                "timeout": timeout,
+            }
+        )
+        return HostResponse(200, {}, '{"score": 0.9}')
+
+    async def aclose(self) -> None:
+        # inspect_sentinel's awaits its pool's close, so a cancelled caller
+        # stops here unless shielded
+        await checkpoint()
+        self.closed = True
+
+
+host_endpoints: list[HostEndpoints] = []
+"""Every `HostEndpoints` made, which the `fake_sentinel` fixture clears."""
 
 
 @dataclass(frozen=True)

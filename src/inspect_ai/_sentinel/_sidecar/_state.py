@@ -14,13 +14,14 @@ if TYPE_CHECKING:
 
 
 async def copy_sidecar_monitor_state(
-    state: "TaskState", active: "ActiveSample | None" = None
+    state: "TaskState", active: "ActiveSample | None" = None, final: bool = False
 ) -> None:
     """Copy the monitor state of the sidecars the running attempt's calls went through into its sample store, before it is scored.
 
     Args:
         state: The sample's state.
         active: The running sample, where it isn't the caller's own, as for interim scoring.
+        final: Whether the attempt has made its last agent call, as when the sample is scored for the last time or saved unscored. Each sidecar then closes the attempt (`TaskSidecars.copy_monitor_state`). An agent that scores partway through leaves it False.
 
     Raises:
         SentinelProxyError: If the copy failed, so the sample is not scored: a scorer would otherwise read default values that look like a sample in which nothing was flagged. State a sidecar withholds on purpose, with `--no-eval-results`, is no failure.
@@ -31,7 +32,7 @@ async def copy_sidecar_monitor_state(
     sample = active or sample_active()
     if sidecars is not None and sample is not None:
         await sidecars.copy_monitor_state(
-            state.uuid, attempt_number(sample), state.store
+            state.uuid, attempt_number(sample), state.store, final=final
         )
 
 
@@ -58,7 +59,7 @@ async def save_sidecar_monitor_state(
             )
         return
     try:
-        await copy_sidecar_monitor_state(state)
+        await copy_sidecar_monitor_state(state, final=True)
     except SentinelProxyError:
         pass
 
@@ -68,7 +69,7 @@ def sidecar_sample_stats(
 ) -> "list[tuple[Sidecar, SentinelStats]]":
     """The stats of each sidecar the running sample's final attempt sent a request through, for its `sentinel_stats`.
 
-    Read in the sample's teardown, once the attempt won't be retried, and before the sample is logged and its sidecars are told it ended. A scored sample's counts are from its last scoring, and a failed one's from the copy made as it was saved.
+    Read in the sample's teardown, once the attempt won't be retried, and before the sample is logged and its sidecars are told it ended. A scored sample's counts are from its last scoring, and a failed one's from the copy made as it was saved. Both copies ask the sidecar to close the attempt, which is what lets its counts be complete.
 
     Args:
         sample_uuid: The sample's uuid.

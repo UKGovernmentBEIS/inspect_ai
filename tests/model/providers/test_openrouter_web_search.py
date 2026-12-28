@@ -213,11 +213,7 @@ def test_resolve_tools_sends_server_tool_without_parameters(
     assert tools[0].options[RESPONSES_VERBATIM] == {"type": "openrouter:web_search"}
 
 
-def test_resolve_tools_sends_server_tool_by_default(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("GOOGLE_CSE_API_KEY", raising=False)
-    monkeypatch.delenv("GOOGLE_CSE_ID", raising=False)
+def test_resolve_tools_sends_server_tool_by_default() -> None:
     tdef = ToolDef(web_search())
     tool = ToolInfo(
         name=tdef.name,
@@ -564,7 +560,7 @@ async def test_server_tool_usage_in_metadata(
 
 
 @pytest.mark.anyio
-async def test_no_server_tool_usage_without_searches(
+async def test_cost_without_searches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     output, _ = await _generate(
@@ -573,8 +569,9 @@ async def test_no_server_tool_usage_without_searches(
         [_web_search_info({"openrouter": {}})],
         _response([_answer("No search needed.")], usage={"cost": 0.001}),
     )
-    assert "openrouter_cost" not in (output.metadata or {})
-    assert "num_search_queries" not in (output.metadata or {})
+    assert output.metadata is not None
+    assert output.metadata["openrouter_cost"] == 0.001
+    assert "num_search_queries" not in output.metadata
 
 
 @pytest.mark.anyio
