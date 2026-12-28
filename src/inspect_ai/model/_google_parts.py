@@ -10,7 +10,6 @@ google-genai is an optional dependency, so it is not imported at module level.
 
 import base64
 import json
-from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
@@ -406,6 +405,8 @@ def parts_to_inspect_content(
 def _server_tool_results(parts: Sequence[GooglePart]) -> dict[int, int]:
     """The index of each server tool result Inspect keeps, by the index of its call.
 
+    A server tool call has the first response after it with its id.
+
     A code execution result is kept only directly after its code. When Gemini
     runs code beside other calls, the results come after all of them. Replay
     sends each result next to its code, and Gemini then rejects the unsigned
@@ -413,28 +414,20 @@ def _server_tool_results(parts: Sequence[GooglePart]) -> dict[int, int]:
     accepts the code without its result.
     """
     results: dict[int, int] = {}
-    # by id and tool type, so that pairing a batch is linear
-    responses: defaultdict[tuple[str | None, str | None], deque[int]]
-    responses = defaultdict(deque)
-    for i, part in enumerate(parts):
+    # by id, the first response after the part at `i`
+    responses: dict[str | None, int] = {}
+    for i in reversed(range(len(parts))):
+        part = parts[i]
         if isinstance(part, ServerToolResponsePart):
-            responses[part.id, part.tool_type].append(i)
-    for i, part in enumerate(parts):
-        if isinstance(part, ExecutableCodePart) and i + 1 < len(parts):
+            responses[part.id] = i
+        elif isinstance(part, ServerToolCallPart) and part.id in responses:
+            results[i] = responses[part.id]
+        elif isinstance(part, ExecutableCodePart) and i + 1 < len(parts):
             result = parts[i + 1]
             if isinstance(result, CodeExecutionResultPart) and (
                 result.id == part.id or not (result.id and part.id)
             ):
                 results[i] = i + 1
-        elif isinstance(part, ServerToolCallPart):
-            # a response without a type can answer a call of any type
-            queues = [responses[part.id, part.tool_type], responses[part.id, None]]
-            for queue in queues:
-                while queue and queue[0] < i:
-                    queue.popleft()
-            if any(queues):
-                first = min(filter(None, queues), key=lambda queue: queue[0])
-                results[i] = first.popleft()
     return results
 
 

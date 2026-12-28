@@ -42,6 +42,7 @@ from inspect_ai.agent._bridge._errors import BridgePolicyError
 from inspect_ai.agent._bridge.google_api_impl import (
     messages_from_google_contents,
 )
+from inspect_ai.agent._bridge.util import _check_provider_owned_content
 from inspect_ai.model import (
     messages_from_google,
     model_output_from_google,
@@ -58,7 +59,7 @@ from inspect_ai.model._google_parts import (
     ServerToolResponsePart,
     parts_to_inspect_content,
 )
-from inspect_ai.model._model_output import ModelOutput
+from inspect_ai.model._model_output import ChatCompletionChoice, ModelOutput
 from inspect_ai.model._providers.google import (
     completion_choice_from_candidate,
 )
@@ -1152,11 +1153,10 @@ async def test_only_the_bridge_skips_audio(caplog: pytest.LogCaptureFixture) -> 
         assert "doesn't pass 'audio/wav' content" in caplog.text
 
 
-def _search(search_id: str, *, has_id: bool = True) -> tuple[Part, Part]:
-    part_id = search_id if has_id else None
-    call = GoogleToolCall(id=part_id, tool_type=ToolType.GOOGLE_SEARCH_WEB, args={})
+def _search(search_id: str) -> tuple[Part, Part]:
+    call = GoogleToolCall(id=search_id, tool_type=ToolType.GOOGLE_SEARCH_WEB, args={})
     response = ToolResponse(
-        id=part_id, tool_type=ToolType.GOOGLE_SEARCH_WEB, response={"r": search_id}
+        id=search_id, tool_type=ToolType.GOOGLE_SEARCH_WEB, response={"r": search_id}
     )
     return (
         Part(tool_call=call, thought_signature=_SIGNATURE),
@@ -1194,17 +1194,6 @@ _STREAMED_TURNS: dict[str, tuple[list[list[Part]], list[str]]] = {
     ),
     "result with the next call": (
         [[_search("a")[0]], [*_search("b"), _search("a")[1]]],
-        ['{"r": "a"}', '{"r": "b"}'],
-    ),
-    "results without ids": (
-        [
-            [_search("a", has_id=False)[0]],
-            [
-                _search("b", has_id=False)[0],
-                _search("a", has_id=False)[1],
-                _search("b", has_id=False)[1],
-            ],
-        ],
         ['{"r": "a"}', '{"r": "b"}'],
     ),
 }
@@ -1315,9 +1304,8 @@ def test_pairing_searches_that_share_an_id_is_linear() -> None:
         ]
         comparisons = 0
         content = parts_to_inspect_content([*calls, *responses]).content
-        assert [c.result for c in content if isinstance(c, ContentToolUse)] == [
-            f'{{"r": {i}}}' for i in range(n)
-        ]
+        uses = [c for c in content if isinstance(c, ContentToolUse)]
+        assert [use.result for use in uses] == ['{"r": 0}'] * n
         return comparisons
 
     small, large = work(16), work(128)
@@ -1463,33 +1451,58 @@ async def test_a_code_result_is_kept_only_directly_after_its_code(
     assert ("Skipping a Gemini server tool result" in caplog.text) == warns
 
 
-@pytest.mark.parametrize(
-    ("ids", "types", "order"),
-    [
-        (("a", "b"), ("WEB", "WEB"), (1, 0)),
-        ((None, None), ("WEB", "WEB"), (0, 1)),
-        ((None, None), ("WEB", "IMAGE"), (1, 0)),
-    ],
-    ids=["by id", "in order", "by type"],
-)
-async def test_parallel_searches_each_keep_their_own_response(
-    ids: tuple[str | None, ...], types: tuple[str, ...], order: tuple[int, ...]
-) -> None:
-    calls, responses = [], []
-    for n, (id, name) in enumerate(zip(ids, types)):
-        tool_type = ToolType(f"GOOGLE_SEARCH_{name}")
-        call = GoogleToolCall(id=id, tool_type=tool_type, args={"n": n})
-        response = ToolResponse(id=id, tool_type=tool_type, response={"n": n})
-        calls.append(Part(tool_call=call))
-        responses.append(Part(tool_response=response))
+async def test_a_search_has_the_first_response_after_it_with_its_id() -> None:
+    def response(id: str, result: str) -> Part:
+        return Part(tool_response=ToolResponse(id=id, response={"r": result}))
 
-    message = await _read_model_turn(
-        "provider", [*calls, *(responses[n] for n in order)]
-    )
-
+    parts = [
+        response("a", "before"),
+        response("b", "before"),
+        _search("a")[0],
+        _search("b")[0],
+        response("a", "a"),
+        response("a", "later"),
+    ]
+    message = await _read_model_turn("provider", parts)
     uses = [c for c in message.content if isinstance(c, ContentToolUse)]
-    assert [use.result for use in uses] == [use.arguments for use in uses]
-    assert [use.arguments for use in uses] == ['{"n": 0}', '{"n": 1}']
+    assert [use.result for use in uses] == ['{"r": "a"}', "{}"]
+
+
+@pytest.mark.parametrize("tool_type", [None, ToolType.TOOL_TYPE_UNSPECIFIED])
+@pytest.mark.parametrize("reader", ["provider", "convert", "bridge camelCase"])
+async def test_a_search_response_without_a_type_is_kept(
+    reader: str, tool_type: ToolType | None
+) -> None:
+    call, _ = _search("a")
+    response = Part(
+        tool_response=ToolResponse(id="a", tool_type=tool_type, response={"r": "a"}),
+        thought_signature=b"response",
+    )
+    message = await _read_model_turn(reader, [call, response])
+    replayed = (await google_content(MagicMock(), message)).parts
+    assert replayed == [call, response]
+
+
+async def test_a_response_filter_can_edit_the_text_beside_searches_without_ids() -> (
+    None
+):
+    calls, responses = [], []
+    for n in range(2):
+        call = GoogleToolCall(tool_type=ToolType.GOOGLE_SEARCH_WEB, args={})
+        response = ToolResponse(tool_type=ToolType.GOOGLE_SEARCH_WEB, response={"r": n})
+        calls.append(Part(tool_call=call, thought_signature=_SIGNATURE))
+        responses.append(Part(tool_response=response))
+    message = await _read_model_turn(
+        "provider", [*calls, *responses, Part(text="Answer")]
+    )
+    assert isinstance(message.content, list)
+    edited = message.model_copy(
+        update={"content": [*message.content[:-1], ContentText(text="Edited")]}
+    )
+    _check_provider_owned_content(
+        ModelOutput(choices=[ChatCompletionChoice(message=message)]),
+        ModelOutput(choices=[ChatCompletionChoice(message=edited)]),
+    )
 
 
 async def test_messages_from_google_pairs_a_result_with_its_call() -> None:
