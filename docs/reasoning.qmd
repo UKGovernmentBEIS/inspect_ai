@@ -170,7 +170,7 @@ Inspect forwards `max` unchanged to OpenRouter. Available effort levels vary by 
 
 Sends the requested value, which LiteLLM maps to the upstream provider's parameter (e.g. adaptive thinking with `output_config.effort` for Claude). When LiteLLM or the upstream model rejects the value, Inspect retries with the strongest effort the model accepts at or below it (otherwise the weakest above it), or with no effort if the model takes none, and warns once. LiteLLM decides which values a model takes from its model map, so for models it doesn't know set `base_model` in the proxy config (see [LiteLLM Proxy](providers.qmd#litellm-proxy-model-info)). For Gemini models, Inspect first maps the effort as the native Google provider does, except that `xhigh` and `max` go as `high`, because LiteLLM's Gemini mapping rejects `xhigh`.
 
-#### Groq / Ollama / SageMaker / SambaNova
+#### Groq / SageMaker / SambaNova
 
 Upstream APIs accept only `low` / `medium` / `high`. Inspect clamps the extended values. `none` is not a supported value, so it is omitted and the provider/model default applies — this does not disable reasoning (always-on models keep reasoning):
 
@@ -180,6 +180,17 @@ Upstream APIs accept only `low` / `medium` / `high`. Inspect clamps the extended
 | `minimal` / `low`        | `low`                            |
 | `medium`                 | `medium`                         |
 | `high` / `xhigh` / `max` | `high`                           |
+
+#### Ollama
+
+Ollama accepts `none` (at least since Ollama 0.12.6) as well as `low` / `medium` / `high`. Inspect sends `none` as-is, which turns thinking off, and clamps the extended values:
+
+| Inspect input            | API value             |
+|--------------------------|-----------------------|
+| `none`                   | `none` (thinking off) |
+| `minimal` / `low`        | `low`                 |
+| `medium`                 | `medium`              |
+| `high` / `xhigh` / `max` | `high`                |
 
 #### Together
 
