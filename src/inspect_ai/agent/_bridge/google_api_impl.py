@@ -974,6 +974,12 @@ def _bridge_part(part: Any) -> GooglePart:
         # no part is left to replay a signature on
         return NoContentPart()
     signature = read.thought_signature
+    if isinstance(signature, str) and not isinstance(read, FunctionCallPart):
+        # a call's can be another provider's token
+        raise BridgePolicyError(
+            "invalid request field in bridged request "
+            "(contents.parts.thoughtSignature: input should be base64)"
+        )
     if isinstance(signature, bytes) and signature.startswith(
         _ENCODED_THOUGHT_SIGNATURE_PREFIX
     ):
@@ -1130,9 +1136,21 @@ def _server_tool_parts(tool_use: ContentToolUse) -> list[Any]:
     if isinstance(tool_use.internal, dict) and isinstance(
         gemini_parts := tool_use.internal.get("gemini_parts"), list
     ):
-        return gemini_parts
+        return [_standard_signature(part) for part in gemini_parts]
     _warn_not_sent(tool_use)
     return []
+
+
+def _standard_signature(part: Any) -> Any:
+    """The part with its signature as standard base64, which some clients require.
+
+    The SDK, which wrote the part, spells it as URL-safe base64.
+    """
+    signature = part.get("thoughtSignature") if isinstance(part, dict) else None
+    decoded = decode_base64(signature) if isinstance(signature, str) else None
+    if decoded is None:
+        return part
+    return {**part, "thoughtSignature": signature_text(decoded)}
 
 
 def _warn_not_sent(content: Content, reason: str | None = None) -> None:

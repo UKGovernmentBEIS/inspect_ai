@@ -1416,6 +1416,10 @@ def test_google_bridge_warns_of_user_media_it_leaves_out(
         ({"inlineData": "x"}, "inlineData: input should be an object, got str"),
         ({"text": 5}, "text: input should be a string, got int"),
         (
+            {"text": "hi", "thoughtSignature": "not base64!"},
+            "thoughtSignature: input should be base64",
+        ),
+        (
             {"toolCall": {"toolType": "GOOGLE_SEARCH_WEB", "toolName": 5}},
             "input should be a string, got int",
         ),

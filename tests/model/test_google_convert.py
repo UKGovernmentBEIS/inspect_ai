@@ -1231,23 +1231,33 @@ async def test_a_code_result_is_kept_only_directly_after_its_code(
     assert ("Skipping a Gemini server tool result" in caplog.text) == warns
 
 
-async def test_parallel_searches_each_keep_their_own_response() -> None:
-    def search(id: str | None, n: int) -> tuple[Part, Part]:
-        type = ToolType.GOOGLE_SEARCH_WEB
-        return (
-            Part(tool_call=GoogleToolCall(id=id, tool_type=type, args={"n": n})),
-            Part(tool_response=ToolResponse(id=id, tool_type=type, response={"n": n})),
-        )
+@pytest.mark.parametrize(
+    ("ids", "types", "order"),
+    [
+        (("a", "b"), ("WEB", "WEB"), (1, 0)),
+        ((None, None), ("WEB", "WEB"), (0, 1)),
+        ((None, None), ("WEB", "IMAGE"), (1, 0)),
+    ],
+    ids=["by id", "in order", "by type"],
+)
+async def test_parallel_searches_each_keep_their_own_response(
+    ids: tuple[str | None, ...], types: tuple[str, ...], order: tuple[int, ...]
+) -> None:
+    calls, responses = [], []
+    for n, (id, name) in enumerate(zip(ids, types)):
+        tool_type = ToolType(f"GOOGLE_SEARCH_{name}")
+        call = GoogleToolCall(id=id, tool_type=tool_type, args={"n": n})
+        response = ToolResponse(id=id, tool_type=tool_type, response={"n": n})
+        calls.append(Part(tool_call=call))
+        responses.append(Part(tool_response=response))
 
-    for ids in (("a", "b"), (None, None)):
-        (call_1, response_1), (call_2, response_2) = (
-            search(ids[0], 1),
-            search(ids[1], 2),
-        )
-        parts = [call_1, call_2, response_1, response_2]
-        message = await _read_model_turn("provider", parts)
-        uses = [c for c in message.content if isinstance(c, ContentToolUse)]
-        assert [use.result for use in uses] == [use.arguments for use in uses]
+    message = await _read_model_turn(
+        "provider", [*calls, *(responses[n] for n in order)]
+    )
+
+    uses = [c for c in message.content if isinstance(c, ContentToolUse)]
+    assert [use.result for use in uses] == [use.arguments for use in uses]
+    assert [use.arguments for use in uses] == ['{"n": 0}', '{"n": 1}']
 
 
 async def test_messages_from_google_pairs_a_result_with_its_call() -> None:

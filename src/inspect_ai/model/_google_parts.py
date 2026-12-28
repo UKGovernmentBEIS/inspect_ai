@@ -377,6 +377,7 @@ def _server_tool_results(parts: Sequence[GooglePart]) -> dict[int, int]:
                 if (
                     isinstance(response, ServerToolResponsePart)
                     and response.id == part.id
+                    and response.tool_type in (part.tool_type, None)
                     and j not in results.values()
                 ):
                     results[i] = j
@@ -565,26 +566,23 @@ def _string(value: Any, name: str) -> str | None:
 def _wire(
     part: Any, name: str, fields: tuple[str, ...], signature: bytes | str | None
 ) -> dict[str, JsonValue]:
-    """The part's JSON: all of an SDK part, and only the named fields of a client's.
-
-    Its signature is standard base64, as in Gemini's responses. The SDK writes
-    URL-safe base64.
-    """
-    wire: dict[str, JsonValue]
-    if isinstance(part, Mapping):
-        payload = _field(part, name)
-        values: dict[str, JsonValue] = {}
-        for field in fields:
-            read = _dict if field in ("args", "response") else _string
-            if (value := read(payload, field)) is not None:
-                values[to_camel(field)] = value
-        wire = {to_camel(name): values}
-        if _field(part, "thought") is True:
-            wire["thought"] = True
-    else:
-        wire = part.model_dump(exclude_none=True, by_alias=True, mode="json")
+    """The part's JSON: all of an SDK part, and only the named fields of a client's."""
+    if not isinstance(part, Mapping):
+        dumped: dict[str, JsonValue] = part.model_dump(
+            exclude_none=True, by_alias=True, mode="json"
+        )
+        return dumped
+    payload = _field(part, name)
+    values: dict[str, JsonValue] = {}
+    for field in fields:
+        read = _dict if field in ("args", "response") else _string
+        if (value := read(payload, field)) is not None:
+            values[to_camel(field)] = value
+    wire: dict[str, JsonValue] = {to_camel(name): values}
     if isinstance(signature, bytes):
         wire["thoughtSignature"] = signature_text(signature)
+    if _field(part, "thought") is True:
+        wire["thought"] = True
     return wire
 
 
