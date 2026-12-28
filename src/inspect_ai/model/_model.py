@@ -246,34 +246,6 @@ def _validate_model_input_media(messages: Sequence[ChatMessage]) -> None:
                 )
 
 
-def _ignores_video_metadata(messages: Sequence[ChatMessage], model: "Model") -> bool:
-    """Whether the model would get all of a video that has a clip or frame rate."""
-    videos = [
-        content
-        for message in messages
-        if not isinstance(message.content, str)
-        for content in message.content
-        if isinstance(content, ContentVideo) and content.internal is not None
-    ]
-    if not videos or ModelName(model).api == "google":
-        return False
-    from ._google_parts import gemini_video_metadata
-
-    return any(gemini_video_metadata(video) is not None for video in videos)
-
-
-def _refuse_video_metadata(messages: Sequence[ChatMessage], model: "Model") -> None:
-    """Refuse to send a video whose clip or frame rate the model would ignore.
-
-    Checked where a request is made rather than where a client's is read, as an
-    agent bridge filter can send the messages to another model.
-    """
-    if _ignores_video_metadata(messages, model):
-        from ._google_parts import VideoMetadataNotSupported
-
-        raise VideoMetadataNotSupported(str(model))
-
-
 def _validate_inline_media(
     reference: str,
     kind: Literal["image", "audio", "video", "document"],
@@ -1730,15 +1702,6 @@ class Model:
         """
         if not isinstance(input, str):
             _validate_model_input_media(input)
-            if _ignores_video_metadata(input, self):
-                # `generate()` refuses these, but a bridge counts them before a
-                # filter can choose another model. Estimate here, as a provider
-                # can send even the text to count it.
-                return await count_tokens(
-                    input,
-                    functools.partial(ModelAPI.count_text_tokens, self.api),
-                    functools.partial(ModelAPI.count_media_tokens, self.api),
-                )
 
         config = self._resolve_config(config)
         self._refuse_redacted_credentials(config)
@@ -1905,7 +1868,6 @@ class Model:
             NotImplementedError: For providers without native compaction support.
         """
         _validate_model_input_media(input)
-        _refuse_video_metadata(input, self)
         config = self._resolve_config(None)
         self._refuse_redacted_credentials(config)
         refuse_batch_transient_retries(config)
@@ -2247,7 +2209,6 @@ class Model:
                 cache=cache_mode,
             )
             _validate_model_input_media(input)
-            _refuse_video_metadata(input, self)
 
             event_tools = (
                 snapshot_tools_for_event(call_tools, base_tools)
