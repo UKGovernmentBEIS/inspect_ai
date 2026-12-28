@@ -4584,18 +4584,29 @@ async def test_google_oauth_refresh_cancellable() -> None:
     class _BlockedCreds(_FakeCreds):
         def refresh(self, request: Any) -> None:
             started.set()
-            release.wait(timeout=5)
+            # The timeout only bounds how long a shielding regression hangs.
+            release.wait(timeout=60)
             super().refresh(request)
 
     creds = _BlockedCreds(valid=False)
     api = _adc_api(creds)
+    returned = False
+
+    async def ensure_token() -> None:
+        nonlocal returned
+        await api._ensure_oauth_token()
+        returned = True
+
     try:
         async with anyio.create_task_group() as tg:
-            tg.start_soon(api._ensure_oauth_token)
-            assert await anyio.to_thread.run_sync(started.wait, 5)
+            tg.start_soon(ensure_token)
+            assert await anyio.to_thread.run_sync(
+                started.wait, 60, abandon_on_cancel=True
+            ), "refresh did not start"
             tg.cancel_scope.cancel()
         # The refresh cannot finish until `release` is set, so a waiter that
-        # returned here was not shielded until the refresh thread finished.
+        # got here was not shielded until the refresh thread finished.
+        assert not returned
         assert creds.refresh_calls == 0
     finally:
         release.set()
