@@ -62,7 +62,8 @@ jobs:
         uses: ./.github/actions/check-viewer-dist
 
   # Builds without id-token so the build never holds publish credentials; the
-  # publish job only uploads the verified artifacts.
+  # publish job only uploads the verified artifacts, which it checks against
+  # the digests this job records.
   build:
     name: Build and verify
     needs: viewer
@@ -70,6 +71,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    outputs:
+      digests: ${{ steps.digests.outputs.digests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -111,6 +114,18 @@ jobs:
           version: ${{ github.ref_name }}
           viewer-commit: ${{ needs.viewer.outputs.commit }}
 
+      # The same step as release.yml's; publish-dist refuses any other files.
+      - name: Record distribution digests
+        id: digests
+        run: |
+          set -o pipefail
+          DIGESTS=$(cd dist && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum --)
+          {
+            echo "digests<<DIGESTS_EOF"
+            echo "$DIGESTS"
+            echo "DIGESTS_EOF"
+          } >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
@@ -145,6 +160,7 @@ jobs:
         uses: ./.github/actions/publish-dist
         with:
           version: ${{ github.ref_name }}
+          digests: ${{ needs.build.outputs.digests }}
 
       # A Docker action, so it runs here rather than inside publish-dist.
       - name: Publish to PyPI

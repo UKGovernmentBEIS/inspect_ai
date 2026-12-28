@@ -6,6 +6,7 @@ from logging import getLogger
 from typing import Any, Literal
 
 import anyio
+from rich.markup import escape
 
 from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.asyncfiles import is_s3_filename, s3_bucket_and_key
@@ -120,6 +121,7 @@ def convert_eval_logs(
         # compute full output file and enforce overwrite
         if output_file is None:
             output_file = f"{output_dir}{output_fs.sep}{output_file_basename}.{to}"
+        _refuse_linked_output(input_file, output_file, stream)
         if exists(output_file) and not overwrite:
             raise FileExistsError(
                 f"Output file {output_file} already exists (use --overwrite to overwrite existing files)"
@@ -218,6 +220,32 @@ def _check_atif_dirs(logs: list[str], output_dir: str) -> None:
             )
             + ". Convert them separately, to different output directories."
         )
+
+
+def _refuse_linked_output(
+    input_file: str, output_file: str, stream: int | bool
+) -> None:
+    """Report a symbolic link at a local output file before the log is converted.
+
+    The write does not go through a link: it refuses one made before it
+    starts and replaces one made later. So this check only saves converting
+    the log first. It runs before the check for an existing output, since
+    `--overwrite` does not get past a link.
+
+    Not checked, and unchanged: a streamed conversion that is treated as
+    writing a log onto its own location (see `_is_same_log_file()`), which
+    replaces the file the link points to; and the directory form, where each
+    output path is resolved before it gets here, so a link is written through.
+    """
+    if not (
+        filesystem(output_file).is_local() and os.path.islink(local_path(output_file))
+    ):
+        return
+    if stream and _is_same_log_file(input_file, output_file):
+        return
+    raise PrerequisiteError(
+        f"The output path {escape(output_file)} is a symbolic link."
+    )
 
 
 def _is_same_log_file(input_file: str, output_file: str) -> bool:
@@ -368,7 +396,7 @@ def _stream_convert_file_in_place(
         )
 
     # resolved the same way as in _is_same_log_file(); a symlink resolves to
-    # its referent, which is replaced rather than the link, as atomic_write does
+    # its referent, which is replaced rather than the link
     target = resolve_local_path(output_file)
     # a temporary directory keeps the log file name (and so its format) and
     # sits on the same filesystem as the target, so os.replace() is atomic
