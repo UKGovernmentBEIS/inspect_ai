@@ -1243,6 +1243,17 @@ async def test_streamed_turn_keeps_its_server_tool_results(
 
 
 @pytest.mark.parametrize("reader", ["convert", "bridge camelCase"])
+async def test_streamed_turn_after_a_result_whose_call_was_cut(reader: str) -> None:
+    parts = [_search("cut")[1], *_search("a")]
+    contents = [Content(role="model", parts=[part]) for part in parts]
+    message = (await _read_history(reader, contents))[-1]
+    assert isinstance(message.content, list)
+    assert [c.result for c in message.content if isinstance(c, ContentToolUse)] == [
+        '{"r": "a"}'
+    ]
+
+
+@pytest.mark.parametrize("reader", ["convert", "bridge camelCase"])
 async def test_other_consecutive_model_contents_stay_apart(reader: str) -> None:
     contents = [
         Content(role="model", parts=[Part(text="One")]),

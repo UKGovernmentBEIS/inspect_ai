@@ -54,7 +54,7 @@ logger = getLogger(__name__)
 @dataclass(frozen=True, kw_only=True)
 class _SignedPart:
     thought_signature: bytes | str | None = None
-    """The part's signature. A string is one a client sent that isn't base64."""
+    """The part's signature. A string is not decoded, such as a client's that isn't base64."""
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -290,7 +290,7 @@ def _has_split_result(chunks: "Sequence[GoogleContent | dict[str, Any]]") -> boo
         results = _count(parts, "code_execution_result", "tool_response")
         if results and unanswered > 0:
             return True
-        unanswered += calls - results
+        unanswered = max(0, unanswered + calls - results)
     return False
 
 
