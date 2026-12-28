@@ -258,9 +258,7 @@ def join_streamed_turns(contents: Sequence[GoogleContentT]) -> list[GoogleConten
     joined: list[GoogleContentT] = []
     for is_model_turn, group in groupby(contents, _is_model_content):
         chunks = list(group)
-        if is_model_turn and any(
-            _has_result_without_call(_parts(chunk)) for chunk in chunks[1:]
-        ):
+        if is_model_turn and _has_split_result(chunks):
             parts = [part for chunk in chunks for part in _parts(chunk)]
             first = chunks[0]
             chunks = [
@@ -283,21 +281,23 @@ def _parts(content: "GoogleContent | dict[str, Any]") -> list[Any]:
     return list(_field(content, "parts") or [])
 
 
-def _has_result_without_call(parts: list[Any]) -> bool:
-    has_code = False
-    call_ids: set[Any] = set()
-    for part in parts:
-        if _field(part, "executable_code") is not None:
-            has_code = True
-        elif (call := _field(part, "tool_call")) is not None:
-            call_ids.add(_field(call, "id"))
-        elif _field(part, "code_execution_result") is not None:
-            if not has_code:
-                return True
-        elif (response := _field(part, "tool_response")) is not None:
-            if _field(response, "id") not in call_ids:
-                return True
+def _has_split_result(chunks: "Sequence[GoogleContent | dict[str, Any]]") -> bool:
+    """Whether a chunk has a server tool result while an earlier call has none."""
+    unanswered = 0
+    for chunk in chunks:
+        parts = _parts(chunk)
+        calls = _count(parts, "executable_code", "tool_call")
+        results = _count(parts, "code_execution_result", "tool_response")
+        if results and unanswered > 0:
+            return True
+        unanswered += calls - results
     return False
+
+
+def _count(parts: list[Any], *fields: str) -> int:
+    return sum(
+        any(_field(part, field) is not None for field in fields) for part in parts
+    )
 
 
 class InspectParts(NamedTuple):

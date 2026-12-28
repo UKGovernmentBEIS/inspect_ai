@@ -38,6 +38,7 @@ from inspect_ai._util.content import (
     ContentText,
     ContentToolUse,
 )
+from inspect_ai.agent._bridge._errors import BridgePolicyError
 from inspect_ai.agent._bridge.google_api_impl import (
     messages_from_google_contents,
 )
@@ -1146,10 +1147,11 @@ async def test_only_the_bridge_skips_audio(caplog: pytest.LogCaptureFixture) -> 
         assert "doesn't pass 'audio/wav' content" in caplog.text
 
 
-def _search(search_id: str) -> tuple[Part, Part]:
-    call = GoogleToolCall(id=search_id, tool_type=ToolType.GOOGLE_SEARCH_WEB, args={})
+def _search(search_id: str, *, has_id: bool = True) -> tuple[Part, Part]:
+    part_id = search_id if has_id else None
+    call = GoogleToolCall(id=part_id, tool_type=ToolType.GOOGLE_SEARCH_WEB, args={})
     response = ToolResponse(
-        id=search_id, tool_type=ToolType.GOOGLE_SEARCH_WEB, response={"r": search_id}
+        id=part_id, tool_type=ToolType.GOOGLE_SEARCH_WEB, response={"r": search_id}
     )
     return (
         Part(tool_call=call, thought_signature=_SIGNATURE),
@@ -1187,6 +1189,17 @@ _STREAMED_TURNS: dict[str, tuple[list[list[Part]], list[str]]] = {
     ),
     "result with the next call": (
         [[_search("a")[0]], [*_search("b"), _search("a")[1]]],
+        ['{"r": "a"}', '{"r": "b"}'],
+    ),
+    "results without ids": (
+        [
+            [_search("a", has_id=False)[0]],
+            [
+                _search("b", has_id=False)[0],
+                _search("a", has_id=False)[1],
+                _search("b", has_id=False)[1],
+            ],
+        ],
         ['{"r": "a"}', '{"r": "b"}'],
     ),
 }
@@ -1237,6 +1250,30 @@ async def test_other_consecutive_model_contents_stay_apart(reader: str) -> None:
         Content(role="model", parts=list(_search("a"))),
     ]
     assert len(await _read_history(reader, contents)) == 3
+
+
+def test_streamed_turn_that_starts_a_history_follows_a_user_message() -> None:
+    """Gemini rejects a history that starts with a function call."""
+    chunks, _ = _STREAMED_TURNS["search beside a function call"]
+    messages = messages_from_google_contents(
+        [
+            Content(role="model", parts=chunk).model_dump(
+                mode="json", exclude_none=True
+            )
+            for chunk in chunks
+        ],
+        None,
+    )
+    assert [m.role for m in messages] == ["user", "assistant"]
+
+
+def test_malformed_server_tool_id_in_a_streamed_turn_is_a_client_error() -> None:
+    contents = [
+        {"role": "model", "parts": [{"text": "Searching."}]},
+        {"role": "model", "parts": [{"toolCall": {"id": ["a"]}}]},
+    ]
+    with pytest.raises(BridgePolicyError, match="id: input should be a string"):
+        messages_from_google_contents(contents, None)
 
 
 def test_streamed_turn_ends_at_a_model_role_function_response() -> None:

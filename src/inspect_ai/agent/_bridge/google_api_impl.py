@@ -603,6 +603,7 @@ def messages_from_google_contents(
     `inferred_results`.
     """
     messages: list[ChatMessage] = []
+    contents = join_streamed_turns(contents)
 
     # track system prompt text so we can strip duplicate prefixes from user messages
     system_prompt_text: str | None = None
@@ -661,7 +662,7 @@ def messages_from_google_contents(
                     inferred_results.extend(pending.responses)
         pending_tool_calls.clear()
 
-    for content in join_streamed_turns(contents):
+    for content in contents:
         role = content.get("role", "user")
         parts = content.get("parts", [])
 
