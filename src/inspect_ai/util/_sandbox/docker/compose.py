@@ -94,6 +94,7 @@ async def compose_down(project: ComposeProject, quiet: bool = True) -> None:
     # shut down docker containers. default internal timeout is 10 seconds
     # but we've seen reports of this handing, so add a proess timeout
     TIMEOUT = 300
+    down_timeout: TimeoutError | None = None
     try:
         result = await compose_command(
             ["down", "--volumes"],
@@ -108,10 +109,11 @@ async def compose_down(project: ComposeProject, quiet: bool = True) -> None:
             msg = f"Failed to stop docker service {result.stderr}"
             logger.warning(msg)
 
-    except TimeoutError:
+    except TimeoutError as ex:
         logger.warning(
             f"Docker compose down for project '{project.name}' timed out after {TIMEOUT} seconds."
         )
+        down_timeout = ex
 
     try:
         await compose_cleanup_images(project=project, cwd=cwd, timeout=TIMEOUT)
@@ -119,6 +121,12 @@ async def compose_down(project: ComposeProject, quiet: bool = True) -> None:
         logger.warning(
             f"Docker image cleanup for project '{project.name}' timed out after {TIMEOUT} seconds."
         )
+
+    # a timed out `down` did not stop the project's containers, so the
+    # cleanup did not happen: raise so that callers (e.g. project_cleanup)
+    # do not record the project as cleaned up
+    if down_timeout is not None:
+        raise down_timeout
 
 
 _READ_FILE_TIMEOUT = 600

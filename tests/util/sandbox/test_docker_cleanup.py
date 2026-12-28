@@ -561,6 +561,62 @@ async def test_direct_provider_lifecycles_in_child_tasks_are_independent(
     assert fake_docker.generated_files() == []
 
 
+async def test_project_cleanup_keeps_project_registered_when_down_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timed-out `compose down` is not a cleanup: the project stays registered.
+
+    The daemon is stubbed one layer lower than `FakeDocker` -- at
+    `compose_command` -- so the real `compose_down` runs. It used to swallow
+    its timeout (log and return), so `project_cleanup` unregistered the
+    project as if it were down and shutdown cleanup never retried it: its
+    containers and volumes leaked. Now the timeout propagates, and only a
+    successful cleanup unregisters the project.
+    """
+
+    async def failing_compose_command(
+        command: list[str], **kwargs: Any
+    ) -> ExecResult[str]:
+        if command[0] == "down":
+            raise TimeoutError(
+                "Docker compose command 'down' timed out after 300 seconds"
+            )
+        return ExecResult(success=True, returncode=0, stdout="", stderr="")
+
+    async def succeeding_compose_command(
+        command: list[str], **kwargs: Any
+    ) -> ExecResult[str]:
+        return ExecResult(success=True, returncode=0, stdout="", stderr="")
+
+    async def compose_cleanup_images(
+        project: ComposeProject, *, cwd: str | None = None, timeout: int | None = None
+    ) -> None:
+        pass
+
+    monkeypatch.setattr(compose_module, "compose_command", failing_compose_command)
+    monkeypatch.setattr(
+        compose_module, "compose_cleanup_images", compose_cleanup_images
+    )
+
+    project = ComposeProject(
+        name="inspect-test-down-timeout", config=None, sample_id=1, epoch=1, env=None
+    )
+    with sandbox_lifecycle_scope():
+        cleanup_module.project_startup(project)
+
+        with pytest.raises(TimeoutError, match="timed out after 300 seconds"):
+            await cleanup_module.project_cleanup(project)
+        assert cleanup_state().running_projects == [project]
+
+        # shutdown cleanup retries the still-registered project and, with
+        # `down` working again, releases it
+        monkeypatch.setattr(
+            compose_module, "compose_command", succeeding_compose_command
+        )
+        await cleanup_module.project_cleanup_shutdown(True)
+        assert cleanup_state().running_projects == []
+
+
 # -- reported environments and CLI cleanup -------------------------------------
 
 
