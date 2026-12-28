@@ -788,6 +788,7 @@ async def test_score_stream_early_stopped_log(
     )
     assert log.results is not None and log.results.total_samples == 12
     assert log.samples is not None and len(log.samples) == 4
+    saved_sample_epochs = {(sample.id, sample.epoch) for sample in log.samples}
 
     monkeypatch.setattr(score_cli, "init_eval_context", lambda *args, **kwargs: None)
     monkeypatch.setattr(score_cli, "print_results", lambda *args, **kwargs: None)
@@ -809,6 +810,8 @@ async def test_score_stream_early_stopped_log(
     rescored = await read_eval_log_async(str(output_file))
     assert rescored.samples is not None
     assert len(rescored.samples) == 4
+    rescored_sample_epochs = {(sample.id, sample.epoch) for sample in rescored.samples}
+    assert rescored_sample_epochs == saved_sample_epochs
     assert rescored.results is not None
     assert rescored.results.completed_samples == 4
     assert rescored.results.total_samples == (12 if action == "append" else 4)
