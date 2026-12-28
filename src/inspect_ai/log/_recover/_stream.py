@@ -374,6 +374,7 @@ def _write_sample_streaming(
             # Not reconstructable from buffer -- emit nulls.
             write_json_field(stream, "timelines", None, comma=True)
             write_json_field(stream, "invalidation", None, comma=True)
+            write_json_field(stream, "artifacts", None, comma=True)
 
             write_json_field(stream, "error", error, comma=True)
             write_json_field(stream, "error_retries", None, comma=True)

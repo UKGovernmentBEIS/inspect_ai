@@ -27,6 +27,7 @@ from typing import (
     cast,
     overload,
 )
+from urllib.parse import quote
 from zipfile import ZipFile
 
 import anyio
@@ -61,7 +62,14 @@ from inspect_ai._util.constants import (
     get_deserializing_context,
 )
 from inspect_ai._util.error import EvalError, WriteConflictError
-from inspect_ai._util.file import FileSystem, dirname, file, filesystem, local_path
+from inspect_ai._util.file import (
+    FileSystem,
+    absolute_file_path,
+    dirname,
+    file,
+    filesystem,
+    local_path,
+)
 from inspect_ai._util.json import (
     ExcludingObjectBuilder,
     is_ijson_float_overflow_error,
@@ -90,6 +98,7 @@ from .._condense import (
 from .._config_update import ConfigUpdate
 from .._edit import LogUpdate
 from .._log import (
+    ArtifactSource,
     EvalLog,
     EvalPlan,
     EvalResults,
@@ -137,6 +146,7 @@ JOURNAL_DIR = "_journal"
 SUMMARY_DIR = "summaries"
 CONFIG_UPDATES_DIR = "config_updates"
 SAMPLES_DIR = "samples"
+ARTIFACTS_DIR = "artifacts"
 
 START_JSON = "start.json"
 RESULTS_JSON = "results.json"
@@ -523,7 +533,11 @@ class EvalRecorder(FileRecorder):
                 data = json.loads(
                     await reader.read_member_fully(_sample_filename(id, epoch))
                 )
-            return EvalSample.model_validate(data, context=get_deserializing_context())
+            eval_sample = EvalSample.model_validate(
+                data, context=get_deserializing_context()
+            )
+            _set_artifact_sources([eval_sample], location)
+            return eval_sample
         except KeyError:
             raise IndexError(
                 f"Sample id {id} for epoch {epoch} not found in log {location}"
@@ -1643,6 +1657,7 @@ class ZipLogFile:
                     eval_log = _read_log_from_bytes(
                         self._temp_file, self._file, header_only=False
                     )
+                    _set_artifact_sources(eval_log.samples or [], self._file)
                     eval_log.etag = self._etag
                     return eval_log
                 # Always read header only from temp file (fast path)
@@ -2104,6 +2119,7 @@ async def _read_log(
                     ),
                 )
         sort_samples(samples)
+        _set_artifact_sources(samples, location)
         eval_log.samples = samples
 
     return eval_log
@@ -2379,6 +2395,35 @@ def _sample_key(filename: str) -> SampleRecordKey | None:
     """The key `_sample_filename` named this member by, or `None` for other members."""
     match = _SAMPLE_FILENAME_RE.fullmatch(filename)
     return SampleRecordKey(match[1], int(match[2])) if match else None
+
+
+def _set_artifact_sources(samples: Iterable[EvalSample], location: str) -> None:
+    """Record the log that samples were read from, for reading their artifacts."""
+    location = absolute_file_path(location)
+    for sample in samples:
+        sample._artifact_source = ArtifactSource(location, str(sample.id), sample.epoch)
+
+
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def artifact_member_name(sample_id: str, epoch: int, sha256: str) -> str | None:
+    """Name of the member that holds an artifact's content.
+
+    Args:
+        sample_id: Id of the sample's record, as a string.
+        epoch: Epoch of the sample's record.
+        sha256: Digest from the sample's listing.
+
+    Returns:
+        The member name, or `None` if the digest is not 64 lowercase hex
+        characters (a listing comes from the log, so it is not trusted).
+    """
+    if not _SHA256_RE.fullmatch(sha256):
+        return None
+    # one path segment, distinct for distinct ids (quote() leaves "~" alone)
+    encoded_id = quote(sample_id, safe="").replace("~", "%7E")
+    return f"{ARTIFACTS_DIR}/{encoded_id}_epoch_{epoch}/{sha256}"
 
 
 def _journal_path(file: str) -> str:

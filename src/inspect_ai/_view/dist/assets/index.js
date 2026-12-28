@@ -1,11 +1,11 @@
 const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["./AnsiDisplayRich.js","./rolldown-runtime.js","./compiler-runtime.js","./ToolButton.js","./ToolButton.css","./AnsiDisplayRich.css","./AsciinemaPlayerImpl.js","./useLatestRef.js","./AsciinemaPlayerImpl.css","./prismHighlighter.js","./type.js","./markdownPipeline.js","./markdownText.js","./preload-helper.js","./markdownPipeline.css"])))=>i.map(i=>d[i]);
 import { i as __toESM, t as __commonJSMin } from "./rolldown-runtime.js";
 import { n as require_react, r as require_jsx_runtime, t as require_compiler_runtime } from "./compiler-runtime.js";
+import { i as toArray, n as isReadonlyArray, r as isRecord, t as isNumeric } from "./type.js";
 import { a as logLevelIcon, c as getOwn, i as iconForMimeType, l as nullProtoRecord, n as AnsiDisplay_module_default, o as clsx, r as Icon, s as fillPersistedDefaults, t as ToolButton, u as printObject } from "./ToolButton.js";
 import { t as useLatestRef } from "./useLatestRef.js";
-import { t as __vitePreload } from "./preload-helper.js";
-import { i as toArray, n as isReadonlyArray, r as isRecord, t as isNumeric } from "./type.js";
 import { a as base64DataUriMimeType, c as isRenderableImageSource, d as parseDataUri, i as truncationWindow, l as normalizedImageMimeType, n as escapeHtmlCharacters, r as simpleMarkdownTruncate, s as isRasterImageMimeType, u as parseAbsoluteHttpUrl } from "./markdownText.js";
+import { t as __vitePreload } from "./preload-helper.js";
 // \0vite/modulepreload-polyfill.js
 (function polyfill() {
 	const relList = document.createElement("link").relList;
@@ -13593,7 +13593,7 @@ var import_react = /* @__PURE__ */ __toESM(require_react(), 1);
 var import_client = require_client();
 // src/client/jsonParseWorker.ts
 configureJsonParseWorker(new URL("json-parse.worker.js", import.meta.url).href);
-// ../../node_modules/.pnpm/@tanstack+react-query@5.108.6_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/IsRestoringProvider.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.7_@types+react@19.3.4_react@19.3.1/node_modules/@tanstack/react-query/build/modern/IsRestoringProvider.js
 var IsRestoringContext = import_react.createContext(false);
 /**
 * If you are using `PersistQueryClientProvider`, you can also use the `useIsRestoring` hook alongside it to
@@ -13603,7 +13603,7 @@ var IsRestoringContext = import_react.createContext(false);
 */
 var useIsRestoring = () => import_react.useContext(IsRestoringContext);
 IsRestoringContext.Provider;
-// ../../node_modules/.pnpm/@tanstack+react-query@5.108.6_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/QueryClientProvider.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.7_@types+react@19.3.4_react@19.3.1/node_modules/@tanstack/react-query/build/modern/QueryClientProvider.js
 /**
 * The context that `useQueryClient` reads from. `QueryClientProvider` is the normal way to set it.
 */
@@ -13652,7 +13652,7 @@ var QueryClientProvider = ({ client, children }) => {
 		children
 	});
 };
-// ../../node_modules/.pnpm/@tanstack+react-query@5.108.6_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/QueryErrorResetBoundary.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.7_@types+react@19.3.4_react@19.3.1/node_modules/@tanstack/react-query/build/modern/QueryErrorResetBoundary.js
 /**
 * Creates the value shared through the boundary's context, which tracks whether a reset was
 * requested.
@@ -13712,7 +13712,7 @@ var QueryErrorResetBoundaryContext = import_react.createContext(createValue());
 * ```
 */
 var useQueryErrorResetBoundary = () => import_react.useContext(QueryErrorResetBoundaryContext);
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/subscribable.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.7/node_modules/@tanstack/query-core/build/modern/subscribable.js
 /**
 * The base class behind everything in Query that you can subscribe to: `QueryCache`, `MutationCache`,
 * the observers, and the `FocusManager`/`OnlineManager` behind `focusManager` and `onlineManager`.
@@ -13764,7 +13764,7 @@ var Subscribable = class {
 	*/
 	onUnsubscribe() {}
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/focusManager.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.7/node_modules/@tanstack/query-core/build/modern/focusManager.js
 /**
 * The `FocusManager` manages the focus state within TanStack Query.
 *
@@ -13875,7 +13875,7 @@ var FocusManager = class extends Subscribable {
 * Singleton instance of {@link FocusManager}, used to manage and observe the focus state within TanStack Query.
 */
 var focusManager = new FocusManager();
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/timeoutManager.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.7/node_modules/@tanstack/query-core/build/modern/timeoutManager.js
 var defaultTimeoutProvider = {
 	setTimeout: (callback, delay) => setTimeout(callback, delay),
 	clearTimeout: (timeoutId) => clearTimeout(timeoutId),
@@ -14027,7 +14027,7 @@ var timeoutManager = new TimeoutManager();
 function systemSetTimeoutZero(callback) {
 	setTimeout(callback, 0);
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/utils.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.7/node_modules/@tanstack/query-core/build/modern/utils.js
 /**
 * @deprecated use `environmentManager.isServer()` instead.
 */
@@ -14383,14 +14383,14 @@ function addConsumeAwareSignal(object, getSignal, onCancelled, internalSignal) {
 	});
 	return object;
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/environmentManager.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.7/node_modules/@tanstack/query-core/build/modern/environmentManager.js
 var isServerFn = () => isServer$1;
 /**
 * Returns whether the current runtime should be treated as a server environment.
 * @returns `true` if the runtime is treated as a server.
 */
 var isServer = () => isServerFn();
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/infiniteQueryBehavior.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.7/node_modules/@tanstack/query-core/build/modern/infiniteQueryBehavior.js
 /**
 * Creates the behavior that fetches the pages of an infinite query: the next or previous page for
 * `fetchNextPage`/`fetchPreviousPage`, or all pages again from the start on a refetch.
@@ -14511,7 +14511,7 @@ function hasPreviousPage(options, data) {
 	if (!data || !options.getPreviousPageParam) return false;
 	return getPreviousPageParam(options, data) != null;
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/notifyManager.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.7/node_modules/@tanstack/query-core/build/modern/notifyManager.js
 /**
 * Default scheduling function used by the notify manager.
 * Schedules the callback with the system's `setTimeout(callback, 0)`.
@@ -14637,7 +14637,7 @@ function createNotifyManager() {
 * Handles scheduling and batching callbacks in TanStack Query.
 */
 var notifyManager = createNotifyManager();
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/removable.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.7/node_modules/@tanstack/query-core/build/modern/removable.js
 /**
 * The base class for cache entries that are garbage collected once nothing is using them —
 * `Query` and `Mutation` both extend it. `gcTime` controls how long an unused entry is kept.
@@ -14680,7 +14680,7 @@ var Removable = class {
 		}
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/onlineManager.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.7/node_modules/@tanstack/query-core/build/modern/onlineManager.js
 /**
 * The `OnlineManager` manages the online state within TanStack Query. It can
 * be used to change the default event listeners or to manually change the
@@ -14776,7 +14776,7 @@ var OnlineManager = class extends Subscribable {
 * Singleton instance of {@link OnlineManager}, used to manage and observe the online state within TanStack Query.
 */
 var onlineManager = new OnlineManager();
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/retryer.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.7/node_modules/@tanstack/query-core/build/modern/retryer.js
 /**
 * The default `retryDelay`: doubles with every failure, starting at 1 second, up to 30 seconds.
 * @param failureCount - The number of failures so far.
@@ -14927,7 +14927,7 @@ function createRetryer(config) {
 		}
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/query.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.7/node_modules/@tanstack/query-core/build/modern/query.js
 /**
 * Represents a single cached query. A `Query` holds the query's key, options,
 * state (data/error/status), and the observers currently subscribed to it.
@@ -15537,7 +15537,7 @@ function getDefaultState$1(options) {
 		fetchStatus: "idle"
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/queryObserver.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.7/node_modules/@tanstack/query-core/build/modern/queryObserver.js
 /**
 * A `QueryObserver` watches a single query in the `QueryCache` and computes a
 * `QueryObserverResult` from its state, recomputing and notifying subscribers
@@ -16050,7 +16050,7 @@ function shouldFetchOptionally(query, prevQuery, options, prevOptions) {
 function isStale(query, options) {
 	return resolveQueryValue(options.enabled, query) !== false && query.isStaleByTime(resolveQueryValue(options.staleTime, query));
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/infiniteQueryObserver.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.7/node_modules/@tanstack/query-core/build/modern/infiniteQueryObserver.js
 /**
 * An `InfiniteQueryObserver` extends `QueryObserver` to observe and switch
 * between infinite queries. It augments the base `QueryObserverResult` with
@@ -16177,7 +16177,7 @@ var InfiniteQueryObserver = class extends QueryObserver {
 		};
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/mutation.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.7/node_modules/@tanstack/query-core/build/modern/mutation.js
 /**
 * Represents a single mutation attempt. A `Mutation` holds the mutation's
 * options, state (data/error/status), and the `MutationObserver`s currently
@@ -16486,7 +16486,7 @@ function getDefaultState() {
 		submittedAt: 0
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/mutationCache.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.7/node_modules/@tanstack/query-core/build/modern/mutationCache.js
 /**
 * The `MutationCache` is the storage for mutations.
 *
@@ -16720,7 +16720,7 @@ var MutationCache = class extends Subscribable {
 function scopeFor(mutation) {
 	return mutation.options.scope?.id;
 }
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/mutationObserver.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.7/node_modules/@tanstack/query-core/build/modern/mutationObserver.js
 /**
 * Observes a single mutation and derives a `MutationObserverResult` from it.
 * A framework hook like `useMutation` creates one `MutationObserver` per hook
@@ -16911,7 +16911,7 @@ var MutationObserver$1 = class extends Subscribable {
 		});
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/queryCache.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.7/node_modules/@tanstack/query-core/build/modern/queryCache.js
 /**
 * The `QueryCache` is the storage mechanism for TanStack Query. It stores all the data, meta
 * information, and state of the queries it contains.
@@ -17143,7 +17143,7 @@ var QueryCache = class extends Subscribable {
 		});
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+query-core@5.108.6/node_modules/@tanstack/query-core/build/modern/queryClient.js
+// ../../node_modules/.pnpm/@tanstack+query-core@5.108.7/node_modules/@tanstack/query-core/build/modern/queryClient.js
 /**
 * `QueryClient` is used to interact with a cache of queries and mutations. It owns a
 * `QueryCache` and a `MutationCache` (creating default ones if none are passed in) and holds
@@ -17866,7 +17866,7 @@ var QueryClient = class {
 		this.#mutationCache.clear();
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+react-query@5.108.6_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/errorBoundaryUtils.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.7_@types+react@19.3.4_react@19.3.1/node_modules/@tanstack/react-query/build/modern/errorBoundaryUtils.js
 /**
 * Turns off `retryOnMount` for a query that throws its errors (with `suspense` or `throwOnError`),
 * unless the error boundary has been reset, so a remount doesn't retry the failed query before the
@@ -17902,7 +17902,7 @@ var useClearResetErrorBoundary = (errorResetBoundary) => {
 var getHasError = ({ result, errorResetBoundary, throwOnError, query, suspense }) => {
 	return result.isError && !errorResetBoundary.isReset() && !result.isFetching && query && (suspense && result.data === void 0 || shouldThrowError(throwOnError, [result.error, query]));
 };
-// ../../node_modules/.pnpm/@tanstack+react-query@5.108.6_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/suspense.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.7_@types+react@19.3.4_react@19.3.1/node_modules/@tanstack/react-query/build/modern/suspense.js
 /**
 * Raises `staleTime` and a numeric `gcTime` to at least 1000ms when `suspense` is enabled, so a
 * component that remounts after suspending doesn't refetch right away or find the query garbage
@@ -17936,7 +17936,7 @@ var shouldSuspend = (defaultedOptions, result) => defaultedOptions?.suspense && 
 var fetchOptimistic = (defaultedOptions, observer, errorResetBoundary) => observer.fetchOptimistic(defaultedOptions).catch(() => {
 	errorResetBoundary.clearReset();
 });
-// ../../node_modules/.pnpm/@tanstack+react-query@5.108.6_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useBaseQuery.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.7_@types+react@19.3.4_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useBaseQuery.js
 /**
 * Base implementation shared by `useQuery`, `useInfiniteQuery`, `useSuspenseQuery`, and
 * `useSuspenseInfiniteQuery`.
@@ -17982,11 +17982,11 @@ function useBaseQuery(options, Observer, queryClient) {
 	})) throw result.error;
 	return !defaultedOptions.notifyOnChangeProps ? observer.trackResult(result) : result;
 }
-// ../../node_modules/.pnpm/@tanstack+react-query@5.108.6_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useQuery.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.7_@types+react@19.3.4_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useQuery.js
 function useQuery(options, queryClient) {
 	return useBaseQuery(options, QueryObserver, queryClient);
 }
-// ../../node_modules/.pnpm/@tanstack+react-query@5.108.6_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useMutation.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.7_@types+react@19.3.4_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useMutation.js
 /**
 * Unlike queries, mutations are typically used to create/update/delete data or perform server side-effects.
 * `useMutation` is the hook for that.
@@ -18172,12 +18172,10 @@ function useMutation(options, queryClient) {
 		mutateAsync: result.mutate
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+react-query@5.108.6_@types+react@19.3.3_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useInfiniteQuery.js
+// ../../node_modules/.pnpm/@tanstack+react-query@5.108.7_@types+react@19.3.4_react@19.3.1/node_modules/@tanstack/react-query/build/modern/useInfiniteQuery.js
 function useInfiniteQuery(options, queryClient) {
 	return useBaseQuery(options, InfiniteQueryObserver, queryClient);
 }
-// ../../packages/react/src/components/AsyncGate.module.css
-var import_compiler_runtime = require_compiler_runtime();
 var AsyncGate_module_default = { gate: "_gate_111wv_1" };
 var PulsingDots_module_default = {
 	container: "_container_4p85e_2",
@@ -18192,6 +18190,7 @@ var PulsingDots_module_default = {
 	visuallyHidden: "_visuallyHidden_4p85e_59"
 };
 // ../../packages/react/src/components/PulsingDots.tsx
+var import_compiler_runtime = require_compiler_runtime();
 var PulsingDots = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(14);
 	const { text: t1, dotsCount: t2, subtle: t3, size: t4, className } = t0;
@@ -19856,7 +19855,7 @@ var TrustedAsciinemaPlayer = (props) => {
 	} else t0 = $[2];
 	return t0;
 };
-// ../../node_modules/.pnpm/@lit+react@1.0.8_@types+react@19.3.3/node_modules/@lit/react/create-component.js
+// ../../node_modules/.pnpm/@lit+react@1.0.8_@types+react@19.3.4/node_modules/@lit/react/create-component.js
 /**
 * @license
 * Copyright 2018 Google LLC
@@ -19901,6 +19900,7 @@ var o$6 = ({ react: n, tagName: o, elementClass: l, events: a, displayName: s })
 	return r.displayName = s ?? l.name, r;
 };
 // ../../node_modules/.pnpm/@lit+reactive-element@2.1.2/node_modules/@lit/reactive-element/css-tag.js
+var import_react_dom = /* @__PURE__ */ __toESM(require_react_dom(), 1);
 /**
 * @license
 * Copyright 2019 Google LLC
@@ -20739,12 +20739,12 @@ var styles$35 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-badge/vscode-badge.js
-var __decorate$40 = function(decorators, target, key, desc) {
+var __decorate$40 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * Show counts or status information. Badges can also be used within [Textfield](https://vscode-elements.github.io/components/textfield) and [TabHeader](https://vscode-elements.github.io/components/tabs) components.
 *
@@ -20932,12 +20932,12 @@ var styles$34 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-icon/vscode-icon.js
-var __decorate$39 = function(decorators, target, key, desc) {
+var __decorate$39 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 var VscodeIcon_1;
 /**
 * Display a [Codicon](https://microsoft.github.io/vscode-codicons/dist/codicon.html).
@@ -21252,12 +21252,12 @@ var styles$33 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-button/vscode-button.js
-var __decorate$38 = function(decorators, target, key, desc) {
+var __decorate$38 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * Clickable element that are used to trigger actions.
 *
@@ -21528,12 +21528,12 @@ var styles$32 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-button-group/vscode-button-group.js
-var __decorate$37 = function(decorators, target, key, desc) {
+var __decorate$37 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * Shows a split button, including several components in a single button. Commonly used to show a button with a dropdown to the right.
 *
@@ -21565,12 +21565,12 @@ o$6({
 	displayName: "VscodeButtonGroup"
 });
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/includes/form-button-widget/FormButtonWidgetBase.js
-var __decorate$36 = function(decorators, target, key, desc) {
+var __decorate$36 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 var FormButtonWidgetBase = class extends VscElement {
 	constructor() {
 		super();
@@ -21606,12 +21606,12 @@ __decorate$36([n$4({
 	reflect: true
 })], FormButtonWidgetBase.prototype, "focused", void 0);
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/includes/form-button-widget/LabelledCheckboxOrRadio.js
-var __decorate$35 = function(decorators, target, key, desc) {
+var __decorate$35 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 var LabelledCheckboxOrRadioMixin = (superClass) => {
 	class LabelledCheckboxOrRadio extends superClass {
 		constructor() {
@@ -21827,12 +21827,12 @@ var styles$31 = [
   `
 ];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-checkbox/vscode-checkbox.js
-var __decorate$34 = function(decorators, target, key, desc) {
+var __decorate$34 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * Allows users to select one or more options from a set. When participating in a form, it supports
 * the `:invalid` pseudo class. Otherwise the error styles can be applied through the `invalid`
@@ -22123,12 +22123,12 @@ var styles$30 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-checkbox-group/vscode-checkbox-group.js
-var __decorate$33 = function(decorators, target, key, desc) {
+var __decorate$33 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * Arranges a group of checkboxes horizontally or vertically.
 *
@@ -22256,12 +22256,12 @@ var styles$29 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-collapsible/vscode-collapsible.js
-var __decorate$32 = function(decorators, target, key, desc) {
+var __decorate$32 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * Allows users to reveal or hide related content on a page.
 *
@@ -22387,7 +22387,7 @@ __decorate$32([n$4({
 	reflect: true
 })], VscodeCollapsible$1.prototype, "open", void 0);
 VscodeCollapsible$1 = __decorate$32([customElement("vscode-collapsible")], VscodeCollapsible$1);
-// ../../node_modules/.pnpm/@vscode-elements+react-elements@2.4.0_@types+react@19.3.3_@vscode+codicons@0.0.45_react_d3f62cab93174c33dccb27ba3d962ddd/node_modules/@vscode-elements/react-elements/dist/components/VscodeCollapsible.js
+// ../../node_modules/.pnpm/@vscode-elements+react-elements@2.4.0_@types+react@19.3.4_@vscode+codicons@0.0.45_react_59c3b2df71c0f56583a907a15cae86cb/node_modules/@vscode-elements/react-elements/dist/components/VscodeCollapsible.js
 var VscodeCollapsible = o$6({
 	tagName: "vscode-collapsible",
 	elementClass: VscodeCollapsible$1,
@@ -22466,12 +22466,12 @@ var styles$28 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-context-menu-item/vscode-context-menu-item.js
-var __decorate$31 = function(decorators, target, key, desc) {
+var __decorate$31 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * @tag vscode-context-menu-item
 *
@@ -22565,12 +22565,12 @@ var styles$27 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-context-menu/vscode-context-menu.js
-var __decorate$30 = function(decorators, target, key, desc) {
+var __decorate$30 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * @tag vscode-context-menu
 *
@@ -22762,12 +22762,12 @@ var styles$26 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-divider/vscode-divider.js
-var __decorate$29 = function(decorators, target, key, desc) {
+var __decorate$29 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * @tag vscode-divider
 *
@@ -22799,12 +22799,12 @@ var styles$25 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-form-container/vscode-form-container.js
-var __decorate$28 = function(decorators, target, key, desc) {
+var __decorate$28 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 var FormGroupLayout;
 (function(FormGroupLayout) {
 	FormGroupLayout["HORIZONTAL"] = "horizontal";
@@ -22977,12 +22977,12 @@ var styles$24 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-form-group/vscode-form-group.js
-var __decorate$27 = function(decorators, target, key, desc) {
+var __decorate$27 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * @tag vscode-form-group
 *
@@ -23027,12 +23027,12 @@ var styles$23 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-form-helper/vscode-form-helper.js
-var __decorate$26 = function(decorators, target, key, desc) {
+var __decorate$26 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 var lightDOMStyles;
 if (typeof CSSStyleSheet !== "undefined") {
 	lightDOMStyles = new CSSStyleSheet();
@@ -23117,12 +23117,12 @@ var styles$22 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-label/vscode-label.js
-var __decorate$25 = function(decorators, target, key, desc) {
+var __decorate$25 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * @tag vscode-label
 *
@@ -23347,12 +23347,12 @@ function n$1(n, r, t) {
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-option/vscode-option.styles.js
 var vscode_option_styles_default = default_styles_default;
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-option/vscode-option.js
-var __decorate$24 = function(decorators, target, key, desc) {
+var __decorate$24 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * @tag vscode-option
 */
@@ -23914,12 +23914,12 @@ var styles$21 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-scrollable/vscode-scrollable.js
-var __decorate$23 = function(decorators, target, key, desc) {
+var __decorate$23 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * @tag vscode-scrollable
 *
@@ -24222,12 +24222,12 @@ __decorate$23([e$6(".scrollable-container")], VscodeScrollable$1.prototype, "_sc
 __decorate$23([o$1()], VscodeScrollable$1.prototype, "_assignedElements", void 0);
 VscodeScrollable$1 = __decorate$23([customElement("vscode-scrollable")], VscodeScrollable$1);
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/includes/vscode-select/vscode-select-base.js
-var __decorate$22 = function(decorators, target, key, desc) {
+var __decorate$22 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 var VscodeSelectBase = class extends VscElement {
 	/**
 	* Options can be filtered by typing into a text input field.
@@ -25177,12 +25177,12 @@ var styles_default = [default_styles_default, i$8`
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-multi-select/vscode-multi-select.styles.js
 var vscode_multi_select_styles_default = styles_default;
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-multi-select/vscode-multi-select.js
-var __decorate$21 = function(decorators, target, key, desc) {
+var __decorate$21 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * Allows to select multiple items from a list of options.
 *
@@ -25537,7 +25537,7 @@ o$6({
 		onVscMultiSelectCreateOption: "vsc-multi-select-create-option"
 	}
 });
-// ../../node_modules/.pnpm/@vscode-elements+react-elements@2.4.0_@types+react@19.3.3_@vscode+codicons@0.0.45_react_d3f62cab93174c33dccb27ba3d962ddd/node_modules/@vscode-elements/react-elements/dist/components/VscodeOption.js
+// ../../node_modules/.pnpm/@vscode-elements+react-elements@2.4.0_@types+react@19.3.4_@vscode+codicons@0.0.45_react_59c3b2df71c0f56583a907a15cae86cb/node_modules/@vscode-elements/react-elements/dist/components/VscodeOption.js
 var VscodeOption = o$6({
 	tagName: "vscode-option",
 	elementClass: VscodeOption$1,
@@ -25621,12 +25621,12 @@ var styles$20 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-progress-bar/vscode-progress-bar.js
-var __decorate$20 = function(decorators, target, key, desc) {
+var __decorate$20 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * @tag vscode-progress-bar
 *
@@ -25792,12 +25792,12 @@ var styles$19 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-progress-ring/vscode-progress-ring.js
-var __decorate$19 = function(decorators, target, key, desc) {
+var __decorate$19 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * @tag vscode-progress-ring
 *
@@ -25880,12 +25880,12 @@ var styles$18 = [
   `
 ];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-radio/vscode-radio.js
-var __decorate$18 = function(decorators, target, key, desc) {
+var __decorate$18 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * When participating in a form, it supports the `:invalid` pseudo class. Otherwise the error styles
 * can be applied through the `invalid` property.
@@ -26164,12 +26164,12 @@ var styles$17 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-radio-group/vscode-radio-group.js
-var __decorate$17 = function(decorators, target, key, desc) {
+var __decorate$17 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * @tag vscode-radio-group
 *
@@ -26288,12 +26288,12 @@ o$6({
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-single-select/vscode-single-select.styles.js
 var vscode_single_select_styles_default = styles_default;
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-single-select/vscode-single-select.js
-var __decorate$16 = function(decorators, target, key, desc) {
+var __decorate$16 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * Allows to select an item from multiple options.
 *
@@ -26594,7 +26594,7 @@ __decorate$16([n$4({
 })], VscodeSingleSelect$1.prototype, "required", void 0);
 __decorate$16([e$6(".face")], VscodeSingleSelect$1.prototype, "_face", void 0);
 VscodeSingleSelect$1 = __decorate$16([customElement("vscode-single-select")], VscodeSingleSelect$1);
-// ../../node_modules/.pnpm/@vscode-elements+react-elements@2.4.0_@types+react@19.3.3_@vscode+codicons@0.0.45_react_d3f62cab93174c33dccb27ba3d962ddd/node_modules/@vscode-elements/react-elements/dist/components/VscodeSingleSelect.js
+// ../../node_modules/.pnpm/@vscode-elements+react-elements@2.4.0_@types+react@19.3.4_@vscode+codicons@0.0.45_react_59c3b2df71c0f56583a907a15cae86cb/node_modules/@vscode-elements/react-elements/dist/components/VscodeSingleSelect.js
 var VscodeSingleSelect = o$6({
 	tagName: "vscode-single-select",
 	elementClass: VscodeSingleSelect$1,
@@ -26716,12 +26716,12 @@ var styles$16 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-split-layout/vscode-split-layout.js
-var __decorate$15 = function(decorators, target, key, desc) {
+var __decorate$15 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 var VscodeSplitLayout_1;
 var DEFAULT_INITIAL_POSITION = "50%";
 var DEFAULT_HANDLE_SIZE = 4;
@@ -27215,12 +27215,12 @@ var styles$15 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-tab-header/vscode-tab-header.js
-var __decorate$14 = function(decorators, target, key, desc) {
+var __decorate$14 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * @tag vscode-tab-header
 *
@@ -27615,12 +27615,12 @@ var ColumnResizeController = class {
 	}
 };
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-table/vscode-table.js
-var __decorate$13 = function(decorators, target, key, desc) {
+var __decorate$13 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * @tag vscode-table
 *
@@ -28110,12 +28110,12 @@ var styles$13 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-table-body/vscode-table-body.js
-var __decorate$12 = function(decorators, target, key, desc) {
+var __decorate$12 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * @tag vscode-table-body
 */
@@ -28187,12 +28187,12 @@ var styles$12 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-table-cell/vscode-table-cell.js
-var __decorate$11 = function(decorators, target, key, desc) {
+var __decorate$11 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * @tag vscode-table-cell
 *
@@ -28253,12 +28253,12 @@ var styles$11 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-table-header/vscode-table-header.js
-var __decorate$10 = function(decorators, target, key, desc) {
+var __decorate$10 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * @tag vscode-table-header
 *
@@ -28311,12 +28311,12 @@ var styles$10 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-table-header-cell/vscode-table-header-cell.js
-var __decorate$9 = function(decorators, target, key, desc) {
+var __decorate$9 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * @tag vscode-table-header-cell
 *
@@ -28377,12 +28377,12 @@ var styles$9 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-table-row/vscode-table-row.js
-var __decorate$8 = function(decorators, target, key, desc) {
+var __decorate$8 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * @tag vscode-table-row
 *
@@ -28426,12 +28426,12 @@ var styles$8 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-tab-panel/vscode-tab-panel.js
-var __decorate$7 = function(decorators, target, key, desc) {
+var __decorate$7 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * @tag vscode-tab-panel
 *
@@ -28522,12 +28522,12 @@ var styles$7 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-tabs/vscode-tabs.js
-var __decorate$6 = function(decorators, target, key, desc) {
+var __decorate$6 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * @tag vscode-tabs
 *
@@ -28812,12 +28812,12 @@ var styles$6 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-textarea/vscode-textarea.js
-var __decorate$5 = function(decorators, target, key, desc) {
+var __decorate$5 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * Multi-line text input.
 *
@@ -29197,12 +29197,12 @@ var styles$5 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-textfield/vscode-textfield.js
-var __decorate$4 = function(decorators, target, key, desc) {
+var __decorate$4 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * A simple inline textfield
 *
@@ -29583,12 +29583,12 @@ var styles$4 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-toolbar-button/vscode-toolbar-button.js
-var __decorate$3 = function(decorators, target, key, desc) {
+var __decorate$3 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * Toolbar button
 *
@@ -29668,12 +29668,12 @@ var styles$3 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-toolbar-container/vscode-toolbar-container.js
-var __decorate$2 = function(decorators, target, key, desc) {
+var __decorate$2 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 /**
 * Simple container to arrange the toolar buttons
 *
@@ -30015,12 +30015,12 @@ function findParentItem(childItem) {
 	return childItem.parentElement;
 }
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-tree/vscode-tree.js
-var __decorate$1 = function(decorators, target, key, desc) {
+var __decorate$1 = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 var ExpandMode = {
 	singleClick: "singleClick",
 	doubleClick: "doubleClick"
@@ -30662,12 +30662,12 @@ var styles$1 = [default_styles_default, i$8`
     }
   `];
 // ../../node_modules/.pnpm/@vscode-elements+elements@2.5.1_@vscode+codicons@0.0.45/node_modules/@vscode-elements/elements/dist/vscode-tree-item/vscode-tree-item.js
-var __decorate = function(decorators, target, key, desc) {
+var __decorate = (0, function(decorators, target, key, desc) {
 	var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
 	if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
 	else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
 	return c > 3 && r && Object.defineProperty(target, key, r), r;
-};
+});
 var VscodeTreeItem_1;
 var BASE_INDENT = 3;
 var ARROW_CONTAINER_WIDTH = 30;
@@ -31193,7 +31193,6 @@ o$6({
 	displayName: "VscodeTreeItem"
 });
 // ../../packages/react/src/hooks/useShowModal.ts
-var import_react_dom = /* @__PURE__ */ __toESM(require_react_dom(), 1);
 /**
 * Opens a `<dialog>` as a modal (`showModal()`) once it mounts, and closes it
 * before it unmounts so the browser returns focus to whatever had it before.
@@ -34179,9 +34178,9 @@ var sameItems = (a, b) => a.length === b.length && a.every((item, i) => item ===
 		}, [engageLock])
 	};
 }
-// ../../node_modules/.pnpm/react-router@8.5.3_@types+react-dom@19.3.0_@types+react@19.3.3__@types+react@19.3.3_rea_2af81234aa7c8ca5cc115b818069da17/node_modules/react-router/dist/production/lib/router/url.js
+// ../../node_modules/.pnpm/react-router@8.5.4_@types+react-dom@19.3.0_@types+react@19.3.4__@types+react@19.3.4_rea_8766b4543ec1b5c9f2e4f4283c601b93/node_modules/react-router/dist/production/lib/router/url.js
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -34195,9 +34194,9 @@ var PROTOCOL_RELATIVE_URL_REGEX = /^[\\/]{2}/;
 function normalizeProtocolRelativeUrl(url, protocol) {
 	return protocol + url.replace(/\\/g, "/");
 }
-// ../../node_modules/.pnpm/react-router@8.5.3_@types+react-dom@19.3.0_@types+react@19.3.3__@types+react@19.3.3_rea_2af81234aa7c8ca5cc115b818069da17/node_modules/react-router/dist/production/lib/router/history.js
+// ../../node_modules/.pnpm/react-router@8.5.4_@types+react-dom@19.3.0_@types+react@19.3.4__@types+react@19.3.4_rea_8766b4543ec1b5c9f2e4f4283c601b93/node_modules/react-router/dist/production/lib/router/history.js
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -34227,7 +34226,7 @@ function createHashHistory(options = {}) {
 			pathname,
 			search,
 			hash
-		}, globalHistory.state && globalHistory.state.usr || null, globalHistory.state && globalHistory.state.key || "default", maskedLocation ? {
+		}, globalHistory.state?.usr ?? null, globalHistory.state && globalHistory.state.key || "default", maskedLocation ? {
 			pathname,
 			search,
 			hash
@@ -34390,7 +34389,7 @@ function getUrlBasedHistory(getLocation, createHref, validateLocation, options =
 		});
 	}
 	function createURL(to) {
-		return createBrowserURLImpl(window, to);
+		return createURLImpl(to, window);
 	}
 	let history = {
 		get action() {
@@ -34428,7 +34427,7 @@ function getUrlBasedHistory(getLocation, createHref, validateLocation, options =
 	};
 	return history;
 }
-function createBrowserURLImpl(windowImpl, to, isAbsolute = false) {
+function createURLImpl(to, windowImpl, isAbsolute = false) {
 	let base = "http://localhost";
 	if (windowImpl) base = windowImpl.location.origin !== "null" ? windowImpl.location.origin : windowImpl.location.href;
 	invariant$1(base, "No window.location.(origin|href) available to create URL");
@@ -34437,9 +34436,9 @@ function createBrowserURLImpl(windowImpl, to, isAbsolute = false) {
 	if (!isAbsolute && PROTOCOL_RELATIVE_URL_REGEX.test(href)) href = base + href;
 	return new URL(href, base);
 }
-// ../../node_modules/.pnpm/react-router@8.5.3_@types+react-dom@19.3.0_@types+react@19.3.3__@types+react@19.3.3_rea_2af81234aa7c8ca5cc115b818069da17/node_modules/react-router/dist/production/lib/router/navigation.js
+// ../../node_modules/.pnpm/react-router@8.5.4_@types+react-dom@19.3.0_@types+react@19.3.4__@types+react@19.3.4_rea_8766b4543ec1b5c9f2e4f4283c601b93/node_modules/react-router/dist/production/lib/router/navigation.js
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -34495,7 +34494,7 @@ function validateNavigationTarget(original, resolved, currentUrl, externalPolicy
 	}
 }
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -34701,8 +34700,9 @@ function flattenRoutes(routes, branches = [], parentsMeta = [], parentPath = "",
 			route
 		};
 		if (meta.relativePath.startsWith("/")) {
-			if (!meta.relativePath.startsWith(parentPath) && hasParentOptionalSegments) return;
-			invariant$1(meta.relativePath.startsWith(parentPath), `Absolute route path "${meta.relativePath}" nested under path "${parentPath}" is not valid. An absolute child route path must start with the combined path of all its parent routes.`);
+			let isValid = isAbsoluteChildPath(meta.relativePath, parentPath);
+			if (!isValid && hasParentOptionalSegments) return;
+			invariant$1(isValid, `Absolute route path "${meta.relativePath}" nested under path "${parentPath}" is not valid. An absolute child route path must start with the combined path of all its parent routes.`);
 			meta.relativePath = meta.relativePath.slice(parentPath.length);
 		}
 		let path = joinPaths([parentPath, meta.relativePath]);
@@ -34727,9 +34727,17 @@ function flattenRoutes(routes, branches = [], parentsMeta = [], parentPath = "",
 	};
 	routes.forEach((route, index) => {
 		if (route.path === "" || !route.path?.includes("?")) flattenRoute(route, index);
-		else for (let exploded of explodeOptionalSegments(route.path)) flattenRoute(route, index, true, exploded);
+		else {
+			let paths = explodeOptionalSegments(route.path);
+			let discardInvalid = _hasParentOptionalSegments || !route.path.startsWith("/") || paths.some((path) => isAbsoluteChildPath(path, parentPath));
+			for (let exploded of paths) flattenRoute(route, index, discardInvalid, exploded);
+		}
 	});
 	return branches;
+}
+function isAbsoluteChildPath(path, parentPath) {
+	let rest = path.slice(parentPath.length);
+	return path.startsWith(parentPath) && (parentPath.endsWith("/") || rest === "" || rest === "*" || rest.startsWith("/"));
 }
 function explodeOptionalSegments(path) {
 	let segments = path.split("/");
@@ -34892,6 +34900,28 @@ function prependBasename({ basename, pathname }) {
 	return pathname === "/" ? basename : joinPaths([basename, pathname]);
 }
 var isAbsoluteUrl = (url) => ABSOLUTE_URL_REGEX.test(url);
+function resolveMask(mask, currentMaskPathname, basename) {
+	let path = resolveTo(trimAbsoluteMask(mask, basename) ?? mask, [], currentMaskPathname ?? "/", true);
+	if (basename !== "/") path.pathname = prependBasename({
+		basename,
+		pathname: path.pathname
+	});
+	return path;
+}
+function trimAbsoluteMask(mask, basename) {
+	if (typeof mask !== "string" || !/^https?:\/\//i.test(mask)) return null;
+	let url;
+	try {
+		url = new URL(mask);
+	} catch {
+		return null;
+	}
+	return {
+		pathname: stripBasename(url.pathname, basename) ?? url.pathname,
+		search: url.search,
+		hash: url.hash
+	};
+}
 /**
 * Returns a resolved {@link Path} object relative to the given pathname.
 *
@@ -35077,9 +35107,9 @@ function parseToInfo(_to, basename) {
 		to
 	};
 }
-// ../../node_modules/.pnpm/react-router@8.5.3_@types+react-dom@19.3.0_@types+react@19.3.3__@types+react@19.3.3_rea_2af81234aa7c8ca5cc115b818069da17/node_modules/react-router/dist/production/lib/router/instrumentation.js
+// ../../node_modules/.pnpm/react-router@8.5.4_@types+react-dom@19.3.0_@types+react@19.3.4__@types+react@19.3.4_rea_8766b4543ec1b5c9f2e4f4283c601b93/node_modules/react-router/dist/production/lib/router/instrumentation.js
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -35335,9 +35365,9 @@ function getReadonlyRequest(request) {
 function getReadonlyContext(context) {
 	return { get: (ctx) => context.get(ctx) };
 }
-// ../../node_modules/.pnpm/react-router@8.5.3_@types+react-dom@19.3.0_@types+react@19.3.3__@types+react@19.3.3_rea_2af81234aa7c8ca5cc115b818069da17/node_modules/react-router/dist/production/lib/router/matcher.js
+// ../../node_modules/.pnpm/react-router@8.5.4_@types+react-dom@19.3.0_@types+react@19.3.4__@types+react@19.3.4_rea_8766b4543ec1b5c9f2e4f4283c601b93/node_modules/react-router/dist/production/lib/router/matcher.js
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -35367,7 +35397,7 @@ var V6RegExMatcher = class {
 	}
 };
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -35376,9 +35406,9 @@ var V6RegExMatcher = class {
 *
 * @license MIT
 */
-// ../../node_modules/.pnpm/react-router@8.5.3_@types+react-dom@19.3.0_@types+react@19.3.3__@types+react@19.3.3_rea_2af81234aa7c8ca5cc115b818069da17/node_modules/react-router/dist/production/lib/router/router.js
+// ../../node_modules/.pnpm/react-router@8.5.4_@types+react-dom@19.3.0_@types+react@19.3.4__@types+react@19.3.4_rea_8766b4543ec1b5c9f2e4f4283c601b93/node_modules/react-router/dist/production/lib/router/router.js
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -35682,6 +35712,7 @@ function createRouter(init) {
 		}
 		if (newState.matches) newState.matches = newState.matches.map((m) => {
 			let route = manifest[m.route.id];
+			if (!route) return m;
 			let matchRoute = m.route;
 			if (matchRoute.element !== route.element || matchRoute.errorElement !== route.errorElement || matchRoute.hydrateFallbackElement !== route.hydrateFallbackElement) return {
 				...m,
@@ -35798,17 +35829,7 @@ function createRouter(init) {
 		let { path, submission, error } = normalizeNavigateOptions(false, normalizeTo(state.location, state.matches, basename, to, opts?.fromRouteId, opts?.relative), opts);
 		let maskPath;
 		if (opts?.mask) {
-			let partialPath = typeof opts.mask === "string" ? parsePath(opts.mask) : {
-				...state.location.mask,
-				...opts.mask
-			};
-			maskPath = {
-				pathname: partialPath.pathname ?? "",
-				search: partialPath.search ?? "",
-				hash: partialPath.hash ?? ""
-			};
-			if (PROTOCOL_RELATIVE_URL_REGEX.test(maskPath.pathname)) throw new Error("External navigation is not allowed");
-			else if (maskPath.pathname.startsWith("\\")) maskPath.pathname = maskPath.pathname.replace(/^\\+/, "/");
+			maskPath = normalizeMask(opts.mask, state.location.mask, basename);
 			validateNavigationTarget(typeof opts.mask === "string" ? opts.mask : createPath(opts.mask), createPath(maskPath), init.history.createURL("/"), "reject");
 		}
 		let currentLocation = state.location;
@@ -35923,6 +35944,7 @@ function createRouter(init) {
 		let request = createClientSideRequest(init.history, location, pendingNavigationController.signal, opts && opts.submission);
 		let dataStrategyInitiator = opts?.initialHydration ? "initialization" : opts?.dataStrategyInitiator ?? "navigation";
 		let scopedContext = init.getContext ? await init.getContext() : new RouterContextProvider();
+		if (request.signal.aborted) return;
 		let pendingActionResult;
 		if (opts && opts.pendingError) pendingActionResult = [findNearestBoundary(matches).route.id, {
 			type: "error",
@@ -36181,13 +36203,19 @@ function createRouter(init) {
 		});
 		let redirect = findRedirect(loaderResults);
 		if (redirect) {
-			await startRedirectNavigation(request, redirect.result, true, dataStrategyInitiator, { replace });
+			await startRedirectNavigation(request, redirect.result, true, dataStrategyInitiator, {
+				fetcherSubmission,
+				replace
+			});
 			return { shortCircuited: true };
 		}
 		redirect = findRedirect(fetcherResults);
 		if (redirect) {
 			fetchRedirectIds.add(redirect.key);
-			await startRedirectNavigation(request, redirect.result, true, dataStrategyInitiator, { replace });
+			await startRedirectNavigation(request, redirect.result, true, dataStrategyInitiator, {
+				fetcherSubmission,
+				replace
+			});
 			return { shortCircuited: true };
 		}
 		let workingFetchers = new Map(state.fetchers);
@@ -36229,11 +36257,11 @@ function createRouter(init) {
 	}
 	async function fetch(key, routeId, href, opts) {
 		if (pendingDiscoveryCancellation) await pendingDiscoveryCancellation;
-		abortFetcher(key);
 		let flushSync = (opts && opts.flushSync) === true;
 		let instrumentationResultMetaReceiver = consumeInstrumentationClientResultMetaReceiver(router);
 		let normalizedPath = normalizeTo(state.location, state.matches, basename, href, routeId, opts?.relative);
 		validateNavigationTarget(null, normalizedPath, init.history.createURL("/"), "reject");
+		abortFetcher(key);
 		let matches = dataRouteMatcher.match(normalizedPath);
 		let fogOfWar = checkFogOfWar(matches, normalizedPath);
 		if (fogOfWar.active && fogOfWar.matches) matches = fogOfWar.matches;
@@ -36249,6 +36277,7 @@ function createRouter(init) {
 		}
 		let scopedContext = init.getContext ? await init.getContext() : new RouterContextProvider();
 		let preventScrollReset = (opts && opts.preventScrollReset) === true;
+		fetchRedirectIds.delete(key);
 		if (submission && isMutationMethod(submission.formMethod)) {
 			await handleFetcherAction(key, routeId, path, matches, scopedContext, fogOfWar.active, flushSync, preventScrollReset, submission, opts && opts.defaultShouldRevalidate);
 			return;
@@ -36519,7 +36548,7 @@ function createRouter(init) {
 			let isDocumentReload = false;
 			if (redirect.response.headers.has("X-Remix-Reload-Document")) isDocumentReload = true;
 			else if (isAbsoluteUrl(location)) {
-				const url = createBrowserURLImpl(routerWindow, location, true);
+				const url = createURLImpl(location, routerWindow, true);
 				isDocumentReload = url.origin !== routerWindow.location.origin || stripBasename(url.pathname, basename) == null;
 			}
 			if (isDocumentReload) {
@@ -36533,7 +36562,7 @@ function createRouter(init) {
 		let { formMethod, formAction, formEncType } = state.navigation;
 		if (!submission && !fetcherSubmission && formMethod && formAction && formEncType) submission = getSubmissionFromNavigation(state.navigation);
 		let activeSubmission = submission || fetcherSubmission;
-		if (redirectPreserveMethodStatusCodes.has(redirect.response.status) && activeSubmission && isMutationMethod(activeSubmission.formMethod)) await startNavigation(redirectNavigationType, redirectLocation, {
+		if (redirectPreserveMethodStatusCodes.has(redirect.response.status) && isMutationMethod(request.method) && activeSubmission) await startNavigation(redirectNavigationType, redirectLocation, {
 			submission: {
 				...activeSubmission,
 				formAction: location
@@ -36666,8 +36695,8 @@ function createRouter(init) {
 		let didUpdateFetchers = false;
 		for (let key of fetchRedirectIds) {
 			let fetcher = fetchers.get(key);
-			invariant$1(fetcher, `Expected fetcher: ${key}`);
-			if (fetcher.state === "loading") {
+			if (!fetcher) fetchRedirectIds.delete(key);
+			else if (fetcher.state === "loading") {
 				fetchRedirectIds.delete(key);
 				doneKeys.push(key);
 				didUpdateFetchers = true;
@@ -36929,6 +36958,11 @@ function normalizeTo(location, matches, basename, to, fromRouteId, relative) {
 	});
 	return createPath(path);
 }
+function normalizeMask(mask, currentMask, basename) {
+	let maskPathname = typeof mask === "string" ? parsePath(mask).pathname : mask.pathname;
+	if (maskPathname && PROTOCOL_RELATIVE_URL_REGEX.test(maskPathname)) throw new Error("External navigation is not allowed");
+	return resolveMask(mask, currentMask ? stripBasename(currentMask.pathname, basename) ?? currentMask.pathname : void 0, basename);
+}
 function normalizeNavigateOptions(isFetcher, path, opts) {
 	if (!opts || !isSubmissionNavigation(opts)) return { path };
 	if (opts.formMethod && !isValidMethod(opts.formMethod)) return {
@@ -36944,7 +36978,9 @@ function normalizeNavigateOptions(isFetcher, path, opts) {
 	if (opts.body !== void 0) {
 		if (opts.formEncType === "text/plain") {
 			if (!isMutationMethod(formMethod)) return getInvalidBodyError();
-			let text = typeof opts.body === "string" ? opts.body : opts.body instanceof FormData || opts.body instanceof URLSearchParams ? Array.from(opts.body.entries()).reduce((acc, [name, value]) => `${acc}${name}=${value}\n`, "") : String(opts.body);
+			let text = typeof opts.body === "string" ? opts.body : opts.body instanceof FormData || opts.body instanceof URLSearchParams ? Array.from(opts.body.entries()).reduce((acc, [name, value]) => {
+				return `${acc}${name}=${typeof value === "string" ? value : value.name}\n`;
+			}, "") : String(opts.body);
 			return {
 				path,
 				submission: {
@@ -37621,7 +37657,7 @@ async function convertDataStrategyResultToDataResult(dataStrategyResult) {
 			return {
 				type: "error",
 				error: dataWithResponseInitToErrorResponse(result),
-				statusCode: isRouteErrorResponse(result) ? result.status : void 0,
+				statusCode: result.init?.status,
 				headers: result.init?.headers ? new Headers(result.init.headers) : void 0
 			};
 		}
@@ -38069,9 +38105,9 @@ function createDeferred() {
 		reject
 	};
 }
-// ../../node_modules/.pnpm/react-router@8.5.3_@types+react-dom@19.3.0_@types+react@19.3.3__@types+react@19.3.3_rea_2af81234aa7c8ca5cc115b818069da17/node_modules/react-router/dist/production/lib/context.js
+// ../../node_modules/.pnpm/react-router@8.5.4_@types+react-dom@19.3.0_@types+react@19.3.4__@types+react@19.3.4_rea_8766b4543ec1b5c9f2e4f4283c601b93/node_modules/react-router/dist/production/lib/context.js
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38115,9 +38151,9 @@ var RouteIdContext = import_react.createContext(void 0);
 RouteIdContext.displayName = "RouteId";
 var RouteErrorContext = import_react.createContext(null);
 RouteErrorContext.displayName = "RouteError";
-// ../../node_modules/.pnpm/react-router@8.5.3_@types+react-dom@19.3.0_@types+react@19.3.3__@types+react@19.3.3_rea_2af81234aa7c8ca5cc115b818069da17/node_modules/react-router/dist/production/lib/errors.js
+// ../../node_modules/.pnpm/react-router@8.5.4_@types+react-dom@19.3.0_@types+react@19.3.4__@types+react@19.3.4_rea_8766b4543ec1b5c9f2e4f4283c601b93/node_modules/react-router/dist/production/lib/errors.js
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38141,9 +38177,9 @@ function decodeRouteErrorResponseDigest(digest) {
 		if (typeof parsed === "object" && parsed && typeof parsed.status === "number" && typeof parsed.statusText === "string") return new ErrorResponseImpl(parsed.status, parsed.statusText, parsed.data);
 	} catch {}
 }
-// ../../node_modules/.pnpm/react-router@8.5.3_@types+react-dom@19.3.0_@types+react@19.3.3__@types+react@19.3.3_rea_2af81234aa7c8ca5cc115b818069da17/node_modules/react-router/dist/production/lib/hooks.js
+// ../../node_modules/.pnpm/react-router@8.5.4_@types+react-dom@19.3.0_@types+react@19.3.4__@types+react@19.3.4_rea_8766b4543ec1b5c9f2e4f4283c601b93/node_modules/react-router/dist/production/lib/hooks.js
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38568,9 +38604,11 @@ function RSCErrorHandler({ children, error }) {
 			let target = parsed.absoluteURL || parsed.to;
 			validateNavigationTarget(redirect.location, target, getNavigatorCurrentUrl(navigator), "allow-explicit");
 			if (hasInvalidProtocol(target)) throw new Error("Invalid redirect location");
-			if (isBrowser$1 && !errorRedirectHandledMap.get(error)) if (parsed.isExternal || redirect.reloadDocument) window.location.href = target;
+			if (isBrowser$1) if (parsed.isExternal || redirect.reloadDocument) window.location.href = target;
 			else {
-				const redirectPromise = Promise.resolve().then(() => window.__reactRouterDataRouter.navigate(parsed.to, { replace: redirect.replace }));
+				const redirectPromise = Promise.resolve().then(() => window.__reactRouterDataRouter.navigate(parsed.to, { replace: redirect.replace })).finally(() => {
+					errorRedirectHandledMap.set(error, new Promise(() => {}));
+				});
 				errorRedirectHandledMap.set(error, redirectPromise);
 				throw redirectPromise;
 			}
@@ -38829,9 +38867,9 @@ function warningOnce(key, cond, message) {
 		warning$2(false, message);
 	}
 }
-// ../../node_modules/.pnpm/react-router@8.5.3_@types+react-dom@19.3.0_@types+react@19.3.3__@types+react@19.3.3_rea_2af81234aa7c8ca5cc115b818069da17/node_modules/react-router/dist/production/lib/dom/ssr/invariant.js
+// ../../node_modules/.pnpm/react-router@8.5.4_@types+react-dom@19.3.0_@types+react@19.3.4__@types+react@19.3.4_rea_8766b4543ec1b5c9f2e4f4283c601b93/node_modules/react-router/dist/production/lib/dom/ssr/invariant.js
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38843,9 +38881,9 @@ function warningOnce(key, cond, message) {
 function invariant(value, message) {
 	if (value === false || value === null || typeof value === "undefined") throw new Error(message);
 }
-// ../../node_modules/.pnpm/react-router@8.5.3_@types+react-dom@19.3.0_@types+react@19.3.3__@types+react@19.3.3_rea_2af81234aa7c8ca5cc115b818069da17/node_modules/react-router/dist/production/lib/dom/ssr/markup.js
+// ../../node_modules/.pnpm/react-router@8.5.4_@types+react-dom@19.3.0_@types+react@19.3.4__@types+react@19.3.4_rea_8766b4543ec1b5c9f2e4f4283c601b93/node_modules/react-router/dist/production/lib/dom/ssr/markup.js
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38865,9 +38903,9 @@ var ESCAPE_REGEX = /[&><\u2028\u2029]/g;
 function escapeHtml(html) {
 	return html.replace(ESCAPE_REGEX, (match) => ESCAPE_LOOKUP[match]);
 }
-// ../../node_modules/.pnpm/react-router@8.5.3_@types+react-dom@19.3.0_@types+react@19.3.3__@types+react@19.3.3_rea_2af81234aa7c8ca5cc115b818069da17/node_modules/react-router/dist/production/lib/dom/ssr/single-fetch.js
+// ../../node_modules/.pnpm/react-router@8.5.4_@types+react-dom@19.3.0_@types+react@19.3.4__@types+react@19.3.4_rea_8766b4543ec1b5c9f2e4f4283c601b93/node_modules/react-router/dist/production/lib/dom/ssr/single-fetch.js
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38879,13 +38917,17 @@ function escapeHtml(html) {
 function singleFetchUrl(reqUrl, extension, serverOrigin) {
 	let url = typeof reqUrl === "string" ? new URL(reqUrl, serverOrigin ?? (typeof window === "undefined" ? "server://singlefetch/" : window.location.origin)) : new URL(reqUrl);
 	if (serverOrigin && url.origin !== serverOrigin) url = new URL(url.pathname + url.search + url.hash, serverOrigin);
+	if (url.searchParams.has("_routes")) {
+		let fields = url.search.slice(1).split("&").filter((field) => !new URLSearchParams(`?${field}`).has("_routes"));
+		url.search = fields.length ? `?${fields.join("&")}` : "";
+	}
 	if (url.pathname.endsWith("/")) url.pathname = `${url.pathname}_.${extension}`;
 	else url.pathname = `${url.pathname}.${extension}`;
 	return url;
 }
-// ../../node_modules/.pnpm/react-router@8.5.3_@types+react-dom@19.3.0_@types+react@19.3.3__@types+react@19.3.3_rea_2af81234aa7c8ca5cc115b818069da17/node_modules/react-router/dist/production/lib/dom/ssr/routeModules.js
+// ../../node_modules/.pnpm/react-router@8.5.4_@types+react-dom@19.3.0_@types+react@19.3.4__@types+react@19.3.4_rea_8766b4543ec1b5c9f2e4f4283c601b93/node_modules/react-router/dist/production/lib/dom/ssr/routeModules.js
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -38912,9 +38954,9 @@ async function loadRouteModule(route, routeModulesCache) {
 		return new Promise(() => {});
 	}
 }
-// ../../node_modules/.pnpm/react-router@8.5.3_@types+react-dom@19.3.0_@types+react@19.3.3__@types+react@19.3.3_rea_2af81234aa7c8ca5cc115b818069da17/node_modules/react-router/dist/production/lib/dom/ssr/links.js
+// ../../node_modules/.pnpm/react-router@8.5.4_@types+react-dom@19.3.0_@types+react@19.3.4__@types+react@19.3.4_rea_8766b4543ec1b5c9f2e4f4283c601b93/node_modules/react-router/dist/production/lib/dom/ssr/links.js
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -39012,9 +39054,9 @@ function dedupeLinkDescriptors(descriptors, preloads) {
 		return deduped;
 	}, []);
 }
-// ../../node_modules/.pnpm/react-router@8.5.3_@types+react-dom@19.3.0_@types+react@19.3.3__@types+react@19.3.3_rea_2af81234aa7c8ca5cc115b818069da17/node_modules/react-router/dist/production/lib/server-runtime/warnings.js
+// ../../node_modules/.pnpm/react-router@8.5.4_@types+react-dom@19.3.0_@types+react@19.3.4__@types+react@19.3.4_rea_8766b4543ec1b5c9f2e4f4283c601b93/node_modules/react-router/dist/production/lib/server-runtime/warnings.js
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -39030,9 +39072,9 @@ function warnOnce(condition, message) {
 		console.warn(message);
 	}
 }
-// ../../node_modules/.pnpm/react-router@8.5.3_@types+react-dom@19.3.0_@types+react@19.3.3__@types+react@19.3.3_rea_2af81234aa7c8ca5cc115b818069da17/node_modules/react-router/dist/production/lib/dom/ssr/components.js
+// ../../node_modules/.pnpm/react-router@8.5.4_@types+react-dom@19.3.0_@types+react@19.3.4__@types+react@19.3.4_rea_8766b4543ec1b5c9f2e4f4283c601b93/node_modules/react-router/dist/production/lib/dom/ssr/components.js
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -39283,7 +39325,7 @@ function mergeRefs(...refs) {
 	};
 }
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -39292,9 +39334,9 @@ function mergeRefs(...refs) {
 *
 * @license MIT
 */
-// ../../node_modules/.pnpm/react-router@8.5.3_@types+react-dom@19.3.0_@types+react@19.3.3__@types+react@19.3.3_rea_2af81234aa7c8ca5cc115b818069da17/node_modules/react-router/dist/production/lib/components.js
+// ../../node_modules/.pnpm/react-router@8.5.4_@types+react-dom@19.3.0_@types+react@19.3.4__@types+react@19.3.4_rea_8766b4543ec1b5c9f2e4f4283c601b93/node_modules/react-router/dist/production/lib/components.js
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -39735,6 +39777,14 @@ function Router({ basename: basenameProp = "/", children = null, location: locat
 	let locationContext = import_react.useMemo(() => {
 		let trailingPathname = stripBasename(pathname, basename);
 		if (trailingPathname == null) return null;
+		let trailingMask = mask;
+		if (mask && basename !== "/") {
+			let trailingMaskPathname = stripBasename(mask.pathname, basename);
+			if (trailingMaskPathname != null) trailingMask = {
+				...mask,
+				pathname: trailingMaskPathname
+			};
+		}
 		return {
 			location: {
 				pathname: trailingPathname,
@@ -39742,7 +39792,7 @@ function Router({ basename: basenameProp = "/", children = null, location: locat
 				hash,
 				state,
 				key,
-				mask
+				mask: trailingMask
 			},
 			navigationType
 		};
@@ -39764,9 +39814,9 @@ function Router({ basename: basenameProp = "/", children = null, location: locat
 	}));
 }
 import_react.Component;
-// ../../node_modules/.pnpm/react-router@8.5.3_@types+react-dom@19.3.0_@types+react@19.3.3__@types+react@19.3.3_rea_2af81234aa7c8ca5cc115b818069da17/node_modules/react-router/dist/production/lib/dom/dom.js
+// ../../node_modules/.pnpm/react-router@8.5.4_@types+react-dom@19.3.0_@types+react@19.3.4__@types+react@19.3.4_rea_8766b4543ec1b5c9f2e4f4283c601b93/node_modules/react-router/dist/production/lib/dom/dom.js
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -39915,9 +39965,9 @@ function getFormSubmissionInfo(target, basename) {
 		body
 	};
 }
-// ../../node_modules/.pnpm/react-router@8.5.3_@types+react-dom@19.3.0_@types+react@19.3.3__@types+react@19.3.3_rea_2af81234aa7c8ca5cc115b818069da17/node_modules/react-router/dist/production/lib/dom/lib.js
+// ../../node_modules/.pnpm/react-router@8.5.4_@types+react-dom@19.3.0_@types+react@19.3.4__@types+react@19.3.4_rea_8766b4543ec1b5c9f2e4f4283c601b93/node_modules/react-router/dist/production/lib/dom/lib.js
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -40076,12 +40126,7 @@ var Link = import_react.forwardRef(function LinkWithRef({ onClick, discover = "r
 	to = parsed.to;
 	let href = useHref(to, { relative });
 	let location = useLocation();
-	let maskedHref = null;
-	if (mask) {
-		let resolved = resolveTo(mask, [], location.mask ? location.mask.pathname : "/", true);
-		if (basename !== "/") resolved.pathname = resolved.pathname === "/" ? basename : joinPaths([basename, resolved.pathname]);
-		maskedHref = navigator.createHref(resolved);
-	}
+	let maskedHref = mask ? navigator.createHref(resolveMask(mask, location.mask?.pathname, basename)) : null;
 	let [shouldPrefetch, prefetchRef, prefetchHandlers] = usePrefetchBehavior(prefetch, rest);
 	let internalOnClick = useLinkClickHandler(to, {
 		replace,
@@ -40291,7 +40336,10 @@ var Form = import_react.forwardRef(({ discover = "render", fetcherKey, navigate,
 });
 Form.displayName = "Form";
 /**
-* Emulates the browser's scroll restoration on location changes. Apps should only render one of these, right before the {@link Scripts} component.
+* Emulates the browser's scroll restoration on location changes. Scroll position
+* is restored as soon as a navigation completes, so it applies to the initial render
+* page height.  Apps should only render one of these, right before the {@link Scripts}
+* component.
 *
 * ```tsx
 * import { ScrollRestoration } from "react-router";
@@ -40392,7 +40440,8 @@ ScrollRestoration.displayName = "ScrollRestoration";
 * behavior for the navigation. When not specified, loaders revalidate
 * according to the router's standard revalidation behavior.
 * @param options.mask Masked location to display in the browser instead
-* of the router location. Defaults to `undefined`.
+* of the router location. An absolute URL is trimmed to its path and must be
+* same-origin. Defaults to `undefined`.
 * @param options.useTransitions Wraps the navigation in
 * [`React.startTransition`](https://react.dev/reference/react/startTransition)
 * for concurrent rendering. Defaults to `false`.
@@ -42262,114 +42311,6 @@ var StickyScrollProvider = StickyScrollContext.Provider;
 var useStickyScroll = () => {
 	return (0, import_react.useContext)(StickyScrollContext);
 };
-var TextInput_module_default = {
-	container: "_container_1zeje_1",
-	input: "_input_1zeje_17",
-	withIcon: "_withIcon_1zeje_25",
-	icon: "_icon_1zeje_29",
-	clearText: "_clearText_1zeje_33",
-	hidden: "_hidden_1zeje_47"
-};
-// ../../packages/react/src/components/TextInput.tsx
-var TextInput = /*#__PURE__*/ (0, import_react.forwardRef)((t0, ref) => {
-	const $ = (0, import_compiler_runtime.c)(27);
-	const { value, onChange, onFocus, icon, placeholder, className } = t0;
-	const t1 = icon ? TextInput_module_default.withIcon : "";
-	let t2;
-	if ($[0] !== className || $[1] !== t1) {
-		t2 = clsx(TextInput_module_default.container, className, t1);
-		$[0] = className;
-		$[1] = t1;
-		$[2] = t2;
-	} else t2 = $[2];
-	let t3;
-	if ($[3] !== icon) {
-		t3 = icon && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, {
-			name: icon,
-			className: TextInput_module_default.icon
-		});
-		$[3] = icon;
-		$[4] = t3;
-	} else t3 = $[4];
-	let t4;
-	if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
-		t4 = clsx(TextInput_module_default.input);
-		$[5] = t4;
-	} else t4 = $[5];
-	let t5;
-	if ($[6] !== onChange || $[7] !== onFocus || $[8] !== placeholder || $[9] !== ref || $[10] !== value) {
-		t5 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("input", {
-			type: "text",
-			value,
-			onChange,
-			ref,
-			placeholder,
-			className: t4,
-			onFocus
-		});
-		$[6] = onChange;
-		$[7] = onFocus;
-		$[8] = placeholder;
-		$[9] = ref;
-		$[10] = value;
-		$[11] = t5;
-	} else t5 = $[11];
-	const t6 = value === "" ? TextInput_module_default.hidden : "";
-	let t7;
-	if ($[12] !== t6) {
-		t7 = clsx(TextInput_module_default.clearText, t6);
-		$[12] = t6;
-		$[13] = t7;
-	} else t7 = $[13];
-	let t8;
-	if ($[14] !== onChange || $[15] !== value) {
-		t8 = () => {
-			if (onChange && value !== "") onChange({ target: { value: "" } });
-		};
-		$[14] = onChange;
-		$[15] = value;
-		$[16] = t8;
-	} else t8 = $[16];
-	const t9 = value === "";
-	let t10;
-	if ($[17] === Symbol.for("react.memo_cache_sentinel")) {
-		t10 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: "clearText" });
-		$[17] = t10;
-	} else t10 = $[17];
-	let t11;
-	if ($[18] !== t7 || $[19] !== t8 || $[20] !== t9) {
-		t11 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("button", {
-			type: "button",
-			className: t7,
-			onClick: t8,
-			disabled: t9,
-			"aria-label": "Clear",
-			children: t10
-		});
-		$[18] = t7;
-		$[19] = t8;
-		$[20] = t9;
-		$[21] = t11;
-	} else t11 = $[21];
-	let t12;
-	if ($[22] !== t11 || $[23] !== t2 || $[24] !== t3 || $[25] !== t5) {
-		t12 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
-			className: t2,
-			children: [
-				t3,
-				t5,
-				t11
-			]
-		});
-		$[22] = t11;
-		$[23] = t2;
-		$[24] = t3;
-		$[25] = t5;
-		$[26] = t12;
-	} else t12 = $[26];
-	return t12;
-});
-TextInput.displayName = "TextInput";
 var ToolDropdownButton_module_default = {
 	toolButton: "_toolButton_l4xu9_1",
 	bodyColor: "_bodyColor_l4xu9_6",
@@ -50429,9 +50370,9 @@ var LogLocationRefusal = (t0) => {
 	} else t7 = $[12];
 	return t7;
 };
-// ../../node_modules/.pnpm/react-router@8.5.3_@types+react-dom@19.3.0_@types+react@19.3.3__@types+react@19.3.3_rea_2af81234aa7c8ca5cc115b818069da17/node_modules/react-router/dist/production/lib/dom-export/dom-router-provider.js
+// ../../node_modules/.pnpm/react-router@8.5.4_@types+react-dom@19.3.0_@types+react@19.3.4__@types+react@19.3.4_rea_8766b4543ec1b5c9f2e4f4283c601b93/node_modules/react-router/dist/production/lib/dom-export/dom-router-provider.js
 /**
-* react-router v8.5.3
+* react-router v8.5.4
 *
 * Copyright (c) Remix Software Inc.
 *
@@ -62627,7 +62568,7 @@ var isRenderableImageDocument = (source, declaredMimeType) => {
 	const normalizedDeclared = normalizedImageMimeType(declaredMimeType);
 	return isRasterImageMimeType(normalizedSource) && normalizedSource === normalizedDeclared;
 };
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.17/node_modules/@tanstack/virtual-core/dist/esm/lazy-measurements.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.21.0/node_modules/@tanstack/virtual-core/dist/esm/lazy-measurements.js
 function getMeasurementKey(item) {
 	return typeof item === "object" ? item.key : item;
 }
@@ -62659,7 +62600,7 @@ function createLazyMeasurementsView(cache, flat) {
 		return Reflect.get(target, prop, receiver);
 	} });
 }
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.17/node_modules/@tanstack/virtual-core/dist/esm/utils.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.21.0/node_modules/@tanstack/virtual-core/dist/esm/utils.js
 function memo$9(getDeps, fn, opts) {
 	let deps = opts.initialDeps ?? [];
 	let result;
@@ -62692,7 +62633,7 @@ var debounce = (targetWindow, fn, ms) => {
 		targetWindow.clearTimeout(timeoutId);
 	} });
 };
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.17/node_modules/@tanstack/virtual-core/dist/esm/scroll-classifier.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.21.0/node_modules/@tanstack/virtual-core/dist/esm/scroll-classifier.js
 function classifyScrollEvent({ offset, isScrolling, elementMax, holdOffset, scrollOffset, pendingWrite, clampedMaxAtWrite, ownWriteAt }) {
 	var _a;
 	if (isScrolling && pendingWrite === null && offset === scrollOffset) return "spurious";
@@ -62734,7 +62675,7 @@ function flingCaught(samples) {
 	const from = samples[j];
 	return Math.abs(last.offset - from.offset) / (last.t - from.t) >= .05;
 }
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.17/node_modules/@tanstack/virtual-core/dist/esm/ios-gesture.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.21.0/node_modules/@tanstack/virtual-core/dist/esm/ios-gesture.js
 var _isIOSResult;
 var isIOSWebKit = () => {
 	if (_isIOSResult !== void 0) return _isIOSResult;
@@ -62845,7 +62786,7 @@ var IosGesture = class {
 		return this._touch;
 	}
 };
-// ../../node_modules/.pnpm/@tanstack+virtual-core@3.19.17/node_modules/@tanstack/virtual-core/dist/esm/index.js
+// ../../node_modules/.pnpm/@tanstack+virtual-core@3.21.0/node_modules/@tanstack/virtual-core/dist/esm/index.js
 var getRect = (element) => {
 	const { clientWidth, clientHeight } = element;
 	return {
@@ -62956,9 +62897,9 @@ var scrollWithAdjustments = (offset, { adjustments = 0, behavior }, instance) =>
 	var _a;
 	const { scrollElement, options } = instance;
 	const adjustedOffset = offset + adjustments;
-	const isRtlElement = options.horizontal && options.isRtl && scrollElement !== null && "ownerDocument" in scrollElement;
+	const isRtl = options.horizontal && options.isRtl;
 	(_a = scrollElement == null ? void 0 : scrollElement.scrollTo) == null || _a.call(scrollElement, {
-		[options.horizontal ? "left" : "top"]: isRtlElement ? -adjustedOffset : adjustedOffset,
+		[options.horizontal ? "left" : "top"]: isRtl ? -adjustedOffset : adjustedOffset,
 		behavior
 	});
 };
@@ -62988,7 +62929,7 @@ var Virtualizer = class {
 		this.scrollElement = null;
 		this.targetWindow = null;
 		this.isScrolling = false;
-		this.scrollState = null;
+		this._scrollState = null;
 		this.measurementsCache = [];
 		this._singleLaneMeasurements = null;
 		this.itemSizeCache = /* @__PURE__ */ new Map();
@@ -63043,6 +62984,8 @@ var Virtualizer = class {
 		this.elementsCache = /* @__PURE__ */ new Map();
 		this._resizeBatch = null;
 		this._dropQueued = false;
+		this._remountedNodes = /* @__PURE__ */ new WeakSet();
+		this._measuringRemount = false;
 		this.now = () => {
 			var _a, _b, _c;
 			return ((_c = (_b = (_a = this.targetWindow) == null ? void 0 : _a.performance) == null ? void 0 : _b.now) == null ? void 0 : _c.call(_b)) ?? Date.now();
@@ -63098,7 +63041,15 @@ var Virtualizer = class {
 					return;
 				}
 				if (!this.isIndexInRange(index)) return;
-				if (this.shouldMeasureDuringScroll(index)) this.resizeItem(index, this.options.measureElement(node, entry, this));
+				const remounted = this._remountedNodes.delete(node);
+				if (this.shouldMeasureDuringScroll(index)) {
+					this._measuringRemount = remounted;
+					try {
+						this.resizeItem(index, this.options.measureElement(node, entry, this));
+					} finally {
+						this._measuringRemount = false;
+					}
+				}
 			};
 			return {
 				disconnect: () => {
@@ -63198,8 +63149,10 @@ var Virtualizer = class {
 				const getPreviousKey = (index) => getMeasurementKey(previousItems[index]);
 				const prevFirstKey = prevCount > 0 ? getPreviousKey(0) : null;
 				const prevLastKey = prevCount > 0 ? getPreviousKey(prevCount - 1) : null;
-				if (nextCount !== prevCount || prevCount > 0 && nextCount > 0 && (merged.getItemKey(0) !== prevFirstKey || merged.getItemKey(nextCount - 1) !== prevLastKey)) {
-					edgeKeysChanged = true;
+				const didEdgeKeysChange = nextCount !== prevCount || prevCount > 0 && nextCount > 0 && (merged.getItemKey(0) !== prevFirstKey || merged.getItemKey(nextCount - 1) !== prevLastKey);
+				const didPaddingStartChange = merged.paddingStart !== prevOptions.paddingStart;
+				if (didEdgeKeysChange || didPaddingStartChange) {
+					edgeKeysChanged = didEdgeKeysChange;
 					const item = prevCount > 0 ? this.getVirtualItemForOffset(this.getScrollOffset()) ?? measurements[0] : null;
 					if (item) anchor = [item.key, this.getScrollOffset() - item.start];
 					const behavior = merged.followOnAppend === true ? "auto" : merged.followOnAppend || null;
@@ -63403,19 +63356,28 @@ var Virtualizer = class {
 			this.pendingScrollAnchor = null;
 			if (anchor && this.scrollElement && this.options.enabled) {
 				if (anchor.kind === "anchor") {
+					this._clampedAdjustment = this._clampedBy(this.getScrollOffset());
 					if (!this._canWriteScroll()) {
 						this._holdOffset += anchor.delta;
 						this._followAnchor(anchor.delta);
 						this.notify(false);
-					} else if (isSmoothScroll(this.scrollState) && !this._landedBeforeAnchor(this.scrollState, anchor.delta));
+					} else if (isSmoothScroll(this.scrollState) && !this._landedBeforeAnchor(this.scrollState, anchor.delta)) this._clampedAdjustment = null;
 					else {
 						this._followAnchor(anchor.delta);
 						this._scrollToOffset(this.getScrollOffset());
 					}
-				} else this.scrollToEnd({ behavior: anchor.behavior });
+				} else {
+					const replaced = this.scrollState;
+					const onSettled = (replaced == null ? void 0 : replaced.toEnd) ? replaced.onSettled : void 0;
+					if (replaced && onSettled) replaced.onSettled = void 0;
+					this.scrollToEnd({
+						behavior: anchor.behavior,
+						onSettled
+					});
+				}
 			}
 			this._flushHoldIfReady(false);
-			this._retryClampedAdjustment();
+			this._retryClampedAdjustment(true);
 		};
 		this._classifyScrollEvent = (offset, isScrolling, elementMax) => {
 			var _a;
@@ -63430,7 +63392,7 @@ var Virtualizer = class {
 				ownWriteAt: this._ownWriteAt
 			});
 		};
-		this._retryClampedAdjustment = () => {
+		this._retryClampedAdjustment = (committed = false) => {
 			if (this._clampedAdjustment === null || !this.scrollElement || !this.options.enabled || !this._canWriteScroll()) return;
 			const { target, maxAtWrite } = this._clampedAdjustment;
 			const max = this.getMaxScrollOffset();
@@ -63440,6 +63402,13 @@ var Virtualizer = class {
 					maxAtWrite: max
 				} : null;
 				this._scrollToOffset(target);
+			} else if (committed && this._isUnscrollable()) {
+				this._clampedAdjustment = null;
+				const moved = this.scrollOffset !== null && this.scrollOffset > 0;
+				if (moved) this.scrollOffset = 0;
+				if (this.pendingWrite !== null && approxEqual(this.pendingWrite.target, target)) this.pendingWrite.target = 0;
+				if (this.scrollState !== null && this.scrollState.index == null) this.scrollState.lastTargetOffset = 0;
+				if (moved) this.notify(false);
 			}
 		};
 		this._writeAwaitingCommand = () => {
@@ -63447,6 +63416,10 @@ var Virtualizer = class {
 			if (state === null || state.phase !== "queued") return;
 			const { behavior } = state;
 			this.getMeasurements();
+			if (state.index != null && state.align === "auto") {
+				const offsetInfo = this.getOffsetForIndex(state.index, "auto");
+				if (offsetInfo) state.align = offsetInfo[1];
+			}
 			const offset = this.getScrollStateTarget(state);
 			state.lastTargetOffset = offset;
 			this._clampedAdjustment = null;
@@ -63459,7 +63432,7 @@ var Virtualizer = class {
 			if (el == null) return null;
 			const { horizontal, isRtl } = this.options;
 			if (typeof el.scrollTop === "number") return horizontal ? el.scrollLeft * (isRtl && -1 || 1) : el.scrollTop;
-			if (typeof el.scrollY === "number") return horizontal ? el.scrollX : el.scrollY;
+			if (typeof el.scrollY === "number") return horizontal ? el.scrollX * (isRtl && -1 || 1) : el.scrollY;
 			return null;
 		};
 		this._canWriteScroll = () => !(isIOSWebKit() && this._iosGesture.inMotion()) && !this._reportedOverscroll && this._wheelTimer === null;
@@ -63569,6 +63542,7 @@ var Virtualizer = class {
 				this.measurementsCache = this.options.initialMeasurementsCache;
 				this.measurementsCache.forEach((item) => {
 					this.itemSizeCache.set(item.key, item.size);
+					if (lanes > 1 && item.index >= lanes && item.index < count && Number.isInteger(item.lane) && item.lane >= 0 && item.lane < lanes && getItemKey(item.index) === item.key) this.laneAssignments.set(item.index, item.lane);
 				});
 			}
 			const min = this.lanesSettling ? 0 : this.pendingMin ?? 0;
@@ -63786,6 +63760,8 @@ var Virtualizer = class {
 				this.observer.observe(node);
 				this.elementsCache.set(key, node);
 				this.elementKeys.set(node, key);
+				if (prevKey !== void 0) this._remountedNodes.delete(node);
+				else if (prevNode === void 0 && this.itemSizeCache.has(key)) this._remountedNodes.add(node);
 			}
 			if (node.isConnected && (!this.isScrolling || this.scrollState) && this.shouldMeasureDuringScroll(index)) this.resizeItem(index, this.options.measureElement(node, void 0, this));
 		};
@@ -63822,7 +63798,7 @@ var Virtualizer = class {
 				const wasAtEnd = this.options.anchorTo === "end" && !isSmoothScroll(this.scrollState) && this.getVirtualDistanceFromEnd() <= this.options.scrollEndThreshold;
 				const prevTotalSize = wasAtEnd ? this._getLayoutTotalSize() : 0;
 				const scrollOffset = this.getScrollOffset();
-				const defaultShouldAdjust = !this.itemSizeCache.has(key) ? itemStart < scrollOffset : itemStart + itemSize <= scrollOffset && this.scrollDirection !== "backward";
+				const defaultShouldAdjust = this._measuringRemount || !this.itemSizeCache.has(key) ? itemStart < scrollOffset : itemStart + itemSize <= scrollOffset && this.scrollDirection !== "backward";
 				const shouldAdjustScroll = !isSmoothScroll(this.scrollState) && (this.shouldAdjustScrollPositionOnItemSizeChange !== void 0 ? this.shouldAdjustScrollPositionOnItemSizeChange(this.measurementsCache[index] ?? {
 					index,
 					key,
@@ -63852,9 +63828,12 @@ var Virtualizer = class {
 				this._noteClampMax();
 				this._flushHoldIfReady(true);
 				this._retryClampedAdjustment();
-			} else if (this.options.lanes > 1 && !this.options.useCachedMeasurements && !this.laneAssignments.has(index)) {
-				const item = this.getMeasurements()[index];
-				if (item) this.laneAssignments.set(index, item.lane);
+			} else if (!this.options.useCachedMeasurements) {
+				if (!this.itemSizeCache.has(key)) this.itemSizeCache.set(key, size);
+				if (this.options.lanes > 1 && !this.laneAssignments.has(index)) {
+					const item = this.getMeasurements()[index];
+					if (item) this.laneAssignments.set(index, item.lane);
+				}
 			}
 		};
 		this.getVirtualItems = memo$9(() => [
@@ -63953,6 +63932,12 @@ var Virtualizer = class {
 				if (stop.restore()) stop.done();
 			}));
 		};
+		this._isUnscrollable = () => {
+			if (this._getLayoutTotalSize() + this.options.scrollMargin - this.getSize() > 0) return false;
+			if (this._drawnListEnd !== Math.max(this._getLayoutTotalSize() - this._holdOffset, 0) + this.options.scrollMargin) return false;
+			const elementMax = this._elementMaxScrollOffset();
+			return elementMax !== null && elementMax <= .5;
+		};
 		this._clampedBy = (target) => {
 			const elementMax = this._elementMaxScrollOffset();
 			if (elementMax === null) return null;
@@ -63988,51 +63973,67 @@ var Virtualizer = class {
 			const item = this.getMeasurements()[index];
 			if (!item) return;
 			if (align === "auto") {
-				if (item.end >= scrollOffset + size - this.options.scrollPaddingEnd) align = "end";
-				else if (item.start <= scrollOffset + this.options.scrollPaddingStart) align = "start";
+				const viewStart = scrollOffset + this.options.scrollPaddingStart;
+				const viewEnd = scrollOffset + size - this.options.scrollPaddingEnd;
+				const isLarger = size > 0 && item.size > viewEnd - viewStart;
+				if (isLarger && item.start <= viewStart && item.end >= viewEnd) return [scrollOffset, align];
+				else if (item.end >= viewEnd) align = isLarger ? "start" : "end";
+				else if (item.start <= viewStart) align = "start";
 				else return [scrollOffset, align];
 			}
 			if (align === "end" && index === this.options.count - 1) {
 				const maxOffset = this.getMaxScrollOffset();
-				const toOffset2 = maxOffset - this.options.paddingEnd + this.options.scrollPaddingEnd;
+				const { lanes, paddingEnd, scrollMargin, scrollPaddingStart, scrollPaddingEnd } = this.options;
+				let toOffset2 = maxOffset - paddingEnd + scrollPaddingEnd;
+				if (lanes > 1 && Math.min(toOffset2, maxOffset) + scrollPaddingStart > item.start) {
+					const tallestEnd = this._getLayoutTotalSize() + scrollMargin - paddingEnd;
+					toOffset2 = Math.max(toOffset2 - (tallestEnd - item.end), item.end + scrollPaddingEnd - this.getSize());
+				}
 				return [Math.max(Math.min(toOffset2, maxOffset), 0), align];
 			}
 			const toOffset = align === "end" ? item.end + this.options.scrollPaddingEnd : item.start - this.options.scrollPaddingStart;
 			return [this.getOffsetForAlignment(toOffset, align, item.size), align];
 		};
-		this.scrollToOffset = (toOffset, { align = "start", behavior = "auto" } = {}) => {
+		this.scrollToOffset = (toOffset, { align = "start", behavior = "auto", onSettled } = {}) => {
 			this._startScroll({
 				index: null,
 				align
-			}, this.getOffsetForAlignment(toOffset, align), behavior, "absolute");
+			}, this.getOffsetForAlignment(toOffset, align), behavior, "absolute", onSettled);
 		};
-		this.scrollToIndex = (index, { align: initialAlign = "auto", behavior = "auto" } = {}) => {
+		this.scrollToIndex = (index, { align: initialAlign = "auto", behavior = "auto", onSettled } = {}) => {
 			index = Math.max(0, Math.min(index, this.options.count - 1));
 			const offsetInfo = this.getOffsetForIndex(index, initialAlign);
-			if (!offsetInfo) return;
+			if (!offsetInfo) {
+				if (onSettled) queueMicrotask(() => onSettled(false));
+				return;
+			}
 			const [offset, align] = offsetInfo;
 			this._startScroll({
 				index,
 				align
-			}, offset, behavior, "absolute");
+			}, offset, behavior, "absolute", onSettled);
 		};
-		this.scrollBy = (delta, { behavior = "auto" } = {}) => {
+		this.scrollBy = (delta, { behavior = "auto", onSettled } = {}) => {
 			const offset = this.getOffsetForAlignment((this.getCommandWrittenOffset() ?? this.getScrollOffset()) + delta, "start");
 			this._startScroll({
 				index: null,
 				align: "start"
-			}, offset, behavior, "relative");
+			}, offset, behavior, "relative", onSettled);
 		};
-		this.scrollToEnd = ({ behavior = "auto" } = {}) => {
+		this.scrollToEnd = ({ behavior = "auto", onSettled } = {}) => {
 			if (this.options.count > 0) {
 				this._startScroll({
 					index: this.options.count - 1,
 					align: "end",
 					toEnd: true
-				}, Math.max(this.getMaxScrollOffset(), 0), behavior, "absolute");
+				}, Math.max(this.getMaxScrollOffset(), 0), behavior, "absolute", onSettled);
 				return;
 			}
-			this.scrollToOffset(Math.max(this.getTotalSize() - this.getSize(), 0), { behavior });
+			this._startScroll({
+				index: null,
+				align: "start",
+				toEnd: true
+			}, this.getOffsetForAlignment(Math.max(this.getTotalSize() - this.getSize(), 0), "start"), behavior, "absolute", onSettled);
 		};
 		this.cancelScroll = () => {
 			if (this.rafId != null && this.targetWindow) {
@@ -64106,7 +64107,10 @@ var Virtualizer = class {
 		this._followAnchor = (delta) => {
 			this._followOffsetTarget(delta);
 			const state = this.scrollState;
-			if ((state == null ? void 0 : state.index) != null && !state.toEnd && this._landedBeforeAnchor(state, delta)) this.scrollState = null;
+			if ((state == null ? void 0 : state.index) != null && !state.toEnd && this._landedBeforeAnchor(state, delta)) {
+				state.reached = true;
+				this.scrollState = null;
+			}
 		};
 		this.measure = () => {
 			this.pendingMin = null;
@@ -64116,6 +64120,17 @@ var Virtualizer = class {
 			this.notify(false);
 		};
 		this.setOptions(opts);
+	}
+	get scrollState() {
+		return this._scrollState;
+	}
+	set scrollState(next) {
+		const prev = this._scrollState;
+		this._scrollState = next;
+		if (prev !== null && prev !== next && prev.onSettled) {
+			const { onSettled, reached = false } = prev;
+			queueMicrotask(() => onSettled(reached));
+		}
 	}
 	/**
 	* @deprecated Always 0: a scroll correction is folded into `scrollOffset`
@@ -64139,6 +64154,9 @@ var Virtualizer = class {
 				adjustments: delta,
 				behavior
 			});
+			if (write.target < 0) write.target = 0;
+			const state = this.scrollState;
+			if (state !== null && state.index == null && state.lastTargetOffset < 0) state.lastTargetOffset = 0;
 			if (this.scrollOffset !== null) {
 				if (this.pendingWrite === write) this.scrollOffset += delta;
 				if (this.scrollOffset < 0) this.scrollOffset = 0;
@@ -64158,7 +64176,7 @@ var Virtualizer = class {
 		});
 	}
 	getScrollStateTarget(state) {
-		const offsetInfo = state.toEnd ? [Math.max(this.getMaxScrollOffset(), 0)] : state.index != null ? this.getOffsetForIndex(state.index, state.align) : void 0;
+		const offsetInfo = state.index == null ? void 0 : state.toEnd ? [Math.max(this.getMaxScrollOffset(), 0)] : this.getOffsetForIndex(state.index, state.align);
 		return offsetInfo ? offsetInfo[0] : state.lastTargetOffset;
 	}
 	reconcileScroll() {
@@ -64172,6 +64190,10 @@ var Virtualizer = class {
 			this.scheduleScrollReconcile();
 			return;
 		}
+		if (this.scrollState.toEnd && this.scrollState.index == null && this.options.count > 0) {
+			this.scrollState.index = this.options.count - 1;
+			this.scrollState.align = "end";
+		}
 		this.getMeasurements();
 		const targetOffset = this.getScrollStateTarget(this.scrollState);
 		const STABLE_FRAMES = this.scrollState.index == null ? 1 : this.options.useAnimationFrameWithResizeObserver ? 3 : 2;
@@ -64181,8 +64203,10 @@ var Virtualizer = class {
 			else if (this.scrollState.phase === "smoothFinishing") this.scrollState.phase = "instant";
 			this.scrollState.stableFrames++;
 			if (this.scrollState.stableFrames >= STABLE_FRAMES) {
+				const state = this.scrollState;
+				state.reached = true;
 				if (this.getScrollOffset() !== targetOffset) this._scrollToOffset(targetOffset, { behavior: "auto" });
-				this.scrollState = null;
+				if (this.scrollState === state) this.scrollState = null;
 				return;
 			}
 		} else {
@@ -64200,7 +64224,7 @@ var Virtualizer = class {
 		}
 		this.scheduleScrollReconcile();
 	}
-	_startScroll(target, offset, behavior, kind) {
+	_startScroll(target, offset, behavior, kind, onSettled) {
 		if (this._wheelTimer !== null && this.targetWindow) {
 			this.targetWindow.clearTimeout(this._wheelTimer);
 			this._wheelTimer = null;
@@ -64226,7 +64250,8 @@ var Virtualizer = class {
 					stableFrames: 0,
 					phase: "queued",
 					behavior,
-					samples: []
+					samples: [],
+					onSettled
 				};
 				this.scheduleScrollReconcile();
 				return;
@@ -64245,7 +64270,8 @@ var Virtualizer = class {
 			lastTargetOffset: offset,
 			stableFrames: 0,
 			behavior,
-			phase: initialScrollPhase(behavior, target.index != null && approxEqual(offset, this.getScrollOffset()))
+			phase: initialScrollPhase(behavior, target.index != null && approxEqual(offset, this.getScrollOffset())),
+			onSettled
 		};
 		this._scrollToOffset(offset, { behavior });
 		this.scheduleScrollReconcile();
@@ -64314,7 +64340,7 @@ function calculateRangeImpl(measurements, outerSize, scrollOffset, lanes, flat) 
 		endIndex
 	};
 }
-// ../../node_modules/.pnpm/@tanstack+react-virtual@3.14.32_react-dom@19.3.1_react@19.3.1__react@19.3.1/node_modules/@tanstack/react-virtual/dist/esm/index.js
+// ../../node_modules/.pnpm/@tanstack+react-virtual@3.15.0_react-dom@19.3.1_react@19.3.1__react@19.3.1/node_modules/@tanstack/react-virtual/dist/esm/index.js
 var useIsomorphicLayoutEffect$1 = typeof document !== "undefined" ? import_react.useLayoutEffect : import_react.useEffect;
 function useVirtualizerBase({ useFlushSync = true, directDomUpdates = false, directDomUpdatesMode = "transform", ...options }) {
 	const [, dispatch] = import_react.useReducer((x) => x + 1, 0);
@@ -64325,7 +64351,7 @@ function useVirtualizerBase({ useFlushSync = true, directDomUpdates = false, dir
 		container: null,
 		lastSize: null,
 		lastPositions: /* @__PURE__ */ new WeakMap(),
-		prevRange: null
+		renderedRange: null
 	});
 	directRef.current.enabled = directDomUpdates;
 	directRef.current.mode = directDomUpdatesMode;
@@ -64367,13 +64393,8 @@ function useVirtualizerBase({ useFlushSync = true, directDomUpdates = false, dir
 			if (state.enabled) {
 				applyDirectStyles(instance2);
 				const range = instance2.range;
-				const prev = state.prevRange;
-				shouldRerender = !prev || prev.isScrolling !== instance2.isScrolling || prev.startIndex !== (range == null ? void 0 : range.startIndex) || prev.endIndex !== (range == null ? void 0 : range.endIndex);
-				if (shouldRerender) state.prevRange = range ? {
-					startIndex: range.startIndex,
-					endIndex: range.endIndex,
-					isScrolling: instance2.isScrolling
-				} : null;
+				const rendered = state.renderedRange;
+				shouldRerender = !rendered || rendered.isScrolling !== instance2.isScrolling || rendered.startIndex !== (range == null ? void 0 : range.startIndex) || rendered.endIndex !== (range == null ? void 0 : range.endIndex);
 			}
 			if (shouldRerender) {
 				if (useFlushSync && sync && !measuringFromRef.current) (0, import_react_dom.flushSync)(rerender);
@@ -64406,6 +64427,14 @@ function useVirtualizerBase({ useFlushSync = true, directDomUpdates = false, dir
 		} });
 	});
 	instance.setOptions(resolvedOptions);
+	if (directDomUpdates) {
+		const range = instance.calculateRange();
+		directRef.current.renderedRange = range && {
+			startIndex: range.startIndex,
+			endIndex: range.endIndex,
+			isScrolling: instance.isScrolling
+		};
+	}
 	useIsomorphicLayoutEffect$1(() => {
 		return instance._didMount();
 	}, []);
@@ -71794,7 +71823,7 @@ function enableMapSet() {
 	});
 }
 var produce = new Immer2().produce;
-// ../../node_modules/.pnpm/zustand@5.1.0_@types+react@19.3.3_immer@11.2.14_react@19.3.1_use-sync-external-store@1.7.0_react@19.3.1_/node_modules/zustand/esm/vanilla.mjs
+// ../../node_modules/.pnpm/zustand@5.1.0_@types+react@19.3.4_immer@11.2.14_react@19.3.1_use-sync-external-store@1.7.0_react@19.3.1_/node_modules/zustand/esm/vanilla.mjs
 var createStoreImpl = (createState) => {
 	let state;
 	const listeners = /* @__PURE__ */ new Set();
@@ -71822,7 +71851,7 @@ var createStoreImpl = (createState) => {
 	return api;
 };
 var createStore = ((createState) => createState ? createStoreImpl(createState) : createStoreImpl);
-// ../../node_modules/.pnpm/zustand@5.1.0_@types+react@19.3.3_immer@11.2.14_react@19.3.1_use-sync-external-store@1.7.0_react@19.3.1_/node_modules/zustand/esm/react.mjs
+// ../../node_modules/.pnpm/zustand@5.1.0_@types+react@19.3.4_immer@11.2.14_react@19.3.1_use-sync-external-store@1.7.0_react@19.3.1_/node_modules/zustand/esm/react.mjs
 var identity$1 = (arg) => arg;
 function useStore$1(api, selector = identity$1) {
 	const slice = import_react.useSyncExternalStore(api.subscribe, import_react.useCallback(() => selector(api.getState()), [api, selector]), () => selector(api.getInitialState()));
@@ -71836,7 +71865,7 @@ var createImpl = (createState) => {
 	return useBoundStore;
 };
 var create = ((createState) => createState ? createImpl(createState) : createImpl);
-// ../../node_modules/.pnpm/zustand@5.1.0_@types+react@19.3.3_immer@11.2.14_react@19.3.1_use-sync-external-store@1.7.0_react@19.3.1_/node_modules/zustand/esm/middleware.mjs
+// ../../node_modules/.pnpm/zustand@5.1.0_@types+react@19.3.4_immer@11.2.14_react@19.3.1_use-sync-external-store@1.7.0_react@19.3.1_/node_modules/zustand/esm/middleware.mjs
 var shouldDispatchFromDevtools = (api) => !!api.dispatchFromDevtools && typeof api.dispatch === "function";
 var trackedConnections = /* @__PURE__ */ new Map();
 var getTrackedConnectionState = (name) => {
@@ -72315,7 +72344,7 @@ var persistImpl = (config, baseOptions) => (set, get, api) => {
 	return stateFromStorage || configResult;
 };
 var persist = persistImpl;
-// ../../node_modules/.pnpm/zustand@5.1.0_@types+react@19.3.3_immer@11.2.14_react@19.3.1_use-sync-external-store@1.7.0_react@19.3.1_/node_modules/zustand/esm/middleware/immer.mjs
+// ../../node_modules/.pnpm/zustand@5.1.0_@types+react@19.3.4_immer@11.2.14_react@19.3.1_use-sync-external-store@1.7.0_react@19.3.1_/node_modules/zustand/esm/middleware/immer.mjs
 var immerImpl = (initializer) => (set, get, store) => {
 	store.setState = (updater, replace, ...args) => {
 		return set(typeof updater === "function" ? produce(updater) : updater, replace, ...args);
@@ -76832,6 +76861,9 @@ var CommunicationEventView_module_default = {
 	refused: "_refused_nut6q_21"
 };
 // ../../packages/inspect-components/src/transcript/recentInputMessages.ts
+function modelPanelInput(messages) {
+	return messages.length < 2e4 ? messages : void 0;
+}
 /**
 * The user/system messages which immediately preceded a model call — the
 * "recent messages" panel of ModelEventView. Walks backward from the end of
@@ -76948,7 +76980,8 @@ var drawnCall = (call) => {
 				hasToolEvents: void 0,
 				toolEventIds: find.events
 			}) : modelEvent.input.filter((msg) => msg.role === "user" || msg.role === "system");
-			for (const msg of input) for (const text of contentTexts(msg.content)) fields.push([msg.role, text]);
+			const messages = find ? modelPanelInput(input) : input;
+			for (const msg of messages ?? []) for (const text of contentTexts(msg.content)) fields.push([msg.role, text]);
 			if (modelEvent.error) fields.push(["error", modelEvent.error]);
 			if (modelEvent.traceback) fields.push(["traceback", modelEvent.traceback]);
 			break;
@@ -80921,8 +80954,32 @@ var ModelEventView_module_default = {
 	afterSummary: "_afterSummary_9gnyc_156"
 };
 // ../../packages/inspect-components/src/transcript/ModelEventView.tsx
+var OmittedInputs = (t0) => {
+	const $ = (0, import_compiler_runtime.c)(4);
+	const { count } = t0;
+	let t1;
+	if ($[0] !== count) {
+		t1 = count.toLocaleString();
+		$[0] = count;
+		$[1] = t1;
+	} else t1 = $[1];
+	let t2;
+	if ($[2] !== t1) {
+		t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+			role: "status",
+			children: [
+				"This panel omits ",
+				t1,
+				" input messages because the list is too large to display."
+			]
+		});
+		$[2] = t1;
+		$[3] = t2;
+	} else t2 = $[3];
+	return t2;
+};
 var ModelEventView = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(130);
+	const $ = (0, import_compiler_runtime.c)(148);
 	const { eventNode, showToolCalls, className, context, eventCallbacks, beforeSummary, afterSummary } = t0;
 	const successEvent = eventNode.event;
 	const attempts = context?.retryAttempts?.get(retryAttemptKey(successEvent));
@@ -80988,162 +81045,184 @@ var ModelEventView = (t0) => {
 		$[14] = t7;
 	} else t7 = $[14];
 	const userMessages = t7;
-	const hasHiddenMessages = event.input.length > userMessages.length;
 	const [showAllMessages, setShowAllMessages] = (0, import_react.useState)(false);
+	let t8;
+	if ($[15] !== event.input) {
+		t8 = modelPanelInput(event.input);
+		$[15] = event.input;
+		$[16] = t8;
+	} else t8 = $[16];
+	const fullInput = t8;
+	const hasHiddenMessages = fullInput !== void 0 && fullInput.length > userMessages.length;
+	let t9;
+	if ($[17] !== fullInput || $[18] !== showAllMessages || $[19] !== userMessages) {
+		t9 = showAllMessages && fullInput ? fullInput : modelPanelInput(userMessages);
+		$[17] = fullInput;
+		$[18] = showAllMessages;
+		$[19] = userMessages;
+		$[20] = t9;
+	} else t9 = $[20];
+	const summaryInput = t9;
 	const toolEventIds = context?.toolEventIds;
 	const toolProposalIds = context?.toolProposalIds ?? toolEventIds;
-	let t8;
+	let t10;
 	bb0: {
-		let t9;
-		if ($[15] !== event.pending || $[16] !== isCancelled || $[17] !== outputMessages) {
-			t9 = event.pending || isCancelled ? outputMessages.filter(_temp2$53) : outputMessages;
-			$[15] = event.pending;
-			$[16] = isCancelled;
-			$[17] = outputMessages;
-			$[18] = t9;
-		} else t9 = $[18];
-		const outputs = t9;
-		const inputs = showAllMessages ? event.input : userMessages;
+		let t11;
+		if ($[21] !== event.pending || $[22] !== isCancelled || $[23] !== outputMessages) {
+			t11 = event.pending || isCancelled ? outputMessages.filter(_temp2$53) : outputMessages;
+			$[21] = event.pending;
+			$[22] = isCancelled;
+			$[23] = outputMessages;
+			$[24] = t11;
+		} else t11 = $[24];
+		const outputs = t11;
+		let t12;
+		if ($[25] !== summaryInput) {
+			t12 = summaryInput ?? [];
+			$[25] = summaryInput;
+			$[26] = t12;
+		} else t12 = $[26];
+		const inputs = t12;
 		if (!toolEventIds || !toolProposalIds) {
-			let t10;
-			if ($[19] !== inputs || $[20] !== outputs) {
-				t10 = [...inputs, ...outputs];
-				$[19] = inputs;
-				$[20] = outputs;
-				$[21] = t10;
-			} else t10 = $[21];
-			t8 = t10;
+			let t13;
+			if ($[27] !== inputs || $[28] !== outputs) {
+				t13 = [...inputs, ...outputs];
+				$[27] = inputs;
+				$[28] = outputs;
+				$[29] = t13;
+			} else t13 = $[29];
+			t10 = t13;
 			break bb0;
 		}
-		let t10;
-		if ($[22] !== inputs || $[23] !== outputs || $[24] !== toolEventIds || $[25] !== toolProposalIds) {
-			let t11;
-			if ($[27] !== toolEventIds) {
-				t11 = (m_0) => withoutToolCallsIn(m_0, toolEventIds);
-				$[27] = toolEventIds;
-				$[28] = t11;
-			} else t11 = $[28];
-			let t12;
-			if ($[29] !== toolProposalIds) {
-				t12 = (m_1) => withoutToolCallsIn(m_1, toolProposalIds);
-				$[29] = toolProposalIds;
-				$[30] = t12;
-			} else t12 = $[30];
-			t10 = [...inputs.map(t11), ...outputs.map(t12)];
-			$[22] = inputs;
-			$[23] = outputs;
-			$[24] = toolEventIds;
-			$[25] = toolProposalIds;
-			$[26] = t10;
-		} else t10 = $[26];
-		t8 = t10;
+		let t13;
+		if ($[30] !== inputs || $[31] !== outputs || $[32] !== toolEventIds || $[33] !== toolProposalIds) {
+			let t14;
+			if ($[35] !== toolEventIds) {
+				t14 = (m_0) => withoutToolCallsIn(m_0, toolEventIds);
+				$[35] = toolEventIds;
+				$[36] = t14;
+			} else t14 = $[36];
+			let t15;
+			if ($[37] !== toolProposalIds) {
+				t15 = (m_1) => withoutToolCallsIn(m_1, toolProposalIds);
+				$[37] = toolProposalIds;
+				$[38] = t15;
+			} else t15 = $[38];
+			t13 = [...inputs.map(t14), ...outputs.map(t15)];
+			$[30] = inputs;
+			$[31] = outputs;
+			$[32] = toolEventIds;
+			$[33] = toolProposalIds;
+			$[34] = t13;
+		} else t13 = $[34];
+		t10 = t13;
 	}
-	const summaryMessages = t8;
-	let t9;
-	if ($[31] !== context?.hasToolEvents || $[32] !== userMessages) {
-		t9 = context?.hasToolEvents !== false && !userMessages.some(_temp3$41);
-		$[31] = context?.hasToolEvents;
-		$[32] = userMessages;
-		$[33] = t9;
-	} else t9 = $[33];
-	const collapseSummaryToolMessages = t9;
+	const summaryMessages = t10;
+	let t11;
+	if ($[39] !== context?.hasToolEvents || $[40] !== userMessages) {
+		t11 = context?.hasToolEvents !== false && !userMessages.some(_temp3$41);
+		$[39] = context?.hasToolEvents;
+		$[40] = userMessages;
+		$[41] = t11;
+	} else t11 = $[41];
+	const collapseSummaryToolMessages = t11;
 	context?.messageLabels;
-	let t10;
+	let t12;
 	bb1: {
 		const map = context?.messageLabels;
 		if (!map) {
-			let t11;
-			if ($[34] === Symbol.for("react.memo_cache_sentinel")) {
-				t11 = { show: false };
-				$[34] = t11;
-			} else t11 = $[34];
-			t10 = t11;
+			let t13;
+			if ($[42] === Symbol.for("react.memo_cache_sentinel")) {
+				t13 = { show: false };
+				$[42] = t13;
+			} else t13 = $[42];
+			t12 = t13;
 			break bb1;
 		}
-		let t11;
-		if ($[35] !== map) {
-			t11 = { messageLabels: map };
-			$[35] = map;
-			$[36] = t11;
-		} else t11 = $[36];
-		t10 = t11;
+		let t13;
+		if ($[43] !== map) {
+			t13 = { messageLabels: map };
+			$[43] = map;
+			$[44] = t13;
+		} else t13 = $[44];
+		t12 = t13;
 	}
-	const summaryLabels = t10;
+	const summaryLabels = t12;
 	const panelTitle = event.role ? `Model Call (${event.role}): ${event.model}` : `Model Call: ${event.model}`;
-	let t11;
-	if ($[37] !== callTime || $[38] !== event || $[39] !== isCancelled || $[40] !== isFailed || $[41] !== panelTitle || $[42] !== totalUsage) {
-		t11 = isFailed ? `${panelTitle} · FAILED${formatFailureTime(event)}` : isCancelled ? `${panelTitle} · Cancelled${formatFailureTime(event)}` : formatTitle(panelTitle, totalUsage, callTime);
-		$[37] = callTime;
-		$[38] = event;
-		$[39] = isCancelled;
-		$[40] = isFailed;
-		$[41] = panelTitle;
-		$[42] = totalUsage;
-		$[43] = t11;
-	} else t11 = $[43];
-	const titleString = t11;
+	let t13;
+	if ($[45] !== callTime || $[46] !== event || $[47] !== isCancelled || $[48] !== isFailed || $[49] !== panelTitle || $[50] !== totalUsage) {
+		t13 = isFailed ? `${panelTitle} · FAILED${formatFailureTime(event)}` : isCancelled ? `${panelTitle} · Cancelled${formatFailureTime(event)}` : formatTitle(panelTitle, totalUsage, callTime);
+		$[45] = callTime;
+		$[46] = event;
+		$[47] = isCancelled;
+		$[48] = isFailed;
+		$[49] = panelTitle;
+		$[50] = totalUsage;
+		$[51] = t13;
+	} else t13 = $[51];
+	const titleString = t13;
 	const fallback = event.output.fallback;
-	let t12;
-	if ($[44] !== fallback) {
-		t12 = fallback ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
+	let t14;
+	if ($[52] !== fallback) {
+		t14 = fallback ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("span", {
 			className: ModelEventView_module_default.fallbackBadge,
 			children: ["· fallback → ", fallback.fallback_model]
 		}) : void 0;
-		$[44] = fallback;
-		$[45] = t12;
-	} else t12 = $[45];
-	const fallbackBadge = t12;
-	let t13;
-	if ($[46] !== context) {
-		t13 = context?.turnInfo ? {
+		$[52] = fallback;
+		$[53] = t14;
+	} else t14 = $[53];
+	const fallbackBadge = t14;
+	let t15;
+	if ($[54] !== context) {
+		t15 = context?.turnInfo ? {
 			turnNumber: context.turnInfo.turnNumber,
 			totalTurns: context.turnInfo.totalTurns,
 			isAnchor: context.turnIsAnchor ?? true
 		} : void 0;
-		$[46] = context;
-		$[47] = t13;
-	} else t13 = $[47];
-	const turnNav = t13;
-	let t14;
-	if ($[48] !== attempts || $[49] !== selectedAttemptKey || $[50] !== setSelectedAttemptKey) {
-		t14 = attempts ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RetryChip, {
+		$[54] = context;
+		$[55] = t15;
+	} else t15 = $[55];
+	const turnNav = t15;
+	let t16;
+	if ($[56] !== attempts || $[57] !== selectedAttemptKey || $[58] !== setSelectedAttemptKey) {
+		t16 = attempts ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(RetryChip, {
 			attempts,
 			selectedKey: selectedAttemptKey,
 			onSelect: setSelectedAttemptKey,
 			keyOf: retryAttemptKey
 		}) : void 0;
-		$[48] = attempts;
-		$[49] = selectedAttemptKey;
-		$[50] = setSelectedAttemptKey;
-		$[51] = t14;
-	} else t14 = $[51];
-	const retryChip = t14;
-	let t15;
-	if ($[52] !== event.timestamp || $[53] !== event.working_start) {
-		t15 = event.timestamp ? formatTiming(event.timestamp, event.working_start) : void 0;
-		$[52] = event.timestamp;
-		$[53] = event.working_start;
-		$[54] = t15;
-	} else t15 = $[54];
-	let t16;
-	if ($[55] !== fallbackBadge || $[56] !== retryChip) {
-		t16 = fallbackBadge || retryChip ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [fallbackBadge, retryChip] }) : void 0;
-		$[55] = fallbackBadge;
-		$[56] = retryChip;
-		$[57] = t16;
-	} else t16 = $[57];
+		$[56] = attempts;
+		$[57] = selectedAttemptKey;
+		$[58] = setSelectedAttemptKey;
+		$[59] = t16;
+	} else t16 = $[59];
+	const retryChip = t16;
 	let t17;
-	if ($[58] !== beforeSummary) {
-		t17 = beforeSummary ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+	if ($[60] !== event.timestamp || $[61] !== event.working_start) {
+		t17 = event.timestamp ? formatTiming(event.timestamp, event.working_start) : void 0;
+		$[60] = event.timestamp;
+		$[61] = event.working_start;
+		$[62] = t17;
+	} else t17 = $[62];
+	let t18;
+	if ($[63] !== fallbackBadge || $[64] !== retryChip) {
+		t18 = fallbackBadge || retryChip ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [fallbackBadge, retryChip] }) : void 0;
+		$[63] = fallbackBadge;
+		$[64] = retryChip;
+		$[65] = t18;
+	} else t18 = $[65];
+	let t19;
+	if ($[66] !== beforeSummary) {
+		t19 = beforeSummary ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: ModelEventView_module_default.beforeSummary,
 			children: beforeSummary
 		}) : null;
-		$[58] = beforeSummary;
-		$[59] = t17;
-	} else t17 = $[59];
-	let t18;
-	if ($[60] !== context?.inlineExpansionUX || $[61] !== hasHiddenMessages || $[62] !== showAllMessages) {
-		t18 = context?.inlineExpansionUX && hasHiddenMessages && !showAllMessages && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		$[66] = beforeSummary;
+		$[67] = t19;
+	} else t19 = $[67];
+	let t20;
+	if ($[68] !== context?.inlineExpansionUX || $[69] !== hasHiddenMessages || $[70] !== showAllMessages) {
+		t20 = context?.inlineExpansionUX && hasHiddenMessages && !showAllMessages && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: clsx("text-size-small", ModelEventView_module_default.showAllLink),
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("button", {
 				type: "button",
@@ -81156,40 +81235,47 @@ var ModelEventView = (t0) => {
 				}), "Show all messages"]
 			})
 		});
-		$[60] = context?.inlineExpansionUX;
-		$[61] = hasHiddenMessages;
-		$[62] = showAllMessages;
-		$[63] = t18;
-	} else t18 = $[63];
-	const t19 = `${eventNode.id}-model-output`;
-	const t20 = context?.toolEventIds || showToolCalls ? "complete" : "omit";
+		$[68] = context?.inlineExpansionUX;
+		$[69] = hasHiddenMessages;
+		$[70] = showAllMessages;
+		$[71] = t20;
+	} else t20 = $[71];
 	let t21;
-	if ($[64] !== collapseSummaryToolMessages || $[65] !== t20) {
-		t21 = {
-			callStyle: t20,
+	if ($[72] !== summaryInput || $[73] !== userMessages) {
+		t21 = !summaryInput && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(OmittedInputs, { count: userMessages.length });
+		$[72] = summaryInput;
+		$[73] = userMessages;
+		$[74] = t21;
+	} else t21 = $[74];
+	const t22 = `${eventNode.id}-model-output`;
+	const t23 = context?.toolEventIds || showToolCalls ? "complete" : "omit";
+	let t24;
+	if ($[75] !== collapseSummaryToolMessages || $[76] !== t23) {
+		t24 = {
+			callStyle: t23,
 			collapseToolMessages: collapseSummaryToolMessages
 		};
-		$[64] = collapseSummaryToolMessages;
-		$[65] = t20;
-		$[66] = t21;
-	} else t21 = $[66];
-	let t22;
-	if ($[67] !== summaryLabels || $[68] !== summaryMessages || $[69] !== t19 || $[70] !== t21) {
-		t22 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ChatView, {
-			id: t19,
+		$[75] = collapseSummaryToolMessages;
+		$[76] = t23;
+		$[77] = t24;
+	} else t24 = $[77];
+	let t25;
+	if ($[78] !== summaryLabels || $[79] !== summaryMessages || $[80] !== t22 || $[81] !== t24) {
+		t25 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ChatView, {
+			id: t22,
 			messages: summaryMessages,
-			tools: t21,
+			tools: t24,
 			labels: summaryLabels
 		});
-		$[67] = summaryLabels;
-		$[68] = summaryMessages;
-		$[69] = t19;
-		$[70] = t21;
-		$[71] = t22;
-	} else t22 = $[71];
-	let t23;
-	if ($[72] !== event.error || $[73] !== event.pending || $[74] !== isCancelled) {
-		t23 = isCancelled ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+		$[78] = summaryLabels;
+		$[79] = summaryMessages;
+		$[80] = t22;
+		$[81] = t24;
+		$[82] = t25;
+	} else t25 = $[82];
+	let t26;
+	if ($[83] !== event.error || $[84] !== event.pending || $[85] !== isCancelled) {
+		t26 = isCancelled ? /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			className: ModelEventView_module_default.cancelled,
 			children: [/*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, { name: "cancel" }), /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", { children: event.error })]
 		}) : event.error ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EventSection, {
@@ -81202,43 +81288,45 @@ var ModelEventView = (t0) => {
 			className: clsx(ModelEventView_module_default.progress),
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(GeneratingIndicator, {})
 		}) : void 0;
-		$[72] = event.error;
-		$[73] = event.pending;
-		$[74] = isCancelled;
-		$[75] = t23;
-	} else t23 = $[75];
-	let t24;
-	if ($[76] !== afterSummary) {
-		t24 = afterSummary ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		$[83] = event.error;
+		$[84] = event.pending;
+		$[85] = isCancelled;
+		$[86] = t26;
+	} else t26 = $[86];
+	let t27;
+	if ($[87] !== afterSummary) {
+		t27 = afterSummary ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			className: ModelEventView_module_default.afterSummary,
 			children: afterSummary
 		}) : null;
-		$[76] = afterSummary;
-		$[77] = t24;
-	} else t24 = $[77];
-	let t25;
-	if ($[78] !== t17 || $[79] !== t18 || $[80] !== t22 || $[81] !== t23 || $[82] !== t24) {
-		t25 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+		$[87] = afterSummary;
+		$[88] = t27;
+	} else t27 = $[88];
+	let t28;
+	if ($[89] !== t19 || $[90] !== t20 || $[91] !== t21 || $[92] !== t25 || $[93] !== t26 || $[94] !== t27) {
+		t28 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			"data-name": "Summary",
 			className: ModelEventView_module_default.container,
 			children: [
-				t17,
-				t18,
-				t22,
-				t23,
-				t24
+				t19,
+				t20,
+				t21,
+				t25,
+				t26,
+				t27
 			]
 		});
-		$[78] = t17;
-		$[79] = t18;
-		$[80] = t22;
-		$[81] = t23;
-		$[82] = t24;
-		$[83] = t25;
-	} else t25 = $[83];
-	let t26;
-	if ($[84] !== event.completed || $[85] !== event.output.usage || $[86] !== event.timestamp || $[87] !== event.working_time) {
-		t26 = event.output.usage ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ModelUsagePanel, {
+		$[89] = t19;
+		$[90] = t20;
+		$[91] = t21;
+		$[92] = t25;
+		$[93] = t26;
+		$[94] = t27;
+		$[95] = t28;
+	} else t28 = $[95];
+	let t29;
+	if ($[96] !== event.completed || $[97] !== event.output.usage || $[98] !== event.timestamp || $[99] !== event.working_time) {
+		t29 = event.output.usage ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ModelUsagePanel, {
 			usage: event.output.usage,
 			timing: {
 				timestamp: event.timestamp,
@@ -81246,26 +81334,26 @@ var ModelEventView = (t0) => {
 				working_time: event.working_time
 			}
 		}) : void 0;
-		$[84] = event.completed;
-		$[85] = event.output.usage;
-		$[86] = event.timestamp;
-		$[87] = event.working_time;
-		$[88] = t26;
-	} else t26 = $[88];
-	let t27;
-	if ($[89] !== firstChoice || $[90] !== showStopReason || $[91] !== stopDetails) {
-		t27 = showStopReason && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StopReasonBadge, {
+		$[96] = event.completed;
+		$[97] = event.output.usage;
+		$[98] = event.timestamp;
+		$[99] = event.working_time;
+		$[100] = t29;
+	} else t29 = $[100];
+	let t30;
+	if ($[101] !== firstChoice || $[102] !== showStopReason || $[103] !== stopDetails) {
+		t30 = showStopReason && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(StopReasonBadge, {
 			reason: firstChoice.stop_reason,
 			details: stopDetails
 		});
-		$[89] = firstChoice;
-		$[90] = showStopReason;
-		$[91] = stopDetails;
-		$[92] = t27;
-	} else t27 = $[92];
-	let t28;
-	if ($[93] !== entries) {
-		t28 = Object.keys(entries).length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EventSection, {
+		$[101] = firstChoice;
+		$[102] = showStopReason;
+		$[103] = stopDetails;
+		$[104] = t30;
+	} else t30 = $[104];
+	let t31;
+	if ($[105] !== entries) {
+		t31 = Object.keys(entries).length > 0 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(EventSection, {
 			title: "Configuration",
 			className: clsx(ModelEventView_module_default.tableSelection, ModelEventView_module_default.config),
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(MetaDataGrid, {
@@ -81273,76 +81361,90 @@ var ModelEventView = (t0) => {
 				options: { plain: true }
 			})
 		});
-		$[93] = entries;
-		$[94] = t28;
-	} else t28 = $[94];
-	let t29;
-	if ($[95] !== event) {
-		t29 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ProviderIds, { event });
-		$[95] = event;
-		$[96] = t29;
-	} else t29 = $[96];
-	let t30;
-	if ($[97] !== t26 || $[98] !== t27 || $[99] !== t28 || $[100] !== t29) {
-		t30 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		$[105] = entries;
+		$[106] = t31;
+	} else t31 = $[106];
+	let t32;
+	if ($[107] !== event) {
+		t32 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ProviderIds, { event });
+		$[107] = event;
+		$[108] = t32;
+	} else t32 = $[108];
+	let t33;
+	if ($[109] !== t29 || $[110] !== t30 || $[111] !== t31 || $[112] !== t32) {
+		t33 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			"data-name": "Info",
 			className: ModelEventView_module_default.container,
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 				className: ModelEventView_module_default.all,
 				children: [
-					t26,
-					t27,
-					t28,
-					t29
+					t29,
+					t30,
+					t31,
+					t32
 				]
 			})
 		});
-		$[97] = t26;
-		$[98] = t27;
-		$[99] = t28;
-		$[100] = t29;
-		$[101] = t30;
-	} else t30 = $[101];
-	const t31 = `${eventNode.id}-model-input-full`;
-	let t32;
-	if ($[102] !== event.input || $[103] !== outputMessages) {
-		t32 = [...event.input, ...outputMessages];
-		$[102] = event.input;
-		$[103] = outputMessages;
-		$[104] = t32;
-	} else t32 = $[104];
-	const t33 = context?.hasToolEvents !== false;
+		$[109] = t29;
+		$[110] = t30;
+		$[111] = t31;
+		$[112] = t32;
+		$[113] = t33;
+	} else t33 = $[113];
 	let t34;
-	if ($[105] !== t33) {
-		t34 = { collapseToolMessages: t33 };
-		$[105] = t33;
-		$[106] = t34;
-	} else t34 = $[106];
-	let t35;
-	if ($[107] === Symbol.for("react.memo_cache_sentinel")) {
-		t35 = { show: false };
-		$[107] = t35;
-	} else t35 = $[107];
+	if ($[114] !== event.input || $[115] !== fullInput) {
+		t34 = !fullInput && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(OmittedInputs, { count: event.input.length });
+		$[114] = event.input;
+		$[115] = fullInput;
+		$[116] = t34;
+	} else t34 = $[116];
+	const t35 = `${eventNode.id}-model-input-full`;
 	let t36;
-	if ($[108] !== t31 || $[109] !== t32 || $[110] !== t34) {
-		t36 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+	if ($[117] !== fullInput || $[118] !== outputMessages) {
+		t36 = fullInput ? [...fullInput, ...outputMessages] : outputMessages;
+		$[117] = fullInput;
+		$[118] = outputMessages;
+		$[119] = t36;
+	} else t36 = $[119];
+	const t37 = context?.hasToolEvents !== false;
+	let t38;
+	if ($[120] !== t37) {
+		t38 = { collapseToolMessages: t37 };
+		$[120] = t37;
+		$[121] = t38;
+	} else t38 = $[121];
+	let t39;
+	if ($[122] === Symbol.for("react.memo_cache_sentinel")) {
+		t39 = { show: false };
+		$[122] = t39;
+	} else t39 = $[122];
+	let t40;
+	if ($[123] !== t35 || $[124] !== t36 || $[125] !== t38) {
+		t40 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ChatView, {
+			id: t35,
+			messages: t36,
+			tools: t38,
+			labels: t39
+		});
+		$[123] = t35;
+		$[124] = t36;
+		$[125] = t38;
+		$[126] = t40;
+	} else t40 = $[126];
+	let t41;
+	if ($[127] !== t34 || $[128] !== t40) {
+		t41 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 			"data-name": "Messages",
 			className: ModelEventView_module_default.container,
-			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ChatView, {
-				id: t31,
-				messages: t32,
-				tools: t34,
-				labels: t35
-			})
+			children: [t34, t40]
 		});
-		$[108] = t31;
-		$[109] = t32;
-		$[110] = t34;
-		$[111] = t36;
-	} else t36 = $[111];
-	let t37;
-	if ($[112] !== event.tool_choice || $[113] !== event.tools) {
-		t37 = event.tools.length > 1 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+		$[127] = t34;
+		$[128] = t40;
+		$[129] = t41;
+	} else t41 = $[129];
+	let t42;
+	if ($[130] !== event.tool_choice || $[131] !== event.tools) {
+		t42 = event.tools.length > 1 && /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
 			"data-name": "Tools",
 			className: ModelEventView_module_default.container,
 			children: /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolsConfig, {
@@ -81350,55 +81452,55 @@ var ModelEventView = (t0) => {
 				toolChoice: event.tool_choice
 			})
 		});
-		$[112] = event.tool_choice;
-		$[113] = event.tools;
-		$[114] = t37;
-	} else t37 = $[114];
-	let t38;
-	if ($[115] !== event.call) {
-		t38 = event.call ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(APIView, {
+		$[130] = event.tool_choice;
+		$[131] = event.tools;
+		$[132] = t42;
+	} else t42 = $[132];
+	let t43;
+	if ($[133] !== event.call) {
+		t43 = event.call ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)(APIView, {
 			"data-name": "API",
 			call: event.call,
 			className: ModelEventView_module_default.container
 		}) : "";
-		$[115] = event.call;
-		$[116] = t38;
-	} else t38 = $[116];
-	let t39;
-	if ($[117] !== className || $[118] !== eventCallbacks || $[119] !== eventNode.id || $[120] !== t15 || $[121] !== t16 || $[122] !== t25 || $[123] !== t30 || $[124] !== t36 || $[125] !== t37 || $[126] !== t38 || $[127] !== titleString || $[128] !== turnNav) {
-		t39 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(EventPanel, {
+		$[133] = event.call;
+		$[134] = t43;
+	} else t43 = $[134];
+	let t44;
+	if ($[135] !== className || $[136] !== eventCallbacks || $[137] !== eventNode.id || $[138] !== t17 || $[139] !== t18 || $[140] !== t28 || $[141] !== t33 || $[142] !== t41 || $[143] !== t42 || $[144] !== t43 || $[145] !== titleString || $[146] !== turnNav) {
+		t44 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)(EventPanel, {
 			eventNodeId: eventNode.id,
 			className,
 			title: titleString,
-			subTitle: t15,
+			subTitle: t17,
 			icon: "model",
 			turnNav,
-			headerExtra: t16,
+			headerExtra: t18,
 			eventCallbacks,
 			collapsibleContent: true,
 			children: [
-				t25,
-				t30,
-				t36,
-				t37,
-				t38
+				t28,
+				t33,
+				t41,
+				t42,
+				t43
 			]
 		});
-		$[117] = className;
-		$[118] = eventCallbacks;
-		$[119] = eventNode.id;
-		$[120] = t15;
-		$[121] = t16;
-		$[122] = t25;
-		$[123] = t30;
-		$[124] = t36;
-		$[125] = t37;
-		$[126] = t38;
-		$[127] = titleString;
-		$[128] = turnNav;
-		$[129] = t39;
-	} else t39 = $[129];
-	return t39;
+		$[135] = className;
+		$[136] = eventCallbacks;
+		$[137] = eventNode.id;
+		$[138] = t17;
+		$[139] = t18;
+		$[140] = t28;
+		$[141] = t33;
+		$[142] = t41;
+		$[143] = t42;
+		$[144] = t43;
+		$[145] = titleString;
+		$[146] = turnNav;
+		$[147] = t44;
+	} else t44 = $[147];
+	return t44;
 };
 var ProviderIds = (t0) => {
 	const $ = (0, import_compiler_runtime.c)(11);
@@ -107448,7 +107550,7 @@ function isSameColumnLayout(a, b) {
 *
 * Sorting, filtering, keyboard navigation, column resizing (drag +
 * double-click auto-size), pinning, reordering, and find are wired up.
-*/ function DataGrid({ data, columns, getRowId, columnVisibility, sorting, onSortingChange, columnSizing, onColumnSizingChange, columnOrder, onColumnOrderChange, columnFilters, onColumnFilterChange, hideColumnFilters, filterSuggestions, onFilterOpenChange, onScrollNearEnd, hasMore = false, fetchThreshold = 500, selectedRowId, onSelectedRowChange, scrollRef, onRowActivate, getRowHref: getRowHrefProp, rowHeight = kRowHeight, headerHeight = kHeaderHeight$1, multiline = false, loading = false, emptyMessage = "No matching items", className, autoFocus = false, ariaLabel }) {
+*/ function DataGrid({ data, columns, getRowId, columnVisibility, sorting, onSortingChange, columnSizing, onColumnSizingChange, columnOrder, onColumnOrderChange, columnFilters, onColumnFilterChange, hideColumnFilters, filterSuggestions, onFilterOpenChange, onScrollNearEnd, hasMore = false, fetchThreshold = 500, selectedRowId, onSelectedRowChange, scrollRef, onRowActivate, getRowHref: getRowHrefProp, rowHeight = kRowHeight, headerHeight = kHeaderHeight$1, multiline = false, loading = false, emptyMessage = "No matching items", className, autoFocus = false, ariaLabel, statusText }) {
 	"use no memo";
 	const containerRef = (0, import_react.useRef)(null);
 	const getRowHref = isVscode() ? void 0 : getRowHrefProp;
@@ -107712,6 +107814,14 @@ function isSameColumnLayout(a, b) {
 		const active = document.activeElement;
 		if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT")) return;
 		if (isButtonActivation(e_5)) return;
+		const link_0 = e_5.target instanceof Element ? e_5.target.closest("a[href]") : null;
+		if (link_0 !== null) {
+			if (e_5.key === "Enter") return;
+			if (e_5.key === " " && link_0.getAttribute("role") !== "row") {
+				e_5.preventDefault();
+				return;
+			}
+		}
 		const rowCount = rows.length;
 		if (rowCount === 0) return;
 		const currentIndex = selectedId ? rows.findIndex((r_0) => r_0.id === selectedId) : -1;
@@ -107777,7 +107887,7 @@ function isSameColumnLayout(a, b) {
 				className: DataGrid_module_default.srStatus,
 				role: "status",
 				"aria-live": "polite",
-				children: statusMessage
+				children: statusText ?? statusMessage
 			}),
 			/*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
 				className: clsx(DataGrid_module_default.table, multiline && DataGrid_module_default.multiline),
@@ -113997,7 +114107,7 @@ var buildLogListRow = (item) => {
 		percentCompleted: derived?.percent_completed,
 		sampleErrors: details?.sampleErrorCount,
 		sampleLimits: derived?.sample_limits,
-		errorMessage: details?.error?.message
+		errorMessage: (details ? details.error : log?.error)?.message
 	};
 	if (derived?.scores) for (const [scorerName, metrics] of Object.entries(derived.scores)) for (const [metricName, value] of Object.entries(metrics)) row[`score_${scorerName}/${metricName}`] = value;
 	return row;
@@ -142438,7 +142548,7 @@ function add(elt, child) {
 	else if (Array.isArray(child)) for (var i = 0; i < child.length; i++) add(elt, child[i]);
 	else throw new RangeError("Unsupported child node: " + child);
 }
-// ../../node_modules/.pnpm/@codemirror+view@6.44.2/node_modules/@codemirror/view/dist/index.js
+// ../../node_modules/.pnpm/@codemirror+view@6.44.3/node_modules/@codemirror/view/dist/index.js
 var nav = typeof navigator != "undefined" ? navigator : {
 	userAgent: "",
 	vendor: "",
@@ -144068,9 +144178,10 @@ var DocTile = class extends CompositeTile {
 	}
 };
 var BlockWrapperTile = class BlockWrapperTile extends CompositeTile {
-	constructor(dom, wrapper) {
+	constructor(dom, wrapper, partial) {
 		super(dom);
 		this.wrapper = wrapper;
+		this._attrs = partial ? combineAttrs(this.wrapper.attributes, { class: "cm-wrapper-partial-top" }) : this.wrapper.attributes;
 	}
 	isBlock() {
 		return true;
@@ -144080,10 +144191,10 @@ var BlockWrapperTile = class BlockWrapperTile extends CompositeTile {
 		return side < 0 ? this.children[0].covers(-1) : this.lastChild.covers(1);
 	}
 	get domAttrs() {
-		return this.wrapper.attributes;
+		return this._attrs;
 	}
-	static of(wrapper, dom) {
-		let tile = new BlockWrapperTile(dom || document.createElement(wrapper.tagName), wrapper);
+	static of(wrapper, partial, dom) {
+		let tile = new BlockWrapperTile(dom || document.createElement(wrapper.tagName), wrapper, partial);
 		if (!dom) tile.flags |= 4;
 		return tile;
 	}
@@ -144369,6 +144480,7 @@ var TileBuilder = class {
 		this.pos = 0;
 		this.wrappers = [];
 		this.wrapperPos = 0;
+		this.lastGapEnd = 0;
 	}
 	addText(text, marks, openStart, tile) {
 		var _a;
@@ -144432,6 +144544,7 @@ var TileBuilder = class {
 	addBlockWidget(widget) {
 		this.getBlockPos().append(widget);
 		this.pos += widget.length;
+		if (widget.widget instanceof BlockGapWidget) this.lastGapEnd = this.pos;
 		this.lastBlock = widget;
 		this.endLine();
 	}
@@ -144510,7 +144623,7 @@ var TileBuilder = class {
 			let last = parent.lastChild;
 			if (wrap.from < this.pos && last instanceof BlockWrapperTile && last.wrapper.eq(wrap.wrapper)) parent = last;
 			else {
-				let tile = BlockWrapperTile.of(wrap.wrapper, (_a = this.cache.find(BlockWrapperTile, (t) => t.wrapper.eq(wrap.wrapper))) === null || _a === void 0 ? void 0 : _a.dom);
+				let tile = BlockWrapperTile.of(wrap.wrapper, wrap.from < this.lastGapEnd, (_a = this.cache.find(BlockWrapperTile, (t) => t.wrapper.eq(wrap.wrapper))) === null || _a === void 0 ? void 0 : _a.dom);
 				parent.append(tile);
 				parent = tile;
 			}
@@ -144904,6 +145017,34 @@ var BreakWidget = /*@__PURE__*/ new class extends WidgetType {
 		return true;
 	}
 }();
+var BlockGapWidget = class extends WidgetType {
+	constructor(height) {
+		super();
+		this.height = height;
+	}
+	toDOM() {
+		let elt = document.createElement("div");
+		elt.className = "cm-gap";
+		this.updateDOM(elt);
+		return elt;
+	}
+	eq(other) {
+		return other.height == this.height;
+	}
+	updateDOM(elt) {
+		elt.style.height = this.height + "px";
+		return true;
+	}
+	get editable() {
+		return true;
+	}
+	get estimatedHeight() {
+		return this.height;
+	}
+	ignoreEvent() {
+		return false;
+	}
+};
 var DocView = class {
 	constructor(view) {
 		this.view = view;
@@ -145447,34 +145588,6 @@ function touchesComposition(changes, composition) {
 	});
 	return touched;
 }
-var BlockGapWidget = class extends WidgetType {
-	constructor(height) {
-		super();
-		this.height = height;
-	}
-	toDOM() {
-		let elt = document.createElement("div");
-		elt.className = "cm-gap";
-		this.updateDOM(elt);
-		return elt;
-	}
-	eq(other) {
-		return other.height == this.height;
-	}
-	updateDOM(elt) {
-		elt.style.height = this.height + "px";
-		return true;
-	}
-	get editable() {
-		return true;
-	}
-	get estimatedHeight() {
-		return this.height;
-	}
-	ignoreEvent() {
-		return false;
-	}
-};
 function groupAt(state, pos, bias = 1) {
 	let categorize = state.charCategorizer(pos);
 	let line = state.doc.lineAt(pos), linePos = pos - line.from;
@@ -145815,7 +145928,7 @@ var DOMReader = class {
 				let tile = Tile.get(cur);
 				if (tile && !tile.parent) break;
 				this.findPointAtEnd(cur);
-				if (tile ? tile.breakAfter : isBlockElement(cur) && !isEmptyToEnd(cur, end)) this.lineBreak();
+				if ((tile ? tile.breakAfter : isBlockElement(cur)) && !isEmptyToEnd(cur, end)) this.lineBreak();
 			} else if (next == end) break;
 			else {
 				cur = next;
@@ -146186,6 +146299,7 @@ var InputState = class {
 		this.draggedContent = null;
 		this.androidSelection = -1;
 		this.androidSelectionNeedsFlush = false;
+		this.contentOffset = null;
 		this.handleEvent = this.handleEvent.bind(this);
 		this.notifiedFocused = view.hasFocus;
 		if (browser.safari) view.contentDOM.addEventListener("input", () => null);
@@ -146262,6 +146376,32 @@ var InputState = class {
 		this.pendingIOSKey = void 0;
 		return dispatchKey(this.view.contentDOM, key.key, key.keyCode, key.mods);
 	}
+	offsetContentBy(offset, scroller) {
+		if (this.contentOffset) this.contentOffset.offset += offset;
+		else this.contentOffset = {
+			offset,
+			scroller,
+			timeout: 0
+		};
+		this.view.scrollDOM.style.setProperty("--scroll-offset", -offset + "px");
+		this.scheduleContentOffsetClear();
+	}
+	scheduleContentOffsetClear() {
+		if (this.contentOffset) {
+			this.view.win.clearTimeout(this.contentOffset.timeout);
+			this.contentOffset.timeout = this.view.win.setTimeout(() => this.clearContentOffset(), 300);
+		}
+	}
+	clearContentOffset() {
+		let offset = this.contentOffset;
+		if (offset) {
+			this.contentOffset = null;
+			this.view.win.clearTimeout(offset.timeout);
+			this.view.scrollDOM.style.removeProperty("--scroll-offset");
+			if (offset.scroller) offset.scroller.scrollTop += offset.offset;
+			else this.view.win.scrollBy(0, offset.offset);
+		}
+	}
 	ignoreDuringComposition(event) {
 		if (!/^key/.test(event.type) || event.synthetic) return false;
 		if (this.composing > 0) return true;
@@ -146283,12 +146423,7 @@ var InputState = class {
 	}
 	destroy() {
 		if (this.mouseSelection) this.mouseSelection.destroy();
-	}
-	selectionchange() {
-		if (this.androidSelection > -1) this.scheduleAndroidSelectionEnd();
-	}
-	startAndroidSelection() {
-		this.scheduleAndroidSelectionEnd();
+		if (this.contentOffset) this.view.win.clearTimeout(this.contentOffset.timeout);
 	}
 	scheduleAndroidSelectionEnd() {
 		this.view.win.clearTimeout(this.androidSelection);
@@ -146560,7 +146695,10 @@ observers.scroll = (view) => {
 	let iState = view.inputState;
 	iState.lastScrollTop = view.scrollDOM.scrollTop;
 	iState.lastScrollLeft = view.scrollDOM.scrollLeft;
-	if (browser.ios && !iState.touchActive) iState.lastIOSMomentumScroll = Date.now();
+	if (browser.ios) {
+		if (!iState.touchActive) iState.lastIOSMomentumScroll = Date.now();
+		view.inputState.scheduleContentOffsetClear();
+	}
 };
 observers.wheel = observers.mousewheel = (view) => {
 	view.inputState.lastWheelEvent = Date.now();
@@ -146585,7 +146723,6 @@ observers.touchmove = (view) => {
 };
 observers.touchend = observers.touchcancel = (view, e) => {
 	view.inputState.touchActive = false;
-	if (browser.chrome && browser.android && e.type == "touchcancel") view.inputState.startAndroidSelection();
 };
 handlers.mousedown = (view, event) => {
 	view.observer.flush();
@@ -147231,11 +147368,11 @@ var HeightMapText = class HeightMapText extends HeightMapBlock {
 		} else return HeightMap.of(nodes);
 	}
 	updateHeight(oracle, offset = 0, force = false, measured) {
-		let estimate = force || this.outdated;
+		let estimate = false;
 		if (measured && measured.from <= offset && measured.more) {
 			this.setMeasuredHeight(measured);
-			if (measured.hasGap(offset, offset + this.length)) estimate = true;
-		}
+			estimate = measured.hasGap(offset, offset + this.length);
+		} else if (force || this.outdated) estimate = true;
 		if (estimate) {
 			this.spaceAbove = 0;
 			this.setHeight(Math.max(this.widgetHeight, oracle.heightForLine(this.length - this.collapsed)) + this.breaks * oracle.lineHeight);
@@ -147838,7 +147975,7 @@ var ViewState = class {
 		if (result & 2 || viewportChange) this.updateViewportLines();
 		if (this.lineGaps.length || this.viewport.to - this.viewport.from > 4e3) this.updateLineGaps(this.ensureLineGaps(refresh ? [] : this.lineGaps, view));
 		result |= this.computeVisibleRanges();
-		if (this.mustEnforceCursorAssoc) {
+		if (this.mustEnforceCursorAssoc && this.view.hasFocus) {
 			this.mustEnforceCursorAssoc = false;
 			view.docView.enforceCursorAssoc();
 		}
@@ -148187,7 +148324,9 @@ var baseTheme$1$1 = /*@__PURE__*/ buildTheme("." + baseThemeID, {
 		overflowX: "auto",
 		position: "relative",
 		zIndex: 0,
-		overflowAnchor: "none"
+		overflowAnchor: "none",
+		"--scroll-offset": "",
+		"& > *": { transform: "translateY(var(--scroll-offset))" }
 	},
 	".cm-content": {
 		margin: 0,
@@ -148214,6 +148353,10 @@ var baseTheme$1$1 = /*@__PURE__*/ buildTheme("." + baseThemeID, {
 	".cm-line": {
 		display: "block",
 		padding: "0 2px 0 6px"
+	},
+	".cm-wrapper-partial-top": {
+		borderTopWidth: "0 !important",
+		paddingTop: "0 !important"
 	},
 	".cm-layer": {
 		userSelect: "none",
@@ -148248,7 +148391,8 @@ var baseTheme$1$1 = /*@__PURE__*/ buildTheme("." + baseThemeID, {
 	"&dark .cm-cursor": { borderLeftColor: "#ddd" },
 	".cm-selectionHandle": {
 		backgroundColor: "currentColor",
-		width: "1.5px"
+		width: "1.5px",
+		display: "none"
 	},
 	".cm-selectionHandle-start::before, .cm-selectionHandle-end::before": {
 		content: "\"\"",
@@ -148263,6 +148407,7 @@ var baseTheme$1$1 = /*@__PURE__*/ buildTheme("." + baseThemeID, {
 	".cm-selectionHandle-end::before": { bottom: "-8px" },
 	".cm-dropCursor": { position: "absolute" },
 	"&.cm-focused > .cm-scroller > .cm-cursorLayer .cm-cursor": { display: "block" },
+	"&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionHandle": { display: "block" },
 	".cm-iso": { unicodeBidi: "isolate" },
 	".cm-announced": {
 		position: "fixed",
@@ -148455,6 +148600,7 @@ var DOMObserver = class {
 		this.onResize = this.onResize.bind(this);
 		this.onPrint = this.onPrint.bind(this);
 		this.onScroll = this.onScroll.bind(this);
+		this.onScrollEnd = this.onScrollEnd.bind(this);
 		if (window.matchMedia) this.printQuery = window.matchMedia("print");
 		if (typeof ResizeObserver == "function") {
 			this.resizeScroll = new ResizeObserver(() => {
@@ -148490,6 +148636,9 @@ var DOMObserver = class {
 		if (this.editContext) this.view.requestMeasure(this.editContext.measureReq);
 		this.onScrollChanged(e);
 	}
+	onScrollEnd(e) {
+		if (browser.ios) this.view.inputState.clearContentOffset();
+	}
 	onResize() {
 		if (this.resizeTimeout < 0) this.resizeTimeout = setTimeout(() => {
 			this.resizeTimeout = -1;
@@ -148514,7 +148663,6 @@ var DOMObserver = class {
 	}
 	onSelectionChange(event) {
 		let wasChanged = this.selectionChanged;
-		this.view.inputState.selectionchange();
 		if (!this.readSelectionRange() || this.delayedAndroidKey) return;
 		let { view } = this, sel = this.selectionRange;
 		if (view.state.facet(editable) ? view.root.activeElement != this.dom : !hasSelection(this.dom, sel)) return;
@@ -148561,8 +148709,14 @@ var DOMObserver = class {
 		else break;
 		if (i < this.scrollTargets.length && !changed) changed = this.scrollTargets.slice(0, i);
 		if (changed) {
-			for (let dom of this.scrollTargets) dom.removeEventListener("scroll", this.onScroll);
-			for (let dom of this.scrollTargets = changed) dom.addEventListener("scroll", this.onScroll);
+			for (let dom of this.scrollTargets) {
+				dom.removeEventListener("scroll", this.onScroll);
+				dom.removeEventListener("scrollend", this.onScrollEnd);
+			}
+			for (let dom of this.scrollTargets = changed) {
+				dom.addEventListener("scroll", this.onScroll);
+				dom.addEventListener("scrollend", this.onScrollEnd);
+			}
 		}
 	}
 	ignore(f) {
@@ -148680,6 +148834,7 @@ var DOMObserver = class {
 			return false;
 		}
 		let startState = this.view.state;
+		if (browser.android && browser.chrome && !domChange.domChanged && domChange.newSel && (domChange.newSel.main.from == startState.selection.main.from || domChange.newSel.main.to == startState.selection.main.to)) this.view.inputState.scheduleAndroidSelectionEnd();
 		let handled = applyDOMChange(this.view, domChange);
 		if (this.view.state == startState && (domChange.domChanged || selChange)) this.view.update([]);
 		return handled;
@@ -148717,10 +148872,12 @@ var DOMObserver = class {
 			else this.printQuery.addListener(this.onPrint);
 		} else win.addEventListener("beforeprint", this.onPrint);
 		win.addEventListener("scroll", this.onScroll);
+		win.addEventListener("scrollend", this.onScrollEnd);
 		win.document.addEventListener("selectionchange", this.onSelectionChange);
 	}
 	removeWindowListeners(win) {
 		win.removeEventListener("scroll", this.onScroll);
+		win.removeEventListener("scrollend", this.onScrollEnd);
 		win.removeEventListener("resize", this.onResize);
 		if (this.printQuery) {
 			if (this.printQuery.removeEventListener) this.printQuery.removeEventListener("change", this.onPrint);
@@ -148740,7 +148897,10 @@ var DOMObserver = class {
 		(_a = this.intersection) === null || _a === void 0 || _a.disconnect();
 		(_b = this.gapIntersection) === null || _b === void 0 || _b.disconnect();
 		(_c = this.resizeScroll) === null || _c === void 0 || _c.disconnect();
-		for (let dom of this.scrollTargets) dom.removeEventListener("scroll", this.onScroll);
+		for (let dom of this.scrollTargets) {
+			dom.removeEventListener("scroll", this.onScroll);
+			dom.removeEventListener("scrollend", this.onScrollEnd);
+		}
 		this.removeWindowListeners(this.win);
 		clearTimeout(this.parentCheck);
 		clearTimeout(this.resizeTimeout);
@@ -149198,6 +149358,7 @@ var EditorView = class EditorView {
 	[`dispatch`](https://codemirror.net/6/docs/ref/#view.EditorView.dispatch) instead.)
 	*/
 	setState(newState) {
+		var _a;
 		if (this.updateState != 0) throw new Error("Calls to EditorView.setState are not allowed while an update is in progress");
 		if (this.destroyed) {
 			this.viewState.state = newState;
@@ -149207,6 +149368,7 @@ var EditorView = class EditorView {
 		let hadFocus = this.hasFocus;
 		try {
 			for (let plugin of this.plugins) plugin.destroy(this);
+			this.measureRequests = [];
 			this.viewState = new ViewState(this, newState);
 			this.plugins = newState.facet(viewPlugin).map((spec) => new PluginInstance(spec));
 			this.pluginMap.clear();
@@ -149214,6 +149376,8 @@ var EditorView = class EditorView {
 			this.docView.destroy();
 			this.docView = new DocView(this);
 			this.inputState.ensureHandlers(this.plugins);
+			(_a = this.inputState.mouseSelection) === null || _a === void 0 || _a.destroy();
+			this.inputState.draggedContent = null;
 			this.mountStyles();
 			this.updateAttrs();
 			this.bidiCache = [];
@@ -149329,9 +149493,10 @@ var EditorView = class EditorView {
 							continue;
 						} else {
 							let diff = (scrollAnchorPos < 0 ? this.viewState.heightMap.height : this.viewState.lineBlockAt(scrollAnchorPos).top) / this.viewState.scaleY - scrollAnchorHeight / scrollScale;
-							if ((diff > 1 || diff < -1) && !(browser.ios && this.inputState.lastIOSMomentumScroll > Date.now() - 100) && (scroll == this.scrollDOM || this.hasFocus || Math.max(this.inputState.lastWheelEvent, this.inputState.lastTouchTime) > Date.now() - 100)) {
+							if ((diff > 1 || diff < -1) && (scroll == this.scrollDOM || this.hasFocus || Math.max(this.inputState.lastWheelEvent, this.inputState.lastTouchTime) > Date.now() - 100)) {
 								scrollOffset = scrollOffset + diff;
-								if (!scroll) this.win.scrollBy(0, diff);
+								if (browser.ios && this.inputState.lastIOSMomentumScroll > Date.now() - 100) this.inputState.offsetContentBy(diff, scroll);
+								else if (!scroll) this.win.scrollBy(0, diff);
 								else if (scrollAnchorPos < 0) scroll.scrollTop = scroll.scrollHeight;
 								else scroll.scrollTop += diff;
 								scrollAnchorHeight = -1;
