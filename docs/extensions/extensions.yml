@@ -257,10 +257,10 @@
   author: "[Arnab Mitra](https://github.com/Dedulus)"
   categories: ["Sandboxes"]
 
-- name: "[Runtime Sandbox](https://withruntime.com/docs/inspect)"
+- name: "[Runtime Cloud](https://withruntime.com/docs/inspect)"
   description: |
-    Runs each sample in a Firecracker microVM on Runtime Cloud, from the same Dockerfile or single-service compose file as the Docker sandbox.
-  author: "[Runtime](https://github.com/withruntime/runtime)"
+    Runs each sample in its own virtual machine on Runtime Cloud, from the task's own Dockerfile or compose file, one service or several.
+  author: "[Runtime](https://withruntime.com)"
   categories: ["Sandboxes"]
 
 - name: "[briq Sandbox](https://github.com/briq-cloud/inspect-briq)"
