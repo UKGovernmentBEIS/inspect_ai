@@ -1104,6 +1104,42 @@ def _numeric_equivalent(left: Any, right: Any, sympy: Any) -> bool:
         return False
 
 
+def _equality_chain_segments(expression: Any, sympy: Any) -> list[Any] | None:
+    """Segments of an equality chain (``a = b = c``), or None if not a chain.
+
+    Both parsers build a chain as an ``And`` of adjacent ``Equality``
+    relations. Every segment is claimed equal to every other, so a value
+    matches the chain when it matches any one segment.
+    """
+    if not isinstance(expression, sympy.And) or len(expression.args) < 2:
+        return None
+    if not all(isinstance(arg, sympy.Equality) for arg in expression.args):
+        return None
+    return list(
+        dict.fromkeys(
+            segment
+            for equality in expression.args
+            for segment in (equality.lhs, equality.rhs)
+        )
+    )
+
+
+def _equality_chain_holds(expression: Any) -> bool:
+    """Whether every adjacent equality in a chain verifiably holds.
+
+    A chain that merely *contains* the target is not evidence the model
+    produced it: the segments are only interchangeable when each adjacent
+    pair is actually equal.
+    """
+    for equality in expression.args:
+        try:
+            if equality.lhs.equals(equality.rhs) is not True:
+                return False
+        except Exception:
+            return False
+    return True
+
+
 def _expression_equivalent(left: _ParsedValue, right: _ParsedValue, sympy: Any) -> bool:
     if left.text is not None or right.text is not None:
         return (
@@ -1146,6 +1182,27 @@ def _expression_equivalent(left: _ParsedValue, right: _ParsedValue, sympy: Any) 
 
     if left.expensive or right.expensive:
         return False
+
+    # An equality chain (a = b = c) claims every segment equal to every
+    # other, so it matches a value that matches any one segment (#7641).
+    for chain_expression, other_expression, other_value in (
+        (left_expression, right_expression, right),
+        (right_expression, left_expression, left),
+    ):
+        segments = _equality_chain_segments(chain_expression, sympy)
+        if (
+            segments is not None
+            and not _is_relational(other_expression)
+            and _equality_chain_holds(chain_expression)
+        ):
+            return any(
+                _expression_equivalent(
+                    _ParsedValue(segment, None, other_value.source),
+                    other_value,
+                    sympy,
+                )
+                for segment in segments
+            )
 
     if isinstance(left_expression, sympy.MatrixBase) or isinstance(
         right_expression, sympy.MatrixBase

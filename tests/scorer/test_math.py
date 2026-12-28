@@ -89,6 +89,38 @@ def test_assignment_target_matches_either_orientation(target: str) -> None:
     assert _score_answer("2", (target,)).status == "correct"
 
 
+@pytest.mark.parametrize(
+    "answer,target",
+    [
+        # The target is the middle segment of the chain (#7641).
+        (r"\boxed{2n^2+2n+n=2n^2+3n=n(2n+3)}", "2n^2+3n"),
+        (r"\boxed{2n^2+3n=n(2n+3)=2n(n+1)+n}", "n(2n+3)"),
+        (r"\boxed{2+3=5=10/2}", "5"),
+    ],
+)
+def test_equality_chain_matches_a_segment(answer: str, target: str) -> None:
+    # A boxed chain of equalities scores against any of its segments: every
+    # segment is claimed equal to every other.
+    assert _score_answer(answer, (target,)).status == "correct"
+
+
+@pytest.mark.parametrize(
+    "answer,target",
+    [
+        # A false chain does not match just because one segment equals the
+        # target: the segments are interchangeable only if the chain holds.
+        (r"\boxed{2n^2+2n+n=2n^2+4n=n(2n+4)}", "2n^2+3n"),
+        (r"\boxed{2+3=6=12/2}", "5"),
+        # A true chain with no segment equal to the target does not match.
+        (r"\boxed{2n^2+2n+n=2n^2+3n=n(2n+3)}", "2n^2+4n"),
+    ],
+)
+def test_equality_chain_without_a_matching_segment_is_incorrect(
+    answer: str, target: str
+) -> None:
+    assert _score_answer(answer, (target,)).status == "incorrect"
+
+
 async def test_math_scorer_uses_valid_target_alternative() -> None:
     scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
     state = simple_task_state(model_output=r"\boxed{42}")

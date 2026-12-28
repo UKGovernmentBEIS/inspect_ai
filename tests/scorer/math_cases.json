@@ -196,5 +196,35 @@
     "output": "\\frac{6\\sqrt{1789-240\\sqrt{21}}+8\\sqrt{1236-240\\sqrt{21}}}{5}",
     "target": "96-10\\sqrt{21}",
     "expected": "C"
+  },
+  {
+    "source": "equality chain",
+    "output": "\\boxed{2n^2+2n+n=2n^2+3n=n(2n+3)}",
+    "target": "2n^2+3n",
+    "expected": "C"
+  },
+  {
+    "source": "equality chain",
+    "output": "\\boxed{2n^2+3n=n(2n+3)=2n(n+1)+n}",
+    "target": "n(2n+3)",
+    "expected": "C"
+  },
+  {
+    "source": "equality chain",
+    "output": "\\boxed{2+3=5=10/2}",
+    "target": "5",
+    "expected": "C"
+  },
+  {
+    "source": "equality chain",
+    "output": "\\boxed{2n^2+2n+n=2n^2+4n=n(2n+4)}",
+    "target": "2n^2+3n",
+    "expected": "I"
+  },
+  {
+    "source": "equality chain",
+    "output": "\\boxed{2+3=6=12/2}",
+    "target": "5",
+    "expected": "I"
   }
 ]
