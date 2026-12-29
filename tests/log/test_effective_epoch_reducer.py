@@ -8,6 +8,8 @@ from inspect_ai.dataset import Sample
 from inspect_ai.log import (
     EffectiveEpochReducer,
     EvalLog,
+    EvalSampleReductions,
+    EvalSampleScore,
     effective_epoch_reducer,
     headline_metric,
     read_eval_log,
@@ -16,11 +18,18 @@ from inspect_ai.log import (
 from inspect_ai.scorer import (
     Metric,
     SampleScore,
+    Score,
+    Scorer,
+    Target,
+    aggregate,
     frequency,
+    grouped,
     mean,
     metric,
     precomputed_scores,
+    scorer,
 )
+from inspect_ai.solver import Generate, Solver, TaskState, solver
 
 
 def _score(
@@ -103,6 +112,38 @@ def test_reduction_per_result(
         ]
 
 
+@pytest.mark.parametrize("by_group", [False, True])
+def test_wrapped_metric_needs_reduction_evidence(
+    tmp_path: Path, by_group: bool
+) -> None:
+    path = tmp_path / "scores.json"
+    path.write_text('[{"id":"a","epoch":1,"value":{"k":1.0}}]')
+    task = Task(dataset=[Sample(id="a", input="x", metadata={"category": "test"})])
+    log = eval(task, model="mockllm/model", score=False)[0]
+    wrapped = aggregate("k", frequency())
+    if by_group:
+        wrapped = grouped(wrapped, "category")
+    scored = score(log, precomputed_scores(str(path), metrics=[wrapped]))
+    target = tmp_path / "result.json"
+    write_eval_log(scored, target)
+    header = read_eval_log(target, header_only=True)
+    assert header.results and header.reductions is None
+    row = header.results.scores[0]
+    assert effective_epoch_reducer(header, row) == EffectiveEpochReducer("unknown", 1)
+
+    header.reductions = []
+    assert effective_epoch_reducer(header, row) == EffectiveEpochReducer("unreduced", 1)
+    header.reductions = [
+        EvalSampleReductions(
+            scorer=row.scorer,
+            samples=[EvalSampleScore(sample_id="a", value={"k": 1.0})],
+        )
+    ]
+    assert effective_epoch_reducer(header, row) == EffectiveEpochReducer(
+        "reduced", 1, "mean"
+    )
+
+
 @pytest.mark.parametrize("raw", [False, True])
 def test_custom_metric_without_sibling(tmp_path: Path, raw: bool) -> None:
     @metric(name="epoch_test_metric", scores="unreduced" if raw else "auto")
@@ -157,7 +198,51 @@ def test_partial_reductions(tmp_path: Path) -> None:
     assert effective_epoch_reducer(log, row) == EffectiveEpochReducer("unknown", 5)
 
 
-def test_ambiguous_scorer_after_append(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "epochs,named,reverse",
+    [(1, False, False), (5, False, False), (5, False, True), (5, True, False)],
+)
+def test_two_appends_after_unscored_eval(
+    tmp_path: Path, epochs: int, named: bool, reverse: bool
+) -> None:
+    path = tmp_path / "scores.json"
+    path.write_text(
+        json.dumps(
+            [{"id": "a", "epoch": i, "value": i % 2} for i in range(1, epochs + 1)]
+        )
+    )
+    reduced = precomputed_scores(str(path), metrics=[mean()])
+    raw = precomputed_scores(str(path), metrics=[frequency()])
+    task = Task(
+        dataset=[Sample(id="a", input="x")],
+        epochs=epochs,
+        scorer=raw if reverse else reduced,
+    )
+    log = eval(task, model="mockllm/model", score=False)[0]
+    first, second = (reduced, raw) if reverse else (raw, reduced)
+    log = score(log, {"a": first} if named else first)
+    log = score(log, {"b": second} if named else second)
+    expected = [
+        EffectiveEpochReducer("unreduced", epochs),
+        EffectiveEpochReducer("reduced", epochs, "mean"),
+    ]
+    if reverse:
+        expected.reverse()
+    for suffix in ("eval", "json"):
+        target = tmp_path / f"result.{suffix}"
+        write_eval_log(log, target)
+        for header_only in (True, False):
+            result = read_eval_log(target, header_only=header_only)
+            assert result.results
+            before = result.model_dump_json()
+            assert [
+                effective_epoch_reducer(result, row) for row in result.results.scores
+            ] == expected
+            assert result.model_dump_json() == before
+
+
+@pytest.mark.parametrize("override", [False, True])
+def test_ambiguous_scorer_after_append(tmp_path: Path, override: bool) -> None:
     path = tmp_path / "scores.json"
     path.write_text('[{"id":"a","epoch":1,"value":1}]')
     task = Task(
@@ -165,14 +250,102 @@ def test_ambiguous_scorer_after_append(tmp_path: Path) -> None:
         scorer=precomputed_scores(str(path), metrics=[mean()]),
     )
     log = eval(task, model="mockllm/model", score=False)[0]
-    scored = score(log, precomputed_scores(str(path), metrics=[frequency()]))
+    if override:
+        scored = score(
+            log, precomputed_scores(str(path), metrics=[mean()]), metrics=[frequency()]
+        )
+    else:
+        scored = score(log, precomputed_scores(str(path), metrics=[frequency()]))
     assert scored.reductions == []
     target = tmp_path / "result.json"
     write_eval_log(scored, target)
     header = read_eval_log(target, header_only=True)
+    assert header.results and header.eval.scorers
+    row = header.results.scores[0]
+    planned, applied = header.eval.scorers
+    assert applied.options == row.params
+    assert (planned.options == row.params) == override
+    if not override:
+        assert effective_epoch_reducer(header, row) == EffectiveEpochReducer(
+            "unreduced", 1
+        )
+        row.params = {}
+    assert effective_epoch_reducer(header, row) == EffectiveEpochReducer("unknown", 1)
+    if override:
+        applied.options = {"scores": str(path)}
+        assert effective_epoch_reducer(header, row) == EffectiveEpochReducer(
+            "unknown", 1
+        )
+
+
+@solver
+def _supply_score(key: str) -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        state.scores = {key: Score(value=1)}
+        return state
+
+    return solve
+
+
+def test_reused_name_after_solver_score(tmp_path: Path) -> None:
+    task = Task(
+        dataset=[Sample(id="a", input="x")],
+        solver=_supply_score("precomputed_scores"),
+    )
+    log = eval(task, model="mockllm/model", score=False)[0]
+    path = tmp_path / "scores.json"
+    path.write_text("[]")
+    first = score(log, precomputed_scores(str(path)), metrics={"k": [frequency()]})
+    path.write_text('[{"id":"a","epoch":1,"value":1}]')
+    second = score(first, precomputed_scores(str(path)), metrics=[mean()])
+    target = tmp_path / "result.eval"
+    write_eval_log(second, target)
+    header = read_eval_log(target, header_only=True)
+    assert header.results
+    _, raw, reduced = header.results.scores
+    assert raw.name == "k" and raw.scorer == reduced.scorer
+    assert effective_epoch_reducer(header, raw) == EffectiveEpochReducer("unknown", 1)
+
+
+def test_solver_score_shadows_planned_scorer(tmp_path: Path) -> None:
+    @scorer(metrics=[frequency()])
+    def planned_frequency() -> Scorer:
+        async def run(state: TaskState, target: Target) -> Score:
+            raise AssertionError("The planned scorer should not run")
+
+        return run
+
+    task = Task(
+        dataset=[Sample(id="a", input="x")],
+        solver=_supply_score("solver_total"),
+        scorer={"solver_total": planned_frequency()},
+    )
+    log = eval(task, model="mockllm/model", score=False)[0]
+    target = tmp_path / "result.json"
+    write_eval_log(log, target)
+    header = read_eval_log(target, header_only=True)
     assert header.results
     row = header.results.scores[0]
+    assert set(row.metrics) == {"accuracy", "stderr"}
     assert effective_epoch_reducer(header, row) == EffectiveEpochReducer("unknown", 1)
+    row.metrics = {}
+    assert effective_epoch_reducer(header, row) == EffectiveEpochReducer("unknown", 1)
+    full = read_eval_log(target)
+    assert full.results and full.reductions
+    assert effective_epoch_reducer(
+        full, full.results.scores[0]
+    ) == EffectiveEpochReducer("reduced", 1, "mean")
+
+
+def test_conflicting_reduction_records(tmp_path: Path) -> None:
+    reduced = _score(tmp_path, [mean()])
+    raw = _score(tmp_path, [frequency()])
+    reduced.reductions, raw.reductions = raw.reductions, reduced.reductions
+    for log in (reduced, raw):
+        assert log.results
+        assert effective_epoch_reducer(
+            log, log.results.scores[0]
+        ) == EffectiveEpochReducer("unknown", 5)
 
 
 @pytest.mark.parametrize("keyed", [True, False])

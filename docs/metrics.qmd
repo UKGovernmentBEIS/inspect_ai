@@ -395,6 +395,8 @@ if headline is not None:
 
 The helper returns `kind="reduced"` with the reducer name (including an implicit `"mean"`), `"unreduced"` for raw scores, or `"unknown"` when the log lacks enough information. For example, a JSON header can omit the reduction records for a custom metric. Reading the full log can resolve that ambiguity. The epoch count is the configured number, even when some samples completed fewer epochs. The stored fields are unchanged.
 
+When appending scores from the same scorer more than once, give each pass a distinct name, for example `log = score(log, {"compiler_a": scorer})`. If a declared scorer never ran, generated names alone can be ambiguous. When a header lacks reduction records, the helper assumes that built-in metric names have their standard meaning. For `aggregate()` and `grouped()`, the wrapper name alone does not tell you which scores the metric received. If the result is `"unknown"`, try reading the full log.
+
 ### Built-in Reducers
 
 Inspect includes several built in reducers which are summarised below.

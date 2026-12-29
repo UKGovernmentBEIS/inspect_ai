@@ -1,6 +1,10 @@
 from typing import Literal, NamedTuple
 
-from inspect_ai._util.registry import is_registry_object, registry_info
+from inspect_ai._util.registry import (
+    is_registry_object,
+    registry_info,
+    registry_log_name,
+)
 from inspect_ai.scorer._metric import METRIC_SCORES
 
 from ._log import EvalLog, EvalScore, EvalScorer
@@ -51,21 +55,32 @@ def effective_epoch_reducer(log: EvalLog, score: EvalScore) -> EffectiveEpochRed
     except ValueError:
         return unknown
     selected = scorers[names.index(score.scorer)] if score.scorer in names else None
-    if selected is not None and selected.score_name is None:
-        used = {row.scorer for row in log.results.scores}
-        if any(
-            name not in used
-            and other.score_name is None
-            and other.name == selected.name
-            and other.metrics != selected.metrics
-            for name, other in zip(names, scorers, strict=True)
-        ):
-            return unknown
-
     rows = [row for row in log.results.scores if row.scorer == score.scorer]
     if any(
-        row is not score and row.name == score.name and row.reducer is None
+        row is not score
+        and (
+            row.params != score.params
+            or (row.name == score.name and row.reducer is None)
+        )
         for row in rows
+    ):
+        return unknown
+
+    if scorers and (selected is None or selected.score_name is None):
+        used = {row.scorer for row in log.results.scores}
+        if len(rows) > 1 or (selected is not None and not used.issuperset(names)):
+            matches = [s for s in scorers if _could_match(s, score)]
+            if matches and all(s.metrics == matches[0].metrics for s in matches):
+                selected = matches[0]
+            elif len(rows) > 1:
+                return unknown
+            else:
+                selected = None
+    if (
+        selected
+        and selected.options
+        and score.params
+        and selected.options != score.params
     ):
         return unknown
 
@@ -75,32 +90,55 @@ def effective_epoch_reducer(log: EvalLog, score: EvalScore) -> EffectiveEpochRed
 
     from ._recorders.eval import LazyList
 
+    mode = _builtin_unreduced(selected, score) if selected is not None else None
     mean_config = reducers is None or reducers == ["mean"]
     if log.reductions is not None and not isinstance(log.reductions, LazyList):
         records = [r.reducer for r in log.reductions if r.scorer == score.scorer]
         if records:
-            return mean if records == [None] and mean_config else unknown
+            return (
+                mean
+                if records == [None] and mean_config and mode is not True
+                else unknown
+            )
         if not log.reductions and len(rows) == len(log.results.scores):
-            return raw
+            return raw if mode is not False else unknown
 
-    mode = _builtin_unreduced(selected) if selected is not None else None
     if mode is True:
         return raw
     return mean if mode is False and mean_config else unknown
 
 
-def _builtin_unreduced(selected: EvalScorer) -> bool | None:
+def _could_match(scorer: EvalScorer, score: EvalScore) -> bool:
+    """Match possible generated names when unexecuted scorers shift the suffixes."""
+    if scorer.score_name is not None or not score.scorer.startswith(scorer.name):
+        return False
+    suffix = score.scorer[len(scorer.name) :]
+    if suffix and not suffix.isdecimal():
+        return False
+    return all(
+        key not in score.params or score.params[key] == value
+        for key, value in (scorer.options or {}).items()
+    )
+
+
+def _builtin_unreduced(selected: EvalScorer, score: EvalScore) -> bool | None:
     from inspect_ai._eval.score import _flatten_metric_definitions
     from inspect_ai.scorer import _metrics
     from inspect_ai.scorer._metrics.categorical import _frequency
 
+    definitions = _flatten_metric_definitions(selected.metrics or [])
+    declared = {registry_log_name(d.name) for d in definitions}
+    if not score.metrics or any(
+        (m.group or m.name) not in declared for m in score.metrics.values()
+    ):
+        return None
+
     builtin = {}
     for factory in [*vars(_metrics).values(), _frequency]:
+        if factory is _metrics.aggregate or factory is _metrics.grouped:
+            continue
         if is_registry_object(factory, "metric"):
             info = registry_info(factory)
             builtin[info.name] = info.metadata.get(METRIC_SCORES) == "unreduced"
-    modes = {
-        builtin.get(definition.name)
-        for definition in _flatten_metric_definitions(selected.metrics or [])
-    }
+    modes = {builtin.get(d.name) for d in definitions}
     return modes.pop() if len(modes) == 1 else None
