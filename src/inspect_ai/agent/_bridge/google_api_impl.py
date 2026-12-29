@@ -40,9 +40,11 @@ from inspect_ai.model._google_parts import (
     InlineMediaPart,
     InspectParts,
     NoContentPart,
+    ServerToolCallPart,
     TextPart,
     decode_base64,
     google_part,
+    is_gemini_only,
     is_gemini_thought,
     join_streamed_turns,
     mark_gemini_only,
@@ -1050,6 +1052,17 @@ def _first_call_reasoning(
     return ContentReasoning(reasoning=signature_text(signature), redacted=True)
 
 
+def _require_tool_name_support() -> None:
+    """A client can have a newer google-genai than the one that replays its history."""
+    from google.genai.types import ToolCall as GeminiToolCall
+
+    if "tool_name" not in GeminiToolCall.model_fields:
+        raise BridgePolicyError(
+            "invalid request field in bridged request (contents.parts.toolCall."
+            "toolName: the bridge's google-genai version doesn't support it)"
+        )
+
+
 def _model_content(parts: list[GooglePart]) -> InspectParts:
     """A model turn's content and calls, with what only Gemini can take back marked."""
     converted = parts_to_inspect_content(parts)
@@ -1080,11 +1093,15 @@ def _extract_model_parts(
         if isinstance(part, TextPart) and not part.thought:
             text, capsule = parse_content_with_reasoning(part.text)
             if capsule is not None:
-                if embedded_capsule is None:
+                if embedded_capsule is None and (
+                    for_google or not is_gemini_only(capsule)
+                ):
                     embedded_capsule, capsule_idx = capsule, len(model_parts)
                 part = replace(part, text=text) if text else NoContentPart()
             elif text == "(no content)":
                 part = NoContentPart()
+        if isinstance(part, ServerToolCallPart) and part.tool_name is not None:
+            _require_tool_name_support()
         model_parts.append(part)
 
     results = server_tool_results(model_parts)
@@ -1179,6 +1196,19 @@ def _image_part(image: ContentImage) -> dict[str, Any] | None:
     return {
         "inlineData": {"mimeType": mime_type, "data": base64.b64encode(data).decode()}
     }
+
+
+def _is_native_signature(reasoning: ContentReasoning) -> bool:
+    """Whether Gemini's reasoning is a signature as the `google` provider reads it.
+
+    Proxies such as OpenRouter and LiteLLM keep their own record of it with the
+    reasoning, and need that back.
+    """
+    return (
+        reasoning.redacted
+        and reasoning.signature is None
+        and (reasoning.internal is None or isinstance(reasoning.internal, dict))
+    )
 
 
 def _server_tool_parts(tool_use: ContentToolUse) -> list[Any]:
@@ -1297,6 +1327,10 @@ def gemini_response_from_output(
         think_tag = reasoning_to_think_tag(working_reasoning_block)
         first_call = next((i for i, p in enumerate(parts) if "functionCall" in p), None)
         if first_call is None:
+            if from_gemini and _is_native_signature(working_reasoning_block):
+                marked = working_reasoning_block.model_copy()
+                mark_gemini_only(marked)
+                think_tag = reasoning_to_think_tag(marked)
             # a signature with no content after it goes with the text before it
             if reasoning_pos == len(parts) and parts and "text" in parts[-1]:
                 reasoning_pos -= 1

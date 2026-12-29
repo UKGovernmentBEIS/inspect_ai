@@ -44,6 +44,7 @@ from inspect_ai.model._providers._google_reasoning import (
     GEMINI_FUNCTION_CALL_ID_KEY,
     GEMINI_FUNCTION_KEY,
 )
+from inspect_ai.model._reasoning import ReasoningCapsule
 from inspect_ai.tool._tool_call import ToolCall
 
 if TYPE_CHECKING:
@@ -114,6 +115,7 @@ class CodeExecutionResultPart(_SignedPart):
 class ServerToolCallPart(_SignedPart):
     id: str | None
     tool_type: str | None
+    tool_name: str | None
     args: dict[str, Any]
     wire: dict[str, JsonValue]
     """The part's JSON, which replay sends back."""
@@ -183,6 +185,7 @@ def google_part(part: "Part | Mapping[str, Any]") -> GooglePart:
             thought_signature=signature,
             id=_string(tool_call, "id"),
             tool_type=_string(tool_call, "tool_type"),
+            tool_name=_string(tool_call, "tool_name"),
             args=_dict(tool_call, "args") or {},
             wire=_wire(
                 part, "tool_call", ("id", "tool_type", "tool_name", "args"), signature
@@ -237,6 +240,7 @@ def google_part(part: "Part | Mapping[str, Any]") -> GooglePart:
 
 
 _THOUGHT_KEY = "gemini_thought"
+_MEDIA_SIGNATURE_KEY = "gemini_media_signature"
 
 
 def is_gemini_thought(content: Content) -> bool:
@@ -258,6 +262,10 @@ def mark_gemini_only(content: Content) -> None:
     }
 
 
+def is_gemini_only(content: Content | ReasoningCapsule) -> bool:
+    return isinstance(content.internal, dict) and _GEMINI_ONLY_KEY in content.internal
+
+
 def without_gemini_only_content(messages: list[ChatMessage]) -> list[ChatMessage]:
     """The messages without the content that `mark_gemini_only` marked.
 
@@ -268,11 +276,7 @@ def without_gemini_only_content(messages: list[ChatMessage]) -> list[ChatMessage
         if isinstance(message, ChatMessageAssistant) and isinstance(
             message.content, list
         ):
-            content = [
-                c
-                for c in message.content
-                if not (isinstance(c.internal, dict) and _GEMINI_ONLY_KEY in c.internal)
-            ]
+            content = [c for c in message.content if not is_gemini_only(c)]
             if len(content) != len(message.content):
                 message = edited_message(message, content=content or "")
         kept.append(message)
@@ -408,7 +412,7 @@ def parts_to_inspect_content(
     # the last thought, while a signature that arrives next is its own
     thought: ContentReasoning | None = None
 
-    def sign(signature: bytes | str) -> None:
+    def sign(signature: bytes | str) -> ContentReasoning:
         nonlocal thought
         if thought is None:
             signed = ContentReasoning(reasoning="")
@@ -419,6 +423,7 @@ def parts_to_inspect_content(
         signed.reasoning = signature_text(signature)
         signed.redacted = True
         thought = None
+        return signed
 
     for i, part in enumerate(parts):
         match part:
@@ -437,7 +442,9 @@ def parts_to_inspect_content(
                     logger.warning("Skipping file_data content in a Gemini response.")
                 elif (media := media_content(part)) is not None:
                     if part.thought_signature:
-                        sign(part.thought_signature)
+                        # Gemini rejects its image without it, so compaction keeps it
+                        signed = sign(part.thought_signature)
+                        signed.internal = {_MEDIA_SIGNATURE_KEY: True}
                     if isinstance(part, InlineMediaPart) and part.thought:
                         media.internal = {_THOUGHT_KEY: True}
                     content.append(media)

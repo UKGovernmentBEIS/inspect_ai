@@ -54,6 +54,7 @@ from inspect_ai.model._chat_message import (
     ChatMessageTool,
     ChatMessageUser,
 )
+from inspect_ai.model._google_parts import without_gemini_only_content
 from inspect_ai.model._message_ids import content_hash
 from inspect_ai.model._model import Model
 from inspect_ai.model._model_output import Logprob, Logprobs, ModelOutput, TopLogprob
@@ -1468,6 +1469,11 @@ _BRIDGED_TURNS: dict[str, list[types.Part]] = {
         types.Part(text="Here:", thought_signature=b"text"),
         _SIGNED_IMAGE,
     ],
+    "thought, signed text, signed image": [
+        types.Part(text="Hm.", thought=True),
+        types.Part(text="Here:", thought_signature=b"text"),
+        _SIGNED_IMAGE,
+    ],
     "code execution": [_CODE, _CODE_RESULT, types.Part(text="1")],
     "code execution in a thought": [
         _CODE.model_copy(update={"thought": True}),
@@ -1523,7 +1529,13 @@ async def test_gemini_turn_survives_the_bridge(turn: str, sdk_client: bool) -> N
     for part in wire["parts"]:
         base64.b64decode(part.get("thoughtSignature", ""), validate=True)
 
-    assert await _echoed_to_gemini(wire, sdk_client) == _BRIDGED_TURNS[turn]
+    # Gemini doesn't need its thoughts back
+    expected = [
+        part
+        for part in _BRIDGED_TURNS[turn]
+        if not part.thought or part.executable_code
+    ]
+    assert await _echoed_to_gemini(wire, sdk_client) == expected
 
 
 @pytest.mark.parametrize("keeps_ids", [True, False])
@@ -1641,20 +1653,24 @@ async def test_claude_takes_a_gemini_chat_the_bridge_reads(
         for m in input
         if isinstance(m, ChatMessageAssistant)
     ]
-    # the turn in a chat that the bridge sends to Claude itself
-    direct = messages_from_google_contents([content], None, for_google=False)[-1]
+    text = "".join(p.text or "" for p in parts if not p.thought)
+    calls = [p.function_call.id for p in parts if p.function_call]
     assert turns
     for message in turns:
-        assert message.text == direct.text
-        assert len(message.content) <= len(direct.content)
-        assert all(c in direct.content for c in message.content)
+        assert message.text.replace("\n", "") == text
+        assert [call.id for call in message.tool_calls or []] == calls
+        # a call's signature goes to every provider
+        if not calls:
+            assert all(isinstance(c, ContentText) for c in message.content)
         blocks = json.loads(json.dumps((await message_param(message))["content"]))
         assert {block["type"] for block in blocks} <= {"text", "tool_use"}
     if use in ("filter", "count"):
         [replayed] = [
             m for m in received["gemini"][-1] if isinstance(m, ChatMessageAssistant)
         ]
-        assert (await google_content(MagicMock(), replayed)).parts == parts
+        assert (await google_content(MagicMock(), replayed)).parts == [
+            part for part in parts if not part.thought or part.executable_code
+        ]
 
 
 @pytest.mark.parametrize("ids", [("s", "s"), (None, None)])
@@ -1704,6 +1720,78 @@ async def test_clearing_old_reasoning_keeps_an_images_signature() -> None:
         types.Part(text="Here:"),
         _SIGNED_IMAGE,
     ]
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_google_bridge_rejects_a_tool_name_the_host_cannot_send(
+    supported: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A client can have a newer google-genai than the bridge."""
+    from google.genai._common import BaseModel
+
+    class OldToolCall(BaseModel):
+        id: str | None = None
+        tool_type: str | None = None
+        args: dict[str, Any] | None = None
+
+    if not supported:
+        monkeypatch.setattr(types, "ToolCall", OldToolCall)
+    call, result = (
+        part.model_dump(mode="json", exclude_none=True, by_alias=True)
+        for part in _GEMINI_SEARCH
+    )
+    call["toolCall"]["toolName"] = "google_search"
+    contents = [{"role": "model", "parts": [call, result]}]
+
+    if not supported:
+        with pytest.raises(BridgePolicyError, match=r"toolCall\.toolName"):
+            messages_from_google_contents(contents, None)
+        # another provider doesn't get the search
+        messages_from_google_contents(contents, None, for_google=False)
+        return
+    [message] = messages_from_google_contents(contents, None)
+    assert isinstance(message.content, list)
+    [search] = message.content
+    assert '"toolName": "google_search"' in json.dumps(search.internal)
+
+
+async def test_clearing_old_reasoning_clears_openais_before_an_image() -> None:
+    from inspect_ai.model import CompactionEdit, get_model
+
+    image = ContentImage(image="data:image/png;base64,AAAA")
+    reasoning = ContentReasoning(reasoning="enc", signature="rs_1", redacted=True)
+    user = ChatMessageUser(content="Go.")
+    older = ChatMessageAssistant(content=[reasoning, image])
+    newer = ChatMessageAssistant(content="ok")
+    messages: list[ChatMessage] = [user, older, user, newer, user]
+    compacted, _ = await CompactionEdit(keep_thinking_turns=1).compact(
+        get_model("mockllm/model"), messages, []
+    )
+    assert compacted[1].content == [image]
+
+
+@pytest.mark.parametrize(
+    "reasoning",
+    [
+        ContentReasoning(
+            reasoning="c2ln", signature="reasoning-details://x", redacted=True
+        ),
+        ContentReasoning(
+            reasoning="c2ln", redacted=True, internal="thought_signatures"
+        ),
+    ],
+    ids=["OpenRouter", "LiteLLM"],
+)
+def test_a_proxys_gemini_signature_goes_back_to_the_proxy(
+    reasoning: ContentReasoning,
+) -> None:
+    output = ModelOutput.from_content("google/gemini-3-pro", "")
+    output.message.content = [reasoning, ContentText(text="Hi")]
+    response = gemini_response_from_output(output, "model", from_gemini=True)
+    content = response["candidates"][0]["content"]
+    [reply] = messages_from_google_contents([content], None, for_google=False)
+    [kept] = without_gemini_only_content([reply])
+    assert kept.content == output.message.content
 
 
 async def test_google_bridge_keeps_a_signature_after_the_text() -> None:

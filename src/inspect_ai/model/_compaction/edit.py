@@ -1,11 +1,9 @@
-from itertools import zip_longest
 from typing import Any, Literal, cast
 
 from typing_extensions import override
 
 from inspect_ai._util.content import (
     Content,
-    ContentImage,
     ContentReasoning,
     ContentText,
     ContentToolUse,
@@ -267,17 +265,13 @@ def _clear_reasoning(msg: ChatMessageAssistant) -> ChatMessageAssistant:
     as a positional anchor that links a function_call to the thought_signature
     Gemini's verifier requires on the next turn. Stripping the anchor would
     orphan the matching tool call and break replay with 400 INVALID_ARGUMENT.
-    Gemini requires the signature of an image it made too, which is the redacted
-    reasoning directly before the image.
     """
     if isinstance(msg.content, str):
         return msg  # No reasoning in string content
     new_content = [
         c
-        for c, following in zip_longest(msg.content, msg.content[1:])
-        if not isinstance(c, ContentReasoning)
-        or _is_replay_anchor(c)
-        or (c.redacted and isinstance(following, ContentImage))
+        for c in msg.content
+        if not isinstance(c, ContentReasoning) or _is_replay_anchor(c)
     ]
     if not new_content:
         return edited_message(msg, content="")
@@ -290,10 +284,12 @@ def _is_replay_anchor(content: ContentReasoning) -> bool:
     Provider-specific keys this recognizes:
     - ``gemini_function_call_id`` (Google): redacted reasoning that anchors a
       function_call to its thought_signature for next-turn replay.
+    - ``gemini_media_signature`` (Google): redacted reasoning that is the
+      signature of the image after it, which Gemini requires back.
     """
-    return (
-        isinstance(content.internal, dict)
-        and "gemini_function_call_id" in content.internal
+    return isinstance(content.internal, dict) and (
+        "gemini_function_call_id" in content.internal
+        or "gemini_media_signature" in content.internal
     )
 
 

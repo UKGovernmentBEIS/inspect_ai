@@ -1365,7 +1365,9 @@ def test_pairing_searches_that_share_an_id_is_linear() -> None:
         nonlocal comparisons
         search = "GOOGLE_SEARCH_WEB"
         calls = [
-            ServerToolCallPart(id=CountedId("a"), tool_type=search, args={}, wire={})
+            ServerToolCallPart(
+                id=CountedId("a"), tool_type=search, tool_name=None, args={}, wire={}
+            )
             for _ in range(n)
         ]
         responses = [
