@@ -54,6 +54,7 @@ class FakeGitHub:
         self.releases: dict[str, dict[str, bool]] = {}
         self.manifests: dict[str, str] = {}  # tag -> manifest version
         self.on_main: set[str] = set()
+        self.branch_name = BRANCH  # differs once BRANCH has been renamed
         self.branch_head = "c" * 40
         self.runs: dict[str, list[int]] = {}  # workflow -> run ids on branch_head
         self.fail: Callable[[Sequence[str]], bool] = lambda args: False
@@ -109,7 +110,9 @@ class FakeGitHub:
                     raise not_found
                 return json.dumps({"tag_name": self.latest})
             if path.endswith(f"/branches/{BRANCH}"):
-                return self.branch_head + "\n"
+                fields = {".name": self.branch_name, ".commit.sha": self.branch_head}
+                query = args[args.index("--jq") + 1]
+                return "".join(f"{fields[f]}\n" for f in query.split(", "))
         if args[:3] == ["gh", "run", "list"]:
             workflow = args[args.index("--workflow") + 1]
             if workflow == "release.yml":
@@ -603,6 +606,14 @@ def test_missing_release_branch_dispatches_nothing() -> None:
     assert _dispatch(gh) == []
 
 
+def test_renamed_release_branch_dispatches_nothing() -> None:
+    # GitHub answers a lookup of the old name with the renamed branch.
+    gh = FakeGitHub()
+    gh.branch_name = "renamed"
+    assert _dispatch(gh) == []
+    assert len(gh.calls) == 1
+
+
 @pytest.mark.parametrize(
     "stderr,status",
     [
@@ -629,7 +640,8 @@ def test_only_a_missing_release_branch_is_nothing_to_dispatch(
         )
         == status
     )
-    assert len(gh.calls) == 1
+    (call,) = gh.calls
+    assert call[:3] == ["gh", "api", f"repos/{GH_REPO}/branches/{BRANCH}"]
     captured = capsys.readouterr()
     if status == 0:
         assert f"No branch {BRANCH}" in captured.out
@@ -958,7 +970,8 @@ def test_release_pr_check_dispatch_does_not_depend_on_this_run_changing_the_bran
     steps = _load(".github/workflows/release.yml")["jobs"]["release-please"]["steps"]
     dispatch = next(s for s in steps if s.get("name") == "Run checks on the release PR")
     assert dispatch["if"] == "${{ !inputs.tag }}"
-    assert "dispatch-checks" in dispatch["run"]
+    assert '--repo "$GITHUB_REPOSITORY"' in dispatch["run"]
+    assert 'dispatch-checks --branch "$RELEASE_BRANCH"' in dispatch["run"]
 
 
 PYPI_PUBLISH = "pypa/gh-action-pypi-publish@"
