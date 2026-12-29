@@ -25,6 +25,7 @@ from inspect_ai import (
 from inspect_ai._control.cancel import drain_task
 from inspect_ai._control.eval_state import get_eval_state
 from inspect_ai._util.file import local_path
+from inspect_ai._util.log_layout import check_checkpoint_path
 from inspect_ai.dataset import Sample
 from inspect_ai.event import InfoEvent
 from inspect_ai.log import (
@@ -179,11 +180,29 @@ def test_checkpoints_dir_holding_double_colon_is_refused(tmp_path: Path) -> None
     """A local checkpoints dir holding ``::`` (a chained URL to fsspec) is refused.
 
     That includes a relative location resolved under a ``::`` directory.
+    The dir is derived as usual; the run refuses it before using storage.
     """
-    with pytest.raises(ValueError, match="holds '::'"):
-        eval_checkpoints_dir("/logs/x.eval", "ckpts", str(tmp_path / "a::b"))
-    with pytest.raises(ValueError, match="holds '::'"):
-        eval_checkpoints_dir(str(tmp_path / "a::b" / "x.eval"), None)
+    for path in [
+        eval_checkpoints_dir("/logs/x.eval", "ckpts", str(tmp_path / "a::b")),
+        eval_checkpoints_dir(str(tmp_path / "a::b" / "x.eval"), None),
+    ]:
+        with pytest.raises(ValueError, match="holds '::'"):
+            check_checkpoint_path(path, "Checkpoints dir")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file names are bytes")
+def test_undecodable_escapes_in_a_file_uri_log_name_stay_distinct() -> None:
+    """Under a ``file://`` override, ``%FE`` and ``%FF`` keep distinct names.
+
+    The name is decoded to the filesystem's bytes, not with replacement
+    characters.
+    """
+    root = Path(os.path.abspath(os.sep)).as_uri()
+    fe = _ckpt(f"{root}logs/a%FE.eval", "file:///ckpts")
+    ff = _ckpt(f"{root}logs/a%FF.eval", "file:///ckpts")
+    assert fe != ff
+    assert os.fsencode(fe.name) == b"a\xfe.checkpoints"
+    assert os.fsencode(ff.name) == b"a\xff.checkpoints"
 
 
 @pytest.mark.parametrize("name", ["Q#1", "pct%41", "a?b"])
@@ -805,6 +824,25 @@ async def test_relative_location_under_double_colon_dir_fails_before_the_solver(
     assert log.status == "error"
     assert log.error is not None and "holds '::'" in log.error.message
     assert not attempts_file.exists()
+
+
+async def test_preview_with_a_double_colon_location_returns_as_on_main(
+    tmp_path: Path,
+) -> None:
+    """A preview (``run_samples=False``) with a ``::`` location returns its usual log.
+
+    It uses no checkpoint storage, so the ``::`` refusal does not apply.
+    """
+    (log,) = await eval_async(
+        _checkpoint_store_task(
+            str(tmp_path / "attempts.txt"), ["s"], [], str(tmp_path / "a::b")
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        run_samples=False,
+    )
+    assert log.status == "started"
+    assert log.error is None
 
 
 async def test_relative_location_stays_put_when_a_solver_changes_directory(

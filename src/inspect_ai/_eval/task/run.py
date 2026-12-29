@@ -88,6 +88,7 @@ from inspect_ai._util.exception import (
     TerminateTaskError,
 )
 from inspect_ai._util.json import to_json_str_safe
+from inspect_ai._util.log_layout import check_checkpoint_path
 from inspect_ai._util.notgiven import NOT_GIVEN
 from inspect_ai._util.registry import (
     has_registry_params,
@@ -1377,10 +1378,12 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
         and eval_checkpoints_dir is not None
     ):
         try:
+            check_checkpoint_path(eval_checkpoints_dir, "Checkpoints dir")
             prior_checkpoints_dir = eval_checkpoints_dir_from_config(
                 sample_source.prior_log_location, checkpoint, eval_checkpoint, eval_wd
             )
             if prior_checkpoints_dir is not None:
+                check_checkpoint_path(prior_checkpoints_dir, "Checkpoints dir")
                 await copy_resume_payloads(
                     source_eval_dir=prior_checkpoints_dir,
                     destination_eval_dir=eval_checkpoints_dir,
@@ -1566,6 +1569,9 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                 return await logger.log_finish(
                     "started", stats, total_samples=total_samples
                 )
+
+            if eval_checkpoints_dir is not None:
+                check_checkpoint_path(eval_checkpoints_dir, "Checkpoints dir")
 
             sample_semaphore = create_sample_semaphore(
                 config,
