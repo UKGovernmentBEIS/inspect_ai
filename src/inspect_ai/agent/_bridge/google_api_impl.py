@@ -1312,14 +1312,14 @@ def gemini_response_from_output(
                     append_calls(ids.index(call_id) + 1)
                 elif not c.redacted or not c.reasoning or call_id is not None:
                     pass
+                elif is_media_signature(c) and not isinstance(following, ContentImage):
+                    pass  # a filter removed its image
                 elif (
                     signed_in_place
                     and c is not working_reasoning_block
                     and isinstance(following, (ContentText, ContentImage))
                 ):
-                    # not one left by an image that a filter removed
-                    if isinstance(following, ContentImage) or not is_media_signature(c):
-                        part_signature = c.reasoning
+                    part_signature = c.reasoning
                 elif not has_calls:
                     working_reasoning_block = c
                     reasoning_pos = len(parts)

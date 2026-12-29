@@ -2260,10 +2260,19 @@ async def test_a_cached_image_reply_keeps_every_signature() -> None:
     assert (await google_content(MagicMock(), echoed)).parts == parts
 
 
-async def test_a_removed_images_signature_goes_on_no_text() -> None:
+@pytest.mark.parametrize(
+    "rest",
+    [
+        [types.Part(text="Hi"), _SIGNED_IMAGE],
+        [_CODE, _CODE_RESULT, _SIGNED_TEXT, _SIGNED_IMAGE],
+    ],
+    ids=["text", "code"],
+)
+async def test_a_removed_images_signature_goes_on_no_other_part(
+    rest: list[types.Part],
+) -> None:
     """A response filter can remove an image and leave its signature."""
-    unsigned = types.Part(text="Hi")
-    output = _gemini_output(_SIGNED_IMAGE, unsigned, _SIGNED_IMAGE)
+    output = _gemini_output(_SIGNED_IMAGE, *rest)
     assert isinstance(output.message.content, list)
     first = next(
         i for i, c in enumerate(output.message.content) if isinstance(c, ContentImage)
@@ -2273,4 +2282,4 @@ async def test_a_removed_images_signature_goes_on_no_text() -> None:
     [echoed] = messages_from_google_contents([wire["candidates"][0]["content"]], None)
     assert isinstance(echoed, ChatMessageAssistant)
     replayed = (await google_content(MagicMock(), echoed)).parts
-    assert replayed == [unsigned, _SIGNED_IMAGE]
+    assert replayed == rest
