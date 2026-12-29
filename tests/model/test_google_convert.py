@@ -1143,7 +1143,11 @@ async def test_only_the_bridge_skips_audio(caplog: pytest.LogCaptureFixture) -> 
     audio = Part(inline_data=Blob(mime_type="audio/wav", data=b"RIFF"))
     for reader in ("provider", "convert"):
         assert (await _read_model_turn(reader, [audio])).content == [
-            ContentAudio(audio="data:audio/wav;base64,UklGRg==", format="wav")
+            ContentAudio(
+                audio="data:audio/wav;base64,UklGRg==",
+                format="wav",
+                internal={"gemini_thought": False},
+            )
         ]
     assert caplog.text == ""
 

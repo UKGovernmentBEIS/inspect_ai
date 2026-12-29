@@ -2249,7 +2249,7 @@ async def test_a_call_a_filter_adds_to_an_image_reply_is_unsigned() -> None:
 
 
 @pytest.mark.parametrize("signed", ["draft", "final", "call", "none"])
-def test_an_image_without_its_own_signature_is_not_sent(signed: str) -> None:
+def test_an_image_that_may_be_a_draft_is_not_sent(signed: str) -> None:
     """A cached reply can have a draft image stored like a final one.
 
     Older versions also stored the final image's signature with the thought before
@@ -2273,6 +2273,31 @@ def test_an_image_without_its_own_signature_is_not_sent(signed: str) -> None:
     parts = response["candidates"][0]["content"]["parts"]
     assert not any("inlineData" in part for part in parts)
     assert response["text"] == "Done"
+
+
+@pytest.mark.parametrize(
+    "turn",
+    [
+        [_CODE, _CODE_RESULT, types.Part(inline_data=_PNG), _SIGNED_TEXT],
+        [types.Part(text="Here:"), types.Part(inline_data=_PNG)],
+    ],
+    ids=["plot from code", "text, image"],
+)
+async def test_an_image_gemini_does_not_sign_is_sent(turn: list[types.Part]) -> None:
+    wire = gemini_response_from_output(_gemini_output(*turn), "model", from_gemini=True)
+    assert await _echoed_to_gemini(wire["candidates"][0]["content"]) == turn
+
+
+def test_a_call_keeps_its_tag_when_a_filter_removes_the_image() -> None:
+    """The tag has the call's signature, for a client that drops it from the call."""
+    output = _gemini_output(_SIGNED_IMAGE, _call_with_id(signed=True))
+    assert isinstance(output.message.content, list)
+    output.message.content = [
+        c for c in output.message.content if not isinstance(c, ContentImage)
+    ]
+    response = gemini_response_from_output(output, "model", from_gemini=True)
+    tag, call = response["candidates"][0]["content"]["parts"]
+    assert tag["text"].startswith("<think") and "functionCall" in call
 
 
 async def test_gemini_cli_keeps_an_image_turn_with_a_call_whole() -> None:

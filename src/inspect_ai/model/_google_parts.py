@@ -249,7 +249,18 @@ def is_gemini_thought(content: Content) -> bool:
 
     Gemini rejects it as an unsigned image if replay doesn't mark it as a thought.
     """
-    return isinstance(content.internal, dict) and _THOUGHT_KEY in content.internal
+    return (
+        isinstance(content.internal, dict)
+        and content.internal.get(_THOUGHT_KEY) is True
+    )
+
+
+def may_be_unmarked_draft(content: Content) -> bool:
+    """Whether media in a Gemini reply doesn't say if it is from a thought.
+
+    Older versions, which can have cached the reply, didn't store that.
+    """
+    return not (isinstance(content.internal, dict) and _THOUGHT_KEY in content.internal)
 
 
 _GEMINI_ONLY_KEY = "gemini_only"
@@ -530,8 +541,8 @@ def parts_to_inspect_content(
                         # Gemini rejects its image without it, so compaction keeps it
                         signed = sign(part.thought_signature)
                         signed.internal = {_MEDIA_SIGNATURE_KEY: True}
-                    if isinstance(part, InlineMediaPart) and part.thought:
-                        media.internal = {_THOUGHT_KEY: True}
+                    if isinstance(part, InlineMediaPart):
+                        media.internal = {_THOUGHT_KEY: part.thought}
                     content.append(media)
                     thought = None
 

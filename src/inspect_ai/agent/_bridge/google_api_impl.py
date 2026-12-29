@@ -50,6 +50,7 @@ from inspect_ai.model._google_parts import (
     join_streamed_turns,
     mark_gemini_only,
     mark_turn_gemini_only,
+    may_be_unmarked_draft,
     media_content,
     parts_to_inspect_content,
     server_tool_results,
@@ -1254,9 +1255,9 @@ def gemini_response_from_output(
     with the call and its response.
 
     In a response with an image Gemini signed, each text, image and call has its
-    own signature instead, which Gemini requires back. Unsigned images `from_gemini`
-    are left out: a reply cached by an older version doesn't say which are drafts.
-    A Gemini server tool call is the parts Gemini sent.
+    own signature instead, which Gemini requires back. Images `from_gemini` that may
+    be drafts are left out (`may_be_unmarked_draft`). A Gemini server tool call is
+    the parts Gemini sent.
     Thoughts are left out. So is content with no Gemini form, with a warning.
     """
     parts: list[dict[str, Any]] = []
@@ -1321,9 +1322,8 @@ def gemini_response_from_output(
                 signature, part_signature = part_signature, None
                 if is_gemini_thought(c):
                     continue
-                if from_gemini and signature is None:
-                    # it can be a draft from a reply cached by an older version
-                    _warn_not_sent(c, "it has no Gemini signature")
+                if from_gemini and may_be_unmarked_draft(c):
+                    _warn_not_sent(c, "it may be a draft, from an older cached reply")
                     continue
                 if (image := _image_part(c)) is None:
                     continue
@@ -1359,7 +1359,9 @@ def gemini_response_from_output(
             reasoning_pos = first_call
         # a client that keeps an image's signature keeps the call's, and Gemini CLI
         # would join the tag to a signed text before it
-        if first_call is None or not signed_in_place:
+        if first_call is None or not any(
+            "inlineData" in p and "thoughtSignature" in p for p in parts
+        ):
             parts.insert(reasoning_pos, {"text": think_tag})
 
     if not parts:
