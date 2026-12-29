@@ -53,6 +53,7 @@ from .._chat_message import ChatMessage, ChatMessageTool
 from .._generate_config import GenerateConfig
 from .._model import ModelAPI, RetryDecision
 from .._model_call import ModelCall, as_error_response
+from .._model_info import strip_service_prefix
 from .._model_output import ChatCompletionChoice, ModelOutput
 from .._openai import (
     OpenAIResponseError,
@@ -435,7 +436,7 @@ class OpenAICompatibleAPI(ModelAPI):
 
     def service_model_name(self) -> str:
         """Model name without any service prefix."""
-        return self.model_name.replace(f"{self.service}/", "", 1)
+        return strip_service_prefix(self.model_name, self.service)
 
     def canonical_name(self) -> str:
         """Canonical model name for model info database lookup.

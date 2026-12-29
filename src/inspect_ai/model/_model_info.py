@@ -277,6 +277,11 @@ def _lookup_in_db(name: str, db: dict[str, ModelInfo]) -> ModelInfo | None:
     return _fuzzy_match(name, db)
 
 
+def strip_service_prefix(model_name: str, service: str) -> str:
+    """Remove the first `service/` from a model name, as OpenAI-compatible providers do."""
+    return model_name.replace(f"{service}/", "", 1)
+
+
 def _strict_db_key(name: str) -> str | None:
     """The database key for `name` by exact or case-insensitive match.
 
@@ -393,9 +398,9 @@ def _resolve_model_info(
     # This handles cases where the model name needs provider-specific canonicalization
     try:
         if model.startswith("sglang/"):
-            # creating an SGLang model can start a server, and its canonical
-            # name is the name without the provider
-            name = model.removeprefix("sglang/")
+            # creating an SGLang model can start a server, so derive its
+            # canonical name from the string
+            name = strip_service_prefix(model.removeprefix("sglang/"), "SGLang")
         else:
             resolved = get_model(model, api_key=MODEL_INFO_LOOKUP_API_KEY)
             name = resolved.canonical_name()

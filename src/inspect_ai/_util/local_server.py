@@ -444,10 +444,10 @@ def start_local_server(
         for key, value in server_args.items():
             # Convert Python style args (underscore) to CLI style (dash)
             cli_key = _server_arg_to_cli_key(key)
-            if cli_key == "api-key":
+            if cli_key.partition("=")[0] == "api-key":
                 # base_cmd already has the key that requests are sent with
                 logger.warning(
-                    f"Ignoring '{key}' in the {server_type} server args. "
+                    f"Ignoring '{key.partition('=')[0]}' in the {server_type} server args. "
                     "To set the server's key, pass '-M api_key=...'."
                 )
                 continue
