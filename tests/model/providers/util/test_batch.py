@@ -1164,8 +1164,11 @@ class TestBatcher:
             # Should fail after configured number of failures
             assert exc_raised is not None
 
-            # Should fail relatively quickly based on tick timing
-            assert elapsed < 0.5  # Should fail within reasonable time
+            # Should fail after 2 checks, not the default 1000. Nominal is
+            # ~15ms; a loaded runner has stalled it to ~2.4s. 1000 checks take
+            # at least 6s (5ms tick + 1ms check each), so this bound still
+            # catches the failure limit being ignored.
+            assert elapsed < 5.0
 
         await self._run_with_task_group(test_logic)
 
@@ -1285,7 +1288,9 @@ async def test_batcher_lone_header_set_sent_after_send_delay() -> None:
         (a_prompts, _, _), (b_prompts, _, b_created) = batcher.created
         assert len(a_prompts) == 10
         assert b_prompts == ["b"]
-        assert b_created - start < send_delay + 0.5
+        # Generous for stalls on a loaded runner; still catches a wait for
+        # the 15s default send_delay.
+        assert b_created - start < send_delay + 5.0
 
     await _run_in_background_group(test_logic)
 

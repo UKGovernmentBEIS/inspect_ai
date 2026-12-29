@@ -973,11 +973,14 @@ class TestGetModelInputTokens:
         assert info.reasoning is True
         assert info.reasoning_effort_default == "high"
 
-    def test_gemini_helium(self) -> None:
-        """Gemini Helium resolves to its own entry (1M context, 64K output)."""
-        model = get_model("google/gemini-helium", api_key="test-key")
+    @pytest.mark.parametrize(
+        "model_name", ["google/gemini-helium", "google/gemini-4-helium"]
+    )
+    def test_gemini_helium(self, model_name: str) -> None:
+        """Gemini Helium (and gemini-4-helium alias) resolves to its own entry."""
+        model = get_model(model_name, api_key="test-key")
         assert get_model_input_tokens(model) == 1_048_576
-        info = get_model_info("google/gemini-helium")
+        info = get_model_info(model_name)
         assert info is not None
         assert info.model == "Gemini Helium"
         assert str(info.release_date) == "2026-12-18"

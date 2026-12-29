@@ -98,6 +98,7 @@ from .util import (
     client_request_object,
     client_request_string,
     client_tool_options,
+    drop_client_extra_body_for_google,
     eval_tool_options,
     narrow_max_uses,
     relax_tool_choice_for_withheld,
@@ -181,6 +182,7 @@ async def inspect_anthropic_api_request_impl(
         clear_generation_params(config)
     withhold_client_request_settings(bridge, config, _eval_request_settings(model))
     validate_client_config(config)
+    drop_client_extra_body_for_google(model, config)
     config.extra_headers = headers
     # Hoist the request's `system` value into leading system messages, ONE PER
     # ANTHROPIC BLOCK. Block boundaries are load-bearing: the API consumes a
@@ -742,7 +744,9 @@ def content_block_to_contents(
             if isinstance(c, str):
                 return [ContentText(text=c)]
             else:
-                return content_block_to_contents(list(c)[0])
+                return [
+                    content for item in c for content in content_block_to_contents(item)
+                ]
         else:
             raise RuntimeError(f"Unsupported document source type: {source['type']}")
     else:

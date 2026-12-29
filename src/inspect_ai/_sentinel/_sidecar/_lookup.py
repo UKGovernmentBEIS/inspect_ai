@@ -61,10 +61,15 @@ class SidecarNotJudgedError(RuntimeError):
     """An agent call came back as an error, and the sidecar says it couldn't judge it."""
 
 
+class UnfinishedCallError(RuntimeError):
+    """A model call through a sidecar that Inspect can't finish: one a sentinel paused for a person whose later request can't be fetched or sent again, or one whose reply the provider continued in a further request and the sidecar changed or refused."""
+
+
 SAMPLE_FAILURES: tuple[type[Exception], ...] = (
     SampleRefusedError,
     SidecarNotJudgedError,
     SentinelProxyError,
+    UnfinishedCallError,
 )
 """The errors a call through a sidecar raises to fail its sample, which a sandbox-bridged agent must not be handed as a provider's error to retry."""
 
@@ -167,6 +172,7 @@ async def request_result(received: ReceivedCall, replied: bool) -> Looked:
     # be read raises again when the call is asked about again, as a refusal
     # handler does when nothing was kept
     await record_unasked_usage(received)
+    _forget_if_asked_before(received, looked)
     received.looked = looked
     received.judgment = looked.judgment
     record_judging_time(received, looked.judging_time, looked.restarts_found)
@@ -174,6 +180,26 @@ async def request_result(received: ReceivedCall, replied: bool) -> Looked:
         _not_yet_recorded(received, looked.judging_usage, looked.restarts_found)
     )
     return looked
+
+
+def _forget_if_asked_before(received: ReceivedCall, looked: Looked) -> None:
+    # The sidecar says what it decided of a call's latest request, and the
+    # request Inspect sent after it last asked may never have reached the
+    # sidecar, as when its connection failed. This answer is then of the
+    # request the last one was of, at the time the sidecar gives for it, and
+    # takes its place: one request has one set of reports and is timed once.
+    # A sidecar that gives no times can't be told so, and each of its answers
+    # is kept.
+    if not received.earlier:
+        return
+    before = received.earlier[-1]
+    if (
+        before.request_id == received.request_id
+        and before.looked.request_received is not None
+        and before.looked.request_received == looked.request_received
+    ):
+        received.earlier.pop()
+        received.earlier_judging = max(received.earlier_judging - before.judging, 0.0)
 
 
 async def ask_request_result(
@@ -248,6 +274,12 @@ def settle_usage(
             if answer.result.get("state") == "judging":
                 note_usage_incomplete(request_id, STILL_JUDGING)
             return
+    _note_usage_unknown(received, request_id, reason)
+
+
+def _note_usage_unknown(received: ReceivedCall, request_id: str, reason: str) -> None:
+    # what was recorded for the id before is kept, and may not be all of it;
+    # with nothing recorded, the usage reads as unknown rather than none
     if any(recorded == request_id for _, recorded in received.usage_recorded):
         note_usage_incomplete(request_id, reason)
     else:
@@ -350,7 +382,7 @@ def _usage_since(now: ModelUsage, before: ModelUsage) -> ModelUsage | None:
 async def record_unasked_usage(received: ReceivedCall) -> None:
     """Record the judging usage of each earlier attempt at the call that Inspect retried without asking the sidecar about it.
 
-    Each was sent under its own request id, and the sidecar may have judged its request with its own models before the provider failed. Only the usage is asked for, without waiting: the attempt's outcome was the error Inspect retried. An answer that can't be had is noted in the transcript, as the usage is then unknown rather than none, and so is an attempt the sidecar is still judging, whose usage so far is recorded and may be incomplete. Each id is dropped once its usage is recorded or noted, and not before, so an answer that can't be read raises again when asked again, and nothing is recorded twice.
+    Each was sent under its own request id, and the sidecar may have judged its request with its own models before the provider failed. Only the usage is asked for, without waiting: the attempt's outcome was the error Inspect retried. An answer that can't be had is noted in the transcript, as the usage is then unknown rather than none, or incomplete where some was recorded for the id before, and so is an attempt the sidecar is still judging, whose usage so far is recorded and may be incomplete. Each id is dropped once its usage is recorded or noted, and not before, so an answer that can't be read raises again when asked again, and nothing is recorded twice.
 
     Raises:
         ValueError: If an attempt's judging usage isn't one this Inspect can read.
@@ -365,14 +397,22 @@ async def record_unasked_usage(received: ReceivedCall) -> None:
         while received.unasked:
             request_id = received.unasked[0]
             try:
-                result = (await ask_request_result(received, request_id)).result
+                answer = await ask_request_result(received, request_id)
             except SidecarCallError as ex:
                 reason = str(ex)
             else:
+                result = answer.result
                 records = result.get("records")
                 if records == "held":
+                    # Only what the sidecar has billed for the id since
+                    # Inspect last asked about it: an attempt whose provider's
+                    # code sent a further request was asked about before that
+                    # request (`judged_before_next_request`).
+                    used = parse_judging_usage(result.get("judging_usage")) or None
                     record_judging_usage(
-                        parse_judging_usage(result.get("judging_usage")) or None
+                        _not_yet_recorded(
+                            received, used, answer.restarts_found, request_id
+                        )
                     )
                     received.unasked.pop(0)
                     # the sidecar is still judging an attempt Inspect gave up
@@ -382,7 +422,7 @@ async def record_unasked_usage(received: ReceivedCall) -> None:
                         note_usage_incomplete(request_id, STILL_JUDGING)
                     continue
                 reason = f"the sidecar's records are {records}"
-            note_usage_unavailable(request_id, reason)
+            _note_usage_unknown(received, request_id, reason)
             received.unasked.pop(0)
 
 
