@@ -423,9 +423,12 @@ def generate_config_dict(config: GenerateConfig) -> dict[str, Any]:
 def _redact_extra_body_for_log(extra_body: dict[str, Any]) -> dict[str, Any]:
     """Return `extra_body` with credentials in `webhook_config.uris` redacted."""
     webhook_config = extra_body.get("webhook_config")
-    if not isinstance(webhook_config, dict):
+    if isinstance(webhook_config, dict):
+        uris = webhook_config.get("uris")
+    elif isinstance(webhook_config, BaseModel):
+        uris = getattr(webhook_config, "uris", None)
+    else:
         return extra_body
-    uris = webhook_config.get("uris")
     if not isinstance(uris, (list, tuple)):
         return extra_body
     new_uris_list = [redact_url(u) if isinstance(u, str) else u for u in uris]
@@ -434,7 +437,12 @@ def _redact_extra_body_for_log(extra_body: dict[str, Any]) -> dict[str, Any]:
     )
     if new_uris == uris:
         return extra_body
-    return {**extra_body, "webhook_config": {**webhook_config, "uris": new_uris}}
+    redacted_webhook: Any = (
+        {**webhook_config, "uris": new_uris}
+        if isinstance(webhook_config, dict)
+        else webhook_config.model_copy(update={"uris": new_uris})
+    )
+    return {**extra_body, "webhook_config": redacted_webhook}
 
 
 def generate_config_for_log(config: GenerateConfig) -> GenerateConfig:

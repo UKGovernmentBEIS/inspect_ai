@@ -80,11 +80,20 @@ def test_anthropic_remote_mcp() -> None:
 @skip_if_no_google
 @pytest.mark.flaky  # deepwiki sometimes causes this to fail with rate limit errors
 def test_google_remote_mcp() -> None:
-    check_remote_mcp("google/gemini-3.1-flash-lite")
+    check_remote_mcp(
+        "google/gemini-3.1-flash-lite",
+        model_args={"interactions_api": True},
+    )
 
 
+@pytest.mark.parametrize(
+    "extra_args",
+    [{}, {"interactions_api": False}, {"interactions_store": True}],
+    ids=["unset", "false", "auto-store"],
+)
 def test_google_remote_mcp_disabled_without_interactions(
     monkeypatch: pytest.MonkeyPatch,
+    extra_args: dict[str, Any],
 ) -> None:
     monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
     monkeypatch.delenv("GOOGLE_USE_ADC", raising=False)
@@ -92,7 +101,7 @@ def test_google_remote_mcp_disabled_without_interactions(
         check_remote_mcp(
             "google/gemini-3.1-flash-lite",
             debug_errors=True,
-            model_args={"interactions_api": False, "api_key": "test-key"},
+            model_args={**extra_args, "api_key": "test-key"},
         )
 
 

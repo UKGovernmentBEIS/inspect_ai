@@ -24,6 +24,7 @@ from test_helpers.service_dispatch import (
 from test_helpers.stand_in_sidecar import (
     ENDPOINT,
     GEMINI,
+    GEMINI_INTERACTIONS,
     GEMINI_STREAM,
     WINDOW,
     StandInSidecar,
@@ -10904,6 +10905,452 @@ def test_a_google_call_whose_earlier_request_has_no_judgment_fails_a_required_sa
     assert "a sidecar is required" in sample.error.message
     assert len(stand_in.model_calls) == 1
     assert _total_tokens(sample) == 7
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+def test_google_interactions_continuation_records_each_sidecar_decision(
+    streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                text="Part one.",
+                stop_reason="CONTINUATION",
+                judgment=_judged("first"),
+            ),
+            Turn(text="Part two.", judgment=_judged("second")),
+        ]
+    )
+    model = _google_model(
+        stand_in, monkeypatch, interactions_api=True, streaming=streaming
+    )
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        display="none",
+    )
+
+    assert log.status == "success"
+    assert log.samples is not None
+    [sample] = log.samples
+    assert len(stand_in.model_calls) == 2
+    assert all(c.url.path.endswith(GEMINI_INTERACTIONS) for c in stand_in.model_calls)
+    assert len({c.headers["x-irid"] for c in stand_in.model_calls}) == 1
+    assert sample.output.completion == "Part one.Part two."
+    assert _total_tokens(sample) == 14
+    events = _sentinel_events(sample)
+    assert [e.explanation for e in events] == ["first", "second"]
+    assert len({e.step_id for e in events}) == 1
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+def test_google_interactions_continued_reply_earlier_turn_changed_fails(
+    streaming: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                text="Part one.",
+                calls=[("call_0", "weather", {"city": "Oslo"})],
+                stop_reason="CONTINUATION",
+                judgment=_changed("call_0"),
+            ),
+            Turn(text="Part two.", judgment=_judged("second")),
+        ]
+    )
+    model = _google_model(
+        stand_in, monkeypatch, interactions_api=True, streaming=streaming
+    )
+    _LOOKED_UP.clear()
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=[use_tools(weather()), generate()],
+    )
+
+    [log] = eval(task, model=model, max_retries=0, display="none", fail_on_error=False)
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None
+    assert "takes more than one request" in sample.error.message
+    assert len(stand_in.model_calls) == 1
+    assert _LOOKED_UP == []
+    assert _total_tokens(sample) == 7
+    assert [(e.step_id, e.action) for e in _sentinel_events(sample)] == [
+        ("call_0", "modify")
+    ]
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["whole", "streamed"])
+@pytest.mark.parametrize(
+    "decision,status",
+    [("modified", 200), ("refused", 400), ("refused", 503)],
+    ids=["modified", "refused 400", "refused 503"],
+)
+def test_google_interactions_continued_reply_later_turn_changed_fails(
+    decision: str,
+    status: int,
+    streaming: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    modified = {"id": "call_2", "function": "weather", "arguments": {"city": "Oslo"}}
+    step = {
+        "stage": "tool_call",
+        "call": "call_2",
+        "decision": {"action": "modify", "modified": modified},
+    }
+    refusal = {
+        "stage": "tool_call",
+        "call": "call_1",
+        "decision": {"action": "reject", "message": "Tokyo is not allowed."},
+    }
+    withheld = {
+        "message": _turn_json(("call_1", "Tokyo")),
+        "results": {"call_1": "Tokyo is not allowed."},
+    }
+    later = (
+        Turn(
+            text="",
+            calls=[("call_2", "weather", {"city": "Oslo"})],
+            judgment={
+                "outcome": "proceed",
+                "steps": [step],
+                "proposed": {"message": _turn_json(("call_2", "Oslo")), "results": {}},
+            },
+        )
+        if decision == "modified"
+        else Turn(
+            status=status,
+            judgment={
+                "outcome": "reject",
+                "steps": [refusal],
+                "withheld": withheld,
+                "usage": {"input_tokens": 5, "output_tokens": 4, "total_tokens": 9},
+            },
+        )
+    )
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                text="Part one.",
+                calls=[("call_0", "weather", {"city": "Paris"})],
+                stop_reason="CONTINUATION",
+            ),
+            later,
+        ]
+    )
+    model = _google_model(
+        stand_in, monkeypatch, interactions_api=True, streaming=streaming
+    )
+    _LOOKED_UP.clear()
+    task = Task(
+        dataset=[Sample(input="What's the weather?")],
+        solver=[use_tools(weather()), generate()],
+    )
+
+    [log] = eval(task, model=model, max_retries=0, display="none", fail_on_error=False)
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None
+    assert "takes more than one request" in sample.error.message
+    assert len(stand_in.model_calls) == 2
+    assert _LOOKED_UP == []
+    assert _total_tokens(sample) == (14 if decision == "modified" else 16)
+    decided = ("call_2", "modify") if decision == "modified" else ("call_1", "reject")
+    assert [(e.step_id, e.action) for e in _sentinel_events(sample)] == [decided]
+
+
+def test_google_interactions_later_unjudged_counts_earlier_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stand_in = StandInSidecar(
+        turns=[Turn(text="Part one.", stop_reason="CONTINUATION"), Turn(status=400)],
+        methods={
+            "request_result": _answers(
+                _decided({"outcome": "proceed", "steps": []}),
+                {
+                    "records": "held",
+                    "state": "not_judged",
+                    "reason": "time_limit",
+                    "stages": [
+                        {
+                            "stage": "model_output",
+                            "judged": False,
+                            "reason": "time_limit",
+                        }
+                    ],
+                },
+            )
+        },
+    )
+    model = _google_model(stand_in, monkeypatch, interactions_api=True, streaming=False)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        display="none",
+    )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None
+    assert "SidecarNotJudgedError" in sample.error.message
+    assert len(stand_in.model_calls) == 2
+    assert _total_tokens(sample) == 7
+
+
+def test_google_interactions_stream_reconnect_records_earlier_judgment_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stand_in = StandInSidecar(
+        turns=[
+            Turn(
+                text="Part one.",
+                stop_reason="CONTINUATION",
+                judgment=_judged("first"),
+                judging={"request_received": 100.0},
+            ),
+            Turn(then=_lose_connection),
+            Turn(
+                text="Part two.",
+                judgment=_judged("second"),
+                judging={"request_received": 200.0},
+            ),
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, interactions_api=True, streaming=True)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        max_retries=0,
+        display="none",
+        fail_on_error=False,
+    )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is None
+    assert [e.explanation for e in _sentinel_events(sample)] == ["first", "second"]
+
+
+class _RefusesInteractionsMidStream(StandInSidecar):
+    """Drops the first streamed Interactions reply after a checkpoint token."""
+
+    refused_mid_stream = False
+
+    def _handle(self, request: httpx2.Request) -> httpx2.Response:
+        response = super()._handle(request)
+        if (
+            not request.url.path.endswith(GEMINI_INTERACTIONS)
+            or self.refused_mid_stream
+        ):
+            return response
+        self.refused_mid_stream = True
+        events: list[dict[str, Any]] = [
+            {
+                "event_type": "interaction.created",
+                "interaction": {
+                    "id": "int_ckpt_1",
+                    "model": "gemini-2.5-flash",
+                    "status": "in_progress",
+                },
+            },
+            {
+                "event_type": "interaction.status_update",
+                "interaction_id": "int_ckpt_1",
+                "status": "in_progress",
+                "continuation_token": "ckpt_1",
+                "usage": {
+                    "total_input_tokens": 5,
+                    "total_output_tokens": 2,
+                    "total_tokens": 7,
+                },
+            },
+        ]
+
+        class _DropAfterCheckpoint(httpx2.AsyncByteStream):
+            async def __aiter__(self) -> Any:
+                for ev in events:
+                    yield (
+                        f"event: {ev['event_type']}\ndata: {json.dumps(ev)}\n\n"
+                    ).encode()
+                raise httpx2.RemoteProtocolError("refused mid-stream")
+
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=_DropAfterCheckpoint(),
+            request=request,
+        )
+
+
+@pytest.mark.parametrize("refusal", ["terminate", "not judged"])
+def test_google_interactions_stream_refused_mid_stream_is_not_resumed(
+    refusal: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    step = {
+        "stage": "model_output",
+        "decision": {"action": "terminate", "explanation": "Ended."},
+    }
+    answers = {
+        "terminate": _decided(
+            {
+                "outcome": "terminate",
+                "steps": [step],
+                "usage": {"input_tokens": 5, "output_tokens": 4, "total_tokens": 9},
+            }
+        ),
+        "not judged": {
+            "records": "held",
+            "state": "not_judged",
+            "reason": "time_limit",
+        },
+    }
+    stand_in = _RefusesInteractionsMidStream(
+        turns=[Turn(), Turn(text="Part two.")],
+        methods={"request_result": lambda params: answers[refusal]},
+    )
+    model = _google_model(stand_in, monkeypatch, interactions_api=True, streaming=True)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        sentinel_proxy="required",
+        max_retries=0,
+        display="none",
+        fail_on_error=False,
+    )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert len(stand_in.model_calls) == 1
+    if refusal == "terminate":
+        assert sample.error is None
+        assert sample.limit is not None and sample.limit.type == "operator"
+        assert [e.action for e in _sentinel_events(sample)] == ["terminate"]
+        # Checkpoint usage (7) is not double-counted with judgment.usage (9).
+        assert _total_tokens(sample) == 9
+    else:
+        assert sample.error is not None
+        assert "SidecarNotJudgedError" in sample.error.message
+
+
+def test_google_interactions_stream_drop_retries_when_sidecar_unavailable_in_auto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_ids: list[str] = []
+
+    def _request_result(params: dict[str, Any]) -> dict[str, Any]:
+        req_id = params["id"]
+        if req_id not in seen_ids:
+            seen_ids.append(req_id)
+        if req_id == seen_ids[0]:
+            return {"records": "dropped"}
+        return _decided(_judged("retry"))
+
+    stand_in = _RefusesInteractionsMidStream(
+        turns=[Turn(), Turn(text="Recovered.")],
+        methods={"request_result": _request_result},
+    )
+    model = _google_model(stand_in, monkeypatch, interactions_api=True, streaming=True)
+    monkeypatch.setattr(model.api, "retry_wait", lambda: wait_none())
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        sentinel_proxy="auto",
+        max_retries=1,
+        display="none",
+        fail_on_error=False,
+    )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is None
+    assert sample.output.completion == "Recovered."
+    assert len(stand_in.model_calls) == 2
+    assert len({c.headers["x-irid"] for c in stand_in.model_calls}) == 2
+
+
+def test_google_interactions_stream_failed_completed_hop_counts_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FailsOnCompleted(StandInSidecar):
+        def _handle(self, request: httpx2.Request) -> httpx2.Response:
+            response = super()._handle(request)
+            if not request.url.path.endswith(GEMINI_INTERACTIONS):
+                return response
+            payload = {
+                "event_type": "interaction.completed",
+                "interaction": {
+                    "id": "int_fail",
+                    "model": "gemini-2.5-flash",
+                    "status": "failed",
+                    "steps": [],
+                    "errors": [{"code": "invalid_request", "message": "bad"}],
+                    "usage": {
+                        "total_input_tokens": 5,
+                        "total_output_tokens": 2,
+                        "total_tokens": 7,
+                    },
+                },
+            }
+            return httpx2.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=(
+                    f"event: interaction.completed\ndata: {json.dumps(payload)}\n\n"
+                ).encode(),
+                request=request,
+            )
+
+    stand_in = _FailsOnCompleted(turns=[Turn()])
+    model = _google_model(stand_in, monkeypatch, interactions_api=True, streaming=True)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        max_retries=0,
+        display="none",
+        fail_on_error=False,
+    )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is not None
+    assert len(stand_in.model_calls) == 1
+    assert _total_tokens(sample) == 7
+
+
+@pytest.mark.parametrize("timeout", ["stream_idle_timeout", "attempt_timeout"])
+def test_google_interactions_timeouts_stop_while_sidecar_is_asked(
+    timeout: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stand_in = _SlowToAnswer(
+        turns=[
+            Turn(text="Part one.", stop_reason="CONTINUATION", judgment=_judged("1")),
+            Turn(text="Part two.", judgment=_judged("2")),
+        ]
+    )
+    model = _google_model(stand_in, monkeypatch, interactions_api=True, streaming=True)
+
+    [log] = eval(
+        Task(dataset=[Sample(input="Hi.")], solver=generate()),
+        model=model,
+        max_retries=0,
+        **{timeout: 1},
+        display="none",
+        fail_on_error=False,
+    )
+
+    assert log.samples is not None
+    [sample] = log.samples
+    assert sample.error is None
+    assert len(stand_in.model_calls) == 2
+    assert sample.output.completion == "Part one.Part two."
 
 
 # a refusal Inspect doesn't retry (400), or one it would retry (503) once no

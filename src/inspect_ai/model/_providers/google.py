@@ -1082,7 +1082,8 @@ class GoogleGenAIAPI(ModelAPI):
         When unset (`None`), auto-routes only when an Interactions-only feature
         is configured (`interactions_store=True`, `background=True`,
         `service_tier`, Interactions-only safety settings or `extra_body`, or
-        active remote MCP / Interactions-only tools).
+        active Interactions-only built-in tools). Remote MCP execution requires
+        explicit `interactions_api=True` and does not auto-route.
         """
         if self.interactions_api is False:
             return False
@@ -1100,21 +1101,15 @@ class GoogleGenAIAPI(ModelAPI):
                 return True
         if not tools or config.internal_tools is False:
             return False
+        if not (self.is_gemini() and not self.is_gemini_1_5()):
+            return False
 
-        from inspect_ai.tool._mcp._remote import is_mcp_server_tool
-
-        supports_builtin_gemini = self.is_gemini() and not self.is_gemini_1_5()
         for tool in tools:
-            if is_mcp_server_tool(tool):
-                return True
             options = tool.options if isinstance(tool.options, Mapping) else {}
             opt_type = options.get("type")
-            if supports_builtin_gemini and (
-                opt_type in _INTERACTIONS_BUILTIN_ONLY_TOOLS
-                or any(
-                    (val := options.get(key)) is True or isinstance(val, Mapping)
-                    for key in _INTERACTIONS_BUILTIN_ONLY_TOOLS
-                )
+            if opt_type in _INTERACTIONS_BUILTIN_ONLY_TOOLS or any(
+                (val := options.get(key)) is True or isinstance(val, Mapping)
+                for key in _INTERACTIONS_BUILTIN_ONLY_TOOLS
             ):
                 return True
         return False
@@ -1171,8 +1166,15 @@ class GoogleGenAIAPI(ModelAPI):
                 )
             from .google_interactions import generate_interactions
 
-            http_options = self._http_options(config)
-            chain_scope = self._interactions_chain_scope(http_options, config)
+            interactions_config = (
+                config.model_copy(update={"extra_body": extra_body})
+                if extra_body is not None
+                else config
+            )
+            http_options = self._http_options(interactions_config)
+            chain_scope = self._interactions_chain_scope(
+                http_options, interactions_config
+            )
             async with self._managed_client(
                 http_options, for_interactions=True
             ) as client:
@@ -1190,7 +1192,7 @@ class GoogleGenAIAPI(ModelAPI):
                         input=input,
                         tools=tools,
                         tool_choice=tool_choice,
-                        config=config,
+                        config=interactions_config,
                         model_info=self,
                         explicit_safety_settings=self._raw_interactions_safety_overrides,
                         interactions_store=self.interactions_store,
@@ -1984,7 +1986,7 @@ class GoogleGenAIAPI(ModelAPI):
 
     @override
     def supports_remote_mcp(self) -> bool:
-        return self.interactions_api is not False
+        return self.interactions_api is True
 
     @override
     def tools_required(self) -> bool:
@@ -2224,9 +2226,7 @@ class GoogleGenAIAPI(ModelAPI):
             else self.service_model_name()
         )
         oauth = self._oauth and self._credentials is not None
-        base_url = http_options.base_url or os.environ.get(
-            "GOOGLE_VERTEX_BASE_URL" if vertex else "GOOGLE_GEMINI_BASE_URL"
-        )
+        base_url = http_options.base_url or self._custom_base_url()
         api_version = http_options.api_version or os.environ.get(
             "GOOGLE_GENAI_API_VERSION"
         )
@@ -2253,11 +2253,14 @@ class GoogleGenAIAPI(ModelAPI):
         headers = (
             http_options.headers if isinstance(http_options.headers, Mapping) else {}
         )
-        quota_project = headers.get("x-goog-user-project")
-        if not quota_project and oauth and self._credentials is not None:
+        # Match model_client(): OAuth credentials headers override http_options.headers.
+        quota_project: str | None = None
+        if oauth and self._credentials is not None:
             quota_project = self._credentials.headers(self._quota_project_id).get(
                 "x-goog-user-project"
             )
+        if not quota_project:
+            quota_project = headers.get("x-goog-user-project")
         if not quota_project:
             quota_project = self._quota_project_id
         return build_chain_scope(
@@ -2295,8 +2298,10 @@ class GoogleGenAIAPI(ModelAPI):
         prior_req_hooks = list(caller_req_hooks) if caller_req_hooks is not None else []
         added_req_hooks: list[Any] = []
         try:
-            client = self.model_client(
-                effective_options, for_interactions=for_interactions
+            client = (
+                self.model_client(effective_options, for_interactions=True)
+                if for_interactions
+                else self.model_client(effective_options)
             )
             if caller_req_hooks is not None:
                 added_req_hooks = [
@@ -2608,7 +2613,8 @@ def _has_remote_mcp_tool(extra_body: Mapping[str, Any]) -> bool:
         entries = value if isinstance(value, list) else [value]
         for entry in entries:
             if isinstance(entry, Mapping) and any(
-                normalize_google_key(k) == "mcpservers" and v not in (None, [])
+                (normalize_google_key(k) == "mcpservers" and v not in (None, []))
+                or (normalize_google_key(k) == "type" and v == "mcp_server")
                 for k, v in entry.items()
             ):
                 return True
@@ -2655,9 +2661,9 @@ def _google_config_extra_body(config: GenerateConfig) -> dict[str, Any] | None:
         raise ValueError(
             "Inspect blocks remote MCP servers in extra_body['tools'] because "
             "they bypass approval policies and auth header redaction in logs. "
-            "The Google provider does not support remote MCP execution in "
-            "Inspect; pass the server using mcp_server_http() with local "
-            'execution (the default, execution="local") instead.'
+            "Pass the server using mcp_server_http() instead (default local "
+            'execution, execution="local", or execution="remote" with '
+            "interactions_api=True and no active approval policy)."
         )
     return extra_body
 

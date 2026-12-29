@@ -160,6 +160,7 @@ def test_routing_and_validation_rules(monkeypatch: pytest.MonkeyPatch) -> None:
 
     api_default = GoogleGenAIAPI("gemini-4-hydrogen", None, None, cfg)
     assert api_default.uses_interactions_api([], cfg) is False
+    assert api_default.supports_remote_mcp() is False
     assert api_default.supports_xhigh_thinking() is True
     assert api_default.tool_result_documents() is False
     assert api_default.tools_required() is False
@@ -168,6 +169,7 @@ def test_routing_and_validation_rules(monkeypatch: pytest.MonkeyPatch) -> None:
         "gemini-4-hydrogen", None, None, cfg, interactions_api=True
     )
     assert api_true.uses_interactions_api([], cfg) is True
+    assert api_true.supports_remote_mcp() is True
     assert api_true.tool_result_documents() is True
     assert api_true.tools_required() is True
 
@@ -180,6 +182,7 @@ def test_routing_and_validation_rules(monkeypatch: pytest.MonkeyPatch) -> None:
         interactions_store=True,
         background=True,
     )
+    assert api_false.supports_remote_mcp() is False
     assert (
         api_false.uses_interactions_api(
             [], GenerateConfig(extra_body={"previous_interaction_id": "prev_1"})
@@ -191,9 +194,33 @@ def test_routing_and_validation_rules(monkeypatch: pytest.MonkeyPatch) -> None:
         "gemini-4-hydrogen", None, None, cfg, interactions_store=True
     )
     assert api_auto_store.uses_interactions_api([], cfg) is True
+    assert api_auto_store.supports_remote_mcp() is False
 
     api_auto_bg = GoogleGenAIAPI("gemini-4-hydrogen", None, None, cfg, background=True)
     assert api_auto_bg.uses_interactions_api([], cfg) is True
+    assert api_auto_bg.supports_remote_mcp() is False
+
+    # Remote MCP requires explicit interactions_api=True and does not auto-route.
+    from inspect_ai.tool._mcp._config import MCPServerConfigHTTP
+    from inspect_ai.tool._mcp._remote import mcp_server_tool
+    from inspect_ai.tool._tool_def import ToolDef
+
+    mcp_def = ToolDef(
+        mcp_server_tool(
+            MCPServerConfigHTTP(
+                type="http",
+                name="docs",
+                url="https://mcp.example.com",
+            )
+        )
+    )
+    mcp_info = ToolInfo(
+        name=mcp_def.name,
+        description=mcp_def.description,
+        parameters=mcp_def.parameters,
+        options=mcp_def.options,
+    )
+    assert api_default.uses_interactions_api([mcp_info], cfg) is False
 
     # Auto-route on Interactions-only extra_body
     assert (
@@ -1643,6 +1670,26 @@ def test_interactions_chain_scope_uses_provider_and_env_inputs(
     assert v1._interactions_chain_scope(
         v1._http_options(cfg), cfg
     ) != v2._interactions_chain_scope(v2._http_options(cfg), cfg)
+
+    # Under OAuth, credentials headers override http_options.headers (like model_client).
+    class _FakeOAuthCreds:
+        def headers(self, quota_project: str | None) -> dict[str, str]:
+            return (
+                {"x-goog-user-project": quota_project}
+                if quota_project is not None
+                else {}
+            )
+
+    monkeypatch.setattr(api, "_oauth", True)
+    monkeypatch.setattr(api, "_credentials", _FakeOAuthCreds())
+    opts_with_header = api._http_options(cfg).model_copy(
+        update={"headers": {"x-goog-user-project": "header-proj"}}
+    )
+    monkeypatch.setattr(api, "_quota_project_id", "quota-a")
+    qa = api._interactions_chain_scope(opts_with_header, cfg)
+    monkeypatch.setattr(api, "_quota_project_id", "quota-b")
+    qb = api._interactions_chain_scope(opts_with_header, cfg)
+    assert qa != qb
 
 
 async def test_deferred_suppresses_auto_streaming(
@@ -4254,3 +4301,173 @@ async def test_agent_auto_stream_poll_heartbeat_restart_replay_and_served_model_
     assert out_400.model == "gemini-4-hydrogen-001"
     assert out_400.response_id == "int_served"
     assert out_400._rejection is False
+
+
+async def test_interactions_extra_body_alignment_with_google_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """continuation_token, cased Inspect-owned keys, and mcp_server tools stay blocked."""
+    from inspect_ai.model._chat_message import ChatMessageUser
+    from inspect_ai.model._providers.google import _google_config_extra_body
+    from inspect_ai.model._providers.google_interactions import (
+        _DIRECT_CREATE_EXTRA_BODY_KEYS,
+        _split_extra_body,
+    )
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+    assert "continuation_token" not in _DIRECT_CREATE_EXTRA_BODY_KEYS
+
+    split = _split_extra_body(
+        {
+            "Tools": [{"type": "google_search"}],
+            "systemInstruction": "override",
+            "responseFormat": {"type": "text"},
+            "continuationToken": "tok_1",
+            "continuation_token": "tok_2",
+            "cached_content": "cachedContents/abc",
+            "custom_flag": True,
+        }
+    )
+    assert split.direct == {"cached_content": "cachedContents/abc"}
+    assert split.passthrough == {"custom_flag": True}
+
+    for bad in (
+        {"tools": [{"type": "mcp_server", "url": "https://mcp.example.com"}]},
+        {"Tools": [{"Type": "mcp_server", "url": "https://mcp.example.com"}]},
+    ):
+        with pytest.raises(ValueError, match="remote MCP servers") as exc_info:
+            _google_config_extra_body(GenerateConfig(extra_body=bad))
+        assert "interactions_api=True" in str(exc_info.value)
+
+    api = GoogleGenAIAPI(
+        "gemini-4-hydrogen", base_url=None, api_key="test-key", interactions_api=True
+    )
+    with pytest.raises(ValueError, match="continuation_token"):
+        await api.generate(
+            [ChatMessageUser(content="hi")],
+            [],
+            "auto",
+            GenerateConfig(extra_body={"continuation_token": "tok_1"}),
+        )
+
+
+async def test_interactions_chained_not_found_adds_diagnostic_note(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Initial 404 on a chained call fails fast with a note; other 404s stay bare."""
+    from inspect_ai.model._chat_message import ChatMessageUser
+
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+    monkeypatch.delenv("GOOGLE_USE_ADC", raising=False)
+    not_found_body = {
+        "error": {"message": "Requested entity was not found.", "code": "not_found"}
+    }
+
+    # 1. Explicit previous_interaction_id: fails fast (1 request) with note.
+    explicit_transport = _StubTransport([_json_response(not_found_body, 404)])
+    _patch_default_async_client(monkeypatch, explicit_transport)
+    async with get_model(
+        "google/gemini-4-hydrogen", interactions_api=True, memoize=False
+    ) as model:
+        with pytest.raises(interactions_errors.NotFoundError) as explicit_exc:
+            await model.generate(
+                "follow up",
+                config=GenerateConfig(
+                    extra_body={"previous_interaction_id": "int_gone"}
+                ),
+            )
+    assert len(explicit_transport.requests) == 1
+    assert any(
+        "previous_interaction_id='int_gone'" in note and "may have expired" in note
+        for note in getattr(explicit_exc.value, "__notes__", ())
+    )
+
+    # 2. Auto-chained turn 2: fails fast (no full-replay retry) with note.
+    auto_transport = _StubTransport(
+        [
+            _json_response(_make_interaction(interaction_id="int_t1", text="hi")),
+            _json_response(not_found_body, 404),
+        ]
+    )
+    _patch_default_async_client(monkeypatch, auto_transport)
+    async with get_model(
+        "google/gemini-4-hydrogen",
+        interactions_api=True,
+        interactions_store=True,
+        memoize=False,
+    ) as model:
+        first_user = ChatMessageUser(content="hello")
+        turn1 = await model.generate([first_user])
+        with pytest.raises(interactions_errors.NotFoundError) as auto_exc:
+            await model.generate(
+                [first_user, turn1.message, ChatMessageUser(content="next")]
+            )
+    assert len(auto_transport.requests) == 2
+    assert auto_transport.bodies[1] is not None
+    assert auto_transport.bodies[1].get("previous_interaction_id") == "int_t1"
+    assert any(
+        "previous_interaction_id='int_t1'" in note and "may have expired" in note
+        for note in getattr(auto_exc.value, "__notes__", ())
+    )
+
+    # 3. Unchained 404: no diagnostic note.
+    plain_transport = _StubTransport([_json_response(not_found_body, 404)])
+    _patch_default_async_client(monkeypatch, plain_transport)
+    async with get_model(
+        "google/gemini-4-hydrogen", interactions_api=True, memoize=False
+    ) as model:
+        with pytest.raises(interactions_errors.NotFoundError) as plain_exc:
+            await model.generate("hello")
+    assert not getattr(plain_exc.value, "__notes__", ())
+
+    # 4. Background poll 404 on a chained call: no previous_interaction_id note.
+    poll_transport = _StubTransport(
+        [
+            _json_response(
+                _make_interaction(interaction_id="int_bg", status="in_progress")
+            ),
+            _json_response(not_found_body, 404),
+        ]
+    )
+    _patch_default_async_client(monkeypatch, poll_transport)
+    async with get_model(
+        "google/gemini-4-hydrogen",
+        interactions_api=True,
+        background=True,
+        memoize=False,
+    ) as model:
+        with pytest.raises(interactions_errors.NotFoundError) as poll_exc:
+            await model.generate(
+                "follow up",
+                config=GenerateConfig(
+                    extra_body={"previous_interaction_id": "int_prev"}
+                ),
+            )
+    assert not getattr(poll_exc.value, "__notes__", ())
+
+    # 5. Continuation-hop 404 on a chained call: no previous_interaction_id note.
+    cont_transport = _StubTransport(
+        [
+            _json_response(
+                _make_interaction(
+                    interaction_id="int_h1",
+                    status="requires_continuation",
+                    continuation_token="tok_next",
+                )
+            ),
+            _json_response(not_found_body, 404),
+        ]
+    )
+    _patch_default_async_client(monkeypatch, cont_transport)
+    async with get_model(
+        "google/gemini-4-hydrogen", interactions_api=True, memoize=False
+    ) as model:
+        with pytest.raises(ContinuationInterruptedError) as cont_exc:
+            await model.generate(
+                "follow up",
+                config=GenerateConfig(
+                    extra_body={"previous_interaction_id": "int_prev"}
+                ),
+            )
+    assert not getattr(cont_exc.value, "__notes__", ())

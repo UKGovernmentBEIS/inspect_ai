@@ -199,6 +199,7 @@ class InteractionsStreamAccumulator:
     checkpoint_usage: dict[str, Any] | None = None
     has_content_since_checkpoint: bool = False
     hop_count: int = 0
+    completed_event_count: int = 0
     had_continuation: bool = False
     delivered: bool = False
 
@@ -734,6 +735,7 @@ class InteractionsStreamAccumulator:
             inter = raw.get("interaction")
             inter_dict: dict[str, Any] = dict(inter) if isinstance(inter, dict) else {}
             self.hop_count += 1
+            self.completed_event_count += 1
             self._record_interaction_id(inter_dict.get("id"))
             if isinstance(inter_dict.get("model"), str) and inter_dict["model"]:
                 self.latest_model = inter_dict["model"]

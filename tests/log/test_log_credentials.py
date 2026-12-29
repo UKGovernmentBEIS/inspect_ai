@@ -817,3 +817,18 @@ def test_generate_config_for_log_redacts_webhook_config_uris() -> None:
 
     clean_cfg = GenerateConfig(extra_body={"webhook_config": {"uris": [clean_uri]}})
     assert generate_config_for_log(clean_cfg) is clean_cfg
+
+    # Pydantic BaseModel webhook_config (accepted by provider JSON normalization).
+    from pydantic import BaseModel
+
+    class _WebhookConfig(BaseModel):
+        uris: list[str]
+
+    model_webhook = _WebhookConfig(uris=[raw_uri, clean_uri])
+    model_cfg = GenerateConfig(extra_body={"webhook_config": model_webhook})
+    model_serialized = ModelConfig(
+        model="google/gemini-helium", config=model_cfg
+    ).model_dump_json()
+    assert "HOOK-PASS" not in model_serialized
+    assert "HOOK-SECRET" not in model_serialized
+    assert model_webhook.uris == [raw_uri, clean_uri]

@@ -15,6 +15,7 @@ Gemini Developer API (`google/<model>`) and Vertex AI (`google/vertex/<model>`):
 from __future__ import annotations
 
 import functools
+import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from logging import getLogger
@@ -32,6 +33,7 @@ from google.genai._interactions_errors import (  # noqa: PLC2701  # google-genai
     BadRequestError,
     GeminiNextGenAPIClientError,
     InternalServerError,
+    NotFoundError,
     RateLimitError,
 )
 from google.genai.types import SafetySetting, SafetySettingDict
@@ -43,7 +45,15 @@ from tenacity import (
     wait_exponential_jitter,
 )
 
+from inspect_ai._sentinel._sidecar._act import judged_before_next_request
 from inspect_ai._sentinel._sidecar._call import INSPECT_HEADERS
+from inspect_ai._sentinel._sidecar._lookup import request_result
+from inspect_ai._sentinel._sidecar._received import (
+    asking_between_requests,
+    current_receiving,
+    report_continued,
+    report_earlier_usage,
+)
 from inspect_ai._util._async import current_async_backend
 from inspect_ai._util.http import (
     is_retryable_http_status,
@@ -74,6 +84,7 @@ from inspect_ai.tool._mcp._remote import redact_interactions_mcp_tools
 from inspect_ai.tool._tool_info import REDACTED
 from inspect_ai.util._limit import usage_reported
 
+from ._google_batch import normalize_google_key
 from ._google_interactions_chain import (
     build_chain_scope,
     resolve_stateful_chain,
@@ -122,7 +133,6 @@ _DIRECT_CREATE_EXTRA_BODY_KEYS: frozenset[str] = frozenset(
         "agent",
         "agent_config",
         "cached_content",
-        "continuation_token",
         "environment",
         "labels",
         "response_mime_type",
@@ -151,7 +161,11 @@ _INSPECT_OWNED_EXTRA_BODY_KEYS: frozenset[str] = frozenset(
         "tools",
         "response_format",
         "stream",
+        "continuation_token",
     }
+)
+_NORMALIZED_INSPECT_OWNED_EXTRA_BODY_KEYS: frozenset[str] = frozenset(
+    normalize_google_key(k) for k in _INSPECT_OWNED_EXTRA_BODY_KEYS
 )
 
 _POLL_SCHEDULE_SECONDS: tuple[float, ...] = (0.1, 0.25, 0.5, 1.0, 2.0, 5.0)
@@ -691,14 +705,27 @@ async def _generate_interactions_stream(
     if timeout is not None:
         call_kwargs["timeout"] = timeout
 
+    async def _consume(event: Any) -> None:
+        prev_completed = accumulator.completed_event_count
+        await accumulator.process_event(event)
+        if (
+            current_receiving() is not None
+            and accumulator.completed_event_count > prev_completed
+            and accumulator.accumulated_usage is not None
+        ):
+            report_earlier_usage(
+                interactions_usage_to_model_usage(accumulator.accumulated_usage),
+                accumulator.first_hop_input_tokens,
+            )
+
     stream = await interactions_resource.create(**call_kwargs)
     if hasattr(stream, "__aenter__"):
         async with stream as active_stream:
             async for event in active_stream:
-                await accumulator.process_event(event)
+                await _consume(event)
     else:
         async for event in stream:
-            await accumulator.process_event(event)
+            await _consume(event)
 
     terminal = accumulator.finalize_on_eof(allow_non_terminal=allow_non_terminal_eof)
     if terminal is None:
@@ -931,7 +958,11 @@ def _merge_extra_generation_config(
 
 
 def _split_extra_body(extra_body: Mapping[str, Any]) -> _ExtraBodySplit:
-    ignored = sorted(k for k in extra_body if k in _INSPECT_OWNED_EXTRA_BODY_KEYS)
+    ignored = sorted(
+        k
+        for k in extra_body
+        if normalize_google_key(k) in _NORMALIZED_INSPECT_OWNED_EXTRA_BODY_KEYS
+    )
     if ignored:
         warn_once(
             logger,
@@ -941,7 +972,7 @@ def _split_extra_body(extra_body: Mapping[str, Any]) -> _ExtraBodySplit:
     direct: dict[str, Any] = {}
     passthrough: dict[str, Any] = {}
     for k, v in extra_body.items():
-        if k in _INSPECT_OWNED_EXTRA_BODY_KEYS:
+        if normalize_google_key(k) in _NORMALIZED_INSPECT_OWNED_EXTRA_BODY_KEYS:
             continue
         if k in _DIRECT_CREATE_EXTRA_BODY_KEYS:
             if v is not None:
@@ -949,6 +980,37 @@ def _split_extra_body(extra_body: Mapping[str, Any]) -> _ExtraBodySplit:
         elif k not in _CONSUMED_EXTRA_BODY_KEYS:
             passthrough[k] = v
     return _ExtraBodySplit(direct=direct, passthrough=passthrough)
+
+
+async def _extract_json_response_usage(response: Any) -> dict[str, Any] | None:
+    """Read `usage` from a 2xx JSON httpx response without consuming it for callers.
+
+    `httpx.Response.aread()` caches the body so the SDK's subsequent
+    `aiter_text()` yields the same bytes.
+    """
+    resp_headers = getattr(response, "headers", None)
+    content_type = (
+        str(resp_headers.get("content-type", "")).lower()
+        if isinstance(resp_headers, Mapping)
+        else ""
+    )
+    if "text/event-stream" in content_type or (
+        content_type and "json" not in content_type
+    ):
+        return None
+    aread = getattr(response, "aread", None)
+    if not callable(aread):
+        return None
+    raw = await aread()
+    if not isinstance(raw, (bytes, bytearray, str)):
+        return None
+    with suppress(ValueError, UnicodeDecodeError):
+        payload = json.loads(raw)
+        if isinstance(payload, dict):
+            usage = payload.get("usage")
+            if isinstance(usage, dict):
+                return usage
+    return None
 
 
 class _ErrorBillingContext(NamedTuple):
@@ -1421,42 +1483,170 @@ async def generate_interactions(
         } or None
         accumulated_time = 0.0
         seen_2xx_post = False
+        seen_redirect_post = False
+        sent_post = False
+        answered_post = False
+        completed_events_at_send = 0
+        unary_hop_count = 0
+        unary_first_hop_measured = False
+        unary_first_hop_input_tokens: int | None = None
+        unary_usage: dict[str, Any] | None = None
+        stream_accumulator: InteractionsStreamAccumulator | None = None
 
         def _finish_request_time() -> float:
             return accumulated_time + http_hooks.end_request(request_id)
 
         # Shared httpx hooks separate multi-hop continuation POSTs (both unary
         # and streaming, including mid-hop checkpoint resumes) without counting
-        # them as HTTP retries or dropping Hop 1 SSE body read duration.
+        # them as HTTP retries or dropping Hop 1 SSE body read duration. Under
+        # an active sentinel sidecar they also run before HttpxHooks.request_hook
+        # so each earlier leg is judged and its usage reported before the next
+        # continuation POST is signed, recorded, or sent.
         req_hook_list: list[Any] | None = None
         resp_hook_list: list[Any] | None = None
         event_hooks = getattr(async_httpx_client, "event_hooks", None)
 
+        def _report_billing(billing: _ErrorBillingContext | None) -> None:
+            if billing is not None and (
+                billing.usage is not None or billing.input_context_tokens is not None
+            ):
+                report_earlier_usage(billing.usage, billing.input_context_tokens)
+
         async def _before_leg_hook(request: Any) -> None:
-            nonlocal accumulated_time, seen_2xx_post
+            nonlocal accumulated_time, seen_2xx_post, seen_redirect_post
+            nonlocal sent_post, completed_events_at_send
             headers = getattr(request, "headers", None)
-            if (
-                seen_2xx_post
-                and getattr(request, "method", None) == "POST"
+            if not (
+                getattr(request, "method", None) == "POST"
                 and isinstance(headers, Mapping)
                 and headers.get(HttpHooks.REQUEST_ID_HEADER) == request_id
             ):
+                return
+            prev_was_2xx = seen_2xx_post
+            prev_was_redirect = seen_redirect_post
+            seen_redirect_post = False
+            if prev_was_2xx:
                 seen_2xx_post = False
                 accumulated_time += http_hooks.restart_request(request_id)
+            received = current_receiving()
+            if received is not None:
+                if (
+                    sent_post
+                    and not prev_was_redirect
+                    and (prev_was_2xx or (use_stream and answered_post))
+                ):
+                    failed: GoogleInteractionsError | None = None
+                    pending_stream_billing: _ErrorBillingContext | None = None
+                    if stream_accumulator is not None:
+                        prev_completed = (
+                            prev_was_2xx
+                            and stream_accumulator.completed_event_count
+                            > completed_events_at_send
+                        )
+                        stream_billing = _collect_error_billing(
+                            None,
+                            partial_interaction=None,
+                            accumulator=stream_accumulator,
+                            is_continuation=True,
+                        )
+                        if prev_completed:
+                            _report_billing(stream_billing)
+                        else:
+                            # Keep only committed prior hops before asking so a
+                            # mid-stream refusal with judgment.usage for the
+                            # dropped hop is not double-counted.
+                            if stream_accumulator.accumulated_usage is not None:
+                                report_earlier_usage(
+                                    interactions_usage_to_model_usage(
+                                        stream_accumulator.accumulated_usage
+                                    ),
+                                    stream_accumulator.first_hop_input_tokens,
+                                )
+                            pending_stream_billing = stream_billing
+                            # Non-APIConnectionError so the SDK's stream loop
+                            # stops immediately instead of reconnecting.
+                            failed = GoogleInteractionsError(
+                                "Streaming Interactions request ended before "
+                                "completion and the sentinel sidecar did not "
+                                "allow resuming it.",
+                                code="stream_interrupted",
+                                retryable=False,
+                                interaction_id=stream_accumulator.latest_interaction_id,
+                            )
+                    try:
+                        await judged_before_next_request(continues=True, failed=failed)
+                    except Exception as exc:
+                        if failed is not None and exc is failed:
+                            # judged_before_next_request clears received.looked;
+                            # fetch it once here (reused by refused_output) so
+                            # busy/auto-unavailable drops stay retryable while
+                            # refusals and hard unjudged errors fail right away.
+                            try:
+                                with asking_between_requests(received):
+                                    looked = await request_result(
+                                        received, replied=False
+                                    )
+                            except Exception as lookup_ex:
+                                received.stop(lookup_ex)
+                                raise
+                            if (
+                                looked.state == "not_judged" and looked.reason == "busy"
+                            ) or (
+                                looked.state == "unavailable"
+                                and received.mode != "required"
+                            ):
+                                failed.retryable = True
+                            raise
+                        _report_billing(pending_stream_billing)
+                        raise
+                    _report_billing(pending_stream_billing)
+                report_continued(answered_post)
+            sent_post = True
+            if stream_accumulator is not None:
+                completed_events_at_send = stream_accumulator.completed_event_count
 
         async def _after_leg_hook(response: Any) -> None:
-            nonlocal seen_2xx_post
+            nonlocal seen_2xx_post, seen_redirect_post, answered_post, unary_hop_count
+            nonlocal unary_first_hop_measured, unary_first_hop_input_tokens, unary_usage
             req = getattr(response, "request", None)
             headers = getattr(req, "headers", None)
             status_code = getattr(response, "status_code", 0)
-            if (
+            if not (
                 getattr(req, "method", None) == "POST"
                 and isinstance(headers, Mapping)
                 and headers.get(HttpHooks.REQUEST_ID_HEADER) == request_id
                 and isinstance(status_code, int)
-                and 200 <= status_code < 300
             ):
-                seen_2xx_post = True
+                return
+            if not (200 <= status_code < 300):
+                seen_redirect_post = bool(
+                    getattr(response, "has_redirect_location", False)
+                )
+                return
+            seen_redirect_post = False
+            seen_2xx_post = True
+            answered_post = True
+            if current_receiving() is not None and not use_stream:
+                raw_usage = await _extract_json_response_usage(response)
+                unary_hop_count += 1
+                has_usage = raw_usage is not None and usage_reported(
+                    interactions_usage_to_model_usage(raw_usage)
+                )
+                if unary_hop_count == 1 and has_usage and raw_usage is not None:
+                    unary_first_hop_measured = True
+                    unary_first_hop_input_tokens = (
+                        interactions_usage_input_context_tokens(raw_usage)
+                    )
+                if has_usage and raw_usage is not None:
+                    unary_usage = merge_usage_dicts(
+                        unary_usage,
+                        raw_usage,
+                        first_hop_measured=unary_first_hop_measured,
+                    )
+                    report_earlier_usage(
+                        interactions_usage_to_model_usage(unary_usage),
+                        unary_first_hop_input_tokens,
+                    )
 
         if (
             isinstance(event_hooks, Mapping)
@@ -1483,7 +1673,6 @@ async def generate_interactions(
         first_hop_input_tokens: int | None = None
         stream_continued = False
         stream_delivered = False
-        stream_accumulator: InteractionsStreamAccumulator | None = None
 
         def _remaining_timeout() -> float | None:
             if call_deadline is None:
@@ -1493,14 +1682,7 @@ async def generate_interactions(
         in_background_poll = False
         try:
             if use_stream:
-                raw_start_tok = request_body.get("continuation_token")
-                start_tok = (
-                    raw_start_tok.strip()
-                    if isinstance(raw_start_tok, str) and raw_start_tok.strip()
-                    else None
-                )
                 stream_accumulator = InteractionsStreamAccumulator(
-                    current_hop_start_token=start_tok,
                     auto_continuation_enabled=not (
                         resolved_store.background or is_agent
                     ),
@@ -1674,6 +1856,18 @@ async def generate_interactions(
             else:
                 err_payload = {"error": {"type": type(ex).__name__, "message": str(ex)}}
             _record_redacted_error(model_call, err_payload, elapsed, root, ex)
+            if (
+                isinstance(root, NotFoundError)
+                and resolved_store.previous_interaction_id is not None
+                and not in_background_poll
+                and not unwrapped.is_continuation
+            ):
+                ex.add_note(
+                    f"previous_interaction_id={resolved_store.previous_interaction_id!r} "
+                    "may have expired, been deleted, or belong to a different "
+                    "project, location, or backend (other missing resources can "
+                    "also return 404)."
+                )
             raise
         finally:
             if req_hook_list is not None and _before_leg_hook in req_hook_list:
