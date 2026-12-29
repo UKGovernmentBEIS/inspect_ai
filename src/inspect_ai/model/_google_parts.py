@@ -43,6 +43,7 @@ from inspect_ai.model._providers._google_reasoning import (
     GEMINI_COMPUTER_ARGS_KEY,
     GEMINI_FUNCTION_CALL_ID_KEY,
     GEMINI_FUNCTION_KEY,
+    gemini_anchor_call_id,
 )
 from inspect_ai.model._reasoning import ReasoningCapsule
 from inspect_ai.tool._tool_call import ToolCall
@@ -294,6 +295,15 @@ def is_media_signature(content: Content) -> bool:
         and isinstance(content.internal, dict)
         and _MEDIA_SIGNATURE_KEY in content.internal
     )
+
+
+def is_replay_anchor(content: Content) -> bool:
+    """Whether Gemini needs this reasoning back even if older reasoning is removed.
+
+    That is a function call's signature and place in the turn, or the signature
+    of the image or audio after it. A model without thinking doesn't need them.
+    """
+    return is_media_signature(content) or gemini_anchor_call_id(content) is not None
 
 
 def is_gemini_only(content: Content | ReasoningCapsule) -> bool:

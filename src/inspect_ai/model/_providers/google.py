@@ -124,6 +124,7 @@ from inspect_ai.model._google_parts import (
     NoContentPart,
     google_part,
     is_gemini_thought,
+    is_replay_anchor,
     parts_to_inspect_content,
 )
 from inspect_ai.model._model import RetryDecision
@@ -2414,15 +2415,12 @@ async def content(
             for i, content in enumerate(message.content):
                 if isinstance(content, ContentReasoning):
                     if emulate_reasoning:
-                        # Gemini position anchors are protocol state (a function_call
-                        # ID + an optional thought_signature), not human-readable
+                        # Gemini anchors are protocol state (a function_call ID, a
+                        # thought_signature), not human-readable
                         # reasoning text. Skip them under emulate_reasoning so they
                         # don't leak into the prompt as empty <think> tags on older
                         # models (Gemini 1.5/2.0) that rely on text emulation.
-                        if (
-                            isinstance(content.internal, dict)
-                            and _GEMINI_FUNCTION_CALL_ID_KEY in content.internal
-                        ):
+                        if is_replay_anchor(content):
                             continue
                         content_parts.append(Part(text=reasoning_to_think_tag(content)))
                     else:

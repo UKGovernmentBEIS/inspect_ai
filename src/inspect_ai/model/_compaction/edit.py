@@ -14,6 +14,7 @@ from inspect_ai.model._chat_message import (
     ChatMessageTool,
     ChatMessageUser,
 )
+from inspect_ai.model._google_parts import is_replay_anchor
 from inspect_ai.model._message_ids import edited_message
 from inspect_ai.model._model import Model
 from inspect_ai.model._trim import strip_citations
@@ -271,26 +272,11 @@ def _clear_reasoning(msg: ChatMessageAssistant) -> ChatMessageAssistant:
     new_content = [
         c
         for c in msg.content
-        if not isinstance(c, ContentReasoning) or _is_replay_anchor(c)
+        if not isinstance(c, ContentReasoning) or is_replay_anchor(c)
     ]
     if not new_content:
         return edited_message(msg, content="")
     return edited_message(msg, content=new_content)
-
-
-def _is_replay_anchor(content: ContentReasoning) -> bool:
-    """True if a reasoning block carries provider-specific replay-critical state.
-
-    Provider-specific keys this recognizes:
-    - ``gemini_function_call_id`` (Google): redacted reasoning that anchors a
-      function_call to its thought_signature for next-turn replay.
-    - ``gemini_media_signature`` (Google): redacted reasoning that is the
-      signature of the image after it, which Gemini requires back.
-    """
-    return isinstance(content.internal, dict) and (
-        "gemini_function_call_id" in content.internal
-        or "gemini_media_signature" in content.internal
-    )
 
 
 def _find_tool_message(

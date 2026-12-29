@@ -1732,13 +1732,17 @@ async def test_reasoning_history_keeps_an_images_signature_for_gemini(
     from inspect_ai.model import GenerateConfig, get_model
 
     model = get_model(model_name, api_key="unused", memoize=False)
+    call = types.Part(
+        function_call=types.FunctionCall(id="call-1", name="bash", args={})
+    )
     provider_turn = _gemini_output(
-        types.Part(text="Drawing.", thought=True), _SIGNED_IMAGE
+        types.Part(text="Drawing.", thought=True), _SIGNED_IMAGE, call
     ).message
+    result = ChatMessageTool(content="ok", tool_call_id="call-1", function="bash")
     user = ChatMessageUser(content="Go.")
     newer = ChatMessageAssistant(content=[ContentReasoning(reasoning="hmm")])
     prepared = await model._prepare_input(
-        [user, provider_turn, user, newer, user],
+        [user, provider_turn, result, newer, user],
         [],
         None,
         GenerateConfig(reasoning_history=reasoning_history),
@@ -1747,7 +1751,11 @@ async def test_reasoning_history_keeps_an_images_signature_for_gemini(
     older = prepared.input[1]
     assert isinstance(older, ChatMessageAssistant)
     if model_name == _GEMINI:
-        assert (await google_content(MagicMock(), older)).parts == [_SIGNED_IMAGE]
+        replayed = await google_content(MagicMock(), older)
+        assert replayed.parts == [_SIGNED_IMAGE, call]
+        # a model without thinking gets reasoning as text, but not signatures
+        emulated = await google_content(MagicMock(), older, emulate_reasoning=True)
+        assert not any(part.text for part in emulated.parts or [])
     else:
         assert [type(c) for c in older.content] == [ContentImage]
 
