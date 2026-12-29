@@ -4,7 +4,6 @@ from typing_extensions import override
 
 from inspect_ai._util.content import (
     Content,
-    ContentReasoning,
     ContentText,
     ContentToolUse,
 )
@@ -14,7 +13,7 @@ from inspect_ai.model._chat_message import (
     ChatMessageTool,
     ChatMessageUser,
 )
-from inspect_ai.model._google_parts import is_replay_anchor
+from inspect_ai.model._google_parts import without_reasoning
 from inspect_ai.model._message_ids import edited_message
 from inspect_ai.model._model import Model
 from inspect_ai.model._trim import strip_citations
@@ -269,11 +268,7 @@ def _clear_reasoning(msg: ChatMessageAssistant) -> ChatMessageAssistant:
     """
     if isinstance(msg.content, str):
         return msg  # No reasoning in string content
-    new_content = [
-        c
-        for c in msg.content
-        if not isinstance(c, ContentReasoning) or is_replay_anchor(c)
-    ]
+    new_content = without_reasoning(msg.content)
     if not new_content:
         return edited_message(msg, content="")
     return edited_message(msg, content=new_content)

@@ -175,7 +175,7 @@ from ._generate_config import (
     refuse_batch_transient_retries,
     set_active_generate_config,
 )
-from ._google_parts import is_replay_anchor, without_gemini_only_content
+from ._google_parts import without_gemini_only_content, without_reasoning
 from ._message_ids import content_hash, edited_message, with_edited_id
 from ._model_call import ModelCall, as_error_response
 from ._model_data.model_data import ModelCost, ModelInfo
@@ -3609,7 +3609,7 @@ def resolve_models(
 
 
 def _is_google(model_api: ModelAPI) -> bool:
-    return registry_info(model_api).name.split("/")[-1] == "google"
+    return registry_info(model_api).name.split("/", 1)[-1] == "google"
 
 
 def resolve_reasoning_history(
@@ -3646,7 +3646,6 @@ def resolve_reasoning_history(
     if reasoning_history == "all":
         resolved_messages: list[ChatMessage] = messages
     else:
-        keep_anchors = _is_google(model_api)
         found_last = False
         resolved_messages = []
         for message in reversed(messages):
@@ -3660,13 +3659,16 @@ def resolve_reasoning_history(
                 # remove it unless we are in "last" mode and haven't yet found last
                 if has_reasoning:
                     if reasoning_history == "none" or found_last:
-                        filtered = [
-                            content
-                            for content in message.content
-                            if not isinstance(content, ContentReasoning)
-                            or (keep_anchors and is_replay_anchor(content))
-                        ]
-                        if len(filtered) != len(message.content):
+                        filtered = (
+                            without_reasoning(message.content)
+                            if _is_google(model_api)
+                            else [
+                                content
+                                for content in message.content
+                                if not isinstance(content, ContentReasoning)
+                            ]
+                        )
+                        if filtered != message.content:
                             message = edited_message(message, content=filtered)
                     found_last = True
 

@@ -1697,8 +1697,8 @@ def test_google_bridge_rejects_a_result_for_two_searches(
     ]
 
 
-async def test_clearing_old_reasoning_keeps_an_images_signature() -> None:
-    """Gemini rejects an image in its history without its signature."""
+async def test_clearing_old_reasoning_keeps_an_image_turns_signatures() -> None:
+    """Gemini rejects an image, or text in the same turn, without its signature."""
     from inspect_ai.model import CompactionEdit, get_model
 
     output = _gemini_output(
@@ -1717,14 +1717,14 @@ async def test_clearing_old_reasoning_keeps_an_images_signature() -> None:
     older = compacted[1]
     assert isinstance(older, ChatMessageAssistant)
     assert (await google_content(MagicMock(), older)).parts == [
-        types.Part(text="Here:"),
+        types.Part(text="Here:", thought_signature=b"text"),
         _SIGNED_IMAGE,
     ]
 
 
 @pytest.mark.parametrize("model_name", [_GEMINI, "openai/gpt-5"])
 @pytest.mark.parametrize("reasoning_history", ["none", "last"])
-async def test_reasoning_history_keeps_an_images_signature_for_gemini(
+async def test_reasoning_history_keeps_an_image_turns_signatures_for_gemini(
     reasoning_history: Literal["none", "last"],
     model_name: str,
 ) -> None:
@@ -1735,8 +1735,9 @@ async def test_reasoning_history_keeps_an_images_signature_for_gemini(
     call = types.Part(
         function_call=types.FunctionCall(id="call-1", name="bash", args={})
     )
+    text = types.Part(text="Here:", thought_signature=b"text")
     provider_turn = _gemini_output(
-        types.Part(text="Drawing.", thought=True), _SIGNED_IMAGE, call
+        types.Part(text="Drawing.", thought=True), text, _SIGNED_IMAGE, call
     ).message
     result = ChatMessageTool(content="ok", tool_call_id="call-1", function="bash")
     user = ChatMessageUser(content="Go.")
@@ -1752,12 +1753,39 @@ async def test_reasoning_history_keeps_an_images_signature_for_gemini(
     assert isinstance(older, ChatMessageAssistant)
     if model_name == _GEMINI:
         replayed = await google_content(MagicMock(), older)
-        assert replayed.parts == [_SIGNED_IMAGE, call]
-        # a model without thinking gets reasoning as text, but not signatures
-        emulated = await google_content(MagicMock(), older, emulate_reasoning=True)
-        assert not any(part.text for part in emulated.parts or [])
+        assert replayed.parts == [text, _SIGNED_IMAGE, call]
     else:
-        assert [type(c) for c in older.content] == [ContentImage]
+        assert [type(c) for c in older.content] == [ContentText, ContentImage]
+
+
+async def test_reasoning_history_removes_a_readable_thought_that_anchors_a_call() -> (
+    None
+):
+    from inspect_ai.model import GenerateConfig, get_model
+
+    call = {"functionCall": {"id": "call-1", "name": "bash", "args": {}}}
+    search = [p.model_dump(mode="json", exclude_none=True) for p in _GEMINI_SEARCH]
+    parts = [{"text": "<think>hmm</think>"}, call, *search]
+    messages = messages_from_google_contents(
+        [
+            {"role": "user", "parts": [{"text": "Go."}]},
+            {"role": "model", "parts": parts},
+        ],
+        None,
+    )
+    assert "hmm" in str(messages[1].content)
+    model = get_model(_GEMINI, api_key="unused", memoize=False)
+    config = GenerateConfig(reasoning_history="none")
+    prepared = await model._prepare_input(messages, [], None, config)
+    assert "hmm" not in str(prepared.input[1].content)
+
+
+async def test_an_image_keeps_its_signature_if_a_filter_adds_a_call() -> None:
+    message = _gemini_output(_SIGNED_IMAGE).message
+    message.tool_calls = [ToolCall(id="added", function="bash", arguments={})]
+    image, call = (await google_content(MagicMock(), message)).parts or []
+    assert image == _SIGNED_IMAGE
+    assert call.function_call and call.thought_signature is None
 
 
 @pytest.mark.parametrize("supported", [True, False])

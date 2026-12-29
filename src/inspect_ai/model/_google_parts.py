@@ -297,13 +297,26 @@ def is_media_signature(content: Content) -> bool:
     )
 
 
-def is_replay_anchor(content: Content) -> bool:
-    """Whether Gemini needs this reasoning back even if older reasoning is removed.
+def without_reasoning(turn: Sequence[Content]) -> list[Content]:
+    """The turn without its reasoning, except what Gemini needs back.
 
-    That is a function call's signature and place in the turn, or the signature
-    of the image or audio after it. A model without thinking doesn't need them.
+    That is a function call's signature and place in the turn, and every
+    signature in a turn with an image or audio that Gemini signed.
     """
-    return is_media_signature(content) or gemini_anchor_call_id(content) is not None
+    signed_media = any(is_media_signature(content) for content in turn)
+    kept: list[Content] = []
+    for content in turn:
+        if not isinstance(content, ContentReasoning):
+            kept.append(content)
+        elif content.redacted:
+            if signed_media or gemini_anchor_call_id(content) is not None:
+                kept.append(content)
+        elif gemini_anchor_call_id(content) is not None:
+            # a readable thought: keep only the call's place
+            kept.append(
+                ContentReasoning(reasoning="", redacted=True, internal=content.internal)
+            )
+    return kept
 
 
 def is_gemini_only(content: Content | ReasoningCapsule) -> bool:

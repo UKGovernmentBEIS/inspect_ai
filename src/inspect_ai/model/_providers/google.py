@@ -124,7 +124,7 @@ from inspect_ai.model._google_parts import (
     NoContentPart,
     google_part,
     is_gemini_thought,
-    is_replay_anchor,
+    is_media_signature,
     parts_to_inspect_content,
 )
 from inspect_ai.model._model import RetryDecision
@@ -154,6 +154,7 @@ from inspect_ai.model._providers._google_computer_use import (
 from inspect_ai.model._providers._google_reasoning import (
     GEMINI_FUNCTION_CALL_ID_KEY,
     gemini_3_plus,
+    gemini_anchor_call_id,
     gemini_anchor_fits,
     gemini_anchors_with_functions,
     gemini_computer_actions,
@@ -2407,20 +2408,21 @@ async def content(
             # signature before other content is that content's; without anchors
             # (older logs) it goes on the first tool call
             signatures_in_place = message.tool_calls is None or any(
-                isinstance(c, ContentReasoning)
-                and isinstance(c.internal, dict)
-                and _GEMINI_FUNCTION_CALL_ID_KEY in c.internal
+                gemini_anchor_call_id(c) is not None or is_media_signature(c)
                 for c in message.content
             )
             for i, content in enumerate(message.content):
                 if isinstance(content, ContentReasoning):
                     if emulate_reasoning:
-                        # Gemini anchors are protocol state (a function_call ID, a
-                        # thought_signature), not human-readable
+                        # Gemini position anchors are protocol state (a function_call
+                        # ID + an optional thought_signature), not human-readable
                         # reasoning text. Skip them under emulate_reasoning so they
                         # don't leak into the prompt as empty <think> tags on older
                         # models (Gemini 1.5/2.0) that rely on text emulation.
-                        if is_replay_anchor(content):
+                        if (
+                            isinstance(content.internal, dict)
+                            and _GEMINI_FUNCTION_CALL_ID_KEY in content.internal
+                        ):
                             continue
                         content_parts.append(Part(text=reasoning_to_think_tag(content)))
                     else:
