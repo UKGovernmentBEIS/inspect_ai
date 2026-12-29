@@ -75,7 +75,7 @@ flowchart TD
 
 Step by step:
 
-1. The PR has an injectable change under `src/inspect_sandbox_tools/` and a
+1. The PR has an injectable change (a path in `injectable_paths.txt`) and a
    version bump, and it is approved.
 2. Preconditions (stage 1): on the PR head branch, PR approved, checkout at the
    PR head, version canonical and above `main`, no stray uncommitted
@@ -131,7 +131,8 @@ merging `main` into it. What happens next depends on what moved.
   unchanged, so the gate still passes and a wizard re-run reuses the existing
   build. Nothing to redo.
 - A build-input change (anything else under `src/inspect_sandbox_tools/`,
-  `_sandbox_tools_utils/`, or `binaries/`): the timing decides the cost. Stage 1
+  `_sandbox_tools_utils/`, or `binaries/`, or the shared
+  `agent/_bridge/_wire.py`): the timing decides the cost. Stage 1
   and the stage-3 pre-upload re-check compute the merge with upstream main (as of
   their last fetch) and stop the wizard with "merge main first" when it would
   change the build inputs, so nothing is published and no version is burned;

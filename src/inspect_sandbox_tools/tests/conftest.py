@@ -7,16 +7,27 @@ communicate with the sandbox tools server via JSON-RPC.
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Generator
+from pathlib import Path
 from typing import Any
 
+import inspect_sandbox_tools
 import pytest
 from inspect_sandbox_tools._util.constants import SOCKET_PATH
 
 logger = logging.getLogger(__name__)
+
+# The build adds the wire module shared with inspect_ai to the package. These
+# tests run without a build, so add it here, as a file because some of them run
+# the package's CLI in a subprocess.
+shutil.copyfile(
+    Path(__file__).parents[2] / "inspect_ai/agent/_bridge/_wire.py",
+    Path(inspect_sandbox_tools.__file__).parent / "_agent_bridge/wire.py",
+)
 
 # Test configuration constants
 DEFAULT_RPC_TIMEOUT = 10

@@ -28,6 +28,8 @@ share/python-wheels/
 *.egg
 MANIFEST
 src/inspect_ai/binaries/
+# Copied from src/inspect_ai/agent/_bridge/_wire.py by the package's tests
+src/inspect_sandbox_tools/src/inspect_sandbox_tools/_agent_bridge/wire.py
 *.env
 
 # PyInstaller

@@ -161,6 +161,7 @@ jobs:
           filters: |
             sandbox_tools:
               - 'src/inspect_sandbox_tools/**'
+              - 'src/inspect_ai/agent/_bridge/_wire.py'
             docs:
               - 'docs/**'
               - 'uv.lock'
@@ -358,9 +359,9 @@ jobs:
   # Tests for the injected sandbox-tools package. These live under
   # src/inspect_sandbox_tools/ with the package's own pytest config and dev
   # dependencies; the root `test` job neither installs this package nor
-  # collects its tests. Runs on any change to the package — including test-only
-  # changes — and needs no Docker or built binary (unlike the
-  # slow-tool-tests-* jobs below).
+  # collects its tests. Runs on any change to the package or the module it
+  # shares with inspect_ai — including test-only changes — and needs no Docker
+  # or built binary (unlike the slow-tool-tests-* jobs below).
   sandbox-tools-unit:
     needs: changes
     if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.sandbox_tools == 'true'
@@ -476,6 +477,7 @@ jobs:
             tools:
               - "src/inspect_ai/tool/**"
               - "src/inspect_sandbox_tools/**"
+              - "src/inspect_ai/agent/_bridge/_wire.py"
               - "tests/tools/**"
       # "Injectable source" = everything whose contents feed the built binary,
       # listed as git pathspecs in injectable_paths.txt. That file is the single
@@ -788,6 +790,7 @@ jobs:
             src/inspect_sandbox_tools
             ":(exclude)src/inspect_sandbox_tools/design"
             ":(exclude)src/inspect_sandbox_tools/tests"
+            src/inspect_ai/agent/_bridge/_wire.py
             src/inspect_ai/tool/_sandbox_tools_utils
             ":(exclude)src/inspect_ai/tool/_sandbox_tools_utils/SHA256SUMS"
             src/inspect_ai/binaries

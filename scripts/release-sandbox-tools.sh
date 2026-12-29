@@ -273,6 +273,7 @@ BUILD_INPUTS=(
   src/inspect_sandbox_tools
   ":(exclude)src/inspect_sandbox_tools/design"
   ":(exclude)src/inspect_sandbox_tools/tests"
+  src/inspect_ai/agent/_bridge/_wire.py
   src/inspect_ai/tool/_sandbox_tools_utils
   ":(exclude)src/inspect_ai/tool/_sandbox_tools_utils/SHA256SUMS"
   src/inspect_ai/binaries
