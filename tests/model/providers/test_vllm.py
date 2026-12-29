@@ -28,7 +28,11 @@ from inspect_ai.model import (
 )
 from inspect_ai.model._model_config import model_to_model_config
 from inspect_ai.model._model_data.model_data import ModelInfo
-from inspect_ai.model._model_info import _get_model_info_direct, set_model_info
+from inspect_ai.model._model_info import (
+    MODEL_INFO_LOOKUP_API_KEY,
+    _get_model_info_direct,
+    set_model_info,
+)
 from inspect_ai.model._providers.vllm import (
     CONTEXT_WINDOW_MAX_ATTEMPTS,
     VLLMAPI,
@@ -723,6 +727,19 @@ def test_vllm_started_server_keeps_an_explicit_old_default_key(
     api, cmd, _ = _capture_vllm_launch(monkeypatch, **kwargs)
     assert _flag(cmd, "--api-key") == "inspectai"
     assert api.api_key == "inspectai"
+
+
+def test_vllm_started_server_replaces_model_info_placeholder_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    api, cmd, captured = _capture_vllm_launch(
+        monkeypatch, api_key=MODEL_INFO_LOOKUP_API_KEY
+    )
+    key = _flag(cmd, "--api-key")
+    assert key != MODEL_INFO_LOOKUP_API_KEY and len(key) >= 32
+    assert api.api_key == key
+    assert captured["api_key"] == key
 
 
 def test_vllm_generated_key_is_never_parsed_as_a_flag(

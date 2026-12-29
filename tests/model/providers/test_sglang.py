@@ -14,7 +14,11 @@ from openai import DefaultAsyncHttpxClient
 
 from inspect_ai.model import get_model, get_model_info
 from inspect_ai.model._model_data.model_data import ModelInfo
-from inspect_ai.model._model_info import _get_model_info_direct, set_model_info
+from inspect_ai.model._model_info import (
+    MODEL_INFO_LOOKUP_API_KEY,
+    _get_model_info_direct,
+    set_model_info,
+)
 from inspect_ai.model._providers.openai_compatible import OpenAICompatibleAPI
 from inspect_ai.model._providers.sglang import (
     CONTEXT_WINDOW_MAX_ATTEMPTS,
@@ -635,6 +639,36 @@ def test_sglang_started_server_keeps_configured_host_and_key(
     # an explicit key equal to the old default is kept
     api, cmd, _ = _capture_sglang_launch(monkeypatch, api_key="inspectai")
     assert _flag(cmd, "--api-key") == "inspectai"
+
+
+def test_sglang_started_server_replaces_model_info_placeholder_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SGLANG_API_KEY", raising=False)
+    api, _, captured = _capture_sglang_launch(monkeypatch)
+    _, key = api._start_server("org/model", api_key=MODEL_INFO_LOOKUP_API_KEY)
+    assert key != MODEL_INFO_LOOKUP_API_KEY and len(key) >= 32
+    assert _flag(captured["cmd"], "--api-key") == key
+    assert captured["api_key"] == key
+
+
+def test_sglang_model_info_lookup_starts_no_server(
+    isolated_model_registry: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inspect_ai.model import _model
+
+    monkeypatch.delenv("SGLANG_BASE_URL", raising=False)
+    monkeypatch.delenv("INSPECT_EVAL_MODEL_BASE_URL", raising=False)
+    monkeypatch.setattr(_model, "_models", {})
+    start_server = Mock(side_effect=RuntimeError("server started"))
+    monkeypatch.setattr(SGLangAPI, "_start_server", start_server)
+
+    # registered without the provider prefix, so the lookup needs the provider
+    set_model_info("acme/not-in-catalog", ModelInfo(context_length=2048))
+    info = get_model_info("sglang/acme/not-in-catalog")
+
+    assert info is not None and info.context_length == 2048
+    start_server.assert_not_called()
 
 
 def test_sglang_generated_key_is_never_parsed_as_a_flag(

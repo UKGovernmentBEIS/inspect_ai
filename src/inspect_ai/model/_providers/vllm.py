@@ -40,6 +40,7 @@ from inspect_ai.model._model import RetryDecision
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_data.model_data import ModelInfo
 from inspect_ai.model._model_info import (
+    MODEL_INFO_LOOKUP_API_KEY,
     _get_custom_model_info,
     _get_model_info_direct,
     set_model_info,
@@ -183,6 +184,10 @@ class VLLMAPI(OpenAICompatibleAPI):
 
         if base_url and port:
             raise ValueError("base_url and port cannot both be provided.")
+
+        # the model info lookup placeholder is not a key
+        if api_key == MODEL_INFO_LOOKUP_API_KEY:
+            api_key = None
 
         # whether a key was configured: only an unconfigured key is replaced
         # with a random one when this process starts the server

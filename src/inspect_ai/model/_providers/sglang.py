@@ -24,6 +24,7 @@ from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_data.model_data import ModelInfo
 from inspect_ai.model._model_info import (
+    MODEL_INFO_LOOKUP_API_KEY,
     _get_custom_model_info,
     _get_model_info_direct,
     set_model_info,
@@ -132,7 +133,8 @@ class SGLangAPI(OpenAICompatibleAPI):
         except PrerequisiteError:
             self.server_found = False
 
-        if not self.server_found:
+        # a model info lookup needs only the model's name, so starts no server
+        if not self.server_found and api_key != MODEL_INFO_LOOKUP_API_KEY:
             logger.warning(
                 f"Existing SGLang server not found. Starting new server for {model_name}."
             )
@@ -180,7 +182,8 @@ class SGLangAPI(OpenAICompatibleAPI):
             raise pip_dependency_error("SGLang Server", ["sglang"])
 
         # no key was configured: use a random one, not a publicly known default
-        api_key = api_key or secrets.token_hex(32)
+        if not api_key or api_key == MODEL_INFO_LOOKUP_API_KEY:
+            api_key = secrets.token_hex(32)
 
         # Handle device configuration
         self.server_args, env_vars = configure_devices(
