@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
-import mmh3
 from shortuuid import uuid as shortuuid
 
 from inspect_ai._util.content import Content, ContentReasoning, ContentText
-from inspect_ai._util.hash import mm3_hash
+from inspect_ai._util.hash import mm3_hash, text_sha256
 from inspect_ai._util.json import json_normalize_numbers, jsonable_python
 from inspect_ai.model._assistant_internal import copy_assistant_internal
 
@@ -45,11 +43,9 @@ def stable_message_ids() -> Callable[[Sequence[ChatMessage] | ModelEvent], None]
     hash_to_ids: dict[str, list[str]] = {}
 
     def hash_message(message: ChatMessage) -> str:
-        """Hash message content using mmh3 (fast 128-bit hash)."""
+        """Hash message content."""
         msg_dict = message.model_dump(exclude={"id"}, exclude_none=True)
-        json_str = json.dumps(jsonable_python(msg_dict), sort_keys=True)
-        hash_bytes = mmh3.hash_bytes(json_str.encode())
-        return hash_bytes.hex()
+        return text_sha256(json.dumps(jsonable_python(msg_dict), sort_keys=True))
 
     def get_id(message: ChatMessage, conversation_ids: set[str]) -> str:
         """Get stable ID for message, avoiding duplicates within conversation."""
@@ -168,7 +164,7 @@ def shown_text(content: str | list[Content]) -> str:
 
 
 def content_hash(message: ChatMessage) -> str:
-    """Hash of what a message shows: versions that differ here are different messages.
+    """SHA-256 of what a message shows: versions that differ here are different messages.
 
     Provider-internal fields (reasoning signatures, `internal`, citations), a cache
     breakpoint, the `refusal` flag (not every dialect sends it back), the
@@ -176,12 +172,12 @@ def content_hash(message: ChatMessage) -> str:
     equals the same text as a content list. Empty text shows nothing, so an
     empty string, an empty list and a list with an empty text part are equal.
     """
+    return text_sha256(json.dumps(_shown(message), default=str))
+
+
+def legacy_content_hash(message: ChatMessage) -> str:
+    """The `content_hash` of Inspect versions that used `mm3_hash`, to read the checkpoints they wrote."""
     return mm3_hash(json.dumps(_shown(message), default=str))
-
-
-def content_sha256(message: ChatMessage) -> str:
-    """A sha256 hex digest of what a message shows (what `content_hash` hashes), for where another message showing the same must be infeasible to craft."""
-    return hashlib.sha256(json.dumps(_shown(message), default=str).encode()).hexdigest()
 
 
 def same_content(a: ChatMessage, b: ChatMessage) -> bool:

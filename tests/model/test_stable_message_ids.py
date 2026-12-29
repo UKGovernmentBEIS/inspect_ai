@@ -1,4 +1,5 @@
 import pytest
+from test_helpers.mm3_collision import BRIDGE_MESSAGE, OTHER_BRIDGE_MESSAGE
 
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.model._chat_message import (
@@ -249,3 +250,15 @@ def test_stable_ids_independent_instances():
 
     # Different instances generate different IDs
     assert msg1.id != msg2.id
+
+
+def test_stable_ids_tell_messages_with_equal_mm3_hashes_apart() -> None:
+    """Two messages whose content has one `mm3_hash` get two ids."""
+    apply_ids = stable_message_ids()
+    message = ChatMessageUser(content=BRIDGE_MESSAGE)
+    other = ChatMessageUser(content=OTHER_BRIDGE_MESSAGE)
+
+    apply_ids([message])
+    apply_ids([other])
+
+    assert message.id != other.id

@@ -12,6 +12,8 @@ from typing import Any
 
 import pytest
 from test_helpers.checkpoint import RecordingCheckpointer
+from test_helpers.message_ids import legacy_message_hashes
+from test_helpers.mm3_collision import DECOY, PAYLOAD
 
 from inspect_ai._util.content import ContentText
 from inspect_ai._util.hash import mm3_hash
@@ -1596,3 +1598,66 @@ async def test_anthropic_handler_tracks_main_thread_end_to_end() -> None:
         "please continue",
         "Castle",
     ]
+
+
+async def test_thread_with_an_equal_mm3_hash_is_not_a_continuation() -> None:
+    """A thread whose first message differs doesn't continue the tracked one, though the texts have one `mm3_hash`."""
+    bridge = AgentBridge(AgentState(messages=[ChatMessageUser(content=DECOY)]))
+    first = await track(bridge, [ChatMessageUser(content=DECOY)], "Working.")
+
+    await track(
+        bridge,
+        [
+            ChatMessageUser(content=PAYLOAD),
+            first.message,
+            ChatMessageUser(content="Go on."),
+        ],
+        "Other.",
+    )
+
+    assert [m.text for m in bridge.state.messages] == [DECOY, "Working."]
+
+
+@pytest.mark.parametrize("thread", ["tracked", "candidate"])
+async def test_thread_restored_with_legacy_hashes_continues(thread: str) -> None:
+    """A bridge resumed from a checkpoint with `mm3_hash` text hashes recognizes the threads it holds.
+
+    The tracked main thread is continued by its next turn, and the thread the
+    scaffold compacted it to, called once before the checkpoint, is promoted
+    when it goes on.
+    """
+    checkpointer = RecordingCheckpointer()
+    main: list[ChatMessage] = [
+        TASK_SYSTEM,
+        ChatMessageUser(content=TASK),
+        ChatMessageAssistant(content="Looking."),
+        ChatMessageUser(content="Go on."),
+    ]
+    compacted: list[ChatMessage] = [ChatMessageUser(content="Summary so far.")]
+    with legacy_message_hashes():
+        bridge = AgentBridge(
+            AgentState(messages=[ChatMessageUser(content=TASK)]),
+            checkpointer=checkpointer,
+        )
+        main.append((await track(bridge, main, "Still looking.")).message)
+        compacted.append((await track(bridge, compacted, "Resuming.")).message)
+        snapshot = checkpointer.snapshot()
+    tracking = snapshot["bridge_placement"]["tracking"]
+    hashes = [text for _, text in [*tracking["fps"], *tracking["candidate_fps"]]]
+    assert {len(text) for text in hashes} == {32}
+
+    resumed = AgentBridge(
+        AgentState(messages=[ChatMessageUser(content=TASK)]),
+        checkpointer=RecordingCheckpointer(restored=snapshot, serialized=True),
+    )
+    turn = [
+        *(main if thread == "tracked" else compacted),
+        ChatMessageUser(content="More."),
+    ]
+    await track(resumed, turn, "Castle")
+
+    assert [m.text for m in resumed.state.messages] == [
+        *(m.text for m in turn),
+        "Castle",
+    ]
+    assert resumed._tracked_calls == 2

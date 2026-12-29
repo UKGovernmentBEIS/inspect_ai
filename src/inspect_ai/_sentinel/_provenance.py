@@ -18,7 +18,7 @@ from inspect_ai.model._chat_message import (
     ChatMessageAssistant,
     ChatMessageTool,
 )
-from inspect_ai.model._message_ids import content_sha256, same_content
+from inspect_ai.model._message_ids import content_hash, same_content
 from inspect_ai.tool._tool_call import ToolCall
 
 if TYPE_CHECKING:
@@ -49,7 +49,7 @@ def result_digest(result: ChatMessageTool) -> str:
     Two messages have the same digest where `covers()` can't tell them apart: the same id, `same_content` and the same `model_visible()`.
     """
     encoded = json.dumps(
-        [result.id, content_sha256(result), model_visible(result)], ensure_ascii=True
+        [result.id, content_hash(result), model_visible(result)], ensure_ascii=True
     )
     return "sha256:" + hashlib.sha256(encoded.encode()).hexdigest()
 

@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Iterator, Sequence
 from unittest.mock import patch
 
+from inspect_ai._util.hash import mm3_hash
 from inspect_ai.event import ModelEvent, ToolEvent
 from inspect_ai.log import EvalSample
 from inspect_ai.model import ChatMessage, ChatMessageAssistant, ChatMessageTool
@@ -191,6 +192,23 @@ def recording_placements() -> Iterator[list[set[str]]]:
         patch.object(AgentBridge, "_assign_message_ids", recording_assign),
     ):
         yield placements
+
+
+@contextmanager
+def legacy_message_hashes() -> Iterator[None]:
+    """Hash messages with `mm3_hash`, as the agent bridge did in the versions whose checkpoints it still reads."""
+    from inspect_ai.agent._bridge import types as bridge_types
+    from inspect_ai.model import _message_ids
+
+    bridge_types.message_json_hash.cache_clear()
+    try:
+        with (
+            patch.object(bridge_types, "text_sha256", mm3_hash),
+            patch.object(_message_ids, "text_sha256", mm3_hash),
+        ):
+            yield
+    finally:
+        bridge_types.message_json_hash.cache_clear()
 
 
 def handed_calls(
