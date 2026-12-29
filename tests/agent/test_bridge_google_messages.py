@@ -1681,6 +1681,31 @@ def test_google_bridge_rejects_a_result_for_two_searches(
     ]
 
 
+async def test_clearing_old_reasoning_keeps_an_images_signature() -> None:
+    """Gemini rejects an image in its history without its signature."""
+    from inspect_ai.model import CompactionEdit, get_model
+
+    output = _gemini_output(
+        types.Part(text="Drawing.", thought=True),
+        types.Part(text="Here:", thought_signature=b"text"),
+        _SIGNED_IMAGE,
+    )
+    wire = gemini_response_from_output(output, "model", from_gemini=True)
+    reply = wire["candidates"][0]["content"]
+    user = {"role": "user", "parts": [{"text": "Go."}]}
+    messages = messages_from_google_contents([user, reply, user, reply, user], None)
+
+    strategy = CompactionEdit(keep_thinking_turns=1)
+    compacted, _ = await strategy.compact(get_model("mockllm/model"), messages, [])
+
+    older = compacted[1]
+    assert isinstance(older, ChatMessageAssistant)
+    assert (await google_content(MagicMock(), older)).parts == [
+        types.Part(text="Here:"),
+        _SIGNED_IMAGE,
+    ]
+
+
 async def test_google_bridge_keeps_a_signature_after_the_text() -> None:
     signature = types.Part(text="", thought_signature=b"text")
     output = _gemini_output(types.Part(text="hi"), signature)
