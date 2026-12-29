@@ -14,6 +14,7 @@ from inspect_ai.model._providers.providers import validate_openai_client
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.tool._tool_params import ToolParams
+from inspect_ai.util._json import resolve_schema_references
 
 from ._errors import BridgePolicyError
 from .util import (
@@ -179,7 +180,9 @@ def tools_from_openai_tools(tools: "list[ChatCompletionToolParam]") -> list[Tool
             ToolInfo(
                 name=function["name"],
                 description=function["description"],
-                parameters=ToolParams.model_validate(function["parameters"]),
+                parameters=ToolParams.model_validate(
+                    resolve_schema_references(function["parameters"])
+                ),
             )
         )
     return inspect_tools

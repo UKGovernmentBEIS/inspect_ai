@@ -39,6 +39,7 @@ from inspect_ai.tool._tool_call import ToolCall
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.tool._tool_params import ToolParams
+from inspect_ai.util._json import resolve_schema_references
 from inspect_ai.tool._tools._code_execution import (
     CodeExecutionProviders,
     code_execution,
@@ -391,7 +392,9 @@ def tools_from_google_tools(
                     ToolInfo(
                         name=func_decl.get("name", ""),
                         description=func_decl.get("description", ""),
-                        parameters=ToolParams.model_validate(parameters)
+                        parameters=ToolParams.model_validate(
+                            resolve_schema_references(parameters)
+                        )
                         if parameters
                         else ToolParams(),
                     )
