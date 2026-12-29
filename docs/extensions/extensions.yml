@@ -90,7 +90,7 @@
 - name: "[CJE](https://github.com/cimo-labs/cje)"
   description: |
     Calibrated judge evaluation — calibrate model-graded scorer accuracy using causal inference with optional oracle labels.
-  author: "[CIMO Labs](https://cimolabs.com)"
+  author: "[CIMO Labs](https://eddielandesberg.com)"
   categories: ["Analysis"]
 
 - name: "[Inspect Claim Support](https://github.com/avalyset/inspect-claim-support)"
