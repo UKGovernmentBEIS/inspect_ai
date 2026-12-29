@@ -78,6 +78,7 @@ from inspect_ai.model._generate_config import (
     ResponseSchema,
     active_generate_config,
 )
+from inspect_ai.model._google_parts import is_media_signature
 from inspect_ai.model._message_ids import (
     canonical_tool_arguments,
     content_hash,
@@ -694,6 +695,7 @@ def gemini_first_call_signature(
                 if isinstance(part, ContentReasoning)
                 and part.redacted
                 and part.reasoning
+                and not is_media_signature(part)
             ),
             None,
         )

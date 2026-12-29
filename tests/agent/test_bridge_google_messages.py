@@ -1729,19 +1729,19 @@ def test_google_bridge_rejects_a_tool_name_the_host_cannot_send(
     """A client can have a newer google-genai than the bridge."""
     from google.genai._common import BaseModel
 
-    class OldToolCall(BaseModel):
+    class ToolCall(BaseModel):
         id: str | None = None
-        tool_type: str | None = None
-        args: dict[str, Any] | None = None
 
-    if not supported:
-        monkeypatch.setattr(types, "ToolCall", OldToolCall)
+    class ToolCallWithName(ToolCall):
+        tool_name: str | None = None
+
     call, result = (
         part.model_dump(mode="json", exclude_none=True, by_alias=True)
         for part in _GEMINI_SEARCH
     )
     call["toolCall"]["toolName"] = "google_search"
     contents = [{"role": "model", "parts": [call, result]}]
+    monkeypatch.setattr(types, "ToolCall", ToolCallWithName if supported else ToolCall)
 
     if not supported:
         with pytest.raises(BridgePolicyError, match=r"toolCall\.toolName"):
@@ -1792,6 +1792,59 @@ def test_a_proxys_gemini_signature_goes_back_to_the_proxy(
     [reply] = messages_from_google_contents([content], None, for_google=False)
     [kept] = without_gemini_only_content([reply])
     assert kept.content == output.message.content
+
+
+@pytest.mark.parametrize("turn", _BRIDGED_TURNS)
+async def test_claude_and_gemini_take_an_imported_gemini_turn(turn: str) -> None:
+    """Claude rejects Gemini's signatures, server tool calls and signed images."""
+    from inspect_ai.model import messages_from_google
+
+    parts = _BRIDGED_TURNS[turn]
+    imported = await messages_from_google([types.Content(role="model", parts=parts)])
+
+    [for_claude] = without_gemini_only_content(imported)
+    assert isinstance(for_claude, ChatMessageAssistant)
+    assert for_claude.text == "\n".join(
+        p.text for p in parts if p.text and not p.thought
+    )
+    assert [call.id for call in for_claude.tool_calls or []] == [
+        p.function_call.id for p in parts if p.function_call
+    ]
+    for content in for_claude.content:
+        assert isinstance(content, ContentText) or (
+            isinstance(content, ContentReasoning) and not content.redacted
+        )
+
+    [for_gemini] = imported
+    assert isinstance(for_gemini, ChatMessageAssistant)
+    assert (await google_content(MagicMock(), for_gemini)).parts == [
+        p for p in parts if not p.thought or p.executable_code
+    ]
+
+
+async def test_an_image_without_a_signature_goes_to_other_providers_if_imported() -> (
+    None
+):
+    """The importer always kept these, but the bridge reads them only for Gemini."""
+    from inspect_ai.model import messages_from_google
+
+    turn = types.Content(role="model", parts=[types.Part(inline_data=_PNG)])
+    imported = await messages_from_google([turn])
+    assert without_gemini_only_content(imported) == imported
+
+    wire = turn.model_dump(mode="json", exclude_none=True)
+    [read] = messages_from_google_contents([wire], None)
+    assert isinstance(read.content, list) and len(read.content) == 1
+    assert without_gemini_only_content([read])[0].content == ""
+
+
+async def test_an_images_signature_stays_off_a_call_that_a_filter_adds() -> None:
+    output = _gemini_output(_SIGNED_IMAGE)
+    output.message.tool_calls = [ToolCall(id="c1", function="bash", arguments={})]
+    response = gemini_response_from_output(output, "model", from_gemini=True)
+    wire = response["candidates"][0]["content"]
+    call = types.Part(function_call=types.FunctionCall(id="c1", name="bash", args={}))
+    assert types.Content.model_validate(wire).parts == [_SIGNED_IMAGE, call]
 
 
 async def test_google_bridge_keeps_a_signature_after_the_text() -> None:

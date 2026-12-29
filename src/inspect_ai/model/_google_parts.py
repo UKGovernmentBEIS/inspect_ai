@@ -255,11 +255,42 @@ _GEMINI_ONLY_KEY = "gemini_only"
 
 
 def mark_gemini_only(content: Content) -> None:
-    """Mark content that the bridge reads only to send back to Gemini."""
+    """Mark content that `Model` sends only to Gemini."""
     content.internal = {
         **(content.internal if isinstance(content.internal, dict) else {}),
         _GEMINI_ONLY_KEY: True,
     }
+
+
+def mark_turn_gemini_only(turn: Sequence[Content], *, unsigned_media: bool) -> None:
+    """Mark what only Gemini can take back in a turn from a client or the SDK.
+
+    That is its signatures, the content they sign other than text, and its
+    server tool uses. Media without a signature is marked if `unsigned_media`.
+    """
+    signs_media = False
+    for content in turn:
+        match content:
+            case ContentText():
+                gemini_only = False
+            case ContentReasoning():
+                gemini_only = content.redacted
+            case ContentToolUse():
+                gemini_only = True
+            case _:
+                gemini_only = unsigned_media or signs_media
+        signs_media = is_media_signature(content)
+        if gemini_only:
+            mark_gemini_only(content)
+
+
+def is_media_signature(content: Content) -> bool:
+    """Whether the content is the signature of the media after it."""
+    return (
+        isinstance(content, ContentReasoning)
+        and isinstance(content.internal, dict)
+        and _MEDIA_SIGNATURE_KEY in content.internal
+    )
 
 
 def is_gemini_only(content: Content | ReasoningCapsule) -> bool:

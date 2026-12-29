@@ -24,6 +24,7 @@ from inspect_ai.model._google_parts import (
     TextPart,
     google_part,
     join_streamed_turns,
+    mark_turn_gemini_only,
     parts_to_inspect_content,
 )
 from inspect_ai.model._model_output import ModelOutput
@@ -190,6 +191,7 @@ def _model_turn(parts: "list[Part]") -> InspectParts:
         ],
         allow_file_data=True,
     )
+    mark_turn_gemini_only(turn.content, unsigned_media=False)
     if any(
         isinstance(c, ContentToolUse)
         or (isinstance(c, ContentReasoning) and c.redacted and c.reasoning)

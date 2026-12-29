@@ -48,6 +48,7 @@ from inspect_ai.model._google_parts import (
     is_gemini_thought,
     join_streamed_turns,
     mark_gemini_only,
+    mark_turn_gemini_only,
     media_content,
     parts_to_inspect_content,
     server_tool_results,
@@ -1066,10 +1067,7 @@ def _require_tool_name_support() -> None:
 def _model_content(parts: list[GooglePart]) -> InspectParts:
     """A model turn's content and calls, with what only Gemini can take back marked."""
     converted = parts_to_inspect_content(parts)
-    for c in converted.content:
-        plain_thought = isinstance(c, ContentReasoning) and not c.redacted
-        if not isinstance(c, ContentText) and not plain_thought:
-            mark_gemini_only(c)
+    mark_turn_gemini_only(converted.content, unsigned_media=True)
     return converted
 
 

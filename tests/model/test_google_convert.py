@@ -1430,8 +1430,10 @@ def test_streamed_turn_ends_at_a_model_role_function_response() -> None:
 async def test_a_signature_on_its_own_is_kept_only_by_messages_from_google() -> None:
     """Replaying a turn with nothing else would send Gemini a turn without parts."""
     content = Content(role="model", parts=[Part(thought_signature=_SIGNATURE)])
+    signature = _reasoning()
+    signature.internal = {"gemini_only": True}
     assert (await _read_model_turn("convert", content.parts or [])).content == [
-        _reasoning()
+        signature
     ]
     assert (await _read_model_turn("provider", content.parts or [])).content == ""
     wire = content.model_dump(mode="json", exclude_none=True)
