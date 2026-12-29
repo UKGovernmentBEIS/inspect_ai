@@ -493,13 +493,13 @@ async def test_hf_no_chat_template_keeps_default_special_tokens(
     ],
     ids=["prefilled", "not_prefilled"],
 )
-@skip_if_no_transformers
 def test_hf_chat_continues_prefilled_assistant_message(
     monkeypatch: pytest.MonkeyPatch,
     messages: list[ChatMessage],
     expected_chat: str,
 ) -> None:
     """A trailing assistant message is continued, not closed."""
+    monkeypatch.setattr("inspect_ai._util.version.version", lambda package: "4.46.0")
     with _hf_provider_with_fake_deps(monkeypatch) as provider:
         api = _fake_hf_api_with_tokenizer(
             provider, "fake-chat", _FakeModel(101), _FakeChatTokenizer()
