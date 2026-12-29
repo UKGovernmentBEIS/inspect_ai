@@ -2247,17 +2247,46 @@ async def test_a_call_a_filter_adds_to_an_image_reply_is_unsigned() -> None:
     assert call.function_call and call.thought_signature is None
 
 
-async def test_a_cached_image_reply_keeps_every_signature() -> None:
-    """Versions before the mark on an image's signature stored it without one."""
-    parts = [_SIGNED_TEXT, _SIGNED_IMAGE]
-    output = _gemini_output(*parts)
-    for content in output.message.content:
-        assert isinstance(content, (ContentReasoning, ContentText, ContentImage))
-        content.internal = None
+@pytest.mark.parametrize("signed", ["draft", "final", "call"])
+def test_a_reply_cached_without_marks_sends_no_image(signed: str) -> None:
+    """Older versions stored a draft image like a final one, so it can't be told apart.
+
+    They also stored the final image's signature with the thought before it, which
+    can be before the draft.
+    """
+    image = ContentImage(image="data:image/png;base64,AAAA")
+    signature = ContentReasoning(reasoning="c2ln", redacted=True)
+    text = ContentText(text="Done")
+    output = ModelOutput.from_content("gemini-3-pro-image", "")
+    if signed == "draft":
+        output.message.content = [signature, image, image, text]
+    elif signed == "final":
+        output.message.content = [image, signature, image, text]
+    else:
+        signature.internal = {"gemini_function_call_id": "c1"}
+        output.message.content = [image, text, signature]
+        output.message.tool_calls = [ToolCall(id="c1", function="bash", arguments={})]
+    response = gemini_response_from_output(output, "model", from_gemini=True)
+    parts = response["candidates"][0]["content"]["parts"]
+    assert not any("inlineData" in part for part in parts)
+    assert response["text"] == "Done"
+
+
+@pytest.mark.parametrize("for_google", [True, False])
+def test_a_think_tag_in_signed_text_is_text(for_google: bool) -> None:
+    """The bridge signs no text that has its own tag."""
+    text = "The literal tag is <think>example</think>."
+    output = _gemini_output(
+        types.Part(text=text, thought_signature=b"text"), _SIGNED_IMAGE
+    )
     wire = gemini_response_from_output(output, "model", from_gemini=True)
-    [echoed] = messages_from_google_contents([wire["candidates"][0]["content"]], None)
-    assert isinstance(echoed, ChatMessageAssistant)
-    assert (await google_content(MagicMock(), echoed)).parts == parts
+    [echoed] = messages_from_google_contents(
+        [wire["candidates"][0]["content"]], None, for_google=for_google
+    )
+    assert echoed.text == text
+    assert not any(
+        isinstance(c, ContentReasoning) and not c.redacted for c in echoed.content
+    )
 
 
 @pytest.mark.parametrize(

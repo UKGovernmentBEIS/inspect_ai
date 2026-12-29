@@ -1085,11 +1085,13 @@ def _extract_model_parts(
     embedded_capsule: ReasoningCapsule | None = None
     capsule_idx = 0
     for part in map(_bridge_part, parts):
+        signed = isinstance(part, TextPart) and part.thought_signature is not None
         if not for_google and isinstance(part, TextPart):
             part = replace(part, thought_signature=None)
         elif not for_google and not isinstance(part, FunctionCallPart):
             part = NoContentPart()
-        if isinstance(part, TextPart) and not part.thought:
+        # the bridge signs no text that has its tag
+        if isinstance(part, TextPart) and not part.thought and not signed:
             text, capsule = parse_content_with_reasoning(part.text)
             if capsule is not None:
                 if embedded_capsule is None and (
@@ -1280,13 +1282,13 @@ def gemini_response_from_output(
         if isinstance(output.message.content, str)
         else output.message.content
     )
-    signed_in_place = from_gemini and any(
-        isinstance(c, ContentReasoning)
-        and _is_native_signature(c)
-        and gemini_anchor_call_id(c) is None
-        and c is not working_reasoning_block
-        and isinstance(following, ContentImage)
-        for c, following in zip(contents, contents[1:])
+    signed_in_place = from_gemini and any(map(is_media_signature, contents))
+    # a Gemini model that thinks signs its final images, so without the mark on a
+    # signature the reply was cached by a version that stored drafts like final ones
+    maybe_drafts = (
+        from_gemini
+        and not signed_in_place
+        and any(isinstance(c, ContentReasoning) for c in contents)
     )
     part_signature: str | None = None
     for i, c in enumerate(contents):
@@ -1325,7 +1327,12 @@ def gemini_response_from_output(
                     reasoning_pos = len(parts)
             case ContentImage():
                 signature, part_signature = part_signature, None
-                if is_gemini_thought(c) or (image := _image_part(c)) is None:
+                if is_gemini_thought(c):
+                    continue
+                if maybe_drafts:
+                    _warn_not_sent(c, "the cached reply doesn't say if it is a draft")
+                    continue
+                if (image := _image_part(c)) is None:
                     continue
                 if signature is not None:
                     image["thoughtSignature"] = _encode_thought_signature(signature)
