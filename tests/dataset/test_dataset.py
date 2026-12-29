@@ -21,6 +21,7 @@ from inspect_ai._util.file import exists, file
 from inspect_ai.dataset import (
     Dataset,
     FieldSpec,
+    MemoryDataset,
     Sample,
     csv_dataset,
     example_dataset,
@@ -626,6 +627,19 @@ def test_dataset_shuffle_none_does_not_shuffle(
     assert [sample.input for sample in dataset] == [
         record["input"] for record in SHUFFLE_RECORDS
     ]
+    assert dataset.shuffled is False
+
+
+def test_dataset_sort_clears_shuffled() -> None:
+    dataset = MemoryDataset(
+        samples=[Sample(input="ccc"), Sample(input="a"), Sample(input="bb")]
+    )
+    dataset.shuffle(seed=1)
+    assert dataset.shuffled is True
+
+    dataset.sort()
+
+    assert [sample.input for sample in dataset] == ["a", "bb", "ccc"]
     assert dataset.shuffled is False
 
 
