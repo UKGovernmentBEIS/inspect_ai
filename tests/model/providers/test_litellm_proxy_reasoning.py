@@ -417,14 +417,30 @@ TEXT_FOLLOW_UP = "Who finished directly before R?"
 # Makes Claude return redacted thinking (documented by Anthropic for testing)
 REDACTED_THINKING_TRIGGER = "ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB"
 
+TOOL_CALL_ATTEMPTS = 3
+
 
 async def run_tool_loop(
     proxy: LiteLLMProxy, model: Model, prompt: str = TOOL_PROMPT
 ) -> ProxyTurns:
-    """Generate, run the requested tools, generate again."""
+    """Generate, run the requested tools, generate again.
+
+    A live model can answer in text without calling the tool, which leaves no
+    tool loop to test, so the first turn is sampled up to `TOOL_CALL_ATTEMPTS`
+    times.
+    """
     tools = [get_weather()]
     messages: list[ChatMessage] = [ChatMessageUser(content=prompt)]
     first_output, first = await _generate(proxy, model, messages, tools=tools)
+    for _ in range(TOOL_CALL_ATTEMPTS - 1):
+        if first_output.message.tool_calls:
+            break
+        first_output, first = await _generate(proxy, model, messages, tools=tools)
+    if not first_output.message.tool_calls:
+        pytest.fail(
+            f"the model called no tool in {TOOL_CALL_ATTEMPTS} attempts; "
+            f"last text: {first_output.message.text!r}"
+        )
     messages.append(first_output.message)
     tool_messages, _ = await execute_tools(messages, tools)
     messages.extend(tool_messages)
@@ -442,6 +458,56 @@ async def run_text_turns(proxy: LiteLLMProxy, model: Model) -> ProxyTurns:
 
 
 SCENARIOS = {"tool_loop": run_tool_loop, "text": run_text_turns}
+
+
+def _script_turns(
+    monkeypatch: pytest.MonkeyPatch, outputs: list[ModelOutput]
+) -> list[list[ChatMessage]]:
+    """Replace `_generate` with scripted outputs and record each call's messages."""
+    requests: list[list[ChatMessage]] = []
+
+    async def scripted_generate(
+        proxy: LiteLLMProxy, model: Model, messages: list[ChatMessage], **kwargs: Any
+    ) -> tuple[ModelOutput, UpstreamExchange]:
+        requests.append(list(messages))
+        exchange = UpstreamExchange(url=None, request={}, response=None)
+        return outputs[len(requests) - 1], exchange
+
+    monkeypatch.setitem(globals(), "_generate", scripted_generate)
+    return requests
+
+
+UNUSED_PROXY = LiteLLMProxy(base_url="", api_key="", capture_dir=None)
+
+
+async def test_tool_loop_resamples_a_turn_without_a_tool_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    text = ModelOutput.from_content("mockllm/model", "Proceeding with tool calls.")
+    call = ModelOutput.for_tool_call("mockllm/model", "get_weather", {"city": "Oslo"})
+    done = ModelOutput.from_content("mockllm/model", "Sunny.")
+    requests = _script_turns(monkeypatch, [text, call, done])
+
+    turns = await run_tool_loop(UNUSED_PROXY, get_model("mockllm/model"))
+
+    assert turns.first_output is call
+    assert [[m.role for m in messages] for messages in requests] == [
+        ["user"],
+        ["user"],
+        ["user", "assistant", "tool"],
+    ]
+
+
+async def test_tool_loop_fails_when_the_model_never_calls_the_tool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    text = ModelOutput.from_content("mockllm/model", "It is sunny.")
+    requests = _script_turns(monkeypatch, [text] * (TOOL_CALL_ATTEMPTS + 1))
+
+    with pytest.raises(pytest.fail.Exception, match="called no tool.*It is sunny"):
+        await run_tool_loop(UNUSED_PROXY, get_model("mockllm/model"))
+
+    assert len(requests) == TOOL_CALL_ATTEMPTS
 
 
 class FakeProvider(NamedTuple):
