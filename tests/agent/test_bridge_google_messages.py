@@ -36,6 +36,7 @@ from inspect_ai._util.content import (
     Content,
     ContentAudio,
     ContentData,
+    ContentDocument,
     ContentImage,
     ContentReasoning,
     ContentText,
@@ -2492,3 +2493,54 @@ def test_the_replys_text_has_a_signed_caption_that_starts_with_a_tag() -> None:
     output = _gemini_output(caption, _SIGNED_IMAGE)
     wire = gemini_response_from_output(output, "model", from_gemini=True)
     assert wire["text"] == caption.text
+
+
+@pytest.mark.parametrize("clear", ["all", "none"])
+@pytest.mark.parametrize("media", ["audio", "file"])
+async def test_signed_media_keeps_its_signature_on_replay(
+    media: str, clear: Literal["all", "none"], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from inspect_ai.model import GenerateConfig, get_model, messages_from_google
+    from inspect_ai.model._providers import google
+
+    async def uploaded(*_: object) -> types.File:
+        return types.File(uri="https://example.com/a.wav", mime_type="audio/wav")
+
+    monkeypatch.setattr(google, "file_for_content", uploaded)
+    wav = types.Blob(mime_type="audio/wav", data=b"RIFF")
+    file = types.FileData(mime_type="image/png", file_uri="https://example.com/a.png")
+    part = (
+        types.Part(inline_data=wav, thought_signature=b"media")
+        if media == "audio"
+        else types.Part(file_data=file, thought_signature=b"media")
+    )
+    turn = types.Content(role="model", parts=[_SIGNED_TEXT, part])
+    messages = await messages_from_google([turn])
+    if media == "file":
+        # the provider can send only the file's data
+        assert isinstance(messages[0].content, list)
+        document = messages[0].content[-1]
+        assert isinstance(document, ContentDocument)
+        document.document = "data:image/png;base64,AAAA"
+    model = get_model(_GEMINI, api_key="unused", memoize=False)
+    config = GenerateConfig(reasoning_history=clear)
+    prepared = await model._prepare_input(messages, [], None, config)
+    [replayed] = [m for m in prepared.input if isinstance(m, ChatMessageAssistant)]
+    parts = (await google_content(MagicMock(), replayed)).parts or []
+    assert [p.thought_signature for p in parts] == [b"text", b"media"]
+
+
+async def test_a_removed_images_signature_goes_on_no_draft() -> None:
+    message = _gemini_output(_SIGNED_IMAGE, _DRAFT, _SIGNED_IMAGE).message
+    assert isinstance(message.content, list)
+    del message.content[1]
+    replayed = (await google_content(MagicMock(), message)).parts
+    assert replayed == [_DRAFT, _SIGNED_IMAGE]
+
+
+async def test_the_bridges_tag_beside_a_signed_image_is_not_text() -> None:
+    turn = [_SIGNED_IMAGE, _call_with_id(signed=True)]
+    wire = gemini_response_from_output(_gemini_output(*turn), "model", from_gemini=True)
+    content = wire["candidates"][0]["content"]
+    assert content["parts"][1]["text"].startswith("<think")
+    assert await _echoed_to_gemini(content) == turn

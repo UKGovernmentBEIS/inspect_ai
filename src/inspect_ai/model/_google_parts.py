@@ -327,7 +327,7 @@ def is_media_signature(content: Content) -> bool:
 
 
 def place_media_signatures(turn: Sequence[Content]) -> list[Content]:
-    """The turn with each media signature directly before its image or audio.
+    """The turn with each media signature directly before its media.
 
     A filter can put text between them, or remove the media. Without its media, a
     signature is removed, as it is for no other part.
@@ -341,7 +341,7 @@ def place_media_signatures(turn: Sequence[Content]) -> list[Content]:
         if not isinstance(content, ContentText):
             if (
                 pending is not None
-                and isinstance(content, ContentImage | ContentAudio)
+                and not isinstance(content, ContentReasoning | ContentToolUse)
                 and not is_gemini_thought(content)
                 and not is_unsigned_final(content)
             ):
