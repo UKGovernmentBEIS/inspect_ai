@@ -95,9 +95,11 @@ class SampleArtifacts:
                     data = await reader.read_member_fully(entry, max_size=artifact.size)
         except DecompressedSizeError as ex:
             raise ValueError(f"{error}: {ex}") from ex
-        except (zlib.error, zstandard.ZstdError) as ex:
-            # without the error's text, which a filesystem can put the log's path in
-            raise ValueError(f"{error}: the content could not be decompressed.") from ex
+        except (zlib.error, zstandard.ZstdError):
+            # `from None`, as a filesystem can put the log's path in its error
+            raise ValueError(
+                f"{error}: the content could not be decompressed."
+            ) from None
         if data is None:
             raise ValueError(f"{error}: the log does not hold its content.")
 

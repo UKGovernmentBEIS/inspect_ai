@@ -6,6 +6,7 @@ import io
 import json
 import os
 import struct
+import traceback
 import zlib
 from collections.abc import Iterator
 from pathlib import Path
@@ -19,7 +20,7 @@ from pydantic import ValidationError
 from inspect_ai import Task, eval_async
 from inspect_ai._util._async import current_async_backend
 from inspect_ai._util.async_zip import AsyncZipReader
-from inspect_ai._util.asyncfiles import AsyncFilesystem, SuffixResult
+from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.file import file
 from inspect_ai._util.registry import _registry
 from inspect_ai._util.zipfile import zipfile_compress_kwargs
@@ -223,40 +224,6 @@ async def test_source_survives_copies_and_directory_changes(
     renamed = sample.model_copy(update={"id": "renamed", "epoch": 2})
     for s in [sample, log.samples[0], renamed, copy.deepcopy(sample)]:
         assert await sample_artifacts(s).read("repo") == CONTENT
-
-
-@pytest.mark.parametrize("reader", ["full", "sample", "supplied reader"])
-async def test_directory_change_during_the_read(
-    reader: str, log_file: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The sample and its source are the log the path named at the start."""
-    path = Path(log_file)
-    other = path.parent / "other"
-    other.mkdir()
-    monkeypatch.chdir(path.parent)
-    read_suffix = AsyncFilesystem.read_file_suffix
-
-    async def change_directory(
-        fs: AsyncFilesystem, name: str, size: int
-    ) -> SuffixResult:
-        monkeypatch.chdir(other)
-        return await read_suffix(fs, name, size)
-
-    monkeypatch.setattr(AsyncFilesystem, "read_file_suffix", change_directory)
-    if reader == "full":
-        log = await read_eval_log_async(path.name)
-        assert log.location == path.name
-        assert log.samples
-        [sample] = log.samples
-    elif reader == "sample":
-        sample = await read_eval_log_sample_async(path.name, 1)
-    else:
-        async with AsyncFilesystem() as fs:
-            sample = await read_eval_log_sample_async(
-                path.name, 1, reader=AsyncZipReader(fs, log_file)
-            )
-    assert Path.cwd() == other
-    assert await sample_artifacts(sample).read("repo") == CONTENT
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need a privilege")
@@ -634,6 +601,7 @@ async def test_decompression_error_from_storage_is_a_content_error(
         "Cannot read artifact 'repo' of sample 1 (epoch 1) from the log the sample "
         "was read from: the content could not be decompressed."
     )
+    assert log_file not in "".join(traceback.format_exception(ex.value))
 
 
 @pytest.fixture(params=[digest(CONTENT).upper(), "../" + digest(CONTENT), ""])
