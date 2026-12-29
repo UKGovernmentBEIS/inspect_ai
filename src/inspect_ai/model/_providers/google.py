@@ -2604,7 +2604,12 @@ def _sign_text_before_signed_image(parts: list[Part]) -> None:
     first = next((part for part in parts if not part.thought), None)
     if first is not None and first.text is not None and not first.thought_signature:
         first.thought_signature = next(
-            (part.thought_signature for part in parts if part.inline_data), None
+            (
+                p.thought_signature
+                for p in parts
+                if p.inline_data and p.thought_signature
+            ),
+            None,
         )
 
 

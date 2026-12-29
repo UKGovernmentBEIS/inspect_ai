@@ -1344,6 +1344,7 @@ def gemini_response_from_output(
             case ContentToolUse():
                 parts.extend(_server_tool_parts(c))
             case ContentAudio() | ContentVideo() | ContentDocument() | ContentData():
+                part_signature = None
                 _warn_not_sent(c)
             case _:
                 assert_never(c)

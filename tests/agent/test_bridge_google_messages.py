@@ -2439,9 +2439,10 @@ async def test_a_signature_goes_with_the_image_a_request_filter_removes(
     "rest",
     [
         [types.Part(text="Hi")],
+        [types.Part(inline_data=_PNG)],
         [_CODE, _CODE_RESULT, _SIGNED_TEXT, _SIGNED_IMAGE],
     ],
-    ids=["text", "code"],
+    ids=["text", "unsigned image", "code"],
 )
 async def test_a_removed_images_signature_goes_on_no_other_part(
     rest: list[types.Part],
@@ -2459,3 +2460,20 @@ async def test_a_removed_images_signature_goes_on_no_other_part(
     assert isinstance(echoed, ChatMessageAssistant)
     replayed = (await google_content(MagicMock(), echoed)).parts
     assert replayed == rest
+
+
+async def test_signed_audio_that_is_not_sent_signs_no_text() -> None:
+    wav = types.Blob(mime_type="audio/wav", data=b"RIFF")
+    audio = types.Part(inline_data=wav, thought_signature=b"audio")
+    output = _gemini_output(audio, types.Part(text="Hi"))
+    wire = gemini_response_from_output(output, "model", from_gemini=True)
+    assert wire["candidates"][0]["content"]["parts"] == [{"text": "Hi"}]
+
+
+async def test_text_added_before_a_draft_has_the_final_images_signature() -> None:
+    message = _gemini_output(_THOUGHT, _DRAFT, _SIGNED_IMAGE).message
+    assert isinstance(message.content, list)
+    message.content.insert(0, ContentText(text="Prefix."))
+    [prefix, *_, image] = (await google_content(MagicMock(), message)).parts or []
+    assert prefix == types.Part(text="Prefix.", thought_signature=b"image")
+    assert image == _SIGNED_IMAGE

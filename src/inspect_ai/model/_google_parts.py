@@ -342,6 +342,7 @@ def place_media_signatures(turn: Sequence[Content]) -> list[Content]:
                 pending is not None
                 and isinstance(content, ContentImage | ContentAudio)
                 and not is_gemini_thought(content)
+                and not is_unsigned_final(content)
             ):
                 placed.append(pending)
             pending = None
