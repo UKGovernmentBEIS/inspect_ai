@@ -1716,6 +1716,7 @@ async def test_clearing_old_reasoning_keeps_an_image_turns_signatures() -> None:
 
     older = compacted[1]
     assert isinstance(older, ChatMessageAssistant)
+    assert "Drawing." not in str(older.content)
     assert (await google_content(MagicMock(), older)).parts == [
         types.Part(text="Here:", thought_signature=b"text"),
         _SIGNED_IMAGE,
@@ -1751,6 +1752,7 @@ async def test_reasoning_history_keeps_an_image_turns_signatures_for_gemini(
 
     older = prepared.input[1]
     assert isinstance(older, ChatMessageAssistant)
+    assert "Drawing." not in str(older.content)
     if model_name == _GEMINI:
         replayed = await google_content(MagicMock(), older)
         assert replayed.parts == [text, _SIGNED_IMAGE, call]

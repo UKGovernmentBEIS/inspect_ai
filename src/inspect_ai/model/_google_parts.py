@@ -308,13 +308,14 @@ def without_reasoning(turn: Sequence[Content]) -> list[Content]:
     for content in turn:
         if not isinstance(content, ContentReasoning):
             kept.append(content)
-        elif content.redacted:
-            if signed_media or gemini_anchor_call_id(content) is not None:
-                kept.append(content)
-        elif gemini_anchor_call_id(content) is not None:
-            # a readable thought: keep only the call's place
+        elif gemini_anchor_call_id(content) is not None or (
+            signed_media and content.redacted
+        ):
+            signature = content.reasoning if content.redacted else ""
             kept.append(
-                ContentReasoning(reasoning="", redacted=True, internal=content.internal)
+                content.model_copy(
+                    update={"reasoning": signature, "redacted": True, "summary": None}
+                )
             )
     return kept
 
