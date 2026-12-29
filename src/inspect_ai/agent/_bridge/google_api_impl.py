@@ -54,6 +54,7 @@ from inspect_ai.model._google_parts import (
     media_content,
     parts_to_inspect_content,
     place_media_signatures,
+    server_tool_parts,
     server_tool_results,
     signature_text,
 )
@@ -1225,13 +1226,27 @@ def _is_native_signature(reasoning: ContentReasoning) -> bool:
 
 
 def _server_tool_parts(tool_use: ContentToolUse) -> list[Any]:
-    """The parts Gemini sent for a server tool call. Another provider's has none."""
-    if isinstance(tool_use.internal, dict) and isinstance(
-        gemini_parts := tool_use.internal.get("gemini_parts"), list
+    """The parts Gemini sent for a server tool call. Another provider's has none.
+
+    They have the arguments and result a filter gave the call. A call with another
+    edit, which they can't have, is left out.
+    """
+    parts = server_tool_parts(tool_use)
+    if parts is None:
+        _warn_not_sent(tool_use)
+        return []
+    read = parts_to_inspect_content([google_part(part) for part in parts]).content
+    if not (
+        len(read) == 1
+        and isinstance(read[0], ContentToolUse)
+        and all(
+            getattr(read[0], field) == getattr(tool_use, field)
+            for field in ("tool_type", "id", "name", "arguments", "error")
+        )
     ):
-        return [_standard_signature(part) for part in gemini_parts]
-    _warn_not_sent(tool_use)
-    return []
+        _warn_not_sent(tool_use, "a filter edited it")
+        return []
+    return [_standard_signature(part) for part in parts]
 
 
 def _standard_signature(part: Any) -> Any:
@@ -1338,7 +1353,7 @@ def gemini_response_from_output(
                 if is_gemini_thought(c):
                     continue
                 if from_gemini and signature is None and not is_unsigned_final(c):
-                    _warn_not_sent(c, "it is a draft or has lost its signature")
+                    _warn_not_sent(c, "it is a draft, or a filter added or changed it")
                     continue
                 if (image := _image_part(c)) is None:
                     continue

@@ -11,6 +11,7 @@ google-genai is an optional dependency, so it is not imported at module level.
 import base64
 import json
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from functools import cache
 from itertools import groupby
@@ -32,6 +33,7 @@ from inspect_ai._util.content import (
     ContentVideo,
     ContentVideoFormat,
 )
+from inspect_ai._util.hash import mm3_hash
 from inspect_ai._util.images import as_data_uri
 from inspect_ai.model._chat_message import ChatMessage, ChatMessageAssistant
 from inspect_ai.model._message_ids import edited_message
@@ -326,29 +328,62 @@ def is_media_signature(content: Content) -> bool:
     )
 
 
-def place_media_signatures(turn: Sequence[Content]) -> list[Content]:
-    """The turn with each media signature directly before its media.
+def is_final_media(content: Content) -> bool:
+    """Whether the content is media that Gemini requires a signature for.
 
-    A filter can put text between them, or remove the media. Without its media, a
-    signature is removed, as it is for no other part.
+    That is media that isn't a draft, and that Gemini didn't send unsigned.
     """
+    return (
+        _media_uri(content) is not None
+        and not is_gemini_thought(content)
+        and not is_unsigned_final(content)
+    )
+
+
+def place_media_signatures(turn: Sequence[Content]) -> list[Content]:
+    """The turn with each media signature directly before the media it signs.
+
+    A filter can add, move, replace or remove media. A signature whose media is gone
+    is removed, as it is for no other part.
+    """
+    signatures = [content for content in turn if is_media_signature(content)]
+    if not signatures:
+        return list(turn)
     placed: list[Content] = []
-    pending: Content | None = None
     for content in turn:
         if is_media_signature(content):
-            pending = content
             continue
-        if not isinstance(content, ContentText):
-            if (
-                pending is not None
-                and not isinstance(content, ContentReasoning | ContentToolUse)
-                and not is_gemini_thought(content)
-                and not is_unsigned_final(content)
-            ):
-                placed.append(pending)
-            pending = None
+        if is_final_media(content):
+            signature = next((s for s in signatures if _signs(s, content)), None)
+            if signature is not None:
+                signatures = [s for s in signatures if s is not signature]
+                placed.append(signature)
         placed.append(content)
     return placed
+
+
+def _signs(signature: Content, media: Content) -> bool:
+    return isinstance(signature.internal, dict) and (
+        signature.internal.get(_MEDIA_SIGNATURE_KEY) == _media_hash(media)
+    )
+
+
+def _media_hash(media: Content) -> str:
+    return mm3_hash(_media_uri(media) or "")
+
+
+def _media_uri(content: Content) -> str | None:
+    match content:
+        case ContentImage():
+            return content.image
+        case ContentAudio():
+            return content.audio
+        case ContentVideo():
+            return content.video
+        case ContentDocument():
+            return content.document
+        case _:
+            return None
 
 
 def is_reasoning(content: Content) -> bool:
@@ -363,8 +398,7 @@ def without_reasoning(turn: Sequence[Content]) -> list[Content]:
     signature in a turn with an image or audio that Gemini signed. Without them,
     Gemini rejects the turn.
     """
-    turn = place_media_signatures(turn)
-    signed_media = any(is_media_signature(content) for content in turn)
+    signed_media = any(map(is_media_signature, turn)) and any(map(is_final_media, turn))
     kept: list[Content] = []
     for content in turn:
         if not is_reasoning(content):
@@ -584,7 +618,8 @@ def parts_to_inspect_content(
                     if part.thought_signature:
                         # Gemini rejects its image without it, so compaction keeps it
                         signed = sign(part.thought_signature)
-                        signed.internal = {_MEDIA_SIGNATURE_KEY: True}
+                        # names what it signs, for `place_media_signatures`
+                        signed.internal = {_MEDIA_SIGNATURE_KEY: _media_hash(media)}
                     if isinstance(part, InlineMediaPart) and part.thought:
                         media.internal = {_THOUGHT_KEY: True}
                     content.append(media)
@@ -790,6 +825,50 @@ def _replayed_parts(
     """The parts as sent: Gemini 3 needs the signatures they carry on replay."""
     wires: list[JsonValue] = [call.wire] if result is None else [call.wire, result.wire]
     return {"gemini_parts": wires}
+
+
+def server_tool_parts(tool: ContentToolUse) -> list[dict[str, Any]] | None:
+    """The JSON of the parts Gemini sent for a server tool use, or None if not saved.
+
+    They have the arguments and result that `tool` has now, which a filter or
+    compaction can change. Arguments that aren't a JSON object stay as sent.
+    """
+    if not isinstance(tool.internal, dict) or not isinstance(
+        saved := tool.internal.get("gemini_parts"), list
+    ):
+        return None
+    parts = [deepcopy(part) for part in saved if isinstance(part, dict)]
+    for part in parts:
+        for name, payload in part.items():
+            if not isinstance(payload, dict):
+                continue
+            match _camel(name):
+                case "toolCall":
+                    if tool.arguments != json.dumps(payload.get("args") or {}):
+                        args = _json_object(tool.arguments)
+                        if args is not None:
+                            payload["args"] = args
+                case "toolResponse":
+                    if tool.result != json.dumps(payload.get("response")):
+                        response = _json_object(tool.result)
+                        payload["response"] = (
+                            {"result": tool.result} if response is None else response
+                        )
+                case "executableCode":
+                    if tool.arguments != (payload.get("code") or ""):
+                        payload["code"] = tool.arguments
+                case "codeExecutionResult":
+                    if tool.result != (payload.get("output") or ""):
+                        payload["output"] = tool.result
+    return parts
+
+
+def _json_object(text: str) -> dict[str, Any] | None:
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
 
 
 # called for every field of every part of a history

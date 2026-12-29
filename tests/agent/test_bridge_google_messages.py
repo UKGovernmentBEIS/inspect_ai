@@ -2325,6 +2325,8 @@ async def test_gemini_cli_joins_no_tag_to_a_signed_text(image_removed: bool) -> 
     assert await _echoed_to_gemini(echoed) == [*image, joined, call]
 
 
+_PLACEHOLDER = b"skip_thought_signature_validator"
+_OTHER_PNG = types.Blob(mime_type="image/png", data=b"other")
 _LITERAL_TAG = "The literal tag is <think>example</think>."
 
 
@@ -2381,7 +2383,7 @@ async def test_gemini_takes_an_image_reply_a_filter_adds_text_to(
     content = wire["candidates"][0]["content"]
     if client == "cli":
         content = _gemini_cli_merged(content)
-    label = types.Part(text=_LITERAL_TAG, thought_signature=b"image")
+    label = types.Part(text=_LITERAL_TAG, thought_signature=_PLACEHOLDER)
     assert await _echoed_to_gemini(content) == [label, _SIGNED_IMAGE]
 
 
@@ -2457,7 +2459,7 @@ async def test_a_removed_images_signature_goes_on_no_other_part(
     rest: list[types.Part],
 ) -> None:
     """A response filter can remove an image and leave its signature."""
-    removed = types.Part(inline_data=_PNG, thought_signature=b"removed")
+    removed = types.Part(inline_data=_OTHER_PNG, thought_signature=b"removed")
     output = _gemini_output(removed, *rest)
     assert isinstance(output.message.content, list)
     first = next(
@@ -2479,12 +2481,12 @@ async def test_signed_audio_that_is_not_sent_signs_no_text() -> None:
     assert wire["candidates"][0]["content"]["parts"] == [{"text": "Hi"}]
 
 
-async def test_text_added_before_a_draft_has_the_final_images_signature() -> None:
+async def test_text_added_before_a_draft_is_signed() -> None:
     message = _gemini_output(_THOUGHT, _DRAFT, _SIGNED_IMAGE).message
     assert isinstance(message.content, list)
     message.content.insert(0, ContentText(text="Prefix."))
     [prefix, *_, image] = (await google_content(MagicMock(), message)).parts or []
-    assert prefix == types.Part(text="Prefix.", thought_signature=b"image")
+    assert prefix == types.Part(text="Prefix.", thought_signature=_PLACEHOLDER)
     assert image == _SIGNED_IMAGE
 
 
@@ -2517,7 +2519,7 @@ async def test_signed_media_keeps_its_signature_on_replay(
     turn = types.Content(role="model", parts=[_SIGNED_TEXT, part])
     messages = await messages_from_google([turn])
     if media == "file":
-        # the provider can send only the file's data
+        # the provider can send only the file's data, which has another hash
         assert isinstance(messages[0].content, list)
         document = messages[0].content[-1]
         assert isinstance(document, ContentDocument)
@@ -2527,7 +2529,8 @@ async def test_signed_media_keeps_its_signature_on_replay(
     prepared = await model._prepare_input(messages, [], None, config)
     [replayed] = [m for m in prepared.input if isinstance(m, ChatMessageAssistant)]
     parts = (await google_content(MagicMock(), replayed)).parts or []
-    assert [p.thought_signature for p in parts] == [b"text", b"media"]
+    signature = b"media" if media == "audio" else _PLACEHOLDER
+    assert [p.thought_signature for p in parts] == [b"text", signature]
 
 
 async def test_a_removed_images_signature_goes_on_no_draft() -> None:
@@ -2568,3 +2571,165 @@ def test_google_bridge_keeps_json_schema_parameters_as_sent(key: str) -> None:
     assert len(tools) == 1
     assert isinstance(tools[0], ToolInfo)
     assert tools[0].parameters.model_dump(exclude_none=True) == schema
+
+
+@pytest.mark.parametrize("client", ["sdk", "cli"])
+@pytest.mark.parametrize("edit", ["insert", "append", "replace"])
+async def test_an_image_a_filter_adds_to_a_reply_has_no_signature(
+    edit: str, client: str
+) -> None:
+    """The client gets only the images that Gemini signed."""
+    output = _gemini_output(_SIGNED_TEXT, _SIGNED_IMAGE)
+    _add_image(output.message, edit)
+    wire = gemini_response_from_output(output, "model", from_gemini=True)
+    content = wire["candidates"][0]["content"]
+    if client == "cli":
+        content = _gemini_cli_merged(content)
+    image = [] if edit == "replace" else [_SIGNED_IMAGE]
+    assert await _echoed_to_gemini(content) == [_SIGNED_TEXT, *image]
+
+
+@pytest.mark.parametrize("reader", ["provider", "import", "bridge"])
+@pytest.mark.parametrize("clear", ["all", "none", "last", "edit"])
+@pytest.mark.parametrize("edit", ["insert", "append", "replace"])
+async def test_an_image_a_filter_adds_to_a_history_has_the_placeholder_signature(
+    edit: str, clear: Literal["all", "none", "last", "edit"], reader: str
+) -> None:
+    """Gemini rejects the turn if an image in it is unsigned."""
+    from inspect_ai.model import (
+        CompactionEdit,
+        GenerateConfig,
+        get_model,
+        messages_from_google,
+    )
+
+    turn = types.Content(role="model", parts=[_SIGNED_TEXT, _SIGNED_IMAGE])
+    older: ChatMessage
+    if reader == "provider":
+        older = _gemini_output(_SIGNED_TEXT, _SIGNED_IMAGE).message
+    elif reader == "import":
+        [older] = await messages_from_google([turn])
+    else:
+        wire = turn.model_dump(mode="json", exclude_none=True)
+        [older] = messages_from_google_contents([wire], None)
+    assert isinstance(older, ChatMessageAssistant)
+    _add_image(older, edit)
+
+    user = ChatMessageUser(content="Go.")
+    newer = ChatMessageAssistant(content=[ContentReasoning(reasoning="hmm")])
+    messages: list[ChatMessage] = [user, older, user, newer, user]
+    model = get_model(_GEMINI, api_key="unused", memoize=False)
+    if clear == "edit":
+        strategy = CompactionEdit(keep_thinking_turns=1)
+        messages = list((await strategy.compact(model, messages, []))[0])
+    else:
+        config = GenerateConfig(reasoning_history=clear)
+        messages = (await model._prepare_input(messages, [], None, config)).input
+    replayed = messages[1]
+    assert isinstance(replayed, ChatMessageAssistant)
+
+    added = types.Part(inline_data=_OTHER_PNG, thought_signature=_PLACEHOLDER)
+    images = {
+        "insert": [added, _SIGNED_IMAGE],
+        "append": [_SIGNED_IMAGE, added],
+        "replace": [added],
+    }[edit]
+    parts = (await google_content(MagicMock(), replayed)).parts
+    assert parts == [_SIGNED_TEXT, *images]
+
+
+async def test_a_removed_texts_signature_does_not_sign_an_added_image() -> None:
+    message = _gemini_output(_SIGNED_TEXT, _SIGNED_IMAGE).message
+    _add_image(message, "replace")
+    assert isinstance(message.content, list)
+    message.content = [c for c in message.content if not isinstance(c, ContentText)]
+    [image] = (await google_content(MagicMock(), message)).parts or []
+    assert image.thought_signature == _PLACEHOLDER
+
+
+def _add_image(message: ChatMessageAssistant, edit: str) -> None:
+    assert isinstance(message.content, list)
+    assert isinstance(message.content[-1], ContentImage)
+    data = base64.b64encode(b"other").decode()
+    image = ContentImage(image=f"data:image/png;base64,{data}")
+    if edit == "replace":
+        message.content[-1] = image
+    else:
+        index = len(message.content) - (edit == "insert")
+        message.content.insert(index, image)
+
+
+@pytest.mark.parametrize("redacted", ["[redacted]", "(Tool result removed)", "{}"])
+async def test_a_client_gets_the_server_tool_results_a_filter_edits(
+    redacted: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A `filter` can generate and return an edited copy of the reply."""
+    from inspect_ai.agent import AgentState
+    from inspect_ai.model import get_model
+
+    model = get_model(_GEMINI, api_key="unused", memoize=False)
+    parts = [*_GEMINI_SEARCH, _CODE, _CODE_RESULT, types.Part(text="Done.")]
+
+    async def generate(input: list[ChatMessage], **_: object) -> ModelOutput:
+        return _gemini_output(*parts)
+
+    async def redact(*args: Any) -> ModelOutput:
+        output = (await model.generate(args[1])).model_copy(deep=True)
+        for content in output.message.content:
+            if isinstance(content, ContentToolUse):
+                content.result = redacted
+        return output
+
+    monkeypatch.setattr(model.api, "generate", generate)
+    bridge = AgentBridge(AgentState(messages=[]), filter=redact)
+    bridge.model_aliases = {"inspect": model}
+    reply = await _google_reply(bridge, [{"role": "user", "parts": [{"text": "Go."}]}])
+
+    result = {} if redacted == "{}" else {"result": redacted}
+    [_, search, _, code, _] = reply["parts"]
+    assert search["toolResponse"]["response"] == result
+    assert code["codeExecutionResult"]["output"] == redacted
+    # the rest is unchanged, and Gemini gets the edit back
+    replayed = await _echoed_to_gemini(reply)
+    assert replayed[1].tool_response and replayed[3].code_execution_result
+    replayed[1].tool_response.response = {"a": "b"}
+    replayed[3].code_execution_result.output = "1"
+    assert replayed == parts
+
+
+async def test_the_provider_replays_the_server_tool_uses_a_filter_edits() -> None:
+    parts = [*_GEMINI_SEARCH, _CODE, _CODE_RESULT]
+    message = _gemini_output(*parts).message
+    assert isinstance(message.content, list)
+    [search, code] = message.content
+    assert isinstance(search, ContentToolUse) and isinstance(code, ContentToolUse)
+    search.arguments, search.result = '{"queries": ["y"]}', '{"c": "d"}'
+    code.arguments, code.result = "2", "3"
+    stored = message.model_copy(deep=True)
+    replayed = (await google_content(MagicMock(), message)).parts or []
+    assert message == stored
+    [call, response, executed, output] = replayed
+    assert call.tool_call and call.tool_call.args == {"queries": ["y"]}
+    assert response.tool_response and response.tool_response.response == {"c": "d"}
+    assert executed.executable_code and executed.executable_code.code == "2"
+    assert output.code_execution_result and output.code_execution_result.output == "3"
+    assert [p.thought_signature for p in replayed] == [
+        p.thought_signature for p in parts
+    ]
+
+
+@pytest.mark.parametrize(
+    "edit",
+    [{"arguments": "not JSON"}, {"name": "other"}, {"id": "other"}, {"error": "oops"}],
+    ids=lambda edit: next(iter(edit)),
+)
+def test_a_server_tool_use_with_an_edit_gemini_has_no_form_for_is_not_sent(
+    edit: dict[str, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    output = _gemini_output(*_GEMINI_SEARCH, types.Part(text="Done."))
+    assert isinstance(output.message.content, list)
+    [search, text] = output.message.content
+    output.message.content = [search.model_copy(update=edit), text]
+    wire = gemini_response_from_output(output, "model", from_gemini=True)
+    assert wire["candidates"][0]["content"]["parts"] == [{"text": "Done."}]
+    assert "a filter edited it" in caplog.text

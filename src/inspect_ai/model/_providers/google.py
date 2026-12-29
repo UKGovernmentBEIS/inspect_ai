@@ -113,21 +113,19 @@ from inspect_ai.model import (
     TopLogprob,
 )
 from inspect_ai.model._chat_message import ChatMessageSystem
-from inspect_ai.model._compaction.edit import (
-    TOOL_RESULT_REMOVED,
-    is_result_cleared,
-)
 from inspect_ai.model._generate_config import has_image_output, normalized_batch_config
 from inspect_ai.model._google_parts import (
     FunctionCallPart,
     GooglePart,
     NoContentPart,
     google_part,
+    is_final_media,
     is_gemini_thought,
     is_media_signature,
     mark_unsigned_finals,
     parts_to_inspect_content,
     place_media_signatures,
+    server_tool_parts,
 )
 from inspect_ai.model._model import RetryDecision
 from inspect_ai.model._model_call import ModelCall
@@ -2413,6 +2411,7 @@ async def content(
                 gemini_anchor_call_id(c) is not None or is_media_signature(c)
                 for c in message.content
             )
+            signed_media = any(map(is_media_signature, message.content))
             for content in place_media_signatures(message.content):
                 if isinstance(content, ContentReasoning):
                     if emulate_reasoning:
@@ -2500,6 +2499,18 @@ async def content(
 
                     if not parts_to_append:
                         continue
+
+                    if (
+                        signed_media
+                        and is_final_media(content)
+                        and not (
+                            working_reasoning_block is not None
+                            and is_media_signature(working_reasoning_block)
+                        )
+                    ):
+                        # a filter added or replaced it, and Gemini rejects it unsigned
+                        parts_to_append[0].thought_signature = _PLACEHOLDER_SIGNATURE
+                        working_reasoning_block = None
 
                     # If previously there was a reasoning block, we need to set the "thought_signature"
                     # using the reasoning from that block.
@@ -2595,22 +2606,25 @@ async def content(
         return Content(role="user", parts=parts)
 
 
+# Google's placeholder for a part the model didn't write
+# https://docs.cloud.google.com/vertex-ai/generative-ai/docs/thought-signatures
+_PLACEHOLDER_SIGNATURE = b"skip_thought_signature_validator"
+
+
 def _sign_text_before_signed_image(parts: list[Part]) -> None:
-    """Give a turn's first text the signature of its first signed image.
+    """Sign a turn's first text if it is unsigned and the turn has a signed image.
 
     Gemini signs both, and rejects the turn if the first text is unsigned, such as
-    one a filter added. It takes the image's signature there.
+    one a filter added.
     """
     first = next((part for part in parts if not part.thought), None)
-    if first is not None and first.text is not None and not first.thought_signature:
-        first.thought_signature = next(
-            (
-                p.thought_signature
-                for p in parts
-                if p.inline_data and p.thought_signature
-            ),
-            None,
-        )
+    if (
+        first is not None
+        and first.text is not None
+        and not first.thought_signature
+        and any(part.inline_data and part.thought_signature for part in parts)
+    ):
+        first.thought_signature = _PLACEHOLDER_SIGNATURE
 
 
 def function_response_body(message: ChatMessageTool) -> dict[str, object]:
@@ -2998,23 +3012,9 @@ def _replay_server_tool_responses_after_unsigned_calls(parts: list[Part]) -> lis
 
 
 def _saved_gemini_parts(tool: ContentToolUse) -> list[Part] | None:
-    """The parts Gemini sent for a server tool use, if saved.
-
-    A result that compaction cleared is replayed as removed. Gemini can give an
-    empty reply to a search without a response.
-    """
-    if not isinstance(tool.internal, dict) or not isinstance(
-        gemini_parts := tool.internal.get("gemini_parts"), list
-    ):
-        return None
-    parts = [Part.model_validate(part) for part in gemini_parts]
-    if is_result_cleared(tool):
-        for part in parts:
-            if part.tool_response is not None:
-                part.tool_response.response = {"result": TOOL_RESULT_REMOVED}
-            if part.code_execution_result is not None:
-                part.code_execution_result.output = TOOL_RESULT_REMOVED
-    return parts
+    """The parts Gemini sent for a server tool use, if saved (`server_tool_parts`)."""
+    parts = server_tool_parts(tool)
+    return None if parts is None else [Part.model_validate(part) for part in parts]
 
 
 def parts_from_server_tool_use(tool: ContentToolUse) -> list[Part]:
