@@ -24,7 +24,7 @@ import json
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 from google.genai import types
@@ -2101,6 +2101,44 @@ def test_a_call_signature_from_an_old_log_does_not_sign_an_image() -> None:
     assert signed == [["functionCall"]]
 
 
+async def test_a_call_a_filter_renames_beside_a_signed_image_is_unsigned() -> None:
+    """The signature is for the function that Gemini called."""
+    output = _gemini_output(_SIGNED_TEXT, _SIGNED_IMAGE, _call_with_id(signed=True))
+    [call] = output.message.tool_calls or []
+    call.function = "check"
+    response = gemini_response_from_output(output, "model", from_gemini=True)
+    renamed = response["candidates"][0]["content"]["parts"][-1]
+    assert renamed["functionCall"]["name"] == "check"
+    assert "thoughtSignature" not in renamed
+
+
+async def test_a_later_calls_signature_stays_on_it_if_a_filter_removes_the_image() -> (
+    None
+):
+    output = _gemini_output(_SIGNED_IMAGE, _call_with_id(signed=True))
+    message = output.message
+    assert isinstance(message.content, list)
+    message.content = [c for c in message.content if not isinstance(c, ContentImage)]
+    added = ToolCall(id="check", function="check", arguments={})
+    message.tool_calls = [added, *(message.tool_calls or [])]
+    response = gemini_response_from_output(output, "model", from_gemini=True)
+    check, call = await _echoed_to_gemini(response["candidates"][0]["content"])
+    assert check.function_call and check.thought_signature is None
+    assert call == _call_with_id(signed=True)
+
+
+async def test_audio_gemini_sent_unsigned_stays_unsigned() -> None:
+    wav = types.Part(inline_data=types.Blob(mime_type="audio/wav", data=b"RIFF"))
+    message = _gemini_output(wav).message
+    client = MagicMock()
+    with patch(
+        "inspect_ai.model._providers.google.file_for_content",
+        return_value=types.File(uri="https://example.com/a", mime_type="audio/wav"),
+    ):
+        [audio] = (await google_content(client, message)).parts or []
+    assert audio.thought_signature is None
+
+
 async def test_an_image_from_an_old_log_keeps_its_signature() -> None:
     message = ChatMessageAssistant(
         content=[
@@ -2773,19 +2811,31 @@ async def test_the_provider_replays_the_server_tool_uses_a_filter_edits() -> Non
     ]
 
 
-def test_a_client_gets_a_search_with_its_arguments_formatted_another_way() -> None:
+@pytest.mark.parametrize(
+    "arguments,args",
+    [
+        ('{"queries":["y"]}', {"queries": ["y"]}),
+        ("[redacted]", {"arguments": "[redacted]"}),
+    ],
+)
+async def test_gemini_and_a_client_get_the_search_arguments_a_filter_writes(
+    arguments: str, args: dict[str, Any]
+) -> None:
     output = _gemini_output(*_GEMINI_SEARCH)
+    assert isinstance(output.message.content, list)
     [search] = output.message.content
     assert isinstance(search, ContentToolUse)
-    search.arguments = '{"queries":["y"]}'
+    search.arguments = arguments
+    [replayed, _] = (await google_content(MagicMock(), output.message)).parts or []
+    assert replayed.tool_call and replayed.tool_call.args == args
     wire = gemini_response_from_output(output, "model", from_gemini=True)
     [call, _] = wire["candidates"][0]["content"]["parts"]
-    assert call["toolCall"]["args"] == {"queries": ["y"]}
+    assert call["toolCall"]["args"] == args
 
 
 @pytest.mark.parametrize(
     "edit",
-    [{"arguments": "not JSON"}, {"name": "other"}, {"id": "other"}, {"error": "oops"}],
+    [{"name": "other"}, {"id": "other"}, {"error": "oops"}],
     ids=lambda edit: next(iter(edit)),
 )
 def test_a_server_tool_use_with_an_edit_gemini_has_no_form_for_is_not_sent(

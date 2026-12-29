@@ -2501,10 +2501,14 @@ async def content(
                         continue
 
                     if is_final_media(content) and (
-                        working_reasoning_block is None
-                        or (
-                            signed_media
-                            and not is_media_signature(working_reasoning_block)
+                        (
+                            working_reasoning_block is None
+                            or not is_media_signature(working_reasoning_block)
+                        )
+                        if signed_media
+                        else (
+                            working_reasoning_block is None
+                            and isinstance(content, ContentImage)
                         )
                     ):
                         # a filter added it, replaced it or removed its signature,

@@ -831,7 +831,7 @@ def server_tool_parts(tool: ContentToolUse) -> list[dict[str, Any]] | None:
     """The JSON of the parts Gemini sent for a server tool use, or None if not saved.
 
     They have the arguments and result that `tool` has now, which a filter or
-    compaction can change. Arguments that aren't a JSON object stay as sent.
+    compaction can change. Text that isn't a JSON object goes in one.
     """
     if not isinstance(tool.internal, dict) or not isinstance(
         saved := tool.internal.get("gemini_parts"), list
@@ -845,12 +845,13 @@ def server_tool_parts(tool: ContentToolUse) -> list[dict[str, Any]] | None:
             match _camel(name):
                 case "toolCall":
                     if tool.arguments != json.dumps(payload.get("args") or {}):
-                        args = json_object(tool.arguments)
-                        if args is not None:
-                            payload["args"] = args
+                        args = _json_object(tool.arguments)
+                        payload["args"] = (
+                            {"arguments": tool.arguments} if args is None else args
+                        )
                 case "toolResponse":
                     if tool.result != json.dumps(payload.get("response")):
-                        response = json_object(tool.result)
+                        response = _json_object(tool.result)
                         payload["response"] = (
                             {"result": tool.result} if response is None else response
                         )
@@ -863,7 +864,7 @@ def server_tool_parts(tool: ContentToolUse) -> list[dict[str, Any]] | None:
     return parts
 
 
-def json_object(text: str) -> dict[str, Any] | None:
+def _json_object(text: str) -> dict[str, Any] | None:
     try:
         value = json.loads(text)
     except ValueError:

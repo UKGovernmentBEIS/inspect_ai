@@ -49,7 +49,6 @@ from inspect_ai.model._google_parts import (
     is_media_signature,
     is_unsigned_final,
     join_streamed_turns,
-    json_object,
     mark_gemini_only,
     mark_turn_gemini_only,
     media_content,
@@ -67,6 +66,7 @@ from inspect_ai.model._providers._google_computer_use import (
 )
 from inspect_ai.model._providers._google_reasoning import (
     gemini_anchor_call_id,
+    gemini_anchor_fits,
     gemini_shared_call_ids,
 )
 from inspect_ai.model._reasoning import (
@@ -1179,8 +1179,11 @@ def _extract_model_parts(
     converted, tool_calls = _model_content(model_parts)
 
     # Without anchors, replay puts the calls last and the turn's signature on the
-    # first. That is wrong if a server tool ran or other content is signed.
-    anchored = any(
+    # first. That is wrong if a server tool ran, or a later call or other content
+    # is signed.
+    call_parts = [part for part in model_parts if isinstance(part, FunctionCallPart)]
+    later_call_signed = any(part.thought_signature for part in call_parts[1:])
+    anchored = (for_google and later_call_signed) or any(
         isinstance(c, ContentToolUse)
         or (
             isinstance(c, ContentReasoning)
@@ -1246,11 +1249,6 @@ def _server_tool_parts(tool_use: ContentToolUse) -> list[Any]:
         and all(
             getattr(read[0], field) == getattr(tool_use, field)
             for field in ("tool_type", "id", "name", "error")
-        )
-        # JSON arguments can come back formatted another way
-        and (
-            read[0].arguments == tool_use.arguments
-            or json_object(tool_use.arguments) is not None
         )
     ):
         _warn_not_sent(tool_use, "a filter edited it")
@@ -1348,8 +1346,15 @@ def gemini_response_from_output(
                 if call_id in ids:
                     # the call goes where the model made it, after any that a
                     # filter put before it
-                    append_calls(ids.index(call_id) + 1)
-                    if signed_in_place and c.reasoning and call_id not in shared_ids:
+                    index = ids.index(call_id)
+                    call = calls[index]
+                    append_calls(index + 1)
+                    if (
+                        signed_in_place
+                        and c.reasoning
+                        and call_id not in shared_ids
+                        and gemini_anchor_fits(c, call)
+                    ):
                         parts[-1]["thoughtSignature"] = _encode_thought_signature(
                             c.reasoning
                         )
