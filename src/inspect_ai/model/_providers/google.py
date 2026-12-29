@@ -113,7 +113,10 @@ from inspect_ai.model import (
     TopLogprob,
 )
 from inspect_ai.model._chat_message import ChatMessageSystem
-from inspect_ai.model._compaction.edit import is_result_cleared
+from inspect_ai.model._compaction.edit import (
+    TOOL_RESULT_REMOVED,
+    is_result_cleared,
+)
 from inspect_ai.model._generate_config import has_image_output, normalized_batch_config
 from inspect_ai.model._google_parts import (
     FunctionCallPart,
@@ -2975,8 +2978,8 @@ def _replay_server_tool_responses_after_unsigned_calls(parts: list[Part]) -> lis
 def _saved_gemini_parts(tool: ContentToolUse) -> list[Part] | None:
     """The parts Gemini sent for a server tool use, if saved.
 
-    A result that compaction cleared is left out. Gemini accepts the call
-    without it.
+    A result that compaction cleared is replayed as removed. Gemini can give an
+    empty reply to a search without a response.
     """
     if not isinstance(tool.internal, dict) or not isinstance(
         gemini_parts := tool.internal.get("gemini_parts"), list
@@ -2984,11 +2987,11 @@ def _saved_gemini_parts(tool: ContentToolUse) -> list[Part] | None:
         return None
     parts = [Part.model_validate(part) for part in gemini_parts]
     if is_result_cleared(tool):
-        return [
-            part
-            for part in parts
-            if part.tool_response is None and part.code_execution_result is None
-        ]
+        for part in parts:
+            if part.tool_response is not None:
+                part.tool_response.response = {"result": TOOL_RESULT_REMOVED}
+            if part.code_execution_result is not None:
+                part.code_execution_result.output = TOOL_RESULT_REMOVED
     return parts
 
 

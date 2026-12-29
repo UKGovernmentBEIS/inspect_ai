@@ -56,6 +56,7 @@ from inspect_ai.model._chat_message import (
     ChatMessageTool,
     ChatMessageUser,
 )
+from inspect_ai.model._compaction.edit import TOOL_RESULT_REMOVED
 from inspect_ai.model._google_parts import (
     ServerToolCallPart,
     ServerToolResponsePart,
@@ -1278,7 +1279,9 @@ async def test_streamed_turn_joins_the_pieces_of_a_text(reader: str) -> None:
 
 
 @pytest.mark.parametrize("reader", ["provider", "convert", "bridge camelCase"])
-async def test_a_result_that_compaction_cleared_is_not_replayed(reader: str) -> None:
+async def test_a_result_that_compaction_cleared_is_replayed_as_removed(
+    reader: str,
+) -> None:
     call, response = _search("a")
     parts = [call, response, _CODE, _CODE_RESULT, Part(text="2")]
     message = await _read_model_turn(reader, parts)
@@ -1288,8 +1291,16 @@ async def test_a_result_that_compaction_cleared_is_not_replayed(reader: str) -> 
         get_model("mockllm/model"), history, []
     )
     assert isinstance(compacted, ChatMessageAssistant)
-    replayed = (await google_content(MagicMock(), compacted)).parts
-    assert replayed == [call, _CODE, Part(text="2")]
+    [_, search_result, _, code_result, _] = replayed = (
+        await google_content(MagicMock(), compacted)
+    ).parts or []
+    assert search_result.tool_response and code_result.code_execution_result
+    assert search_result.tool_response.response == {"result": TOOL_RESULT_REMOVED}
+    assert code_result.code_execution_result.output == TOOL_RESULT_REMOVED
+    # the rest, such as signatures, is unchanged
+    search_result.tool_response.response = {"r": "a"}
+    code_result.code_execution_result.output = "2"
+    assert replayed == parts
 
 
 @pytest.mark.parametrize("exclude_none", [True, False])

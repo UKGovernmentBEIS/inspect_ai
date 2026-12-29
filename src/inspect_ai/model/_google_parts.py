@@ -457,7 +457,7 @@ def _server_tool_results(parts: Sequence[GooglePart]) -> dict[int, int]:
     runs code beside other calls, the results come after all of them. Replay
     sends each result next to its code, and Gemini then rejects the unsigned
     calls that follow ("Function call is missing a thought_signature"). It
-    accepts the code without its result.
+    accepts the code without its result, but can give an empty reply.
     """
     results: dict[int, int] = {}
     # by id, the first response after the part at `i`
