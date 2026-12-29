@@ -34,6 +34,7 @@ from inspect_ai._sentinel._context import init_sentinel
 from inspect_ai._util.content import ContentReasoning, ContentText
 from inspect_ai.agent._bridge._errors import BridgePolicyError
 from inspect_ai.agent._bridge.google_api_impl import (
+    _extract_model_parts,
     gemini_response_from_output,
     messages_from_google_contents,
 )
@@ -761,6 +762,9 @@ def test_google_bridge_round_trips_openai_reasoning_token(
     output.message.content = [
         ContentReasoning(reasoning=token, signature="rs_1", redacted=True)
     ]
+    assert gemini_response_from_output(
+        output, "model", gemini_cli_native=True
+    ) == gemini_response_from_output(output, "model")
 
     content = gemini_response_from_output(output, "model")["candidates"][0]["content"]
     if not keep_signature_field:
@@ -844,6 +848,9 @@ def test_google_bridge_encodes_and_round_trips_openrouter_dotted_signature(
     )
     output.message.content = [original, ContentText(text="")]
 
+    assert gemini_response_from_output(
+        output, "model", gemini_cli_native=True
+    ) == gemini_response_from_output(output, "model")
     response = gemini_response_from_output(output, "model")
     fc_part = next(
         p for p in response["candidates"][0]["content"]["parts"] if "functionCall" in p
@@ -1352,3 +1359,61 @@ def test_google_bridge_reads_code_execution_tool(
     tool = tools[0]
     assert not isinstance(tool, ToolInfo)
     assert ToolDef(tool).name == "code_execution"
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_gemini_native_signature_replay(native: bool) -> None:
+    choice = completion_choice_from_candidate(
+        "gemini-3-pro-preview",
+        types.Candidate(
+            content=types.Content(
+                role="model",
+                parts=[types.Part(text="Reading."), _read_part(signed=True)],
+            ),
+            finish_reason=types.FinishReason.STOP,
+        ),
+    )
+    output = ModelOutput(model="gemini-3-pro-preview", choices=[choice])
+    content = gemini_response_from_output(output, "model", gemini_cli_native=native)[
+        "candidates"
+    ][0]["content"]
+    signature = base64.b64encode(b"gemini-thought-signature").decode()
+    assert content["parts"][-1]["thoughtSignature"] == signature
+    visible = "".join(p.get("text", "") for p in content["parts"])
+    if native:
+        assert visible == "Reading."
+    else:
+        assert signature in visible
+        del content["parts"][-1]["thoughtSignature"]
+    replay = _assistant_from_parts(_gemini_cli_history(content)["parts"])
+    assert _reasoning(replay).reasoning == signature
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_google_empty_reply_marker_is_only_for_gemini_cli(native: bool) -> None:
+    output = ModelOutput.from_content("mockllm/model", "")
+    response = gemini_response_from_output(output, "model", gemini_cli_native=native)
+    parts = response["candidates"][0]["content"]["parts"]
+    assert parts == [{"text": "(no content)" if native else ""}]
+    if native:
+        assert _extract_model_parts(parts) == (None, [])
+
+
+def test_gemini_cli_unsigned_parallel_call_gets_no_signature() -> None:
+    choice = completion_choice_from_candidate(
+        "gemini-3-pro-preview",
+        types.Candidate(
+            content=types.Content(
+                role="model", parts=[_read_part(signed=True), _read_part("b.txt")]
+            ),
+            finish_reason=types.FinishReason.STOP,
+        ),
+    )
+    output = ModelOutput(model="gemini-3-pro-preview", choices=[choice])
+    response = gemini_response_from_output(output, "model", gemini_cli_native=True)
+    first, second = response["candidates"][0]["content"]["parts"]
+    assert (
+        first["thoughtSignature"]
+        == base64.b64encode(b"gemini-thought-signature").decode()
+    )
+    assert "thoughtSignature" not in second
