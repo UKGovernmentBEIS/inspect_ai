@@ -38,14 +38,17 @@ from inspect_ai.model._google_parts import (
     FunctionResponsePart,
     GooglePart,
     InlineMediaPart,
+    InspectParts,
     NoContentPart,
     TextPart,
     decode_base64,
     google_part,
     is_gemini_thought,
     join_streamed_turns,
+    mark_gemini_only,
     media_content,
     parts_to_inspect_content,
+    server_tool_results,
     signature_text,
 )
 from inspect_ai.model._message_ids import canonical_tool_arguments
@@ -1047,6 +1050,16 @@ def _first_call_reasoning(
     return ContentReasoning(reasoning=signature_text(signature), redacted=True)
 
 
+def _model_content(parts: list[GooglePart]) -> InspectParts:
+    """A model turn's content and calls, with what only Gemini can take back marked."""
+    converted = parts_to_inspect_content(parts)
+    for c in converted.content:
+        plain_thought = isinstance(c, ContentReasoning) and not c.redacted
+        if not isinstance(c, ContentText) and not plain_thought:
+            mark_gemini_only(c)
+    return converted
+
+
 def _extract_model_parts(
     parts: list[dict[str, Any]],
     handed: Callable[[str], AbstractSet[str] | None] | None = None,
@@ -1074,6 +1087,14 @@ def _extract_model_parts(
                 part = NoContentPart()
         model_parts.append(part)
 
+    results = server_tool_results(model_parts)
+    if len(set(results.values())) < len(results):
+        # each call would get its own copy of the result
+        raise BridgePolicyError(
+            "invalid request field in bridged request "
+            "(contents.parts.toolResponse: answers more than one toolCall)"
+        )
+
     if embedded_capsule and not any(
         isinstance(part, FunctionCallPart) for part in model_parts
     ):
@@ -1086,9 +1107,9 @@ def _extract_model_parts(
             internal=embedded_capsule.internal,
         )
         return [
-            *parts_to_inspect_content(model_parts[:capsule_idx]).content,
+            *_model_content(model_parts[:capsule_idx]).content,
             reasoning,
-            *parts_to_inspect_content(model_parts[capsule_idx:]).content,
+            *_model_content(model_parts[capsule_idx:]).content,
         ], []
 
     # the embedded reasoning is the first signed call's
@@ -1120,7 +1141,7 @@ def _extract_model_parts(
             part, id=call_id, name=name, thought_signature=signature
         )
 
-    converted, tool_calls = parts_to_inspect_content(model_parts)
+    converted, tool_calls = _model_content(model_parts)
 
     # Without anchors, replay puts the calls last and the turn's signature on the
     # first. That is wrong if a server tool ran or other content is signed.

@@ -175,6 +175,7 @@ from ._generate_config import (
     refuse_batch_transient_retries,
     set_active_generate_config,
 )
+from ._google_parts import without_gemini_only_content
 from ._message_ids import content_hash, edited_message, with_edited_id
 from ._model_call import ModelCall, as_error_response
 from ._model_data.model_data import ModelCost, ModelInfo
@@ -1702,6 +1703,7 @@ class Model:
         """
         if not isinstance(input, str):
             _validate_model_input_media(input)
+            input = self._replayable_input(input)
 
         config = self._resolve_config(config)
         self._refuse_redacted_credentials(config)
@@ -1868,6 +1870,7 @@ class Model:
             NotImplementedError: For providers without native compaction support.
         """
         _validate_model_input_media(input)
+        input = self._replayable_input(input)
         config = self._resolve_config(None)
         self._refuse_redacted_credentials(config)
         refuse_batch_transient_retries(config)
@@ -2027,6 +2030,12 @@ class Model:
             await record_usage(output.usage, elapsed, event)
             return compacted_messages, output.usage
 
+    def _replayable_input(self, input: list[ChatMessage]) -> list[ChatMessage]:
+        """The input without content that only Gemini can take back, unless this is Gemini."""
+        if ModelName(self).api == "google":
+            return input
+        return without_gemini_only_content(input)
+
     async def _prepare_input(
         self,
         input: list[ChatMessage],
@@ -2055,6 +2064,8 @@ class Model:
         base_tools, tool_choice = tools_for_tool_choice(
             self.api, base_tools, tool_choice
         )
+
+        input = self._replayable_input(input)
 
         # handle reasoning history
         input = resolve_reasoning_history(input, config, self.api)

@@ -33,6 +33,8 @@ from inspect_ai._util.content import (
     ContentVideoFormat,
 )
 from inspect_ai._util.images import as_data_uri
+from inspect_ai.model._chat_message import ChatMessage, ChatMessageAssistant
+from inspect_ai.model._message_ids import edited_message
 from inspect_ai.model._providers._google_computer_use_name import (
     GEMINI_COMPUTER_ACTIONS,
 )
@@ -245,6 +247,38 @@ def is_gemini_thought(content: Content) -> bool:
     return isinstance(content.internal, dict) and _THOUGHT_KEY in content.internal
 
 
+_GEMINI_ONLY_KEY = "gemini_only"
+
+
+def mark_gemini_only(content: Content) -> None:
+    """Mark content that the bridge reads only to send back to Gemini."""
+    content.internal = {
+        **(content.internal if isinstance(content.internal, dict) else {}),
+        _GEMINI_ONLY_KEY: True,
+    }
+
+
+def without_gemini_only_content(messages: list[ChatMessage]) -> list[ChatMessage]:
+    """The messages without the content that `mark_gemini_only` marked.
+
+    Other providers reject much of it, such as signatures and server tool calls.
+    """
+    kept: list[ChatMessage] = []
+    for message in messages:
+        if isinstance(message, ChatMessageAssistant) and isinstance(
+            message.content, list
+        ):
+            content = [
+                c
+                for c in message.content
+                if not (isinstance(c.internal, dict) and _GEMINI_ONLY_KEY in c.internal)
+            ]
+            if len(content) != len(message.content):
+                message = edited_message(message, content=content or "")
+        kept.append(message)
+    return kept
+
+
 GoogleContentT = TypeVar("GoogleContentT", "GoogleContent", dict[str, Any])
 
 
@@ -369,7 +403,7 @@ def parts_to_inspect_content(
     """
     content: list[Content] = []
     tool_calls: list[ToolCall] = []
-    results = _server_tool_results(parts)
+    results = server_tool_results(parts)
     answers = set(results.values())
     # the last thought, while a signature that arrives next is its own
     thought: ContentReasoning | None = None
@@ -448,7 +482,7 @@ def parts_to_inspect_content(
     return InspectParts(content, tool_calls)
 
 
-def _server_tool_results(parts: Sequence[GooglePart]) -> dict[int, int]:
+def server_tool_results(parts: Sequence[GooglePart]) -> dict[int, int]:
     """The index of each server tool result Inspect keeps, by the index of its call.
 
     A server tool call has the first response after it with its id.

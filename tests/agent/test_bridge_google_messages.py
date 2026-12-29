@@ -52,8 +52,10 @@ from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
     ChatMessageTool,
+    ChatMessageUser,
 )
 from inspect_ai.model._message_ids import content_hash
+from inspect_ai.model._model import Model
 from inspect_ai.model._model_output import Logprob, Logprobs, ModelOutput, TopLogprob
 from inspect_ai.model._openrouter_reasoning import (
     openrouter_reasoning_details_to_reasoning,
@@ -1457,6 +1459,8 @@ def _call_with_id(signed: bool = False) -> types.Part:
     return part
 
 
+_GEMINI = "google/gemini-3-pro-preview"
+
 # turns as Gemini sends them
 _BRIDGED_TURNS: dict[str, list[types.Part]] = {
     "text, signed image": [types.Part(text="Here:"), _SIGNED_IMAGE],
@@ -1563,6 +1567,118 @@ async def test_another_provider_gets_only_a_gemini_turns_text_and_calls(
         # as sent to Claude
         blocks = json.loads(json.dumps((await message_param(returned))["content"]))
         assert {block["type"] for block in blocks} <= {"text", "tool_use"}
+
+
+@pytest.mark.parametrize("use", ["filter", "summary", "native", "count"])
+@pytest.mark.parametrize("turn", _BRIDGED_TURNS)
+async def test_claude_takes_a_gemini_chat_the_bridge_reads(
+    turn: str, use: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A filter, compaction or a token count can send a Google request to Claude."""
+    from inspect_ai.agent import AgentState
+    from inspect_ai.model import (
+        CompactionEdit,
+        CompactionNative,
+        CompactionStrategy,
+        CompactionSummary,
+        get_model,
+    )
+
+    parts = [*_BRIDGED_TURNS[turn], types.Part(text="Done.")]
+    received: dict[str, list[list[ChatMessage]]] = {"gemini": [], "claude": []}
+
+    def patched(name: str) -> Model:
+        api_name = "anthropic/claude-opus-5-6" if name == "claude" else _GEMINI
+        model = get_model(api_name, api_key="unused", memoize=False)
+
+        async def generate(input: list[ChatMessage], **_: object) -> ModelOutput:
+            received[name].append(list(input))
+            return _gemini_output(*parts)
+
+        async def count_tokens(input: list[ChatMessage], *_: object) -> int:
+            if use == "count":
+                received[name].append(list(input))
+            # a summary replaces the model turns
+            return 1000 if any(m.role == "assistant" for m in input) else 1
+
+        async def compact(input: list[ChatMessage], *_: object) -> Any:
+            received[name].append(list(input))
+            return [ChatMessageUser(content="Compacted.")], None
+
+        monkeypatch.setattr(model.api, "generate", generate)
+        monkeypatch.setattr(model.api, "count_tokens", count_tokens)
+        monkeypatch.setattr(model.api, "compact", compact)
+        return model
+
+    gemini, claude = patched("gemini"), patched("claude")
+
+    async def ask_claude(model: Model, messages: list[ChatMessage], *_: object) -> None:
+        await claude.generate(messages)
+
+    compactions: dict[str, CompactionStrategy] = {
+        "summary": CompactionSummary(threshold=500, model=claude),
+        "native": CompactionNative(threshold=500),
+        "count": CompactionEdit(threshold=100_000),
+    }
+    bridge = AgentBridge(
+        AgentState(messages=[]),
+        filter=ask_claude if use == "filter" else None,
+        compaction=compactions.get(use),
+        model_aliases={"inspect": gemini},
+    )
+    if use in ("native", "count"):
+        # the model of the first request compacts and counts every request
+        bridge.compaction([], claude)
+
+    user = {"role": "user", "parts": [{"text": "Go."}]}
+    content = await _google_reply(bridge, [user])
+    received["claude"].clear()
+    await _google_reply(bridge, [user, content, user])
+
+    turns = [
+        m
+        for input in received["claude"]
+        for m in input
+        if isinstance(m, ChatMessageAssistant)
+    ]
+    # the turn in a chat that the bridge sends to Claude itself
+    direct = messages_from_google_contents([content], None, for_google=False)[-1]
+    assert turns
+    for message in turns:
+        assert message.text == direct.text
+        assert len(message.content) <= len(direct.content)
+        assert all(c in direct.content for c in message.content)
+        blocks = json.loads(json.dumps((await message_param(message))["content"]))
+        assert {block["type"] for block in blocks} <= {"text", "tool_use"}
+    if use in ("filter", "count"):
+        [replayed] = [
+            m for m in received["gemini"][-1] if isinstance(m, ChatMessageAssistant)
+        ]
+        assert (await google_content(MagicMock(), replayed)).parts == parts
+
+
+@pytest.mark.parametrize("ids", [("s", "s"), (None, None)])
+def test_google_bridge_rejects_a_result_for_two_searches(
+    ids: tuple[str | None, str | None],
+) -> None:
+    """Each search would get its own copy, however large the result is."""
+    call, result = (
+        part.model_dump(mode="json", exclude_none=True) for part in _GEMINI_SEARCH
+    )
+    calls = [{**call, "tool_call": {**call["tool_call"], "id": id}} for id in ids]
+    answer = {**result, "tool_response": {**result["tool_response"], "id": ids[0]}}
+
+    def read(*parts: dict[str, Any]) -> list[ChatMessage]:
+        return messages_from_google_contents([{"role": "model", "parts": parts}], None)
+
+    with pytest.raises(BridgePolicyError, match="answers more than one toolCall"):
+        read(*calls, answer)
+
+    [message] = read(calls[0], answer, calls[1], answer)
+    assert [c.type for c in message.content if not isinstance(c, str)] == [
+        "tool_use",
+        "tool_use",
+    ]
 
 
 async def test_google_bridge_keeps_a_signature_after_the_text() -> None:
@@ -1676,7 +1792,11 @@ def test_google_bridge_keeps_claudes_thinking_before_an_image() -> None:
     [reply] = messages_from_google_contents(
         [response["candidates"][0]["content"]], None
     )
-    assert reply.content == [thinking, image]
+    assert isinstance(reply.content, list)
+    [returned_thinking, returned_image] = reply.content
+    assert returned_thinking == thinking
+    assert isinstance(returned_image, ContentImage)
+    assert returned_image.image == image.image
 
 
 def test_a_call_signature_from_an_old_log_does_not_sign_an_image() -> None:
