@@ -35,7 +35,7 @@ When the workers are done, merge the shards into `<name>.eval` with `inspect log
 
 ``` bash
 inspect log merge-shards logs/2026-10-16T10-00-00-00-00_mytask_RLGk3vGh7Az.eval \
-  --task mytask.py -T difficulty=hard
+  --task mytask.py
 ```
 
 Or from Python, passing the `Task` they ran:
@@ -83,8 +83,8 @@ The merge computes metrics over the samples in sample ID order (IDs sorted as te
 The merge keeps the shards unless you ask it to delete them. Once you have checked the merged log, merge again with `--delete-shards` (or `delete_shards=True`):
 
 ``` bash
-inspect log merge-shards logs/<name>.eval --task mytask.py \
-  -T difficulty=hard --delete-shards
+inspect log merge-shards logs/2026-10-16T10-00-00-00-00_mytask_RLGk3vGh7Az.eval \
+  --task mytask.py --delete-shards
 ```
 
 If nothing has changed since the merge you checked, this writes nothing and then deletes the `.shards` directory. It deletes only when the merged log is complete (`success`) and holds the newest log of every shard directory; otherwise it raises an error and deletes nothing. `--delete-shards` cannot be combined with `--allow-incomplete`.
