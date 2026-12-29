@@ -40,6 +40,8 @@ def bootstrap_stderr(
     Returns:
        bootstrap_stderr metric
     """
+    if num_samples <= 0:
+        raise ValueError(f"`num_samples` must be positive, got {num_samples}")
 
     def metric(scores: list[SampleScore]) -> float:
         import numpy as np
@@ -223,6 +225,8 @@ def ci(
         raise ValueError(f"ci `level` must be in the open interval (0, 1), got {level}")
     if method not in ("t", "bootstrap"):
         raise ValueError(f"Unknown ci method '{method}' (expected 't' or 'bootstrap')")
+    if method == "bootstrap" and num_samples <= 0:
+        raise ValueError(f"`num_samples` must be positive, got {num_samples}")
 
     tail = (1.0 - level) / 2.0
 
