@@ -298,7 +298,7 @@ def headers(files: tuple[str, ...]) -> None:
 
 @log_command.command("schema")
 def schema_command() -> None:
-    """Print JSON schema for log files."""
+    """Print the OpenAPI 3.1 schema for log files."""
     schema()
 
 
