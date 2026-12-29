@@ -991,8 +991,8 @@ class TestBatcher:
 
             assert len(results) == 3
 
-            # May take a few tick cycles to detect completion. Nominal is ~45ms;
-            # a loaded runner has stalled it to ~2s. This bound still catches the
+            # Results normally arrive in ~25ms (one tick plus fake API calls); a
+            # loaded runner has stalled this to ~2s. This bound still catches the
             # configured tick being ignored for the 15s DEFAULT_BATCH_TICK.
             assert elapsed < 10.0
 
