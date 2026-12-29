@@ -23,7 +23,7 @@ import hashlib
 import json
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 from unittest.mock import MagicMock
 
 import pytest
@@ -1722,6 +1722,36 @@ async def test_clearing_old_reasoning_keeps_an_images_signature() -> None:
     ]
 
 
+@pytest.mark.parametrize("model_name", [_GEMINI, "openai/gpt-5"])
+@pytest.mark.parametrize("reasoning_history", ["none", "last"])
+async def test_reasoning_history_keeps_an_images_signature_for_gemini(
+    reasoning_history: Literal["none", "last"],
+    model_name: str,
+) -> None:
+    """Gemini rejects the image without it, but other providers reject it."""
+    from inspect_ai.model import GenerateConfig, get_model
+
+    model = get_model(model_name, api_key="unused", memoize=False)
+    provider_turn = _gemini_output(
+        types.Part(text="Drawing.", thought=True), _SIGNED_IMAGE
+    ).message
+    user = ChatMessageUser(content="Go.")
+    newer = ChatMessageAssistant(content=[ContentReasoning(reasoning="hmm")])
+    prepared = await model._prepare_input(
+        [user, provider_turn, user, newer, user],
+        [],
+        None,
+        GenerateConfig(reasoning_history=reasoning_history),
+    )
+
+    older = prepared.input[1]
+    assert isinstance(older, ChatMessageAssistant)
+    if model_name == _GEMINI:
+        assert (await google_content(MagicMock(), older)).parts == [_SIGNED_IMAGE]
+    else:
+        assert [type(c) for c in older.content] == [ContentImage]
+
+
 @pytest.mark.parametrize("supported", [True, False])
 def test_google_bridge_rejects_a_tool_name_the_host_cannot_send(
     supported: bool, monkeypatch: pytest.MonkeyPatch
@@ -1980,3 +2010,45 @@ def test_a_call_signature_from_an_old_log_does_not_sign_an_image() -> None:
         if "thoughtSignature" in part
     ]
     assert signed == [["functionCall"]]
+
+
+async def test_an_imported_draft_image_goes_only_to_gemini() -> None:
+    from inspect_ai.model import messages_from_google
+
+    draft = types.Part(inline_data=_PNG, thought=True)
+    turn = types.Content(role="model", parts=[draft, _SIGNED_IMAGE])
+    imported = await messages_from_google([turn])
+    assert without_gemini_only_content(imported)[0].content == ""
+
+
+@pytest.mark.parametrize("use", ["count_tokens", "compact"])
+async def test_media_only_gemini_takes_is_not_validated_for_others(
+    use: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Generation leaves out a signed file reference before it checks media."""
+    from inspect_ai.model import get_model, messages_from_google
+
+    file = types.FileData(mime_type="image/png", file_uri="gs://bucket/a.png")
+    part = types.Part(file_data=file, thought_signature=b"image")
+    imported = await messages_from_google(
+        [types.Content(role="model", parts=[part, types.Part(text="Hi")])]
+    )
+    model = get_model("anthropic/claude-opus-5-6", api_key="unused", memoize=False)
+    received: list[list[ChatMessage]] = []
+
+    async def count_tokens(input: list[ChatMessage], *_: object) -> int:
+        received.append(input)
+        return 1
+
+    async def compact(input: list[ChatMessage], *_: object) -> Any:
+        received.append(input)
+        return input, None
+
+    monkeypatch.setattr(model.api, "count_tokens", count_tokens)
+    monkeypatch.setattr(model.api, "compact", compact)
+    if use == "count_tokens":
+        await model.count_tokens(imported)
+    else:
+        await model.compact(imported, [])
+    [[message]] = received
+    assert message.text == "Hi"

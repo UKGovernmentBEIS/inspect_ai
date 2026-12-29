@@ -266,7 +266,8 @@ def mark_turn_gemini_only(turn: Sequence[Content], *, unsigned_media: bool) -> N
     """Mark what only Gemini can take back in a turn from a client or the SDK.
 
     That is its signatures, the content they sign other than text, and its
-    server tool uses. Media without a signature is marked if `unsigned_media`.
+    server tool uses. Media without a signature is marked if `unsigned_media` or
+    if it is from a thought.
     """
     signs_media = False
     for content in turn:
@@ -278,7 +279,9 @@ def mark_turn_gemini_only(turn: Sequence[Content], *, unsigned_media: bool) -> N
             case ContentToolUse():
                 gemini_only = True
             case _:
-                gemini_only = unsigned_media or signs_media
+                gemini_only = (
+                    unsigned_media or signs_media or is_gemini_thought(content)
+                )
         signs_media = is_media_signature(content)
         if gemini_only:
             mark_gemini_only(content)

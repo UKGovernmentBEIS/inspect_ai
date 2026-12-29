@@ -175,7 +175,7 @@ from ._generate_config import (
     refuse_batch_transient_retries,
     set_active_generate_config,
 )
-from ._google_parts import without_gemini_only_content
+from ._google_parts import is_media_signature, without_gemini_only_content
 from ._message_ids import content_hash, edited_message, with_edited_id
 from ._model_call import ModelCall, as_error_response
 from ._model_data.model_data import ModelCost, ModelInfo
@@ -1702,8 +1702,8 @@ class Model:
                (e.g., reasoning parameters that affect token allocation).
         """
         if not isinstance(input, str):
-            _validate_model_input_media(input)
             input = self._replayable_input(input)
+            _validate_model_input_media(input)
 
         config = self._resolve_config(config)
         self._refuse_redacted_credentials(config)
@@ -1869,8 +1869,8 @@ class Model:
         Raises:
             NotImplementedError: For providers without native compaction support.
         """
-        _validate_model_input_media(input)
         input = self._replayable_input(input)
+        _validate_model_input_media(input)
         config = self._resolve_config(None)
         self._refuse_redacted_credentials(config)
         refuse_batch_transient_retries(config)
@@ -2032,7 +2032,7 @@ class Model:
 
     def _replayable_input(self, input: list[ChatMessage]) -> list[ChatMessage]:
         """The input without content that only Gemini can take back, unless this is Gemini."""
-        if ModelName(self).api == "google":
+        if _is_google(self.api):
             return input
         return without_gemini_only_content(input)
 
@@ -3608,6 +3608,10 @@ def resolve_models(
     return [resolve_model(m) for m in model]
 
 
+def _is_google(model_api: ModelAPI) -> bool:
+    return registry_info(model_api).name.split("/")[-1] == "google"
+
+
 def resolve_reasoning_history(
     messages: list[ChatMessage],
     config: GenerateConfig,
@@ -3642,6 +3646,8 @@ def resolve_reasoning_history(
     if reasoning_history == "all":
         resolved_messages: list[ChatMessage] = messages
     else:
+        # Gemini rejects an image it made without the image's signature
+        keep_media_signatures = _is_google(model_api)
         found_last = False
         resolved_messages = []
         for message in reversed(messages):
@@ -3659,6 +3665,7 @@ def resolve_reasoning_history(
                             content
                             for content in message.content
                             if not isinstance(content, ContentReasoning)
+                            or (keep_media_signatures and is_media_signature(content))
                         ]
                         if len(filtered) != len(message.content):
                             message = edited_message(message, content=filtered)
