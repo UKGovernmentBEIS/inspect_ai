@@ -43,6 +43,7 @@ from inspect_ai._util.content import (
 )
 from inspect_ai.agent._bridge._errors import BridgePolicyError
 from inspect_ai.agent._bridge.google_api_impl import (
+    _gemini_cli_merged,
     gemini_response_from_output,
     messages_from_google_contents,
 )
@@ -2247,12 +2248,12 @@ async def test_a_call_a_filter_adds_to_an_image_reply_is_unsigned() -> None:
     assert call.function_call and call.thought_signature is None
 
 
-@pytest.mark.parametrize("signed", ["draft", "final", "call"])
-def test_a_reply_cached_without_marks_sends_no_image(signed: str) -> None:
-    """Older versions stored a draft image like a final one, so it can't be told apart.
+@pytest.mark.parametrize("signed", ["draft", "final", "call", "none"])
+def test_an_image_without_its_own_signature_is_not_sent(signed: str) -> None:
+    """A cached reply can have a draft image stored like a final one.
 
-    They also stored the final image's signature with the thought before it, which
-    can be before the draft.
+    Older versions also stored the final image's signature with the thought before
+    it, which can be before the draft.
     """
     image = ContentImage(image="data:image/png;base64,AAAA")
     signature = ContentReasoning(reasoning="c2ln", redacted=True)
@@ -2262,6 +2263,8 @@ def test_a_reply_cached_without_marks_sends_no_image(signed: str) -> None:
         output.message.content = [signature, image, image, text]
     elif signed == "final":
         output.message.content = [image, signature, image, text]
+    elif signed == "none":
+        output.message.content = [image, text]
     else:
         signature.internal = {"gemini_function_call_id": "c1"}
         output.message.content = [image, text, signature]
@@ -2270,6 +2273,14 @@ def test_a_reply_cached_without_marks_sends_no_image(signed: str) -> None:
     parts = response["candidates"][0]["content"]["parts"]
     assert not any("inlineData" in part for part in parts)
     assert response["text"] == "Done"
+
+
+async def test_gemini_cli_keeps_an_image_turn_with_a_call_whole() -> None:
+    """Gemini CLI joins neighboring texts, so no tag can follow the signed text."""
+    turn = [_SIGNED_IMAGE, _SIGNED_TEXT, _call_with_id(signed=True)]
+    wire = gemini_response_from_output(_gemini_output(*turn), "model", from_gemini=True)
+    echoed = _gemini_cli_merged(wire["candidates"][0]["content"])
+    assert await _echoed_to_gemini(echoed) == turn
 
 
 @pytest.mark.parametrize("for_google", [True, False])
