@@ -74,7 +74,6 @@ from inspect_ai._sentinel._sidecar._received import (
     report_continued,
     report_earlier_usage,
 )
-from inspect_ai._util._async import current_async_backend
 from inspect_ai._util.constants import BASE_64_DATA_REMOVED, NO_CONTENT
 from inspect_ai._util.content import (
     Content as InspectContent,
@@ -1079,6 +1078,8 @@ class GoogleGenAIAPI(ModelAPI):
 
     def _check_trio_supported(self, *, for_interactions: bool = False) -> None:
         """Raise when Vertex AI or the Interactions API runs under Trio."""
+        from inspect_ai._util._async import current_async_backend
+
         if current_async_backend() != "trio":
             return
         if self.is_vertex():
@@ -2091,6 +2092,8 @@ class GoogleGenAIAPI(ModelAPI):
         *,
         for_interactions: bool = False,
     ) -> Client:
+        from inspect_ai._util._async import current_async_backend
+
         self._check_trio_supported(for_interactions=for_interactions)
 
         http_options = http_options or HttpOptions(
