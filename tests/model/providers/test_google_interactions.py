@@ -1,4 +1,4 @@
-"""Unit, integration, dual-backend, and live tests for Google Interactions API."""
+"""Unit, integration, and live tests for Google Interactions API."""
 
 from __future__ import annotations
 
@@ -12,10 +12,11 @@ import google.genai._interactions_errors as interactions_errors
 import httpx
 import pytest
 from google.genai.errors import ContinuationInterruptedError
-from test_helpers.utils import skip_if_no_google, skip_if_no_vertex
+from test_helpers.utils import skip_if_no_google, skip_if_no_vertex, skip_if_trio
 
 from inspect_ai import Task, eval
 from inspect_ai._util.content import ContentReasoning
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.dataset import Sample
 from inspect_ai.model import (
     GenerateConfig,
@@ -397,11 +398,120 @@ def test_retry_and_auth_classification() -> None:
 
 
 # ---------------------------------------------------------------------------
-# End-to-End Mocked Transport Integration Tests (asyncio + trio)
+# End-to-End Mocked Transport Integration Tests (asyncio)
 # ---------------------------------------------------------------------------
 
 
-async def test_interactions_gemini_unary_and_trio(
+def test_interactions_and_vertex_rejected_under_trio(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Interactions and Vertex raise PrerequisiteError under Trio; Gemini API stays allowed."""
+    from types import SimpleNamespace
+    from typing import cast
+
+    from inspect_ai.model._providers.google_interactions import generate_interactions
+    from inspect_ai.model._providers.util.hooks import HttpHooks
+
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+    monkeypatch.delenv("GOOGLE_USE_ADC", raising=False)
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+
+    # Constructed synchronously outside an event loop (as `eval()` can do).
+    pre_iapi = get_model(
+        "google/gemini-4-hydrogen",
+        api_key="test-key",
+        interactions_api=True,
+        memoize=False,
+    )
+    pre_vertex = get_model(
+        "google/vertex/gemini-4-hydrogen",
+        project="test-proj",
+        location="global",
+        memoize=False,
+    )
+    iapi_msg = "Gemini Interactions API does not work with the trio async backend"
+    vertex_msg = "Google Vertex AI provider does not work with the trio async backend"
+
+    async def _run() -> None:
+        with pytest.raises(PrerequisiteError, match=iapi_msg):
+            get_model(
+                "google/gemini-4-hydrogen",
+                api_key="test-key",
+                interactions_api=True,
+                memoize=False,
+            )
+        with pytest.raises(PrerequisiteError, match=iapi_msg):
+            get_model(
+                "google/gemini-4-hydrogen",
+                api_key="test-key",
+                interactions_store=True,
+                memoize=False,
+            )
+        with pytest.raises(PrerequisiteError, match=vertex_msg):
+            get_model(
+                "google/vertex/gemini-4-hydrogen",
+                project="test-proj",
+                location="global",
+                memoize=False,
+            )
+
+        async with pre_iapi, pre_vertex:
+            with pytest.raises(PrerequisiteError, match=iapi_msg):
+                cast(GoogleGenAIAPI, pre_iapi.api).proxy_endpoint()
+            with pytest.raises(PrerequisiteError, match=iapi_msg):
+                await pre_iapi.generate("hi")
+            with pytest.raises(PrerequisiteError, match=iapi_msg):
+                await pre_iapi.count_tokens("hi")
+            with pytest.raises(PrerequisiteError, match=vertex_msg):
+                cast(GoogleGenAIAPI, pre_vertex.api).proxy_endpoint()
+            with pytest.raises(PrerequisiteError, match=vertex_msg):
+                await pre_vertex.generate("hi")
+            with pytest.raises(PrerequisiteError, match=vertex_msg):
+                await pre_vertex.count_tokens("hi")
+
+        with pytest.raises(PrerequisiteError, match=iapi_msg):
+            await generate_interactions(
+                client=cast(Any, SimpleNamespace()),
+                http_hooks=HttpHooks(),
+                model_name="gemini-4-hydrogen",
+                input=[],
+                tools=[],
+                tool_choice="auto",
+                config=GenerateConfig(),
+                model_info=cast(GoogleGenAIAPI, pre_iapi.api),
+                interactions_store=False,
+                background=False,
+                service_tier=None,
+                streaming=False,
+            )
+
+        # Gemini Developer API with an API key still works under Trio, while
+        # per-request auto-routing to Interactions fails with PrerequisiteError.
+        async with get_model(
+            "google/gemini-4-hydrogen", api_key="test-key", memoize=False
+        ) as gc_model:
+            gc_api = cast(GoogleGenAIAPI, gc_model.api)
+            async with gc_api._managed_client() as client:
+                assert client is not None
+            with pytest.raises(PrerequisiteError, match=iapi_msg):
+                await gc_model.generate(
+                    "hi", config=GenerateConfig(extra_body={"background": True})
+                )
+
+        monkeypatch.setenv("GOOGLE_GENAI_USE_VERTEXAI", "true")
+        with pytest.raises(PrerequisiteError, match=vertex_msg):
+            get_model(
+                "google/gemini-4-hydrogen",
+                project="test-proj",
+                location="global",
+                memoize=False,
+            )
+
+    anyio.run(_run, backend="trio")
+
+
+@skip_if_trio
+async def test_interactions_gemini_unary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
@@ -430,6 +540,7 @@ async def test_interactions_gemini_unary_and_trio(
     assert transport.requests[0].headers.get("x-irid")
 
 
+@skip_if_trio
 async def test_interactions_streaming_reasoning_text_and_tool_deltas(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -544,6 +655,7 @@ async def test_interactions_streaming_reasoning_text_and_tool_deltas(
     assert "google_interactions_thought_signature" not in anchor_blocks[0].internal
 
 
+@skip_if_trio
 async def test_interactions_background_poll_and_cancel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -594,6 +706,7 @@ async def test_interactions_background_poll_and_cancel(
     assert methods_paths[-1] == ("POST", "/v1beta/interactions/int_bg_1/cancel")
 
 
+@skip_if_trio
 async def test_interactions_http400_safety_and_context_overflow(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -649,6 +762,7 @@ async def test_interactions_http400_safety_and_context_overflow(
     assert out_length.stop_reason == "model_length"
 
 
+@skip_if_trio
 async def test_interactions_400_safety_settings_validation_raises_not_refusal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -754,6 +868,7 @@ async def test_interactions_stream_accumulator_multihop() -> None:
     assert len(acc.terminal_interaction["steps"]) == 2
 
 
+@skip_if_trio
 async def test_interactions_sdk_retries_disabled_no_multiplication(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -793,6 +908,7 @@ async def test_interactions_sdk_retries_disabled_no_multiplication(
     assert len(transport.requests) == 2
 
 
+@skip_if_trio
 async def test_interactions_gemini_vs_vertex_safety_settings_wire_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -851,6 +967,7 @@ async def test_interactions_gemini_vs_vertex_safety_settings_wire_payload(
     assert by_type["harassment"] == "off"
 
 
+@skip_if_trio
 async def test_interactions_stateless_zero_id_leakage_vs_stateful_chaining(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -957,6 +1074,7 @@ async def test_interactions_stateless_zero_id_leakage_vs_stateful_chaining(
     ],
 )
 @pytest.mark.parametrize("edit_command", [False, True])
+@skip_if_trio
 async def test_interactions_stateful_chain_with_viewer_tool_calls(
     monkeypatch: pytest.MonkeyPatch,
     tool_name: str,
@@ -1053,6 +1171,7 @@ async def test_interactions_stateful_chain_with_viewer_tool_calls(
         assert [step["type"] for step in last["input"]] == ["function_result"]
 
 
+@skip_if_trio
 async def test_interactions_vertex_multimodal_inline_pdf_and_tool_image(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1142,6 +1261,7 @@ async def test_interactions_vertex_multimodal_inline_pdf_and_tool_image(
 
 @skip_if_no_google
 @pytest.mark.parametrize("model_id", ["gemini-4-hydrogen"])
+@skip_if_trio
 async def test_live_gemini_interactions_parity(model_id: str) -> None:
     prompt = "Compute 19 * 23 and reply with only the integer."
     async with get_model(
@@ -1167,7 +1287,196 @@ async def test_live_gemini_interactions_parity(model_id: str) -> None:
     assert iapi_out.metadata.get("status") == "completed"
 
 
+@skip_if_no_google
+@skip_if_trio
+async def test_live_gemini_interactions_thought_summary_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stateless replay succeeds after splitting a real signed thought summary."""
+    import copy
+
+    from inspect_ai._util.http_defaults import default_async_client
+    from inspect_ai.model._chat_message import ChatMessageTool, ChatMessageUser
+    from inspect_ai.model._providers import google as google_provider
+    from inspect_ai.model._providers._google_interactions_output import (
+        interactions_model_output,
+    )
+
+    multiply_info = ToolInfo(
+        name="multiply",
+        description="Multiply two integers.",
+        parameters=ToolParams(
+            properties={
+                "a": ToolParam(type="integer", description="First integer."),
+                "b": ToolParam(type="integer", description="Second integer."),
+            },
+            required=["a", "b"],
+        ),
+    )
+    user_msg = ChatMessageUser(
+        content=(
+            "Think briefly through the steps to compute (19 * 23) + 11, "
+            "then call the multiply tool for 19 and 23."
+        )
+    )
+    # 1x1 transparent PNG used to confirm non-text summary items are dropped.
+    tiny_png_b64 = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+        "+A8AAQUBASc4s2YAAAAASUVORK5CYII="
+    )
+
+    captured_requests: list[dict[str, Any]] = []
+    captured_responses: list[dict[str, Any]] = []
+    orig_default_async_client = default_async_client
+
+    def _recording_client(**kwargs: Any) -> Any:
+        client = orig_default_async_client(**kwargs)
+
+        async def _on_request(request: Any) -> None:
+            if request.method == "POST" and request.url.path.endswith("/interactions"):
+                body = await request.aread()
+                captured_requests.append(json.loads(body))
+
+        async def _on_response(response: Any) -> None:
+            if (
+                response.request.method == "POST"
+                and response.request.url.path.endswith("/interactions")
+                and response.status_code == 200
+            ):
+                await response.aread()
+                captured_responses.append(json.loads(response.text))
+
+        client.event_hooks["request"].append(_on_request)
+        client.event_hooks["response"].append(_on_response)
+        return client
+
+    monkeypatch.setattr(google_provider, "default_async_client", _recording_client)
+
+    async with get_model(
+        "google/gemini-4-hydrogen",
+        interactions_api=True,
+        streaming=False,
+        memoize=False,
+    ) as model:
+        turn1 = await model.generate(
+            [user_msg],
+            tools=[multiply_info],
+            config=GenerateConfig(reasoning_effort="medium"),
+        )
+        assert turn1.message.tool_calls, "Expected a tool call on turn 1"
+        assert captured_responses, "Expected a 200 Interactions response on turn 1"
+        raw_response = copy.deepcopy(captured_responses[-1])
+        steps = raw_response.get("steps")
+        assert isinstance(steps, list)
+
+        thought_step: dict[str, Any] | None = None
+        original_text = ""
+        words: list[str] = []
+        for step in steps:
+            if not (
+                isinstance(step, dict)
+                and step.get("type") == "thought"
+                and isinstance(step.get("signature"), str)
+                and step.get("signature")
+            ):
+                continue
+            raw_summary = step.get("summary")
+            if not isinstance(raw_summary, list):
+                continue
+            candidate_text = "\n".join(
+                text
+                for item in raw_summary
+                if isinstance(item, dict)
+                and item.get("type") == "text"
+                and isinstance(text := item.get("text"), str)
+                and text
+            )
+            candidate_words = candidate_text.split()
+            if len(candidate_words) >= 3:
+                thought_step = step
+                original_text = candidate_text
+                words = candidate_words
+                break
+        assert thought_step is not None, (
+            "Expected a signed thought step with a multi-word summary on turn 1"
+        )
+        signature = thought_step["signature"]
+        third = max(1, len(words) // 3)
+        parts = [
+            " ".join(words[:third]),
+            " ".join(words[third : 2 * third]),
+            " ".join(words[2 * third :]),
+        ]
+        merged_summary = "\n".join(parts)
+        if merged_summary == original_text:
+            parts = [" ".join(words[:2]), " ".join(words[2:])]
+            merged_summary = "\n".join(parts)
+        assert merged_summary != original_text
+
+        # Split the real summary across multiple text items plus an image item,
+        # then round-trip through Inspect's output converter and stateless replay.
+        thought_step["summary"] = [
+            {"type": "text", "text": parts[0]},
+            {"type": "image", "mime_type": "image/png", "data": tiny_png_b64},
+            *({"type": "text", "text": part} for part in parts[1:]),
+        ]
+        replayed = interactions_model_output(
+            raw_response, "gemini-4-hydrogen", tools=[multiply_info]
+        )
+        assert isinstance(replayed.message.content, list)
+        reasoning_blocks = [
+            c
+            for c in replayed.message.content
+            if isinstance(c, ContentReasoning)
+            and c.reasoning == signature
+            and c.summary is not None
+        ]
+        assert len(reasoning_blocks) == 1
+        assert reasoning_blocks[0].redacted is True
+        assert reasoning_blocks[0].summary == merged_summary
+        assert replayed.message.tool_calls
+
+        tool_results = [
+            ChatMessageTool(
+                content=str(int(tc.arguments["a"]) * int(tc.arguments["b"])),
+                tool_call_id=tc.id,
+                function=tc.function,
+            )
+            for tc in replayed.message.tool_calls
+        ]
+        turn1_req_count = len(captured_requests)
+        turn2 = await model.generate(
+            [user_msg, replayed.message, *tool_results],
+            tools=[multiply_info],
+            config=GenerateConfig(reasoning_effort="low"),
+        )
+
+    turn2_reqs = [
+        r for r in captured_requests[turn1_req_count:] if "continuation_token" not in r
+    ]
+    assert turn2_reqs, "Expected a turn 2 Interactions request"
+    turn2_req = turn2_reqs[-1]
+    assert turn2_req.get("store") is False
+    assert "previous_interaction_id" not in turn2_req
+    turn2_input = turn2_req.get("input")
+    assert isinstance(turn2_input, list)
+    replayed_thoughts = [
+        s
+        for s in turn2_input
+        if isinstance(s, dict)
+        and s.get("type") == "thought"
+        and s.get("signature") == signature
+    ]
+    assert len(replayed_thoughts) == 1
+    assert replayed_thoughts[0].get("summary") == [
+        {"type": "text", "text": merged_summary}
+    ]
+    assert turn2.stop_reason == "stop"
+    assert "448" in turn2.completion
+
+
 @skip_if_no_vertex
+@skip_if_trio
 async def test_live_vertex_interactions_parity() -> None:
     location = os.environ.get("GOOGLE_CLOUD_LOCATION", "global")
     if location not in ("global", "us", "eu"):
@@ -1236,6 +1545,7 @@ def test_live_gemini_interactions_eval_tool_loop() -> None:
     )
 
 
+@skip_if_trio
 async def test_per_call_httpx_client_closed(monkeypatch: pytest.MonkeyPatch) -> None:
     """Per-call httpx.AsyncClient created for Interactions is always closed."""
     monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
@@ -1264,6 +1574,7 @@ async def test_per_call_httpx_client_closed(monkeypatch: pytest.MonkeyPatch) -> 
     assert created_clients[0].is_closed is True
 
 
+@skip_if_trio
 async def test_sse_refusal_and_malformed_tool_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1345,6 +1656,7 @@ async def test_sse_refusal_and_malformed_tool_call(
         assert bad_tool.message.tool_calls[0].parse_error is not None
 
 
+@skip_if_trio
 async def test_agent_oneof_extra_body_merge_and_error_codes(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -1439,6 +1751,7 @@ async def test_agent_oneof_extra_body_merge_and_error_codes(
     )
 
 
+@skip_if_trio
 async def test_background_poll_retries_429_and_does_not_cancel_on_poll_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1501,6 +1814,7 @@ async def test_background_poll_retries_429_and_does_not_cancel_on_poll_error(
     assert cancel_called == []
 
 
+@skip_if_trio
 async def test_interactions_oauth_never_sends_placeholder_api_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1552,6 +1866,7 @@ async def test_interactions_oauth_never_sends_placeholder_api_key(
     assert sent_headers["x-goog-user-project"] == "my-quota-proj"
 
 
+@skip_if_trio
 async def test_interactions_oauth_does_not_leak_bearer_on_cross_origin_redirect(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1692,6 +2007,7 @@ def test_interactions_chain_scope_uses_provider_and_env_inputs(
     assert qa != qb
 
 
+@skip_if_trio
 async def test_deferred_suppresses_auto_streaming(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1780,6 +2096,7 @@ async def test_uncheckpointed_restart_and_status_update_failure() -> None:
     assert exc_info.value.retryable is False
 
 
+@skip_if_trio
 async def test_zero_arg_stream_tool_call_and_gc_cross_replay(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1914,6 +2231,7 @@ async def test_zero_arg_stream_tool_call_and_gc_cross_replay(
 
 
 @pytest.mark.anyio
+@skip_if_trio
 async def test_non_retryable_exception_breaks_gaos_permanent_error_cycle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1945,6 +2263,7 @@ async def test_non_retryable_exception_breaks_gaos_permanent_error_cycle(
 
 
 @pytest.mark.anyio
+@skip_if_trio
 async def test_mid_hop_sse_checkpoint_resume_preserves_steps_signatures_and_usage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2087,6 +2406,7 @@ async def test_mid_hop_sse_checkpoint_resume_preserves_steps_signatures_and_usag
 
 
 @pytest.mark.anyio
+@skip_if_trio
 async def test_agent_mode_options_static_autoroute_and_max_token_400(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2186,6 +2506,7 @@ async def test_agent_mode_options_static_autoroute_and_max_token_400(
     assert auto_model.api.tools_required() is True
 
 
+@skip_if_trio
 async def test_continuation_interrupted_error_unwrapping_and_billing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2327,6 +2648,7 @@ async def test_continuation_interrupted_error_unwrapping_and_billing(
     assert billed_res.usage.total_tokens == 55
 
 
+@skip_if_trio
 async def test_oauth_dynamic_refresh_during_background_poll(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2457,6 +2779,7 @@ async def test_background_timeout_cancels_and_shares_deadline(
     resource.cancel.assert_awaited_once_with("bg_expired")
 
 
+@skip_if_trio
 async def test_background_streaming_non_terminal_eof_polls_and_merges_usage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2636,6 +2959,7 @@ async def test_stream_delta_snapshot_metadata_usage_and_unmeasured_hop1() -> Non
     assert acc_meta.delivered is True
 
 
+@skip_if_trio
 async def test_stream_checkpoint_resume_no_false_http_retry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2753,6 +3077,7 @@ def test_default_generate_content_has_zero_eager_interactions_imports() -> None:
     assert proc.returncode == 0, proc.stderr
 
 
+@skip_if_trio
 async def test_managed_client_shields_aclose_on_cancellation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2787,6 +3112,7 @@ async def test_managed_client_shields_aclose_on_cancellation(
     assert closed is True
 
 
+@skip_if_trio
 async def test_extra_body_precedence_warning_and_timeout_forwarding(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -2908,6 +3234,7 @@ async def test_stream_error_usage_dedup_fresher_usage_and_top_level_usage() -> N
 
 
 @pytest.mark.anyio
+@skip_if_trio
 async def test_stream_unresumable_requires_continuation_returns_max_tokens(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2964,6 +3291,7 @@ async def test_stream_unresumable_requires_continuation_returns_max_tokens(
 
 
 @pytest.mark.anyio
+@skip_if_trio
 async def test_stream_background_handoff_prepends_prior_steps_and_avoids_double_usage(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3228,6 +3556,7 @@ async def test_multi_hop_error_input_context_tokens() -> None:
 
 
 @pytest.mark.anyio
+@skip_if_trio
 async def test_background_poll_and_cancel_strip_inspect_and_request_id_headers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3300,6 +3629,7 @@ async def test_background_poll_and_cancel_strip_inspect_and_request_id_headers(
 
 
 @pytest.mark.anyio
+@skip_if_trio
 async def test_echoed_mcp_server_headers_redacted_in_response_and_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3512,6 +3842,7 @@ async def test_echoed_mcp_server_headers_redacted_in_response_and_error(
 
 
 @pytest.mark.anyio
+@skip_if_trio
 async def test_invalid_extra_body_generation_config_agent_config_and_flex_safety_init() -> (
     None
 ):
@@ -3566,6 +3897,7 @@ async def test_invalid_extra_body_generation_config_agent_config_and_flex_safety
 
 
 @pytest.mark.anyio
+@skip_if_trio
 async def test_zero_quota_in_body_only_and_classify_zero_quota_code() -> None:
     from unittest.mock import AsyncMock, MagicMock
 
@@ -3614,6 +3946,7 @@ async def test_zero_quota_in_body_only_and_classify_zero_quota_code() -> None:
 
 
 @pytest.mark.anyio
+@skip_if_trio
 async def test_stream_poll_handoff_all_hop_merge_cases(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3784,6 +4117,7 @@ async def test_stream_poll_handoff_all_hop_merge_cases(
 
 
 @pytest.mark.anyio
+@skip_if_trio
 async def test_stream_progress_repeated_token_image_annotation_and_midstream_cancel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3953,6 +4287,7 @@ async def test_stream_progress_repeated_token_image_annotation_and_midstream_can
 
 
 @pytest.mark.anyio
+@skip_if_trio
 async def test_rejection_billing_retries_timeout_and_non_sticky_routing() -> None:
     from inspect_ai.model._providers.google_interactions import (
         _BackgroundPollTimeoutError,
@@ -4103,6 +4438,7 @@ async def test_rejection_billing_retries_timeout_and_non_sticky_routing() -> Non
 
 
 @pytest.mark.anyio
+@skip_if_trio
 async def test_agent_auto_stream_poll_heartbeat_restart_replay_and_served_model_400(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4303,6 +4639,7 @@ async def test_agent_auto_stream_poll_heartbeat_restart_replay_and_served_model_
     assert out_400._rejection is False
 
 
+@skip_if_trio
 async def test_interactions_extra_body_alignment_with_google_validation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4351,6 +4688,7 @@ async def test_interactions_extra_body_alignment_with_google_validation(
         )
 
 
+@skip_if_trio
 async def test_interactions_chained_not_found_adds_diagnostic_note(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -19,6 +19,7 @@ from test_helpers.utils import (
     skip_if_no_anthropic_package,
     skip_if_no_google,
     skip_if_no_openai,
+    skip_if_trio,
 )
 
 from inspect_ai import Task, eval
@@ -106,6 +107,7 @@ def test_google_remote_mcp_disabled_without_interactions(
 
 
 @pytest.mark.parametrize("tools", ["*", "bash"], ids=["all-tools", "other-tools"])
+@skip_if_trio
 async def test_google_remote_mcp_refused_under_approval_policy(
     monkeypatch: pytest.MonkeyPatch, tools: str
 ) -> None:

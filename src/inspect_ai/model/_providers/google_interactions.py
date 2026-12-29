@@ -8,7 +8,6 @@ Gemini Developer API (`google/<model>`) and Vertex AI (`google/vertex/<model>`):
   multi-hop continuation merging
 - Background and agent polling (`interactions.get`) with shielded cancellation
   only on caller cancellation or deadline expiry
-- On-demand Trio hook adaptation (loaded only under the `trio` async backend)
 - Continuation-aware error unwrapping, billing preservation, and retry classification
 """
 
@@ -55,6 +54,7 @@ from inspect_ai._sentinel._sidecar._received import (
     report_earlier_usage,
 )
 from inspect_ai._util._async import current_async_backend
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.http import (
     is_retryable_http_status,
     parse_retry_after,
@@ -225,7 +225,7 @@ class _ExtraBodySplit(NamedTuple):
 
 
 # ---------------------------------------------------------------------------
-# Lazy SDK Error & Trio Hook Helpers
+# Lazy SDK Error Helpers
 # ---------------------------------------------------------------------------
 
 
@@ -263,118 +263,6 @@ def _unwrap_continuation_error(ex: BaseException) -> UnwrappedContinuationError:
         cur = cause
 
     return UnwrappedContinuationError(cur, partial, True)
-
-
-@functools.cache
-def _build_trio_hook_adapters() -> dict[type[Any], Callable[[Any], Any]] | None:
-    """Build per-instance AnyIO hook adapters lazily when running under Trio."""
-    try:
-        from google.genai._gaos._hooks.adapters import (  # noqa: PLC2701  # google-genai's Interactions hook adapters call asyncio.to_thread with no public hook API; needed to swap in AnyIO adapters under Trio
-            SyncToAsyncAfterErrorAdapter,
-            SyncToAsyncAfterParseErrorAdapter,
-            SyncToAsyncAfterSuccessAdapter,
-            SyncToAsyncBeforeRequestAdapter,
-        )
-    except ImportError:
-        return None
-
-    class _AnyIOBeforeRequestAdapter:
-        def __init__(self, sync_hook: Any) -> None:
-            self.sync_hook = sync_hook
-
-        async def before_request(
-            self, hook_ctx: Any, request: httpx.Request
-        ) -> httpx.Request | Exception:
-            return await anyio.to_thread.run_sync(
-                self.sync_hook.before_request, hook_ctx, request
-            )
-
-    class _AnyIOAfterSuccessAdapter:
-        def __init__(self, sync_hook: Any) -> None:
-            self.sync_hook = sync_hook
-
-        async def after_success(
-            self, hook_ctx: Any, response: httpx.Response
-        ) -> httpx.Response | Exception:
-            return await anyio.to_thread.run_sync(
-                self.sync_hook.after_success, hook_ctx, response
-            )
-
-    class _AnyIOAfterErrorAdapter:
-        def __init__(self, sync_hook: Any) -> None:
-            self.sync_hook = sync_hook
-
-        async def after_error(
-            self,
-            hook_ctx: Any,
-            response: httpx.Response | None,
-            error: Exception | None,
-        ) -> tuple[httpx.Response | None, Exception | None] | Exception:
-            return await anyio.to_thread.run_sync(
-                self.sync_hook.after_error, hook_ctx, response, error
-            )
-
-    class _AnyIOAfterParseErrorAdapter:
-        def __init__(self, sync_hook: Any) -> None:
-            self.sync_hook = sync_hook
-
-        async def after_parse_error(
-            self, hook_ctx: Any, response: httpx.Response, error: Exception
-        ) -> Exception:
-            return await anyio.to_thread.run_sync(
-                self.sync_hook.after_parse_error, hook_ctx, response, error
-            )
-
-    return {
-        SyncToAsyncBeforeRequestAdapter: _AnyIOBeforeRequestAdapter,
-        SyncToAsyncAfterSuccessAdapter: _AnyIOAfterSuccessAdapter,
-        SyncToAsyncAfterErrorAdapter: _AnyIOAfterErrorAdapter,
-        SyncToAsyncAfterParseErrorAdapter: _AnyIOAfterParseErrorAdapter,
-    }
-
-
-def _ensure_trio_interactions_hooks(interactions_resource: Any) -> None:
-    """Adapt `asyncio.to_thread` SDK hooks to AnyIO only under the `trio` backend."""
-    if current_async_backend() != "trio":
-        return
-    adapters = _build_trio_hook_adapters()
-    if adapters is None:
-        warn_once(
-            logger,
-            "google-genai Interactions hook adapters could not be loaded; "
-            "Trio execution may fail if the SDK invokes asyncio.to_thread.",
-        )
-        return
-
-    sdk_config = getattr(interactions_resource, "sdk_configuration", None)
-    if sdk_config is None:
-        return
-    try:
-        async_hooks = sdk_config._async_hooks  # noqa: SLF001  # google-genai exposes no public accessor for its Interactions AsyncSDKHooks; needed to swap asyncio.to_thread adapters under Trio
-    except AttributeError:
-        return
-    if async_hooks is None:
-        return
-
-    for attr_name in (
-        "before_request_hooks",
-        "after_success_hooks",
-        "after_error_hooks",
-        "after_parse_error_hooks",
-    ):
-        hooks = getattr(async_hooks, attr_name, None)
-        if not isinstance(hooks, list):
-            continue
-        setattr(
-            async_hooks,
-            attr_name,
-            [
-                factory(hook._sync_hook)  # noqa: SLF001  # google-genai exposes no public accessor for the wrapped sync hook on SyncToAsync*Adapter; needed to run it via anyio.to_thread under Trio
-                if (factory := adapters.get(type(hook))) is not None
-                else hook
-                for hook in hooks
-            ],
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -1258,6 +1146,10 @@ async def generate_interactions(
     async_httpx_client: Any = None,
 ) -> tuple[ModelOutput | Exception, ModelCall]:
     """Generate a `ModelOutput` using Google's Gemini Interactions API."""
+    if current_async_backend() == "trio":
+        raise PrerequisiteError(
+            "ERROR: The Gemini Interactions API does not work with the trio async backend."
+        )
     extra_body: dict[str, Any] = (
         dict(config.extra_body) if isinstance(config.extra_body, Mapping) else {}
     )
@@ -1456,7 +1348,6 @@ async def generate_interactions(
             request_body[k] = v
 
     interactions_resource = client.aio.interactions
-    _ensure_trio_interactions_hooks(interactions_resource)
 
     create_timeout: float | None = (
         float(config.timeout) if config.timeout is not None else None

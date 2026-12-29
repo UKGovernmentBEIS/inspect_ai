@@ -74,6 +74,7 @@ from inspect_ai._sentinel._sidecar._received import (
     report_continued,
     report_earlier_usage,
 )
+from inspect_ai._util._async import current_async_backend
 from inspect_ai._util.constants import BASE_64_DATA_REMOVED, NO_CONTENT
 from inspect_ai._util.content import (
     Content as InspectContent,
@@ -942,6 +943,10 @@ class GoogleGenAIAPI(ModelAPI):
                 + "Currently 'vertex' is the only supported service."
             )
 
+        # raise if we are using trio (google-genai's Vertex async token refresh
+        # and Interactions async hook adapters rely on asyncio)
+        self._check_trio_supported()
+
         # OAuth / ADC state — only used on the Gemini Developer API path (set in
         # the standard-endpoint branch below, along with the class-level _oauth
         # default). Initialized here so the vertex path also carries these
@@ -1072,6 +1077,19 @@ class GoogleGenAIAPI(ModelAPI):
             or self._has_interactions_safety
         )
 
+    def _check_trio_supported(self, *, for_interactions: bool = False) -> None:
+        """Raise when Vertex AI or the Interactions API runs under Trio."""
+        if current_async_backend() != "trio":
+            return
+        if self.is_vertex():
+            raise PrerequisiteError(
+                "ERROR: The Google Vertex AI provider does not work with the trio async backend."
+            )
+        if for_interactions or self._always_uses_interactions_api():
+            raise PrerequisiteError(
+                "ERROR: The Gemini Interactions API does not work with the trio async backend."
+            )
+
     def uses_interactions_api(
         self, tools: list[ToolInfo], config: GenerateConfig
     ) -> bool:
@@ -1156,10 +1174,12 @@ class GoogleGenAIAPI(ModelAPI):
         config: GenerateConfig,
     ) -> ModelOutput | tuple[ModelOutput | Exception, ModelCall]:
         extra_body = _google_config_extra_body(config)
+        use_interactions = self.uses_interactions_api(tools, config)
+        self._check_trio_supported(for_interactions=use_interactions)
 
         await self._ensure_oauth_token()
 
-        if self.uses_interactions_api(tools, config):
+        if use_interactions:
             if normalized_batch_config(config.batch):
                 raise NotImplementedError(
                     "Batch inference is not supported with the Gemini Interactions API."
@@ -1628,6 +1648,7 @@ class GoogleGenAIAPI(ModelAPI):
         again for this model. Retryable and auth errors propagate so that
         `Model.count_tokens` can retry them.
         """
+        self._check_trio_supported()
         if self._count_tokens_unavailable:
             return await super().count_tokens(input, config)
 
@@ -1845,6 +1866,7 @@ class GoogleGenAIAPI(ModelAPI):
 
         The base URL is the one someone set (`GOOGLE_BASE_URL`, `GOOGLE_VERTEX_BASE_URL`, the model's base URL, or on the Gemini API `GOOGLE_GEMINI_BASE_URL`, which google-genai reads), on the Gemini API or on Vertex AI. The client is the same on every call, as the sidecar client tells one model's way to the sidecar from another's by it, until the base URL or the credentials change: google-genai reads its base URL and `GEMINI_API_KEY` from the environment again for each client it makes, and an API key override replaces the key (`initialize`).
         """
+        self._check_trio_supported()
         base_url = self._custom_base_url()
         if base_url is None:
             return None
@@ -2069,7 +2091,7 @@ class GoogleGenAIAPI(ModelAPI):
         *,
         for_interactions: bool = False,
     ) -> Client:
-        from inspect_ai._util._async import current_async_backend
+        self._check_trio_supported(for_interactions=for_interactions)
 
         http_options = http_options or HttpOptions(
             base_url=self.base_url,
@@ -2102,8 +2124,8 @@ class GoogleGenAIAPI(ModelAPI):
         http_options.async_client_args = async_client_args
         # aiohttp requires asyncio; use httpx under trio for compatibility.
         # Interactions API always uses httpx inside google-genai's _gaos client,
-        # so supplying an httpx.AsyncClient ensures HttpxHooks attaches on both
-        # asyncio and trio and shares the cached SSL context.
+        # so supplying an httpx.AsyncClient ensures HttpxHooks attaches and
+        # shares the cached SSL context.
         if http_options.httpx_async_client is None:
             if for_interactions:
                 timeout_s = (
@@ -2191,21 +2213,6 @@ class GoogleGenAIAPI(ModelAPI):
                             request.headers[hk] = hv
 
                     async_httpx.event_hooks["request"].append(_inject_fresh_oauth)
-        if self.is_vertex() and current_async_backend() == "trio":
-            api_client = client._api_client  # noqa: SLF001  # google-genai has no public async auth hook; BaseApiClient._async_access_token calls asyncio.to_thread and fails on Vertex under Trio
-            try:
-                sync_access_token = api_client._access_token  # noqa: SLF001  # google-genai has no public sync token accessor to run via anyio.to_thread under Trio
-            except AttributeError:
-                pass
-            else:
-                # google-genai's BaseApiClient._async_access_token() calls
-                # asyncio.get_running_loop() / asyncio.to_thread() directly; this
-                # serves GenerateContent and `count_tokens()` on Vertex under Trio
-                # (`client.aio.interactions` calls sync `_access_token()` via hooks).
-                async def _trio_async_access_token() -> str:
-                    return await anyio.to_thread.run_sync(sync_access_token)
-
-                api_client._async_access_token = _trio_async_access_token  # type: ignore[method-assign]  # replaces the asyncio-only method on this client under Trio  # noqa: SLF001  # google-genai has no public async auth hook
         return client
 
     def _interactions_chain_scope(

@@ -30,7 +30,7 @@ from test_helpers.stand_in_sidecar import (
     StandInSidecar,
     Turn,
 )
-from test_helpers.utils import recorded_kind
+from test_helpers.utils import recorded_kind, skip_if_trio
 
 from inspect_ai import Task, eval_async
 from inspect_ai import eval as inspect_eval
@@ -689,6 +689,10 @@ def _google_model(
 async def test_a_sidecar_behind_a_google_models_base_url_is_found(
     backend: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from inspect_ai._util._async import current_async_backend
+
+    if backend == "vertex" and current_async_backend() == "trio":
+        pytest.skip("Google Vertex AI is not supported with the trio async backend.")
     stand_in = StandInSidecar()
     model = _google_model(stand_in, monkeypatch, backend, "http://proxy.test/gemini")
 
@@ -718,6 +722,7 @@ class _GoogleToken:
 async def test_a_google_models_calls_to_a_sidecar_carry_its_credentials(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from inspect_ai._util._async import current_async_backend
     from inspect_ai.model._providers import google
     from inspect_ai.model._providers.util import GoogleOAuthCredentials
 
@@ -762,13 +767,15 @@ async def test_a_google_models_calls_to_a_sidecar_carry_its_credentials(
     }
 
     # on Vertex AI without an API key, the token of the credentials it uses
-    vertex = _google_model(
-        stand_in, monkeypatch, "vertex", api_key=None, credentials=_GoogleToken()
-    )
-    assert await sent(vertex) == {
-        "authorization": "Bearer adc-token",
-        "x-goog-user-project": "quota-project",
-    }
+    # (Vertex AI requires asyncio)
+    if current_async_backend() != "trio":
+        vertex = _google_model(
+            stand_in, monkeypatch, "vertex", api_key=None, credentials=_GoogleToken()
+        )
+        assert await sent(vertex) == {
+            "authorization": "Bearer adc-token",
+            "x-goog-user-project": "quota-project",
+        }
 
 
 async def test_only_a_google_call_through_a_sidecar_is_sent_with_httpx(
@@ -838,6 +845,7 @@ async def _sent_by_google_genai(
     return sent
 
 
+@skip_if_trio
 async def test_a_vertex_gateway_is_probed_without_a_token_as_google_genai_sends_it_none(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -893,6 +901,10 @@ async def test_a_sidecar_behind_the_base_url_google_genai_reads_is_found(
     # google-genai reads the variable, for each client it makes, where
     # Inspect has no base URL: as where the model was made before `eval()`
     # loaded the `.env` file that sets it
+    from inspect_ai._util._async import current_async_backend
+
+    if backend == "vertex" and current_async_backend() == "trio":
+        pytest.skip("Google Vertex AI is not supported with the trio async backend.")
     stand_in = StandInSidecar()
     model = _google_model(stand_in, monkeypatch, backend, base_url=None, env=env)
     monkeypatch.setenv(variable, "http://proxy.test/google")
@@ -905,6 +917,7 @@ async def test_a_sidecar_behind_the_base_url_google_genai_reads_is_found(
     assert sent.url.host == "proxy.test"
 
 
+@skip_if_trio
 async def test_vertex_models_with_other_credentials_at_one_address_are_each_probed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -929,6 +942,7 @@ async def test_vertex_models_with_other_credentials_at_one_address_are_each_prob
     assert len(stand_in.probes) == 2
 
 
+@skip_if_trio
 async def test_a_vertex_gateways_refused_probe_leaves_a_model_with_a_token_to_be_probed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1066,19 +1080,22 @@ async def test_a_refused_probe_leaves_a_google_model_the_token_its_calls_are_sen
 ) -> None:
     # a proxy with no sidecar may answer the probe with a 401 and take the
     # model's calls, which are sent with the same credentials
+    from inspect_ai._util._async import current_async_backend
     from inspect_ai.model._providers import google
     from inspect_ai.model._providers.util import GoogleOAuthCredentials
 
     # the `credentials` model arg is the caller's, and its 401 is the answer
+    # (Vertex AI requires asyncio)
     stand_in = StandInSidecar(probe_status=401)
-    given = _NoOtherToken()
-    vertex = _google_model(
-        stand_in, monkeypatch, "vertex", api_key=None, credentials=given
-    )
-    found = await _probed(vertex)
-    assert isinstance(found, NoSidecar) and found.definite
-    assert len(stand_in.probes) == 1
-    assert given.token == "given-token"
+    if current_async_backend() != "trio":
+        given = _NoOtherToken()
+        vertex = _google_model(
+            stand_in, monkeypatch, "vertex", api_key=None, credentials=given
+        )
+        found = await _probed(vertex)
+        assert isinstance(found, NoSidecar) and found.definite
+        assert len(stand_in.probes) == 1
+        assert given.token == "given-token"
 
     # Inspect's own for OAuth on the Gemini API, when no new token is to be had
     own = _NoOtherToken()

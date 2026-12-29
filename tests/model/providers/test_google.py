@@ -5477,6 +5477,11 @@ async def test_google_generate_forwards_extra_body_and_preserves_headers(
     """`GenerateConfig.extra_body` reaches direct, streamed, and Vertex requests."""
     import httpx
 
+    from inspect_ai._util._async import current_async_backend
+
+    if model_name.startswith("vertex/") and current_async_backend() == "trio":
+        pytest.skip("Google Vertex AI is not supported with the trio async backend.")
+
     captured: list[tuple[dict[str, str], dict[str, Any]]] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
