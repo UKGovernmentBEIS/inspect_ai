@@ -297,6 +297,11 @@ def is_media_signature(content: Content) -> bool:
     )
 
 
+def is_reasoning(content: Content) -> bool:
+    """Whether the content is reasoning, which a draft image from a thought is too."""
+    return isinstance(content, ContentReasoning) or is_gemini_thought(content)
+
+
 def without_reasoning(turn: Sequence[Content]) -> list[Content]:
     """The turn without its reasoning, except what Gemini needs back.
 
@@ -307,8 +312,10 @@ def without_reasoning(turn: Sequence[Content]) -> list[Content]:
     signed_media = any(is_media_signature(content) for content in turn)
     kept: list[Content] = []
     for content in turn:
-        if not isinstance(content, ContentReasoning):
+        if not is_reasoning(content):
             kept.append(content)
+        elif not isinstance(content, ContentReasoning):
+            continue
         elif gemini_anchor_call_id(content) is not None or (
             signed_media and content.redacted
         ):
@@ -329,14 +336,20 @@ def without_gemini_only_content(messages: list[ChatMessage]) -> list[ChatMessage
     """The messages without the content that `mark_gemini_only` marked.
 
     Other providers reject much of it, such as signatures and server tool calls.
+    They get the thought that a signature has as its summary.
     """
     kept: list[ChatMessage] = []
     for message in messages:
         if isinstance(message, ChatMessageAssistant) and isinstance(
             message.content, list
         ):
-            content = [c for c in message.content if not is_gemini_only(c)]
-            if len(content) != len(message.content):
+            content: list[Content] = []
+            for c in message.content:
+                if not is_gemini_only(c):
+                    content.append(c)
+                elif isinstance(c, ContentReasoning) and c.summary:
+                    content.append(ContentReasoning(reasoning=c.summary))
+            if any(is_gemini_only(c) for c in message.content):
                 message = edited_message(message, content=content or "")
         kept.append(message)
     return kept
@@ -346,19 +359,24 @@ GoogleContentT = TypeVar("GoogleContentT", "GoogleContent", dict[str, Any])
 
 
 def join_streamed_turns(contents: Sequence[GoogleContentT]) -> list[GoogleContentT]:
-    """Contents with each server tool result in the same model content as its call.
+    """Contents with a turn that has to stay whole as one model content.
 
     The SDK's `Chat.send_message_stream()` records each chunk of a turn as a
-    model content, so a result can be in a later one than its call. If a chunk
-    after the first has a result, the turn's contents become one, as when it
-    isn't streamed, and so do the pieces of each text. Others are unchanged.
+    model content. A server tool result can then be in a later one than its
+    call, and an image Gemini signed in another than the turn's other
+    signatures, which Gemini requires with it. The contents of such a turn
+    become one, as when it isn't streamed, and so do the pieces of each text.
+    Others are unchanged.
     """
     joined: list[GoogleContentT] = []
     for is_model_turn, group in groupby(contents, _is_model_content):
         chunks = list(group)
-        if is_model_turn and any(
-            _has_part(chunk, "tool_response", "code_execution_result")
-            for chunk in chunks[1:]
+        if is_model_turn and (
+            any(
+                _has_part(chunk, "tool_response", "code_execution_result")
+                for chunk in chunks[1:]
+            )
+            or (len(chunks) > 1 and any(map(_has_signed_media, chunks)))
         ):
             parts = _join_text([part for chunk in chunks for part in _parts(chunk)])
             first = chunks[0]
@@ -431,6 +449,14 @@ def _parts(content: "GoogleContent | dict[str, Any]") -> list[Any]:
 def _has_part(content: "GoogleContent | dict[str, Any]", *names: str) -> bool:
     return any(
         _field(part, name) is not None for part in _parts(content) for name in names
+    )
+
+
+def _has_signed_media(content: "GoogleContent | dict[str, Any]") -> bool:
+    return any(
+        _field(part, "inline_data") is not None
+        and _field(part, "thought_signature") is not None
+        for part in _parts(content)
     )
 
 

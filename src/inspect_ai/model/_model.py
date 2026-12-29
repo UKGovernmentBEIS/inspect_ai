@@ -175,7 +175,7 @@ from ._generate_config import (
     refuse_batch_transient_retries,
     set_active_generate_config,
 )
-from ._google_parts import without_gemini_only_content, without_reasoning
+from ._google_parts import is_reasoning, without_gemini_only_content, without_reasoning
 from ._message_ids import content_hash, edited_message, with_edited_id
 from ._model_call import ModelCall, as_error_response
 from ._model_data.model_data import ModelCost, ModelInfo
@@ -3622,7 +3622,7 @@ def resolve_reasoning_history(
         [
             isinstance(m, ChatMessageAssistant)
             and isinstance(m.content, list)
-            and any([c for c in m.content if isinstance(c, ContentReasoning)])
+            and any(is_reasoning(c) for c in m.content)
             for m in messages
         ]
     )
@@ -3653,9 +3653,7 @@ def resolve_reasoning_history(
                 message.content, list
             ):
                 # is there reasoning in this message?
-                has_reasoning = any(
-                    isinstance(c, ContentReasoning) for c in message.content
-                )
+                has_reasoning = any(is_reasoning(c) for c in message.content)
                 # remove it unless we are in "last" mode and haven't yet found last
                 if has_reasoning:
                     if reasoning_history == "none" or found_last:

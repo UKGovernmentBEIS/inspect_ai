@@ -2094,3 +2094,125 @@ async def test_media_only_gemini_takes_is_not_validated_for_others(
         await model.compact(imported, [])
     [[message]] = received
     assert message.text == "Hi"
+
+
+_THOUGHT = types.Part(text="Drawing.", thought=True)
+_SIGNED_TEXT = types.Part(text="Here:", thought_signature=b"text")
+_DRAFT = types.Part(inline_data=_PNG, thought=True)
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [[_SIGNED_TEXT, _SIGNED_IMAGE], [_SIGNED_TEXT]],
+    ids=["text and image", "text"],
+)
+async def test_a_reply_embeds_a_signature_without_its_thought(
+    parts: list[types.Part],
+) -> None:
+    """The SDK puts the embedded text in `response.text`."""
+    output = _gemini_output(_THOUGHT, *parts)
+    wire = gemini_response_from_output(output, "model", from_gemini=True)
+    response = types.GenerateContentResponse.model_validate(
+        {"candidates": wire["candidates"]}
+    )
+    assert response.text and "Drawing." not in response.text
+
+    reply = wire["candidates"][0]["content"]
+    [echoed] = messages_from_google_contents([reply], None)
+    assert isinstance(echoed, ChatMessageAssistant)
+    assert (await google_content(MagicMock(), echoed)).parts == parts
+
+
+@pytest.mark.parametrize("clear", ["none", "last", "edit", "all"])
+@pytest.mark.parametrize("reader", ["import", "bridge"])
+@pytest.mark.parametrize("signature", ["with text", "on its own"])
+async def test_a_streamed_image_turn_keeps_its_signatures(
+    signature: str, reader: str, clear: Literal["none", "last", "edit", "all"]
+) -> None:
+    """The SDK's chat records each chunk of a streamed turn as a content."""
+    from inspect_ai.model import (
+        CompactionEdit,
+        GenerateConfig,
+        get_model,
+        messages_from_google,
+    )
+
+    text = (
+        [_SIGNED_TEXT]
+        if signature == "with text"
+        else [types.Part(text="Here:"), types.Part(text="", thought_signature=b"text")]
+    )
+    chunks = [_THOUGHT, _DRAFT, *text, _SIGNED_IMAGE, types.Part(text="")]
+    contents = [
+        types.Content(role="user", parts=[types.Part(text="Go.")]),
+        *(types.Content(role="model", parts=[chunk]) for chunk in chunks),
+        types.Content(role="user", parts=[types.Part(text="Go.")]),
+    ]
+    messages = (
+        await messages_from_google(contents)
+        if reader == "import"
+        else messages_from_google_contents(
+            [c.model_dump(mode="json", exclude_none=True) for c in contents], None
+        )
+    )
+    newer = ChatMessageAssistant(content=[ContentReasoning(reasoning="hmm")])
+    messages += [newer, ChatMessageUser(content="Go.")]
+    model = get_model(_GEMINI, api_key="unused", memoize=False)
+    config = GenerateConfig()
+    if clear == "edit":
+        strategy = CompactionEdit(keep_thinking_turns=1)
+        messages = list((await strategy.compact(model, messages, []))[0])
+    else:
+        config = GenerateConfig(reasoning_history=clear)
+    prepared = await model._prepare_input(messages, [], None, config)
+
+    [turn, *_] = [m for m in prepared.input if isinstance(m, ChatMessageAssistant)]
+    replayed = (await google_content(MagicMock(), turn)).parts or []
+    sent = [part for part in replayed if part.text != "(no content)"]
+    thought = [_THOUGHT, _DRAFT] if clear == "all" else []
+    assert sent == [*thought, _SIGNED_TEXT, _SIGNED_IMAGE]
+
+
+@pytest.mark.parametrize("clear", ["none", "last", "edit"])
+@pytest.mark.parametrize("final", [[], [_SIGNED_IMAGE]], ids=["draft only", "final"])
+async def test_clearing_reasoning_removes_a_draft_image(
+    final: list[types.Part], clear: Literal["none", "last", "edit"]
+) -> None:
+    from inspect_ai.model import CompactionEdit, GenerateConfig, get_model
+
+    user = ChatMessageUser(content="Go.")
+    newer = ChatMessageAssistant(content=[ContentReasoning(reasoning="hmm")])
+    older = _gemini_output(_DRAFT, *final).message
+    messages: list[ChatMessage] = [user, older, user, newer, user]
+    model = get_model(_GEMINI, api_key="unused", memoize=False)
+    if clear == "edit":
+        strategy = CompactionEdit(keep_thinking_turns=1)
+        cleared = list((await strategy.compact(model, messages, []))[0])
+    else:
+        config = GenerateConfig(reasoning_history=clear)
+        cleared = (await model._prepare_input(messages, [], None, config)).input
+    turn = cleared[1]
+    assert isinstance(turn, ChatMessageAssistant)
+    replayed = (await google_content(MagicMock(), turn)).parts or []
+    assert [part for part in replayed if part.inline_data] == final
+
+
+@pytest.mark.parametrize("reader", ["import", "bridge"])
+@pytest.mark.parametrize("signed", [_SIGNED_TEXT, _SIGNED_IMAGE], ids=["text", "image"])
+async def test_another_provider_gets_the_thought_before_a_signature(
+    signed: types.Part, reader: str
+) -> None:
+    """A signature keeps the thought before it as its summary."""
+    from inspect_ai.model import messages_from_google
+
+    turn = types.Content(role="model", parts=[_THOUGHT, signed])
+    wire = [turn.model_dump(mode="json", exclude_none=True)]
+    [direct] = messages_from_google_contents(wire, None, for_google=False)
+    read = (
+        await messages_from_google([turn])
+        if reader == "import"
+        else messages_from_google_contents(wire, None)
+    )
+    [redirected] = without_gemini_only_content(read)
+    assert redirected.content == direct.content
+    assert ContentReasoning(reasoning="Drawing.") in redirected.content

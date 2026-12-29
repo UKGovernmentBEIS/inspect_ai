@@ -1326,7 +1326,8 @@ def gemini_response_from_output(
         first_call = next((i for i, p in enumerate(parts) if "functionCall" in p), None)
         if first_call is None:
             if from_gemini and _is_native_signature(working_reasoning_block):
-                marked = working_reasoning_block.model_copy()
+                # the client shows the embedded text, so leave out the thought
+                marked = working_reasoning_block.model_copy(update={"summary": None})
                 mark_gemini_only(marked)
                 think_tag = reasoning_to_think_tag(marked)
             # a signature with no content after it goes with the text before it
