@@ -85,24 +85,14 @@ jobs:
             --created-tag "$CREATED_TAG" --requested-tag "$REQUESTED_TAG")
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Find open release PR
-        id: pr
-        if: ${{ !inputs.tag }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          COUNT=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$RELEASE_BRANCH" \
-            --base main --state open --json number --jq length)
-          if [ "$COUNT" -gt 0 ]; then OPEN=true; else OPEN=false; fi
-          echo "open=$OPEN" >> "$GITHUB_OUTPUT"
-
       # Release Please rewrites the release PR on every update, so this renames
       # its "### ⚠ BREAKING CHANGES" heading each run, before the checks are
       # dispatched on the resulting head. The commit is made with GITHUB_TOKEN
-      # and starts no workflows. A failure here must not block a publish, so
-      # the step continues on error; the next run (or a re-run) renames it.
+      # and starts no workflows. Does nothing when no release PR is open. A
+      # failure here must not block a publish, so the step continues on error;
+      # the next run (or a re-run) renames it.
       - name: Rename the breaking changes heading
-        if: steps.pr.outputs.open == 'true'
+        if: ${{ !inputs.tag }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -111,11 +101,12 @@ jobs:
             breaking-changes-heading --branch "$RELEASE_BRANCH"
 
       # Dispatches only the workflows with no run on the release PR's current
-      # head, so re-running this job retries a failed dispatch. build.yml and
+      # head, so re-running this job retries a failed dispatch. Does nothing
+      # when the release branch does not exist. build.yml and
       # changelog-lint.yml provide the required status checks; if they are
       # missing, a maintainer can also close and reopen the release PR.
       - name: Run checks on the release PR
-        if: steps.pr.outputs.open == 'true'
+        if: ${{ !inputs.tag }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

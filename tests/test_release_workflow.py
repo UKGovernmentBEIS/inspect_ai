@@ -54,6 +54,7 @@ class FakeGitHub:
         self.releases: dict[str, dict[str, bool]] = {}
         self.manifests: dict[str, str] = {}  # tag -> manifest version
         self.on_main: set[str] = set()
+        self.branch_name = BRANCH  # differs once BRANCH has been renamed
         self.branch_head = "c" * 40
         self.runs: dict[str, list[int]] = {}  # workflow -> run ids on branch_head
         self.fail: Callable[[Sequence[str]], bool] = lambda args: False
@@ -109,7 +110,9 @@ class FakeGitHub:
                     raise not_found
                 return json.dumps({"tag_name": self.latest})
             if path.endswith(f"/branches/{BRANCH}"):
-                return self.branch_head + "\n"
+                fields = {".name": self.branch_name, ".commit.sha": self.branch_head}
+                query = args[args.index("--jq") + 1]
+                return "".join(f"{fields[f]}\n" for f in query.split(", "))
         if args[:3] == ["gh", "run", "list"]:
             workflow = args[args.index("--workflow") + 1]
             if workflow == "release.yml":
@@ -596,6 +599,64 @@ def test_a_new_head_gets_new_checks() -> None:
     assert _dispatch(gh) == WORKFLOWS
 
 
+def test_missing_release_branch_dispatches_nothing() -> None:
+    gh = FakeGitHub()
+    gh.fail = lambda args: args[2].endswith(f"/branches/{BRANCH}")
+    gh.fail_stderr = "gh: Branch not found (HTTP 404)"
+    assert _dispatch(gh) == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["renamed", "release\u00a0archive", f"{BRANCH}\u00a0"],
+    ids=["renamed", "inner-space", "trailing-space"],
+)
+def test_renamed_release_branch_dispatches_nothing(
+    capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    # GitHub answers a lookup of the old name with the renamed branch.
+    gh = FakeGitHub()
+    gh.branch_name = name
+    assert _dispatch(gh) == []
+    assert len(gh.calls) == 1
+    assert f"No branch {BRANCH};" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "stderr,status",
+    [
+        # e.g. the release PR has merged and its branch is deleted.
+        ("gh: Branch not found (HTTP 404)", 0),
+        # e.g. the repository does not exist.
+        ("gh: Not Found (HTTP 404)", 1),
+        ("gh: Server Error (HTTP 502)", 1),
+    ],
+)
+def test_only_a_missing_release_branch_is_nothing_to_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stderr: str,
+    status: int,
+) -> None:
+    gh = FakeGitHub()
+    gh.fail = lambda args: args[2].endswith(f"/branches/{BRANCH}")
+    gh.fail_stderr = stderr
+    monkeypatch.setattr(release_workflow, "run", gh)
+    assert (
+        release_workflow.main(
+            ["--repo", GH_REPO, "dispatch-checks", "--branch", BRANCH, *WORKFLOWS]
+        )
+        == status
+    )
+    (call,) = gh.calls
+    assert call[:3] == ["gh", "api", f"repos/{GH_REPO}/branches/{BRANCH}"]
+    captured = capsys.readouterr()
+    if status == 0:
+        assert f"No branch {BRANCH}" in captured.out
+    else:
+        assert stderr in captured.err
+
+
 def test_cli_reports_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     gh = FakeGitHub()
     monkeypatch.setattr(release_workflow, "run", gh)
@@ -904,11 +965,8 @@ def test_tag_dispatch_is_recovery_only() -> None:
     job = _load(".github/workflows/release.yml")["jobs"]["release-please"]
     steps = {s.get("id") or s.get("name"): s for s in job["steps"]}
     assert steps["release"]["if"] == "${{ !inputs.tag }}"
-    assert steps["pr"]["if"] == "${{ !inputs.tag }}"
-    # The release PR step runs only when the (skipped) lookup found an open PR.
-    assert steps["Run checks on the release PR"]["if"] == (
-        "steps.pr.outputs.open == 'true'"
-    )
+    for name in ("Rename the breaking changes heading", "Run checks on the release PR"):
+        assert steps[name]["if"] == "${{ !inputs.tag }}"
     resolve = steps["resolve"]
     assert resolve["env"]["REQUESTED_TAG"] == "${{ inputs.tag }}"
     assert "--requested-tag" in resolve["run"]
@@ -919,8 +977,9 @@ def test_release_pr_check_dispatch_does_not_depend_on_this_run_changing_the_bran
 ):
     steps = _load(".github/workflows/release.yml")["jobs"]["release-please"]["steps"]
     dispatch = next(s for s in steps if s.get("name") == "Run checks on the release PR")
-    assert dispatch["if"] == "steps.pr.outputs.open == 'true'"
-    assert "dispatch-checks" in dispatch["run"]
+    assert dispatch["if"] == "${{ !inputs.tag }}"
+    assert '--repo "$GITHUB_REPOSITORY"' in dispatch["run"]
+    assert 'dispatch-checks --branch "$RELEASE_BRANCH"' in dispatch["run"]
 
 
 PYPI_PUBLISH = "pypa/gh-action-pypi-publish@"
@@ -1177,11 +1236,10 @@ def test_heading_is_renamed_before_the_release_pr_checks_are_dispatched() -> Non
     steps = _load(".github/workflows/release.yml")["jobs"]["release-please"]["steps"]
     names = [s.get("id") or s.get("name") for s in steps]
     rename = steps[names.index("Rename the breaking changes heading")]
-    assert names.index("pr") < names.index("Rename the breaking changes heading")
+    assert names.index("release") < names.index("Rename the breaking changes heading")
     assert names.index("Rename the breaking changes heading") < names.index(
         "Run checks on the release PR"
     )
-    assert rename["if"] == "steps.pr.outputs.open == 'true'"
     # A failed rename must not fail the job and skip the publish jobs.
     assert rename["continue-on-error"] is True
     assert rename["env"] == {"GH_TOKEN": "${{ github.token }}"}
