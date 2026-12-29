@@ -675,7 +675,8 @@ def gemini_first_call_signature(
     function (`gemini_anchor_fits`), an ID several calls or anchors share
     (`gemini_shared_call_ids`) or no anchor naming it means the call is
     unsigned: a signature that came with
-    another part (a signed text part) is never a call's. A message without
+    another part (a signed text part) is never a call's. So is a call without an
+    anchor beside an image that Gemini signed. Another message without
     anchors (logged before them, or rebuilt from a scaffold's history) gives
     its last signature to its first call. None for no call or no signature.
     """
@@ -687,7 +688,10 @@ def gemini_first_call_signature(
         if isinstance(message.content, str)
         else gemini_anchors_with_functions(message) or message.content
     )
-    if not any(_anchor_call_id(part) is not None for part in content):
+    if not any(
+        _anchor_call_id(part) is not None or is_media_signature(part)
+        for part in content
+    ):
         return next(
             (
                 part
@@ -695,7 +699,6 @@ def gemini_first_call_signature(
                 if isinstance(part, ContentReasoning)
                 and part.redacted
                 and part.reasoning
-                and not is_media_signature(part)
             ),
             None,
         )

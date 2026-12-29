@@ -1474,6 +1474,21 @@ _BRIDGED_TURNS: dict[str, list[types.Part]] = {
         types.Part(text="Here:", thought_signature=b"text"),
         _SIGNED_IMAGE,
     ],
+    "signed text, signed image, signed call": [
+        types.Part(text="Here:", thought_signature=b"text"),
+        _SIGNED_IMAGE,
+        _call_with_id(signed=True),
+    ],
+    "signed text, signed image, unsigned call": [
+        types.Part(text="Here:", thought_signature=b"text"),
+        _SIGNED_IMAGE,
+        _call_with_id(),
+    ],
+    "signed image between signed texts": [
+        types.Part(text="Here:", thought_signature=b"text"),
+        _SIGNED_IMAGE,
+        types.Part(text="Done.", thought_signature=b"end"),
+    ],
     "code execution": [_CODE, _CODE_RESULT, types.Part(text="1")],
     "code execution in a thought": [
         _CODE.model_copy(update={"thought": True}),
@@ -2216,3 +2231,17 @@ async def test_another_provider_gets_the_thought_before_a_signature(
     [redirected] = without_gemini_only_content(read)
     assert redirected.content == direct.content
     assert ContentReasoning(reasoning="Drawing.") in redirected.content
+
+
+async def test_a_call_a_filter_adds_to_an_image_reply_is_unsigned() -> None:
+    output = _gemini_output(_SIGNED_TEXT, _SIGNED_IMAGE)
+    output.message.tool_calls = [ToolCall(id="added", function="bash", arguments={})]
+    wire = gemini_response_from_output(output, "model", from_gemini=True)
+    # a user message goes before a call
+    [*_, echoed] = messages_from_google_contents(
+        [wire["candidates"][0]["content"]], None
+    )
+    assert isinstance(echoed, ChatMessageAssistant)
+    text, image, call = (await google_content(MagicMock(), echoed)).parts or []
+    assert [text, image] == [_SIGNED_TEXT, _SIGNED_IMAGE]
+    assert call.function_call and call.thought_signature is None

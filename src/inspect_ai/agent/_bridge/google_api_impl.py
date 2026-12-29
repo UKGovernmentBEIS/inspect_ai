@@ -46,6 +46,7 @@ from inspect_ai.model._google_parts import (
     google_part,
     is_gemini_only,
     is_gemini_thought,
+    is_media_signature,
     join_streamed_turns,
     mark_gemini_only,
     mark_turn_gemini_only,
@@ -1250,8 +1251,9 @@ def gemini_response_from_output(
     carries its id, which a scaffold that keeps it (Gemini CLI) sends back
     with the call and its response.
 
-    An image in a response `from_gemini` has its own signature, which Gemini
-    requires back, and a Gemini server tool call is the parts Gemini sent.
+    In a response `from_gemini` with an image Gemini signed, each text and image
+    has its own signature instead, which Gemini requires back. A Gemini server
+    tool call is the parts Gemini sent.
     Thoughts are left out. So is content with no Gemini form, with a warning.
     """
     parts: list[dict[str, Any]] = []
@@ -1278,11 +1280,20 @@ def gemini_response_from_output(
         if isinstance(output.message.content, str)
         else output.message.content
     )
-    image_signature: str | None = None
+    signed_in_place = from_gemini and any(map(is_media_signature, contents))
+    part_signature: str | None = None
     for i, c in enumerate(contents):
         match c:
             case ContentText():
-                if c.text:
+                signature, part_signature = part_signature, None
+                if signature is not None:
+                    parts.append(
+                        {
+                            "text": c.text,
+                            "thoughtSignature": _encode_thought_signature(signature),
+                        }
+                    )
+                elif c.text:
                     parts.append({"text": c.text})
             case ContentReasoning():
                 ids = [tc.id for tc in calls]
@@ -1294,18 +1305,15 @@ def gemini_response_from_output(
                     append_calls(ids.index(call_id) + 1)
                 elif not c.redacted or not c.reasoning or call_id is not None:
                     pass
-                elif (
-                    from_gemini
-                    and isinstance(following, ContentImage)
-                    and c.signature is None
-                    and c is not working_reasoning_block
+                elif signed_in_place and isinstance(
+                    following, (ContentText, ContentImage)
                 ):
-                    image_signature = c.reasoning
+                    part_signature = c.reasoning
                 elif not has_calls:
                     working_reasoning_block = c
                     reasoning_pos = len(parts)
             case ContentImage():
-                signature, image_signature = image_signature, None
+                signature, part_signature = part_signature, None
                 if is_gemini_thought(c) or (image := _image_part(c)) is None:
                     continue
                 if signature is not None:
