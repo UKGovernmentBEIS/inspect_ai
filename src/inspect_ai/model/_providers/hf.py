@@ -774,6 +774,7 @@ class GenerateOutput:
     input_tokens: int
     output_tokens: int
     total_tokens: int
+    token_ids: list[int]
     logprobs: torch.Tensor | None
     hidden_states: list[list[Any]] | None
     time: float
@@ -972,6 +973,7 @@ def _generate_batch(batch: list[_QueueItem]) -> None:
                     input_tokens=input_tokens,
                     output_tokens=output_tokens,
                     total_tokens=input_tokens + output_tokens,
+                    token_ids=generated_rows[i][:output_tokens],
                     logprobs=(
                         logprobs[i][:output_tokens] if logprobs is not None else None
                     ),
@@ -1064,7 +1066,7 @@ def extract_logprobs(
     k = top or 1
     topk_values, topk_inds = response.logprobs.topk(k=k, dim=-1)
     final_logprobs = []
-    for toks, vals in zip(topk_inds, topk_values):
+    for i, (toks, vals) in enumerate(zip(topk_inds, topk_values)):
         top_logprobs: list[TopLogprob] = []
         for tok, val in zip(toks, vals):
             # TODO: you get byte artifacts converting single ids to tokens like this...
@@ -1077,11 +1079,14 @@ def extract_logprobs(
                     bytes=list(map(ord, token_str)),
                 )
             )
+        token_id = response.token_ids[i]
+        # a model can have more output ids than its tokenizer has tokens
+        token = cast(str | None, tokenizer.convert_ids_to_tokens(token_id)) or ""
         final_logprobs.append(
             Logprob(
-                token=top_logprobs[0].token,
-                logprob=top_logprobs[0].logprob,
-                bytes=top_logprobs[0].bytes,
+                token=token,
+                logprob=response.logprobs[i, token_id].item(),
+                bytes=list(map(ord, token)),
                 top_logprobs=top_logprobs,
             )
         )

@@ -10,6 +10,7 @@ from typing import Any, Iterator, cast
 from unittest.mock import MagicMock
 
 import anyio
+import numpy as np
 import pytest
 from test_helpers.utils import (
     skip_if_github_action,
@@ -67,6 +68,29 @@ async def test_hf_api(model) -> None:
     response = await model.generate(input=[message])
     assert response.usage.input_tokens == 2
     assert len(response.completion) >= 1
+
+
+@skip_if_github_action
+@skip_if_no_transformers
+@skip_if_no_accelerate
+async def test_hf_sampled_logprobs(model) -> None:
+    response = await model.generate(
+        "Once upon a time",
+        config=GenerateConfig(
+            max_tokens=16, temperature=1.0, logprobs=True, top_logprobs=1
+        ),
+    )
+    logprobs = response.choices[0].logprobs
+    assert logprobs is not None
+    tokens = [lp.token for lp in logprobs.content]
+    tokenizer = model.api.tokenizer
+    ids = tokenizer.convert_tokens_to_ids(tokens)
+    assert (
+        tokenizer.decode(
+            ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
+        )
+        == response.completion
+    )
 
 
 @pytest.mark.anyio
@@ -1128,6 +1152,50 @@ class _SequenceModel(_FakeModel):
             logits=None,
             hidden_states=None,
         )
+
+
+@pytest.mark.parametrize(
+    ("top", "known", "token"), [(None, "B", "B"), (1, "B", "B"), (1, None, "")]
+)
+async def test_hf_sampled_logprobs_outside_top_k(
+    monkeypatch: pytest.MonkeyPatch, top: int | None, known: str | None, token: str
+) -> None:
+    with _hf_provider_with_fake_deps(monkeypatch) as provider:
+        model = _SequenceModel({1: [1, 2], 2: [0, 1, 0]})
+        api = _fake_hf_api(provider, "a", model)
+        api.tokenizer.convert_ids_to_tokens = ["A", known, "<eos>"].__getitem__
+        generate = model.generate
+
+        def with_logits(*args: Any, **kwargs: Any) -> SimpleNamespace:
+            result = generate(*args, **kwargs)
+            result.logits = (np.log([[0.7, 0.2, 0.1]] * 2),) * 3
+            return result
+
+        monkeypatch.setattr(model, "generate", with_logits)
+
+        class Scores(np.ndarray[Any, Any]):
+            def topk(self, k: int, dim: int) -> tuple[Any, Any]:
+                indices = np.argsort(-self, axis=dim)[:, :k]
+                return np.take_along_axis(self, indices, axis=dim), indices
+
+        provider.torch.stack = lambda steps: SimpleNamespace(
+            transpose=lambda *dims: np.stack(steps, axis=1).view(Scores)
+        )
+        provider.torch.nn = SimpleNamespace(
+            functional=SimpleNamespace(log_softmax=lambda x, dim: x)
+        )
+        config = GenerateConfig(logprobs=True, top_logprobs=top)
+        short, long = await _generate_drained_together(
+            provider, [(api, config, "1"), (api, config, "2")]
+        )
+
+    first, eos = short.choices[0].logprobs.content
+    assert first.token == token
+    assert first.bytes == [ord(c) for c in token]
+    assert first.logprob == pytest.approx(np.log(0.2))
+    assert [lp.token for lp in first.top_logprobs] == ["A"]
+    assert eos.token == "<eos>"
+    assert [lp.token for lp in long.choices[0].logprobs.content] == ["A", token, "A"]
 
 
 class _DecodedTokenizer(_FakeTokenizer):
