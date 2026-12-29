@@ -596,6 +596,13 @@ def test_a_new_head_gets_new_checks() -> None:
     assert _dispatch(gh) == WORKFLOWS
 
 
+def test_missing_release_branch_dispatches_nothing() -> None:
+    gh = FakeGitHub()
+    gh.fail = lambda args: args[2].endswith(f"/branches/{BRANCH}")
+    gh.fail_stderr = "gh: Branch not found (HTTP 404)"
+    assert _dispatch(gh) == []
+
+
 @pytest.mark.parametrize(
     "stderr,status",
     [
@@ -938,11 +945,8 @@ def test_tag_dispatch_is_recovery_only() -> None:
     job = _load(".github/workflows/release.yml")["jobs"]["release-please"]
     steps = {s.get("id") or s.get("name"): s for s in job["steps"]}
     assert steps["release"]["if"] == "${{ !inputs.tag }}"
-    assert steps["pr"]["if"] == "${{ !inputs.tag }}"
-    # The release PR step runs only when the (skipped) lookup found an open PR.
-    assert steps["Run checks on the release PR"]["if"] == (
-        "steps.pr.outputs.open == 'true'"
-    )
+    for name in ("Rename the breaking changes heading", "Run checks on the release PR"):
+        assert steps[name]["if"] == "${{ !inputs.tag }}"
     resolve = steps["resolve"]
     assert resolve["env"]["REQUESTED_TAG"] == "${{ inputs.tag }}"
     assert "--requested-tag" in resolve["run"]
@@ -953,7 +957,7 @@ def test_release_pr_check_dispatch_does_not_depend_on_this_run_changing_the_bran
 ):
     steps = _load(".github/workflows/release.yml")["jobs"]["release-please"]["steps"]
     dispatch = next(s for s in steps if s.get("name") == "Run checks on the release PR")
-    assert dispatch["if"] == "steps.pr.outputs.open == 'true'"
+    assert dispatch["if"] == "${{ !inputs.tag }}"
     assert "dispatch-checks" in dispatch["run"]
 
 
@@ -1211,11 +1215,10 @@ def test_heading_is_renamed_before_the_release_pr_checks_are_dispatched() -> Non
     steps = _load(".github/workflows/release.yml")["jobs"]["release-please"]["steps"]
     names = [s.get("id") or s.get("name") for s in steps]
     rename = steps[names.index("Rename the breaking changes heading")]
-    assert names.index("pr") < names.index("Rename the breaking changes heading")
+    assert names.index("release") < names.index("Rename the breaking changes heading")
     assert names.index("Rename the breaking changes heading") < names.index(
         "Run checks on the release PR"
     )
-    assert rename["if"] == "steps.pr.outputs.open == 'true'"
     # A failed rename must not fail the job and skip the publish jobs.
     assert rename["continue-on-error"] is True
     assert rename["env"] == {"GH_TOKEN": "${{ github.token }}"}
@@ -2312,73 +2315,6 @@ def _run_workflow_step(
         text=True,
     )
     return result, _parse_github_output(output.read_text())
-
-
-# Answers `gh pr list` like gh: the newest --limit PRs (30 by default) that match,
-# with only the --json fields, passed through --jq.
-FAKE_PR_LIST = """\
-import argparse, json, subprocess, sys
-
-assert sys.argv[1:3] == ["pr", "list"]
-parser = argparse.ArgumentParser()
-for name in ("repo", "head", "base", "state", "json", "jq"):
-    parser.add_argument(f"--{name}", required=True)
-parser.add_argument("--limit", type=int, default=30)
-args = parser.parse_args(sys.argv[3:])
-query = [args.repo, args.head, args.base, args.state]
-assert query == ["UKGovernmentBEIS/inspect_ai", "release-please--branches--main"] + [
-    "main",
-    "open",
-], query
-with open("../prs.json") as f:
-    prs = json.load(f)[: args.limit]
-fields = args.json.split(",")
-prs = [{field: pr[field] for field in fields} for pr in prs]
-subprocess.run(["jq", args.jq], input=json.dumps(prs), text=True, check=True)
-"""
-
-
-@pytest.mark.skipif(
-    any(shutil.which(tool) is None for tool in ("bash", "jq")),
-    reason="needs bash and jq",
-)
-@pytest.mark.parametrize(
-    "forks,expected",
-    [
-        ([], "false"),
-        ([True], "false"),
-        ([False], "true"),
-        ([True] * 30 + [False], "true"),
-    ],
-    ids=["none", "fork", "same-repo", "same-repo-past-default-limit"],
-)
-def test_only_this_repositorys_release_pr_is_found(
-    tmp_path: Path, forks: list[bool], expected: str
-) -> None:
-    prs = [{"number": n, "isCrossRepository": fork} for n, fork in enumerate(forks)]
-    (tmp_path / "prs.json").write_text(json.dumps(prs))
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    gh = bin_dir / "gh"
-    gh.write_text(f"#!{sys.executable}\n{FAKE_PR_LIST}")
-    gh.chmod(0o755)
-    cwd = tmp_path / "work"
-    cwd.mkdir()
-    steps = _load(".github/workflows/release.yml")["jobs"]["release-please"]["steps"]
-    step = next(s for s in steps if s.get("id") == "pr")
-
-    result, outputs = _run_workflow_step(
-        step,
-        cwd,
-        {
-            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-            "GITHUB_REPOSITORY": GH_REPO,
-            "RELEASE_BRANCH": BRANCH,
-        },
-    )
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert outputs == {"open": expected}
 
 
 @needs_viewer_tools
