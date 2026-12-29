@@ -3,6 +3,7 @@ from typing import Any, cast
 
 import pytest
 
+from inspect_ai._util._async import current_async_backend
 from inspect_ai.model import (
     ChatMessageUser,
     GenerateConfig,
@@ -63,6 +64,9 @@ async def test_family_registered_under_full_model_name(
     family: str,
     model_args: dict[str, Any],
 ) -> None:
+    if model.startswith("google/vertex/") and current_async_backend() == "trio":
+        pytest.skip("Google Vertex AI is not supported with the trio async backend.")
+
     monkeypatch.setenv("AZUREAI_OPENAI_BASE_URL", "https://example.openai.azure.com")
     monkeypatch.setenv("AZUREAI_OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("ANTHROPIC_VERTEX_PROJECT_ID", "p")
