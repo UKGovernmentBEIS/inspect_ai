@@ -1257,7 +1257,7 @@ def test_merged_metrics_see_metadata_as_stored_in_the_log(
 
 @metric(name="shard_tuple_values", scores="unreduced")
 def shard_tuple_values() -> Metric:
-    """How many scores hold a tuple value (unreduced: reduction makes a list)."""
+    """How many scores hold a tuple value, before reduction (which would hide it)."""
 
     def compute(scores: list[SampleScore]) -> Value:
         return float(sum(isinstance(s.score.value, tuple) for s in scores))
@@ -1323,7 +1323,7 @@ def test_merged_metrics_see_scores_as_stored_in_the_log(
     assert _metric_values(log) == stored
     if kind == "tuple":
         assert _metric_values(native) == {
-            ("paired", "shard_tuple_values"): 2.0,
+            ("paired", "shard_tuple_values"): 0.0,
             ("paired", "shard_tuple_metadata"): 2.0,
         }
     else:

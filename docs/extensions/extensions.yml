@@ -257,10 +257,10 @@
   author: "[Arnab Mitra](https://github.com/Dedulus)"
   categories: ["Sandboxes"]
 
-- name: "[Runtime Sandbox](https://withruntime.com/docs/inspect)"
+- name: "[Runtime Cloud](https://withruntime.com/docs/inspect)"
   description: |
-    Runs each sample in a Firecracker microVM on Runtime Cloud, from the same Dockerfile or single-service compose file as the Docker sandbox.
-  author: "[Runtime](https://github.com/withruntime/runtime)"
+    Runs each sample in its own virtual machine on Runtime Cloud, from the task's own Dockerfile or compose file, one service or several.
+  author: "[Runtime](https://withruntime.com)"
   categories: ["Sandboxes"]
 
 - name: "[briq Sandbox](https://github.com/briq-cloud/inspect-briq)"
@@ -508,3 +508,32 @@
     Scorer for numeric answers with units. If the target is 87.97 N·m, it accepts 0.088 kN·m and marks 87.97 kN·m as incorrect. Replies it can't settle, such as two different answers, are counted in a separate `unclear` metric.
   author: "[Tuna Şahin](https://github.com/tunassahin)"
   categories: ["Analysis"]
+
+- name: "[Inspect Trace Audit](https://github.com/kaustubhneemkar/inspect-trace-audit)"
+  description: Compare model refusals with trace annotations and log per-sample flags to JSONL.
+  author: "[kaustubhneemkar](https://github.com/kaustubhneemkar)"
+  categories: ["Analysis"]
+
+- name: "[Evidence Audit](https://github.com/DeepNeuron/open-recursion/tree/main/integrations/inspect_ai)"
+  description: |
+    Compares two Inspect logs against a separate answer key. Shows which exact-match scores change and whether the winner changes. Withholds the ranking if either run lacks a usable score for any planned sample and epoch.
+  author: "[Open Recursion](https://github.com/DeepNeuron/open-recursion)"
+  categories: ["Analysis"]
+
+- name: "[PopNow Model API](https://github.com/popnow-ai/inspect-popnow)"
+  description: |
+    Model API provider (`popnow/<publisher>/<model>/chat`) and multimodal tools for PopNow's OpenAI-compatible inference and media API (`inspect-popnow`).
+  author: "[PopNow](https://popnow.ai)"
+  categories: ["Tooling"]
+
+- name: "[SparkRay Model API](https://github.com/sparkray-ai/inspect-sparkray)"
+  description: |
+    Model API provider (sparkray/<model>) and read-only catalog and USD quoting tools for SparkRay's OpenAI-compatible inference endpoint and multimodal API, with direct USD pay-as-you-go metering.
+  author: "[SparkRay](https://sparkray.ai)"
+  categories: ["Tooling"]
+
+- name: "[Sidehop Sandbox](https://github.com/SidehopAI/inspect-sidehop)"
+  description: |
+    Runs each sample in its own Sidehop sandbox (`inspect-sidehop`), a CPU virtual machine or a container with a GPU, billed by the second and stopped when the sample ends.
+  author: "[Sidehop](https://sidehop.com)"
+  categories: ["Sandboxes"]

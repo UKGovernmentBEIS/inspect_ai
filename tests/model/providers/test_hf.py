@@ -1,6 +1,8 @@
 import contextlib
 import importlib
+import json
 import sys
+from collections.abc import Callable
 from concurrent.futures import Future
 from threading import Thread
 from types import ModuleType, SimpleNamespace
@@ -18,12 +20,14 @@ from test_helpers.utils import (
 
 from inspect_ai._util._async import tg_collect
 from inspect_ai.model import (
+    ChatMessageAssistant,
+    ChatMessageTool,
     ChatMessageUser,
     GenerateConfig,
     get_model,
 )
 from inspect_ai.model._model_info import MODEL_INFO_LOOKUP_API_KEY
-from inspect_ai.tool import ToolInfo, ToolParam, ToolParams
+from inspect_ai.tool import ToolDef, ToolInfo, ToolParam, ToolParams
 
 
 @pytest.fixture
@@ -1843,3 +1847,282 @@ def test_hf_generation_config_default_rejects_config_subclass() -> None:
 
     with pytest.raises(ValueError, match="CustomGenerationConfig"):
         resolve_generation_config("default", repo_config, token=None)
+
+
+_get_balance_tool = ToolInfo(
+    name="get_balance",
+    description="Get the account balance",
+    parameters=ToolParams(),
+)
+_get_weather_tool = ToolInfo(
+    name="get_weather",
+    description="Get the weather",
+    parameters=ToolParams(
+        properties={"city": ToolParam(type="string")},
+        required=["city"],
+    ),
+)
+_get_forecast_tool = ToolInfo(
+    name="get_forecast",
+    description="Get the forecast for several cities",
+    parameters=ToolParams(
+        properties={"cities": ToolParam(type="array", items=ToolParam(type="string"))},
+        required=["cities"],
+    ),
+)
+
+
+def test_hf_tool_call_accepts_empty_arguments_dict() -> None:
+    from inspect_ai.model._providers.util.hf_handler import parse_tool_call_content
+
+    tool_call = parse_tool_call_content(
+        json.dumps({"name": "get_balance", "arguments": {}}), [_get_balance_tool]
+    )
+
+    assert tool_call.parse_error is None
+    assert tool_call.function == "get_balance"
+    assert tool_call.arguments == {}
+
+
+def test_hf_tool_call_accepts_empty_arguments_under_parameters_key() -> None:
+    from inspect_ai.model._providers.util.hf_handler import parse_tool_call_content
+
+    tool_call = parse_tool_call_content(
+        json.dumps({"name": "get_balance", "parameters": {}}), [_get_balance_tool]
+    )
+
+    assert tool_call.parse_error is None
+    assert tool_call.function == "get_balance"
+    assert tool_call.arguments == {}
+
+
+def test_hf_handler_parses_tool_call_with_no_arguments() -> None:
+    from inspect_ai.model._providers.util.hf_handler import HFHandler
+
+    handler = HFHandler("org/qwen-instruct-model", "qwen-instruct")
+    message = handler.parse_assistant_response(
+        '<tool_call>{"name": "get_balance", "arguments": {}}</tool_call>',
+        [_get_balance_tool],
+    )
+
+    assert message.tool_calls is not None
+    assert len(message.tool_calls) == 1
+    assert message.tool_calls[0].parse_error is None
+    assert message.tool_calls[0].function == "get_balance"
+    assert message.tool_calls[0].arguments == {}
+
+
+def test_hf_tool_call_keeps_string_arguments_mapping() -> None:
+    from inspect_ai.model._providers.util.hf_handler import parse_tool_call_content
+
+    tool_call = parse_tool_call_content(
+        json.dumps({"name": "get_weather", "arguments": "Paris"}),
+        [_get_weather_tool],
+    )
+
+    assert tool_call.parse_error is None
+    assert tool_call.function == "get_weather"
+    assert tool_call.arguments == {"city": "Paris"}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"arguments": {}},
+        {"name": "", "arguments": {}},
+        {"name": "get_balance"},
+        {"name": "get_balance", "arguments": None},
+    ],
+)
+def test_hf_tool_call_rejects_missing_name_or_arguments(
+    payload: dict[str, Any],
+) -> None:
+    from inspect_ai.model._providers.util.hf_handler import parse_tool_call_content
+
+    tool_call = parse_tool_call_content(json.dumps(payload), [_get_balance_tool])
+
+    assert tool_call.parse_error is not None
+    assert "Required 'name' and 'arguments' not provided" in tool_call.parse_error
+    assert tool_call.function == "unknown"
+    assert tool_call.arguments == {}
+
+
+@pytest.mark.parametrize("content", ["[]", "not json"])
+def test_hf_tool_call_rejects_non_dictionary_content(content: str) -> None:
+    from inspect_ai.model._providers.util.hf_handler import parse_tool_call_content
+
+    tool_call = parse_tool_call_content(content, [_get_balance_tool])
+
+    assert tool_call.parse_error is not None
+    assert tool_call.function == "unknown"
+
+
+def test_hf_tool_call_maps_empty_string_arguments_to_first_parameter() -> None:
+    from inspect_ai.model._providers.util.hf_handler import parse_tool_call_content
+
+    tool_call = parse_tool_call_content(
+        json.dumps({"name": "get_weather", "arguments": ""}),
+        [_get_weather_tool],
+    )
+
+    assert tool_call.parse_error is None
+    assert tool_call.function == "get_weather"
+    assert tool_call.arguments == {"city": ""}
+
+
+def test_hf_tool_call_maps_empty_list_arguments_to_first_parameter() -> None:
+    from inspect_ai.model._providers.util.hf_handler import parse_tool_call_content
+
+    tool_call = parse_tool_call_content(
+        json.dumps({"name": "get_forecast", "arguments": []}),
+        [_get_forecast_tool],
+    )
+
+    assert tool_call.parse_error is None
+    assert tool_call.function == "get_forecast"
+    assert tool_call.arguments == {"cities": []}
+
+
+@pytest.mark.parametrize("arguments", ["", [], False, 0])
+def test_hf_tool_call_rejects_falsy_bare_arguments_for_tool_without_parameters(
+    arguments: object,
+) -> None:
+    from inspect_ai.model._providers.util.hf_handler import parse_tool_call_content
+
+    tool_call = parse_tool_call_content(
+        json.dumps({"name": "get_balance", "arguments": arguments}),
+        [_get_balance_tool],
+    )
+
+    assert tool_call.parse_error is not None
+    assert "has no parameters" in tool_call.parse_error
+    assert tool_call.function == "unknown"
+    assert tool_call.arguments == {}
+
+
+async def _hf_echo(text: str) -> str:
+    """Echo the given text.
+
+    Args:
+        text: The text to echo.
+    """
+    return f"echo:{text}"
+
+
+async def _hf_count(n: int) -> str:
+    """Return the given number as a string.
+
+    Args:
+        n: The number to return.
+    """
+    return str(n)
+
+
+async def _hf_join_cities(cities: list[str]) -> str:
+    """Join city names.
+
+    Args:
+        cities: City names to join.
+    """
+    return "cities:" + ",".join(cities)
+
+
+def _hf_assistant_message(tool_def: ToolDef, arguments: object) -> ChatMessageAssistant:
+    from inspect_ai.model._providers.util.hf_handler import HFHandler
+
+    handler = HFHandler("org/qwen-instruct-model", "qwen-instruct")
+    return handler.parse_assistant_response(
+        f"<tool_call>{json.dumps({'name': tool_def.name, 'arguments': arguments})}</tool_call>",
+        [
+            ToolInfo(
+                name=tool_def.name,
+                description=tool_def.description,
+                parameters=tool_def.parameters,
+            )
+        ],
+    )
+
+
+def _hf_tool_call_message(tool_def: ToolDef, arguments: object) -> ChatMessageAssistant:
+    message = _hf_assistant_message(tool_def, arguments)
+
+    assert message.tool_calls is not None
+    assert len(message.tool_calls) == 1
+    assert message.tool_calls[0].parse_error is None
+    return message
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "arguments, tool_func, expected_content",
+    [
+        ("", _hf_echo, "echo:"),
+        ([], _hf_join_cities, "cities:"),
+    ],
+)
+async def test_hf_empty_string_or_list_arguments_execute_as_first_parameter(
+    arguments: object, tool_func: Callable[..., Any], expected_content: str
+) -> None:
+    from inspect_ai.model._call_tools import execute_tools
+
+    tool_def = ToolDef(tool_func)
+    message = _hf_tool_call_message(tool_def, arguments)
+
+    messages, _ = await execute_tools([message], [tool_def])
+
+    assert isinstance(messages[-1], ChatMessageTool)
+    assert messages[-1].error is None
+    assert messages[-1].content == expected_content
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("arguments", ["", [], False, 0])
+async def test_hf_falsy_bare_arguments_do_not_invoke_tool_without_parameters(
+    arguments: object,
+) -> None:
+    from inspect_ai.model._call_tools import execute_tools
+
+    calls: list[str] = []
+
+    async def hf_balance_spy() -> str:
+        """Return the account balance."""
+        calls.append("called")
+        return "balance:100"
+
+    tool_def = ToolDef(hf_balance_spy)
+    message = _hf_assistant_message(tool_def, arguments)
+
+    assert message.tool_calls is not None
+    assert len(message.tool_calls) == 1
+    assert message.tool_calls[0].parse_error is not None
+
+    messages, _ = await execute_tools([message], [tool_def])
+
+    assert isinstance(messages[-1], ChatMessageTool)
+    assert messages[-1].error is not None
+    assert messages[-1].error.type == "parsing"
+    assert calls == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "arguments, tool_func, expected_error",
+    [
+        ("", _hf_count, "'' is not of type 'integer'"),
+        ([], _hf_echo, "[] is not of type 'string'"),
+    ],
+)
+async def test_hf_empty_string_or_list_arguments_fail_tool_validation(
+    arguments: object, tool_func: Callable[..., Any], expected_error: str
+) -> None:
+    from inspect_ai.model._call_tools import execute_tools
+
+    tool_def = ToolDef(tool_func)
+    message = _hf_tool_call_message(tool_def, arguments)
+
+    messages, _ = await execute_tools([message], [tool_def])
+
+    assert isinstance(messages[-1], ChatMessageTool)
+    assert messages[-1].error is not None
+    assert messages[-1].error.type == "parsing"
+    assert expected_error in messages[-1].error.message
