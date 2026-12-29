@@ -492,6 +492,81 @@ async def test_refresh_credentials_after_retry_backoff(
         del _registry["modelapi:expiring_test_key"]
 
 
+@pytest.mark.real_retry_wait
+@pytest.mark.parametrize(
+    ("limit", "down", "within"),
+    [
+        # two waits after an auth failure: 3 to 6 s, then 6 to 9 s
+        pytest.param(GenerateConfig(timeout=36000), 0, 15, id="no-max-retries"),
+        # two waits at the 10-minute cap
+        pytest.param(GenerateConfig(max_retries=15), 240, 1200, id="max-retries"),
+    ],
+)
+async def test_a_key_that_expires_during_a_long_backoff_is_replaced_in_time(
+    monkeypatch: pytest.MonkeyPatch, limit: GenerateConfig, down: int, within: int
+) -> None:
+    """A call ten failures deep is answered though its 30-minute key expires meanwhile.
+
+    The key service is down for `down` seconds from the first refused key, and
+    the call is answered `within` seconds of it.
+    """
+    now = 0.0  # the clock; the retry loop's sleeps move it
+    held = 1800.0  # the hook's key: a key is the time it expires at
+    back_at = 0.0  # when the key service answers again
+    waited = 0.0  # since the first refused key
+    busy = 10
+
+    class Keys(Hooks):
+        def override_api_key(self, data: ApiKeyOverride) -> str | None:
+            # As a hook renewing in the background: the new key is for the next call.
+            nonlocal held
+            key, held = held, held if now < back_at else now + 1800
+            return str(key) if key > now else None
+
+    class Busy(Exception):
+        pass
+
+    class Provider(ModelAPI):
+        async def generate(
+            self,
+            input: list[ChatMessage],
+            tools: list[ToolInfo],
+            tool_choice: ToolChoice,
+            config: GenerateConfig,
+        ) -> ModelOutput:
+            nonlocal busy, back_at
+            if busy:
+                busy -= 1
+                raise Busy()
+            if float(self.api_key or 0) <= now:
+                back_at = back_at or now + down
+                raise Mock401Exception()
+            return ModelOutput.from_content(self.model_name, "answered")
+
+        def should_retry(self, ex: Exception) -> bool:
+            return isinstance(ex, Busy)
+
+        def is_auth_failure(self, ex: Exception) -> bool:
+            return isinstance(ex, Mock401Exception)
+
+    async def sleep(seconds: float) -> None:
+        nonlocal now, waited
+        now += seconds
+        if back_at:
+            waited += seconds
+        assert now < 12 * 3600, "still retrying after 12 hours"
+
+    monkeypatch.setattr("inspect_ai.model._retry._sleep", sleep)
+    monkeypatch.delenv("EXPIRING_KEY", raising=False)
+    for entry in ("hooks:expiring_key", "modelapi:expiring_key"):
+        monkeypatch.setitem(_registry, entry, None)  # removed on teardown
+    hooks("expiring_key", description="keys that expire")(Keys)
+    modelapi(name="expiring_key")(lambda: Provider)
+    model = get_model("expiring_key/m", memoize=False, api_key_vars=["EXPIRING_KEY"])
+    assert (await model.generate("hi", config=limit)).completion == "answered"
+    assert waited <= within
+
+
 _OPENAI_COMPLETION = {
     "id": "test",
     "object": "chat.completion",
@@ -642,16 +717,80 @@ async def test_refresh_preserves_concurrent_requests(
 async def test_anthropic_auth_token_refresh_rereads_environment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The key hooks don't cover ANTHROPIC_AUTH_TOKEN, so a refresh re-reads it."""
+    """An environment key can switch to an environment token on refresh."""
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
-    api = AnthropicAPI("claude-sonnet-4-6", api_key="api-key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "api-key")
+    api = AnthropicAPI("claude-sonnet-4-6")
     try:
+        assert isinstance(api.client, anthropic.AsyncAnthropic)
+        assert api.client.api_key == "api-key"
         monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "new-token")
         await api.refresh_credentials()
         assert isinstance(api.client, anthropic.AsyncAnthropic)
         assert api.client.auth_headers == {"Authorization": "Bearer new-token"}
     finally:
         await api.aclose()
+
+
+@pytest.mark.parametrize("from_hook", [False, True])
+async def test_anthropic_key_refresh_ignores_environment_token(
+    monkeypatch: pytest.MonkeyPatch, from_hook: bool
+) -> None:
+    key = "old-key"
+    seen: list[str] = []
+
+    def override_api_key(env_var_name: str, value: str) -> str:
+        return key
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request.headers["authorization"])
+        if len(seen) == 1:
+            return httpx2.Response(401, json={"error": {"message": "expired"}})
+        return httpx2.Response(200, json=_ANTHROPIC_MESSAGE)
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "ambient-token")
+    if from_hook:
+        monkeypatch.setattr(
+            "inspect_ai.hooks._hooks.has_api_key_override", lambda: True
+        )
+        monkeypatch.setattr(
+            "inspect_ai.hooks._hooks.override_api_key", override_api_key
+        )
+
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(respond)
+    ) as http_client:
+        api = AnthropicAPI(
+            "claude-sonnet-4-6",
+            api_key=None if from_hook else key,
+            base_url="https://example.com",
+            http_client=http_client,
+            max_retries=0,
+        )
+        client = api.client
+
+        async def create() -> None:
+            await api.client.messages.create(
+                model="test-model",
+                max_tokens=1,
+                messages=[{"role": "user", "content": "hello"}],
+            )
+
+        try:
+            with pytest.raises(anthropic.AuthenticationError) as exc:
+                await create()
+            key = "new-key"
+            await Model(api=api, config=GenerateConfig()).before_retry(exc.value)
+            assert api.client is client
+            assert not http_client.is_closed
+            await create()
+            assert seen == [
+                "Bearer old-key",
+                "Bearer new-key" if from_hook else "Bearer old-key",
+            ]
+        finally:
+            await api.aclose()
 
 
 async def test_azure_openai_refresh_ignores_environment_ad_token(

@@ -100,10 +100,10 @@ def merge_lock_path(merged: str) -> str:
 def merge_guard(merged: str) -> Iterator[None]:
     """Hold the merge lock of a local merged log; nothing for S3.
 
-    The lock sits beside the path the merge names, while publication
-    replaces the file a symbolic link points to, so a merge through a
-    linked name would hold another lock than a merge of its target. A
-    merged log that is a symbolic link, dangling or not, is refused.
+    The lock sits beside the path the merge names, so a merge through a
+    linked name would hold another lock than a merge of its target, and
+    publication does not write through a link. A merged log that is a
+    symbolic link, dangling or not, is refused.
 
     Raises:
         ShardSetError: The merged log is a symbolic link.

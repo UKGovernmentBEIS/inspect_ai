@@ -1,1 +1,1 @@
-Cost is computed from token usage and model cost data (see [Model Cost](#model-cost)). Cost limits are checked whenever `generate()` is called.
+Cost is computed from token usage and model cost data (see [Model Cost](#model-cost)). Cost limits are checked whenever `generate()` is called. A cost limit also requires the provider to report usage for each model call (see [Usage Reporting](#cost-limit-usage)).

@@ -1,4 +1,5 @@
 import importlib
+import json
 import typing
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from importlib.metadata import PackageNotFoundError, version
@@ -21,10 +22,12 @@ from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import exists, local_path
 from inspect_ai._util.registry import is_registry_object
 from inspect_ai._util.version import has_required_version
+from inspect_ai.util._resource import resource
 
 if TYPE_CHECKING:
     import inspect_sentinel._integration
     from inspect_sentinel import Protocol
+    from inspect_sentinel._integration import HostEndpoints
 
 
 # The shape of inspect_sentinel's `Sentinels`, so that public signatures type
@@ -120,6 +123,40 @@ class SentinelConfig(RootModel[SentinelLayer]):
     """
 
 
+class SentinelEndpointConfig(BaseModel):
+    """An endpoint a sentinel's monitors may call through `Host.fetch`, as the eval log records it.
+
+    A header's value is never recorded, only its name.
+
+    Experimental: not yet a stable API; may change without notice.
+    """
+
+    url: str
+    """The address every call to this name goes to, as the operator wrote it, with `${NAME}` not replaced."""
+
+    methods: list[str]
+    """The methods a monitor may use."""
+
+    timeout: float
+    """The longest a call may take, in seconds, with every retry and wait included."""
+
+    max_retries: int
+    """How many times a failed call is sent again."""
+
+    idempotent: bool
+    """Whether a call to this endpoint is safe to send twice, whatever its method."""
+
+    headers: list[str]
+    """The names of the headers the host adds to every call."""
+
+
+SentinelEndpoints: TypeAlias = str | Mapping[str, Any]
+"""A YAML or JSON file's path, or a mapping of names to a URL, an `inspect_sentinel.SentinelEndpoint` or a dictionary of an endpoint's fields.
+
+Experimental: not yet a stable API; may change without notice.
+"""
+
+
 SentinelEntry.model_rebuild()
 
 SentinelRoot: TypeAlias = "Protocol"
@@ -174,7 +211,7 @@ def sentinel_with_args(
     return SentinelConfig.model_validate({"name": sentinel, "params": params})
 
 
-SENTINEL_MIN_VERSION = "0.3.2"
+SENTINEL_MIN_VERSION = "0.5.1"
 """The oldest inspect_sentinel that this inspect_ai works with."""
 
 
@@ -268,3 +305,89 @@ def sentinel_config(
     if relative_to is not None and config_relative_to is not None:
         return cast(SentinelConfig, config_relative_to(sentinels, relative_to))
     return cast(SentinelConfig, integration.config_from_sentinel(sentinels))
+
+
+def resolve_sentinel_endpoints(endpoints: SentinelEndpoints) -> dict[str, Any]:
+    """The endpoints a file holds, or a copy of the mapping given, with each value as given."""
+    _require_sentinel()
+    from inspect_sentinel._integration import read_endpoints
+
+    if isinstance(endpoints, str):
+        # a `file://` URI is read by its decoded path, as it is looked for
+        path = local_path(endpoints)
+        if not exists(path):
+            raise PrerequisiteError(
+                f"The sentinel endpoints file '{endpoints}' does not exist."
+            )
+        try:
+            return dict(read_endpoints(path))
+        except ValueError as ex:
+            raise PrerequisiteError(
+                _endpoints_file_error(endpoints, path, ex)
+            ) from None
+    return dict(endpoints)
+
+
+def _endpoints_file_error(file: str, path: str, ex: ValueError) -> str:
+    # PyYAML's message quotes the file's text, which may hold a header's
+    # value: say where it stopped, and none of what it read
+    import yaml
+
+    cause = ex.__cause__
+    if not isinstance(cause, yaml.YAMLError):
+        return str(ex)
+    said = f"{file}: could not parse the file"
+    if path.lower().endswith(".json"):
+        # inspect_sentinel reads a file that isn't JSON as YAML, so the YAML
+        # parser's place in a JSON file is rarely the mistake's
+        try:
+            json.loads(resource(path, type="file"))
+        except json.JSONDecodeError as decode:
+            return f"{said} as JSON: {decode.msg} (line {decode.lineno}, column {decode.colno})"
+    mark = getattr(cause, "problem_mark", None)
+    if mark is not None:
+        where = f"line {mark.line + 1}, column {mark.column + 1}"
+        # what the parser was reading when it stopped began here, as an
+        # unclosed quote does, which may be lines before
+        began = getattr(cause, "context_mark", None)
+        if began is not None and (began.line, began.column) != (
+            mark.line,
+            mark.column,
+        ):
+            where += (
+                f", in what begins at line {began.line + 1}, column {began.column + 1}"
+            )
+        said += f" ({where})"
+    return said
+
+
+def merge_sentinel_endpoints(
+    *endpoints: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Merge endpoints by name, with later mappings taking priority and an endpoint replaced whole."""
+    merged: dict[str, Any] = {}
+    for mapping in endpoints:
+        if mapping:
+            merged.update(mapping)
+    return merged or None
+
+
+def sentinel_host_endpoints(endpoints: Mapping[str, Any]) -> "HostEndpoints":
+    """The host's endpoints, with each `${NAME}` replaced from the environment and each endpoint checked."""
+    _require_sentinel()
+    from inspect_sentinel._integration import HostEndpoints
+
+    try:
+        return HostEndpoints(endpoints)
+    except ValueError as ex:
+        raise PrerequisiteError(str(ex)) from ex
+
+
+def sentinel_endpoints_config(
+    host: "HostEndpoints",
+) -> dict[str, SentinelEndpointConfig]:
+    """The endpoints as the eval log records them: each URL as written and the names of its headers."""
+    return {
+        name: SentinelEndpointConfig.model_validate(described)
+        for name, described in host.described().items()
+    }

@@ -19,6 +19,7 @@ from inspect_ai.model import (
     GenerateConfig,
     Model,
     ModelOutput,
+    ModelUsage,
     get_model,
 )
 from inspect_ai.model._compaction import CompactionStrategy
@@ -566,13 +567,17 @@ def _response_body(output: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _reasoning_and_lookup(n: int) -> list[dict[str, Any]]:
+def _reasoning_and_lookup(
+    n: int, encrypted_content: str | None = None
+) -> list[dict[str, Any]]:
     return [
         {
             "type": "reasoning",
             "id": f"rs_{n}",
             "summary": [],
-            "encrypted_content": f"ENCRYPTED-{n}",
+            "encrypted_content": encrypted_content
+            if encrypted_content is not None
+            else f"ENCRYPTED-{n}",
         },
         {
             "type": "function_call",
@@ -629,6 +634,8 @@ def _openai_with_local_counting(
     status_code: int,
     turns: list[Literal["lookup", "overflow", "final"]],
     agent_requests: list[dict[str, Any]],
+    *,
+    encrypted_content: str | None = None,
 ) -> Model:
     """OpenAI Responses model whose token-count endpoint is unavailable.
 
@@ -661,7 +668,9 @@ def _openai_with_local_counting(
         if turn == "overflow":
             return _error_response(request, "context_length_exceeded")
         output = (
-            _reasoning_and_lookup(len(agent_requests))
+            _reasoning_and_lookup(
+                len(agent_requests), encrypted_content=encrypted_content
+            )
             if turn == "lookup"
             else _final_output(body)
         )
@@ -687,10 +696,10 @@ def test_overflow_recovery_with_local_counting_resends_at_most_once(
     """Forced compaction that cannot shrink the input is retried only once.
 
     Without the native token-count endpoint, OpenAI counts with a local
-    tokenizer that skips encrypted reasoning, so an input that overflowed can
-    count well under the threshold. The edit keeps the only reasoning and tool
-    use, so the retry sends the same input and overflows again. The agent then
-    ends instead of compacting and resending it indefinitely.
+    tokenizer plus a byte-based estimate for encrypted reasoning, which can
+    still fall well under the threshold. The edit keeps the only reasoning and
+    tool use, so the retry sends the same input and overflows again. The agent
+    then ends instead of compacting and resending it indefinitely.
     """
     agent_requests: list[dict[str, Any]] = []
     model = _openai_with_local_counting(
@@ -729,9 +738,9 @@ def test_overflow_recovery_with_local_counting_removes_reasoning(
 ) -> None:
     """Forced compaction that removes encrypted reasoning recovers.
 
-    The local tokenizer skips the reasoning, so the count does not fall (the
-    edit leaves it unchanged, the summary raises it), but the retry no longer
-    sends that reasoning.
+    With the short fixture blob, the local estimate stays well under the
+    threshold (the edit trims only a few tokens, the summary raises the count),
+    but the retry no longer sends that reasoning.
     """
     agent_requests: list[dict[str, Any]] = []
     model = _openai_with_local_counting(
@@ -750,3 +759,92 @@ def test_overflow_recovery_with_local_counting_removes_reasoning(
     assert "ENCRYPTED-1" in json.dumps(agent_requests[2]["input"])
     assert "ENCRYPTED-1" not in json.dumps(agent_requests[3]["input"])
     assert "done" in (log.samples[0].output.completion or "")
+
+
+def test_threshold_compaction_with_local_counting_counts_encrypted_reasoning() -> None:
+    """Fallback token counting triggers threshold compaction on large reasoning blobs."""
+    agent_requests: list[dict[str, Any]] = []
+    model = _openai_with_local_counting(
+        404,
+        ["lookup", "final"],
+        agent_requests,
+        encrypted_content="E" * 50_000,
+    )
+
+    task = Task(
+        dataset=[Sample(input="Solve this using the tool.", target="done")],
+        solver=react(
+            tools=[lookup()],
+            compaction=CompactionSummary(threshold=5_000, memory=False),
+        ),
+    )
+
+    log = eval(task, model=model)[0]
+    assert log.status == "success", log.error
+    assert log.samples
+    assert len(agent_requests) == 2
+    compaction_events = [
+        e for e in log.samples[0].events if isinstance(e, CompactionEvent)
+    ]
+    assert len(compaction_events) == 1
+    assert (compaction_events[0].metadata or {}).get("trigger") == "threshold"
+    assert compaction_events[0].tokens_before is not None
+    assert compaction_events[0].tokens_before >= 10_000
+    assert "E" * 100 not in json.dumps(agent_requests[1]["input"])
+    assert "done" in (log.samples[0].output.completion or "")
+
+
+@pytest.mark.parametrize("filter_shortens", [True, False])
+def test_summary_past_the_sample_token_budget_ends_the_sample(
+    filter_shortens: bool,
+) -> None:
+    """A forced summary that exceeds the sample token limit is not lost.
+
+    The overflow handler swallows the summary call's limit error and falls
+    back to the overflow filter. If the filter shortens the conversation,
+    the next generation is refused with the limit; otherwise the agent
+    returns and the sample's exit check records it.
+    """
+    calls: list[str] = []
+
+    def outputs(
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: Any,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        if not calls:
+            calls.append("lookup")
+            output = _lookup_turns(1)[0]
+            output.usage = ModelUsage(total_tokens=1)
+        elif len(calls) == 1:
+            calls.append("overflow")
+            output = _overflow_output()
+            output.usage = ModelUsage(total_tokens=1)
+        else:
+            calls.append("summary")
+            output = ModelOutput.from_content(model="mockllm/model", content="summary")
+            output.usage = ModelUsage(total_tokens=100)
+        return output
+
+    async def overflow_filter(messages: list[ChatMessage]) -> list[ChatMessage]:
+        return messages[:-1] if filter_shortens else messages
+
+    task = Task(
+        dataset=[Sample(input="Test", target="done")],
+        solver=react(
+            tools=[lookup()],
+            compaction=CompactionSummary(threshold=10_000, memory=False),
+            truncation=overflow_filter,
+        ),
+        token_limit=50,
+    )
+
+    log = eval(task, model=get_model("mockllm/model", custom_outputs=outputs))[0]
+
+    assert log.samples
+    sample = log.samples[0]
+    # no generation after the summary call
+    assert calls == ["lookup", "overflow", "summary"]
+    assert sample.error is None
+    assert sample.limit is not None and sample.limit.type == "token"

@@ -1,7 +1,6 @@
 import functools
 import json
 import os
-import re
 import time
 from contextvars import ContextVar
 from copy import copy, deepcopy
@@ -12,6 +11,7 @@ from typing import (
     Collection,
     Iterable,
     Literal,
+    Mapping,
     NamedTuple,
     Sequence,
     Tuple,
@@ -38,6 +38,7 @@ from anthropic.lib.streaming import AsyncMessageStream
 from anthropic.types import (
     AssistantMessageParam,
     Base64PDFSourceParam,
+    BashCodeExecutionToolResultBlock,
     BrowserStateBlockParam,
     CacheControlEphemeralParam,
     CitationsConfigParam,
@@ -61,6 +62,7 @@ from anthropic.types import (
     SystemMessageParam,
     TextBlock,
     TextBlockParam,
+    TextEditorCodeExecutionToolResultBlock,
     ThinkingBlock,
     ThinkingBlockParam,
     ToolChoiceAnyParam,
@@ -75,6 +77,7 @@ from anthropic.types import (
     ToolUseBlock,
     ToolUseBlockParam,
     UserMessageParam,
+    WebFetchToolResultBlock,
     WebSearchResultBlock,
     WebSearchTool20250305Param,
     WebSearchTool20260209Param,
@@ -91,6 +94,7 @@ from anthropic.types.beta import (
     BetaBashCodeExecutionToolResultBlock,
     BetaBashCodeExecutionToolResultBlockParam,
     BetaCodeExecutionTool20250825Param,
+    BetaCodeExecutionToolResultBlock,
     BetaCompact20260112EditParam,
     BetaCompactionBlock,
     BetaCompactionBlockParam,
@@ -125,7 +129,9 @@ from anthropic.types.beta import (
     BetaWebFetchTool20260209Param,
     BetaWebFetchToolResultBlock,
     BetaWebFetchToolResultBlockParam,
+    BetaWebSearchResultBlock,
     BetaWebSearchToolResultBlock,
+    BetaWebSearchToolResultError,
 )
 from anthropic.types.document_block_param import Source
 from anthropic.types.web_search_tool_result_block_param_content_param import (
@@ -191,6 +197,7 @@ from inspect_ai.util._json import (
     json_schema_dump,
     set_additional_properties_false,
 )
+from inspect_ai.util._limit import usage_reported
 
 from ..._util.httpx import httpx_classify_retry
 from .._call_tools import TOOL_CALLS_FAIL_FAST, repeated_call_ids
@@ -202,7 +209,7 @@ from .._chat_message import (
     ChatMessageUser,
 )
 from .._generate_config import GenerateConfig, normalized_batch_config
-from .._model import ModelAPI, RetryDecision
+from .._model import CompactionNotApplied, ModelAPI, RetryDecision
 from .._model_call import ModelCall, as_error_response
 from .._model_output import (
     ChatCompletionChoice,
@@ -233,8 +240,6 @@ from .._stream import (
 )
 from ._anthropic_batch import AnthropicBatcher
 from ._claude import (
-    UNPLACED_CLAUDE_4,
-    UNRECOGNIZED_CLAUDE,
     Adaptive,
     AdaptiveOnly,
     Budget,
@@ -244,26 +249,24 @@ from ._claude import (
     Thinking,
     Unset,
     accepted_effort,
-    claude_capabilities,
     default_max_tokens,
     is_thinking,
+    lacks_text_editor,
+    named_claude_capabilities,
     parse_claude_model,
+    predates_prompt_cache,
     resolve_thinking,
+    standard_claude_name,
+    takes_mid_conversation_system,
 )
 from ._first_party import FRONTIER_MODELS
 from .util import (
     check_azure_deployment_mismatch,
     environment_prerequisite_error,
     forced_tool_choice_degraded_metadata,
-    is_claude_4_0_model,
-    is_claude_fable_5_1_model,
-    is_claude_haiku_5_5_model,
-    is_claude_opus_5_5_model,
-    is_claude_sonnet_5_5_model,
     is_forced_tool_choice,
     model_base_url,
     normalize_stream_arg,
-    rejects_forced_tool_choice,
     require_azure_base_url,
     resolve_api_key,
 )
@@ -353,6 +356,23 @@ _last_request_start: ContextVar[float | None] = ContextVar(
 
 
 @dataclass
+class _RequestProgress:
+    """What one request of a generate call delivered before it ended."""
+
+    output: bool = False
+    """Whether it delivered output: a content block, or a whole message."""
+
+    message: Message | None = None
+    """The message as far as it arrived: a stream's snapshot once `message_start` arrived."""
+
+    iterations: Any = None
+    """The stream's last reported `usage.iterations`, which its snapshot drops."""
+
+    usage_model: str | None = None
+    """The model serving the stream when it last reported usage."""
+
+
+@dataclass
 class _ContinuationChain:
     """The requests sent so far for one generate call (a head and its continuations)."""
 
@@ -374,11 +394,38 @@ class _ContinuationChain:
     fallbacks: list[ModelFallback] = field(default_factory=list)
     """Refusal fallbacks of the requests that had one, in request order."""
 
+    produced: bool = False
+    """Whether a request returned a message, or delivered output or reported usage before an error."""
+
     def add(self, output: ModelOutput, served: list[ServedModelUsage]) -> None:
         """Add a request's output, and its usage attributed by serving model."""
+        self._include(output, served)
         self.requests += 1
+        self.produced = True
+
+    def add_failed(
+        self,
+        output: ModelOutput,
+        served: list[ServedModelUsage],
+        delivered_output: bool,
+    ) -> None:
+        """Add what the request that raised delivered before its error.
+
+        Args:
+            output: The usage and fallback its message reported so far, as a
+                successful request's output would (no usage when no message
+                arrived).
+            served: That usage attributed by serving model.
+            delivered_output: Whether the request delivered any output.
+        """
+        if output.usage is not None:
+            self._include(output, served)
+        if delivered_output or usage_reported(output.usage):
+            self.produced = True
+
+    def _include(self, output: ModelOutput, served: list[ServedModelUsage]) -> None:
         self.usage = sum_usage(self.usage, output.usage)
-        if self.requests == 1:
+        if self.requests == 0:
             self.input_context_tokens = (
                 output.input_context_tokens
                 if output.input_context_tokens is not None
@@ -387,6 +434,29 @@ class _ContinuationChain:
         self.served.extend(served)
         if output.fallback is not None:
             self.fallbacks.append(output.fallback)
+
+    def report_error(self, output: ModelOutput) -> None:
+        """Give an output converted from an error the chain's totals.
+
+        Its usage is priced per request at the model that served it: when no
+        request fell back, `metadata["served_usage"]` holds the chain's
+        breakdown, as a fallback's metadata does (see
+        `AnthropicAPI.served_model_usage`). It is a rejection
+        (`ModelOutput._rejection`) when no request of the chain produced
+        anything (see `produced`).
+        """
+        output._rejection = not self.produced
+        self.report(output)
+        if output.fallback is None and self.served:
+            output.metadata = (output.metadata or {}) | {
+                "served_usage": self._served_usage()
+            }
+
+    def _served_usage(self) -> list[dict[str, Any]]:
+        return [
+            {"model": part.model, "usage": part.usage.model_dump()}
+            for part in self.served
+        ]
 
     def report(self, output: ModelOutput) -> None:
         """Give the output returned for the generate call the chain's totals.
@@ -416,13 +486,80 @@ class _ContinuationChain:
                 ]
                 for key in ("handoffs", "iterations")
             }
-            | {
-                "served_usage": [
-                    {"model": part.model, "usage": part.usage.model_dump()}
-                    for part in self.served
-                ]
-            },
+            | {"served_usage": self._served_usage()},
         )
+
+
+def _copy_metadata_mapping(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: _copy_metadata_value(v) for k, v in mapping.items()}
+
+
+def _copy_metadata_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return _copy_metadata_mapping(value)
+    if isinstance(value, list):
+        return [_copy_metadata_value(item) for item in value]
+    return deepcopy(value)
+
+
+def _merge_output_metadata(
+    head: Mapping[str, Any] | None, tail: Mapping[str, Any] | None
+) -> dict[str, Any] | None:
+    """Merge head and tail `ModelOutput.metadata` across a `pause_turn` chain."""
+    if not head:
+        return _copy_metadata_mapping(tail) if tail else None
+    if not tail:
+        return _copy_metadata_mapping(head)
+    return _merge_metadata_mapping(head, tail, merge_extra_body=True)
+
+
+def _merge_metadata_mapping(
+    head: Mapping[str, Any],
+    tail: Mapping[str, Any],
+    *,
+    merge_extra_body: bool = False,
+) -> dict[str, Any]:
+    """Merge two metadata mappings, preserving insertion order and copy isolation."""
+    merged: dict[str, Any] = {}
+    for key in dict.fromkeys((*head, *tail)):
+        if key not in tail:
+            merged[key] = _copy_metadata_value(head[key])
+        elif key not in head:
+            merged[key] = _copy_metadata_value(tail[key])
+        else:
+            head_val = head[key]
+            tail_val = tail[key]
+            if (
+                merge_extra_body
+                and key == EXTRA_BODY
+                and isinstance(head_val, Mapping)
+                and isinstance(tail_val, Mapping)
+            ):
+                merged[key] = _merge_metadata_mapping(head_val, tail_val)
+            else:
+                merged[key] = _merge_metadata_value(key, head_val, tail_val)
+    return merged
+
+
+def _merge_metadata_value(key: str, head_val: Any, tail_val: Any) -> Any:
+    """Resolve a metadata key present in both head and tail turns."""
+    # Preserve non-None head values when the tail explicitly sends null (e.g.
+    # "diagnostics": null), while letting falsy values (False, 0, "", {}) win.
+    if tail_val is None:
+        return _copy_metadata_value(head_val)
+    if head_val is None:
+        return _copy_metadata_value(tail_val)
+    if isinstance(head_val, list) and isinstance(tail_val, list):
+        return [_copy_metadata_value(item) for item in (*head_val, *tail_val)]
+    if (
+        key == "diagnostics"
+        and isinstance(head_val, Mapping)
+        and isinstance(tail_val, Mapping)
+        and head_val.get("cache_miss_reason") is not None
+        and tail_val.get("cache_miss_reason") is None
+    ):
+        return _copy_metadata_value(head_val)
+    return _copy_metadata_value(tail_val)
 
 
 @dataclass
@@ -444,8 +581,6 @@ class _ResolvedCacheTtl(NamedTuple):
 
 _CACHE_DIAGNOSIS_BETA = "cache-diagnosis-2026-04-07"
 _THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
-_CLAUDE_NAME = re.compile(r"claude-[a-zA-Z]")
-_KNOWN_CLAUDE_5 = re.compile(r"claude-(?:fable|mythos|opus|sonnet|haiku)-5")
 _CACHE_MISS_WARNING = (
     "anthropic cache diagnostics: cache miss detected (reason: {reason})."
 )
@@ -682,26 +817,30 @@ class AnthropicAPI(ModelAPI):
             )
         else:
             base_url = model_base_url(self.base_url, "ANTHROPIC_BASE_URL")
-            # Support OAuth Bearer auth via ANTHROPIC_AUTH_TOKEN. When set,
-            # create the client with auth_token= instead of api_key= (the SDK
-            # rejects passing both).
-            auth_token = os.environ.get("ANTHROPIC_AUTH_TOKEN")
-            if auth_token:
-                default_headers = self._oauth_default_headers(model_args)
-                return AsyncAnthropic(
-                    base_url=base_url,
-                    auth_token=auth_token,
-                    default_headers=default_headers,
-                    **model_args,
-                )
-            # resolve api_key
-            if not self.api_key:
-                self.api_key = os.environ.get(ANTHROPIC_API_KEY, None)
-            if self.api_key is None:
+            # An explicit api_key (constructor argument or credential hook)
+            # takes precedence over ambient environment credentials. Keep an
+            # environment-derived key in a local so it isn't mistaken for an
+            # explicit one when the client is re-created.
+            api_key = self.api_key
+            if not api_key:
+                # Support OAuth Bearer auth via ANTHROPIC_AUTH_TOKEN. When set,
+                # create the client with auth_token= instead of api_key= (the
+                # SDK rejects passing both).
+                auth_token = os.environ.get("ANTHROPIC_AUTH_TOKEN")
+                if auth_token:
+                    default_headers = self._oauth_default_headers(model_args)
+                    return AsyncAnthropic(
+                        base_url=base_url,
+                        auth_token=auth_token,
+                        default_headers=default_headers,
+                        **model_args,
+                    )
+                api_key = os.environ.get(ANTHROPIC_API_KEY, None)
+            if api_key is None:
                 raise environment_prerequisite_error("Anthropic", ANTHROPIC_API_KEY)
             return AsyncAnthropic(
                 base_url=base_url,
-                api_key=self.api_key,
+                api_key=api_key,
                 **model_args,
             )
 
@@ -715,18 +854,18 @@ class AnthropicAPI(ModelAPI):
     @override
     async def refresh_credentials(self) -> None:
         # In-flight requests and SDK retries share this client; closing it
-        # during credential refresh would also fail other samples. Bedrock,
-        # Vertex and ANTHROPIC_AUTH_TOKEN credentials don't come from the key
-        # hooks, so those keep the default rebuild.
+        # during credential refresh would also fail other samples. Rebuild
+        # for Bedrock, Vertex, and token auth, including when an environment
+        # key switches to a token. Explicit and hook-supplied keys still win.
         if (
             not isinstance(self.client, AsyncAnthropic)
             or self.client.auth_token
-            or os.environ.get("ANTHROPIC_AUTH_TOKEN")
+            or (not self.api_key and os.environ.get("ANTHROPIC_AUTH_TOKEN"))
         ):
             await super().refresh_credentials()
             return
         super().initialize()
-        self.client.api_key = self.api_key
+        self.client.api_key = self.api_key or os.environ.get(ANTHROPIC_API_KEY, None)
 
     @override
     async def aclose(self) -> None:
@@ -869,9 +1008,31 @@ class AnthropicAPI(ModelAPI):
 
     @override
     def served_model_usage(self, output: ModelOutput) -> list[ServedModelUsage] | None:
+        # a part with no reported usage costs nothing, and must not need cost
+        # data: a part without it prices the whole call at the called model
+        served = self._served_parts(output)
+        if served is None:
+            return None
+        return [part for part in served if usage_reported(part.usage)] or None
+
+    def _served_parts(self, output: ModelOutput) -> list[ServedModelUsage] | None:
+        """Usage of a generate call split by the model that served it (see `served_model_usage`)."""
         fallback = output.fallback
         if output.usage is None:
             return None
+        # a pause_turn chain in which some request fell back (see
+        # `_ContinuationChain.report`), or an error converted to an output
+        # (see `_ContinuationChain.report_error`)
+        served_usage = (
+            (fallback if fallback is not None else output).metadata or {}
+        ).get("served_usage")
+        if isinstance(served_usage, list):
+            return [
+                ServedModelUsage(
+                    part["model"], ModelUsage.model_validate(part["usage"])
+                )
+                for part in served_usage
+            ]
         if fallback is None:
             # a Foundry model name is a deployment name, which need not name
             # the model the deployment serves
@@ -882,16 +1043,6 @@ class AnthropicAPI(ModelAPI):
             ):
                 return [ServedModelUsage(f"anthropic/{output.model}", output.usage)]
             return None
-        # a pause_turn chain in which some request fell back (see
-        # `_ContinuationChain.report`)
-        served_usage = (fallback.metadata or {}).get("served_usage")
-        if isinstance(served_usage, list):
-            return [
-                ServedModelUsage(
-                    part["model"], ModelUsage.model_validate(part["usage"])
-                )
-                for part in served_usage
-            ]
         iterations = (fallback.metadata or {}).get("iterations")
         if isinstance(iterations, list) and any(
             isinstance(it, dict) and it.get("type") == "fallback_message"
@@ -907,6 +1058,29 @@ class AnthropicAPI(ModelAPI):
         return self.served_model_usage(output) or [
             ServedModelUsage(f"anthropic/{self.service_model_name()}", output.usage)
         ]
+
+    def _failed_request_served_usage(
+        self, output: ModelOutput, progress: _RequestProgress
+    ) -> list[ServedModelUsage]:
+        """Usage a request reported before it raised, attributed to the model that served it.
+
+        Once the final `message_delta` reports each attempt's usage
+        (`fallback_message` iterations), each attempt is priced at its own
+        model, as for a request that succeeded. Before that, a stream's usage
+        is the count it last reported, attributed to the model the stream
+        named then (`progress.usage_model`): the declining model before a
+        handoff, the model sticky routing sent the turn to, or the model an
+        Azure deployment serves. Tokens a fallback produced after that report
+        are not counted. A usage report after a handoff that has no
+        per-attempt iterations is attributed entirely to the fallback model.
+        """
+        if (
+            output.usage is None
+            or progress.usage_model is None
+            or _is_fallback_iterations(progress.iterations)
+        ):
+            return self._request_served_usage(output)
+        return [ServedModelUsage(f"anthropic/{progress.usage_model}", output.usage)]
 
     @override
     def cache_write_ttl(self) -> str | None:
@@ -931,7 +1105,7 @@ class AnthropicAPI(ModelAPI):
             model_call: ModelCall | None = None
 
             # an error converted to an output below still reports the usage of
-            # the requests that succeeded before it
+            # the requests before it, and of the failed request up to its error
             chain = _ContinuationChain()
 
             # generate
@@ -1070,7 +1244,7 @@ class AnthropicAPI(ModelAPI):
                     _add_edit_compaction(
                         request=request,
                         betas=betas,
-                        has_1mm_context=self.is_claude_frontier(),
+                        has_1mm_context=self.claude_capabilities().context_1m,
                     )
 
                 # add compaction beta header if required
@@ -1143,7 +1317,7 @@ class AnthropicAPI(ModelAPI):
             except BadRequestError as ex:
                 handled = self.handle_bad_request(ex)
                 if isinstance(handled, ModelOutput):
-                    chain.report(handled)
+                    chain.report_error(handled)
                 return handled, model_call or ModelCall(request={})
 
             except APIStatusError as ex:
@@ -1154,7 +1328,7 @@ class AnthropicAPI(ModelAPI):
                         stop_reason="model_length",
                         error=ex.message,
                     )
-                    chain.report(too_large)
+                    chain.report_error(too_large)
                     return too_large, model_call or ModelCall(request={})
                 # Content-filter errors that arrive mid-stream surface as a plain
                 # APIStatusError (the SDK can't infer the 400 subclass once the
@@ -1162,7 +1336,7 @@ class AnthropicAPI(ModelAPI):
                 # convert them into a content_filter refusal.
                 handled = self.handle_bad_request(ex)
                 if isinstance(handled, ModelOutput):
-                    chain.report(handled)
+                    chain.report_error(handled)
                     return handled, model_call or ModelCall(request={})
                 raise ex
 
@@ -1307,11 +1481,14 @@ class AnthropicAPI(ModelAPI):
                     ChatMessageUser(content="Please continue working."),
                 ], output.usage
             elif compaction is not None:
-                raise NotImplementedError(
-                    "Anthropic compaction triggered but failed to compact."
+                raise CompactionNotApplied(
+                    "Anthropic compaction triggered but failed to compact.",
+                    output.usage,
                 )
             else:
-                raise NotImplementedError("Anthropic compaction did not trigger.")
+                raise CompactionNotApplied(
+                    "Anthropic compaction did not trigger.", output.usage
+                )
         elif isinstance(output, BadRequestError):
             # Check if model doesn't support compaction
             error_msg = str(output)
@@ -1344,8 +1521,8 @@ class AnthropicAPI(ModelAPI):
         It considers the result from the initial request the "head" and the result
         from the continuation the "tail". The returned output's usage is the sum
         over the head and every continuation, since each one is billed; `chain`
-        holds that sum as requests complete, so a caller can still report it
-        when a later continuation raises.
+        holds that sum as requests complete, plus the usage a request that
+        raises reported before its error, so a caller can still report it.
         """
         # each continuation re-sends the same cache_control, so it refreshes the
         # cache entry at its own prefill -- record it as the gap baseline
@@ -1365,41 +1542,57 @@ class AnthropicAPI(ModelAPI):
         # TODO: Bogus that we have to do this on each call. Ideally, it would be
         # done only once and ideally by non-provider specific code.
         batch_config = normalized_batch_config(config.batch)
-        if batch_config:
-            if not self._batcher:
-                self._batcher = AnthropicBatcher(
-                    self.client,
-                    batch_config,
-                    # TODO: In the future, we could pass max_retries and timeout
-                    # from batch_config falling back to config
-                    batch_admin_retry_config(
-                        self.model_name,
-                        config,
-                        self.should_retry,
-                        qualified_model_name=self.qualified_model_name,
-                    ),
+        progress = _RequestProgress()
+        try:
+            if batch_config:
+                if not self._batcher:
+                    self._batcher = AnthropicBatcher(
+                        self.client,
+                        batch_config,
+                        # TODO: In the future, we could pass max_retries and timeout
+                        # from batch_config falling back to config
+                        batch_admin_retry_config(
+                            self.model_name,
+                            config,
+                            self.should_retry,
+                            qualified_model_name=self.qualified_model_name,
+                        ),
+                    )
+                head_message = await self._batcher.generate_for_request(request)
+            elif streaming:
+                async with self.client.messages.stream(
+                    **request, timeout=self._generate_timeout(request, True)
+                ) as stream:
+                    head_message, _ = await _capture_compaction_from_stream(
+                        stream, progress
+                    )
+            else:
+                head_message = await self.client.messages.create(
+                    **request,
+                    stream=False,
+                    timeout=self._generate_timeout(request, False),
                 )
-            head_message = await self._batcher.generate_for_request(request)
-        elif streaming:
-            async with self.client.messages.stream(
-                **request, timeout=self._generate_timeout(request, True)
-            ) as stream:
-                head_message, _ = await _capture_compaction_from_stream(stream)
-        else:
-            head_message = await self.client.messages.create(
-                **request, stream=False, timeout=self._generate_timeout(request, False)
-            )
+            progress.output = True
+            progress.message = head_message
 
-        head_model_output, continuation_required = await model_output_from_message(
-            self.client,
-            self.service_model_name(),
-            head_message,
-            tools,
-            pending_tool_uses=pending_tool_uses,
-            pending_mcp_tool_uses=pending_mcp_tool_uses,
-            cache_diagnostics=self.cache_diagnostics_enabled(config),
-            span_recorder=span_recorder,
-        )
+            head_model_output, continuation_required = await model_output_from_message(
+                self.client,
+                self.service_model_name(),
+                head_message,
+                tools,
+                pending_tool_uses=pending_tool_uses,
+                pending_mcp_tool_uses=pending_mcp_tool_uses,
+                cache_diagnostics=self.cache_diagnostics_enabled(config),
+                span_recorder=span_recorder,
+            )
+        except Exception:
+            partial = _partial_output(self.service_model_name(), progress)
+            chain.add_failed(
+                partial,
+                self._failed_request_served_usage(partial, progress),
+                progress.output,
+            )
+            raise
         chain.add(head_model_output, self._request_served_usage(head_model_output))
 
         if continuation_required:
@@ -1429,6 +1622,10 @@ class AnthropicAPI(ModelAPI):
             # re-key the head message's spans under the tail message id
             merge_server_tool_spans(
                 head_model_output.message.id, tail_model_output.message.id
+            )
+
+            tail_model_output.metadata = _merge_output_metadata(
+                head_model_output.metadata, tail_model_output.metadata
             )
 
             # TODO:
@@ -1612,8 +1809,16 @@ class AnthropicAPI(ModelAPI):
                 )
             else:
                 betas.append(FALLBACK_BETA)
+                # The API checks each entry as a request to that entry's
+                # model, and only Sonnet 5.5 accepts `between_tools`.
+                entry_thinking: dict[str, Any] = (
+                    {"thinking": {"type": "disabled"}}
+                    if isinstance(thinking, Off) and thinking.type == "between_tools"
+                    else {}
+                )
                 extra_body["fallbacks"] = [
-                    {"model": model} for model in config.fallback_models
+                    {"model": model} | entry_thinking
+                    for model in config.fallback_models
                 ]
 
         # look for any of our native fields not in GenerateConfig in extra_body
@@ -1629,16 +1834,8 @@ class AnthropicAPI(ModelAPI):
         return params, extra_body, headers, betas
 
     def claude_capabilities(self) -> ClaudeCapabilities:
-        """What the configured model supports.
-
-        A name that is no known release gets `UNRECOGNIZED_CLAUDE`, so new
-        models work without a package update. A Claude 4 name whose version
-        can't be read gets `UNPLACED_CLAUDE_4`.
-        """
-        caps = claude_capabilities(parse_claude_model(self.model_family()))
-        if caps is not None:
-            return caps
-        return UNPLACED_CLAUDE_4 if self.is_claude_4() else UNRECOGNIZED_CLAUDE
+        """What the configured model supports."""
+        return named_claude_capabilities(self.model_family())
 
     def thinking(self, config: GenerateConfig) -> Thinking:
         """What `config` asks of the configured model's thinking."""
@@ -1671,52 +1868,31 @@ class AnthropicAPI(ModelAPI):
     def apply_thinking_block_binding(
         self, request: dict[str, Any], betas: list[str]
     ) -> None:
-        """Opt into dropping prefix-mismatched thinking blocks on bound-thinking models.
+        """Opt into dropping thinking blocks whose prefix no longer matches.
 
-        Fable 5.1+, Mythos 5.2, Opus 5.5, Sonnet 5.5, and Haiku 5.5 bind thinking blocks to
-        the request prefix that produced them; solvers legitimately edit history, and without
-        drop_block such an edit fails the replay with a 400. Applied to every
-        request for these models — not only those replaying thinking blocks —
-        so the beta header stays uniform across a task's requests (the batcher
-        submits a single header set per batch). Mythos 5.1 and
-        claude-mythos-preview don't run the binding check but are opted in
-        with the rest of their name patterns. Claude names Inspect doesn't
-        recognise (a new codename, or a version newer than any known release)
-        are assumed to bind as well: models that don't bind accept the opt-in
-        (verified live on Claude 4.6 through Fable 5 and on Mythos 5, 5.1,
-        and preview). Applied on the
-        first-party API and,
-        for Sonnet 5.5 (verified live), on Bedrock: the binding-controls beta
-        arrives per model on bedrock/vertex and is not offered on foundry, so
-        other model/platform pairs stay opted out until verified, and a
-        history edit there can still 400. The API accepts `block_binding`
-        only with adaptive thinking, so Sonnet 5.5's `between_tools` and Haiku
-        5.5's `disabled` (`reasoning_effort="none"`) requests carry the beta
-        header but no binding config, and a history edit before a replayed
-        thinking block can still 400 there. A caller-supplied
-        `extra_body.thinking` shallow-merges over the request body and
-        replaces this binding config.
+        Applied for a release the capability table opts in (see
+        `ClaudeCapabilities.binding`), on a platform that offers the beta.
+        Solvers legitimately edit history, and on a model that binds thinking
+        blocks such an edit fails the replay with a 400 unless `drop_block` is
+        set. Applied to every request for these models, not only those
+        replaying thinking blocks, so the beta header stays uniform across a
+        task's requests (the batcher submits a single header set per batch).
+
+        The API accepts `block_binding` only with adaptive thinking, so a
+        `between_tools` or `disabled` request carries the beta header but no
+        binding config, and a history edit before a replayed thinking block
+        can still 400 there. It can also still 400 on a platform that doesn't
+        offer the beta. A caller-supplied `extra_body.thinking` shallow-merges
+        over the request body and replaces this binding config.
         """
-        family = self.model_family()
-        binds_thinking = (
-            self.is_claude_fable_5_1_or_later()
-            or self.is_claude_opus_5_5_or_later()
-            or self.is_claude_sonnet_5_5_or_later()
-            or self.is_claude_haiku_5_5_or_later()
-            or (
-                # is_claude_latest() also matches non-Claude names (e.g. a
-                # compatible endpoint), which must not have thinking forced on
-                _CLAUDE_NAME.search(family) is not None
-                and (
-                    self.is_claude_latest()
-                    or (self.is_claude_5() and _KNOWN_CLAUDE_5.search(family) is None)
-                )
-            )
-        )
-        binding_offered = not (
-            self.is_bedrock() or self.is_vertex() or self.is_azure()
-        ) or (self.is_bedrock() and self.is_claude_sonnet_5_5_or_later())
-        if binds_thinking and binding_offered:
+        binding = self.claude_capabilities().binding
+        if binding is None:
+            return
+        if self.is_bedrock():
+            binding_offered = binding.on_bedrock
+        else:
+            binding_offered = not (self.is_vertex() or self.is_azure())
+        if binding_offered:
             betas.append(_THINKING_BINDING_BETA)
             # adaptive thinking is the server default for these models (assumed
             # for unrecognised names), so sending it explicitly is accepted
@@ -1732,8 +1908,9 @@ class AnthropicAPI(ModelAPI):
         remains the schema-enforcement path on Fable/Mythos 5.1, Opus 5.5, and
         Sonnet 5.5.
         """
-        if is_forced_tool_choice(tool_choice) and rejects_forced_tool_choice(
-            self.model_family()
+        if (
+            is_forced_tool_choice(tool_choice)
+            and not self.claude_capabilities().forced_tool_choice
         ):
             warn_once(
                 logger,
@@ -1748,54 +1925,6 @@ class AnthropicAPI(ModelAPI):
             config.max_tokens is not None
             and config.max_tokens >= AUTO_STREAMING_MAX_TOKENS
         )
-
-    def is_claude_3(self) -> bool:
-        return re.search(r"claude-3-[a-zA-Z]", self.model_family()) is not None
-
-    def is_claude_3_5(self) -> bool:
-        return "claude-3-5-" in self.model_family()
-
-    def is_claude_3_7(self) -> bool:
-        return "claude-3-7-" in self.model_family()
-
-    def is_claude_4(self) -> bool:
-        return re.search(r"claude-[a-zA-Z]+-4", self.model_family()) is not None
-
-    def is_claude_4_0(self) -> bool:
-        return is_claude_4_0_model(self.model_family())
-
-    def is_claude_4_1(self) -> bool:
-        return self._is_claude_4_x(1)
-
-    def is_claude_4_5(self) -> bool:
-        return self._is_claude_4_x(5)
-
-    def is_claude_4_6(self) -> bool:
-        return self._is_claude_4_x(6)
-
-    def is_claude_4_7(self) -> bool:
-        return self._is_claude_4_x(7)
-
-    def is_claude_4_8(self) -> bool:
-        return self._is_claude_4_x(8)
-
-    def is_claude_5(self) -> bool:
-        return _is_claude_5(self.model_family())
-
-    def is_claude_fable_5_1_or_later(self) -> bool:
-        return is_claude_fable_5_1_model(self.model_family())
-
-    def is_claude_opus_5_5_or_later(self) -> bool:
-        """Opus 5.5 or a later Opus 5 point release."""
-        return is_claude_opus_5_5_model(self.model_family())
-
-    def is_claude_sonnet_5_5_or_later(self) -> bool:
-        """Sonnet 5.5 or a later Sonnet 5 point release."""
-        return is_claude_sonnet_5_5_model(self.model_family())
-
-    def is_claude_haiku_5_5_or_later(self) -> bool:
-        """Haiku 5.5 or a later Haiku 5 point release."""
-        return is_claude_haiku_5_5_model(self.model_family())
 
     def computer_use_toolset(self) -> bool:
         """Whether the computer tool is declared as Anthropic's computer toolset.
@@ -1816,19 +1945,15 @@ class AnthropicAPI(ModelAPI):
     def computer_toolset_available(self) -> bool:
         """Whether this platform offers the computer toolset for this model.
 
-        Per Anthropic's computer-use docs, platforms other than the Claude API
-        and Google Cloud (Vertex) currently offer only the earlier tool
-        versions. (Claude Platform on AWS also offers only those, but this
-        provider has no client for it, so it needs no case here.) The
-        exception is Fable 5.2 on Foundry: it rejects the earlier tool
-        everywhere except Bedrock and takes computer use through the toolset.
+        The Claude API and Google Cloud (Vertex) offer it for every model that
+        supports it. Bedrock and Foundry offer it only for the models whose
+        `ComputerUse` row says so: those that reject the earlier tool there
+        (Fable 5.2 on Foundry, the 5.6 releases on both).
         """
+        computer = self.claude_capabilities().computer
         if self.is_bedrock():
-            return False
-        return (
-            not self.is_azure()
-            or self.claude_capabilities().computer.toolset_on_foundry
-        )
+            return computer.toolset_on_bedrock
+        return not self.is_azure() or computer.toolset_on_foundry
 
     def computer_toolset_required(self) -> bool:
         """Whether the legacy computer tool is rejected for this model/platform.
@@ -1841,62 +1966,12 @@ class AnthropicAPI(ModelAPI):
             and self.computer_toolset_available()
         )
 
-    def _is_claude_4_x(self, x: int) -> bool:
-        return (
-            re.search(r"claude-[a-zA-Z]+-4-" + str(x), self.model_family()) is not None
-        )
-
-    # attempt to not require an inspect package update for new models
-    # (assume that all capabilities of claude 4.6 are available in
-    # future model versions)
-    def is_claude_latest(self) -> bool:
-        # future minor version
-        if self.is_claude_4() and not (
-            self.is_claude_4_0()
-            or self.is_claude_4_1()
-            or self.is_claude_4_5()
-            or self.is_claude_4_6()
-            or self.is_claude_4_7()
-            or self.is_claude_4_8()
-        ):
-            return True
-        # future major version (newer than Claude 5, which is a known version)
-        elif (
-            not self.is_claude_3()
-            and not self.is_claude_3_5()
-            and not self.is_claude_3_7()
-            and not self.is_claude_4()
-            and not self.is_claude_5()
-        ):
-            return True
-        else:
-            return False
-
-    # many feature are 4.6+ which we call "frontier"
-    def is_claude_frontier(self) -> bool:
-        return (
-            self.is_claude_4_6()
-            or self.is_claude_4_7()
-            or self.is_claude_4_8()
-            or self.is_claude_5()
-            or self.is_claude_latest()
-        )
-
-    def is_claude_4_8_or_later(self) -> bool:
-        return self.is_claude_4_8() or self.is_claude_5() or self.is_claude_latest()
-
     # https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages
     # Claude API and Claude Platform on AWS only; not Bedrock, Vertex, or Foundry.
     def supports_mid_conversation_system(self) -> bool:
         if self.is_bedrock() or self.is_vertex():
             return False
-        # claude-mythos-preview falls through is_claude_latest() → True, but
-        # the endpoint rejects role:"system" in messages with
-        # "role 'system' is not supported on this model" (verified 2026-06-10
-        # vs. claude-opus-4-8 which accepts it). Route via <system-reminder>.
-        if "mythos-preview" in self.service_model_name():
-            return False
-        return self.is_claude_4_8_or_later()
+        return takes_mid_conversation_system(self.model_family())
 
     # https://platform.claude.com/docs/en/build-with-claude/cache-diagnostics
     # Claude API only; not Bedrock or Vertex. Enabled when the caller opts
@@ -1950,17 +2025,29 @@ class AnthropicAPI(ModelAPI):
             name = strip_bedrock_cross_region(name)
         return f"anthropic/{name}"
 
+    @override
+    def model_family(self) -> str:
+        """The family name with its version dashed and after the line.
+
+        The capability checks in this provider read this, so a dotted or
+        version-first name (see `standard_claude_name`) is one release to
+        each of them.
+        """
+        return standard_claude_name(super().model_family())
+
     def input_tokens_name(self) -> str:
         """Model name used for looking up model input tokens."""
         from inspect_ai.model._model_info import _get_model_info_direct
 
         if "context-1m-2025-08-07" in self.betas:
             return "anthropic/claude-opus-4-6"  # 1MM
-        elif self.is_claude_latest():
+        elif self.claude_capabilities().unknown_release:
             # Unknown future version: assume the current 1M frontier.
             return FRONTIER_MODELS["anthropic"]  # 1MM
         elif (
-            self.is_claude_5() and _get_model_info_direct(self.canonical_name()) is None
+            (model := parse_claude_model(self.model_family())) is not None
+            and model.major == 5
+            and _get_model_info_direct(self.canonical_name()) is None
         ):
             # A Claude 5 variant not yet registered in the model-info database
             # (e.g. a tier-named claude-*-5 or a new codename): assume the 1M
@@ -1970,7 +2057,8 @@ class AnthropicAPI(ModelAPI):
             # database below.
             return FRONTIER_MODELS["anthropic"]  # 1MM
         else:
-            return super().input_tokens_name()
+            # the model database lists names as the Claude API writes them
+            return standard_claude_name(super().input_tokens_name())
 
     @override
     def should_retry(self, ex: BaseException) -> bool | RetryDecision:
@@ -2118,14 +2206,8 @@ class AnthropicAPI(ModelAPI):
             cache_prompt = (
                 config.cache_prompt if isinstance(config.cache_prompt, bool) else True
             )
-            if cache_prompt:
-                model_name = self.model_family()
-                if (
-                    "claude-3-sonnet" in model_name
-                    or "claude-2" in model_name
-                    or "claude-instant" in model_name
-                ):
-                    cache_prompt = False
+            if cache_prompt and predates_prompt_cache(self.model_family()):
+                cache_prompt = False
             if cache_prompt:
                 marked = _count_cache_breakpoints(input)
                 if marked > MAX_CACHE_BREAKPOINTS:
@@ -2217,24 +2299,17 @@ class AnthropicAPI(ModelAPI):
         cache_prompt = (
             config.cache_prompt if isinstance(config.cache_prompt, bool) else True
         )
-
-        # only certain claude models qualify
-        if cache_prompt:
-            model_name = self.model_family()
-            if (
-                "claude-3-sonnet" in model_name
-                or "claude-2" in model_name
-                or "claude-instant" in model_name
-            ):
-                cache_prompt = False
+        if cache_prompt and predates_prompt_cache(self.model_family()):
+            cache_prompt = False
 
         if cache_prompt:
             # system
             if system_param:
                 add_cache_control(system_param[-1], cache_ttl)
             # tools
-            if tools_params:
-                add_cache_control(tools_params[-1], cache_ttl)
+            tools_breakpoint = last_cacheable_tool_param(tools_params)
+            if tools_breakpoint is not None:
+                add_cache_control(tools_breakpoint, cache_ttl)
             # mark the second-to-last cacheable block. auto-cache marks the
             # last; this write gives lookback a fallback when that block
             # changes (RAG, scorers, approvers, branching evals). harmless
@@ -2368,8 +2443,9 @@ class AnthropicAPI(ModelAPI):
         if system_param and not explicit_system_breakpoints and room > 0:
             add_cache_control(system_param[-1], cache_ttl)
             room -= 1
-        if tools_params and not existing_tool_breakpoints and room > 0:
-            add_cache_control(tools_params[-1], cache_ttl)
+        tools_breakpoint = last_cacheable_tool_param(tools_params)
+        if tools_breakpoint is not None and not existing_tool_breakpoints and room > 0:
+            add_cache_control(tools_breakpoint, cache_ttl)
 
         normalize_document_citations(message_params)
 
@@ -2405,13 +2481,17 @@ class AnthropicAPI(ModelAPI):
             )
         # Use a native tool implementation when available. Otherwise, use the
         # standard tool implementation
-        return self.maybe_native_tool_params(tool, config) or [
-            ToolParam(
-                name=tool.name,
-                description=tool.description,
-                input_schema=json_schema_dump(tool.parameters),
-            )
-        ]
+        native = self.maybe_native_tool_params(tool, config)
+        if native:
+            return native
+        param = ToolParam(
+            name=tool.name,
+            description=tool.description,
+            input_schema=json_schema_dump(tool.parameters, include_extra=True),
+        )
+        if is_deferred_tool_info(tool):
+            param["defer_loading"] = True
+        return [param]
 
     def mcp_server_param(
         self, mcp_server: MCPServerConfigHTTP
@@ -2472,9 +2552,9 @@ class AnthropicAPI(ModelAPI):
                 if not self.computer_toolset_available():
                     raise PrerequisiteError(
                         f"Anthropic's computer toolset (computer_toolset_20260801) "
-                        f"is only offered on the Claude API and Vertex, not for "
-                        f"'{self.service_model_name()}' on this platform. Remove "
-                        "computer_toolset=true to use the legacy computer tool."
+                        f"is not offered for '{self.service_model_name()}' on this "
+                        "platform. Remove computer_toolset=true to use the legacy "
+                        "computer tool."
                     )
                 if computer.toolset is None:
                     raise PrerequisiteError(
@@ -2490,7 +2570,7 @@ class AnthropicAPI(ModelAPI):
                 return BetaComputerToolset20260801Param(type=COMPUTER_TOOLSET_TYPE)
             # legacy path forced (computer_toolset=false) where the legacy tool
             # is rejected (Opus/Sonnet/Haiku 5.5 on the Claude API / Vertex;
-            # Fable 5.2 everywhere but Bedrock)
+            # Fable 5.2 everywhere but Bedrock; Opus/Sonnet 5.6 everywhere)
             if self.computer_toolset_required():
                 raise PrerequisiteError(
                     f"The legacy computer tool (computer_20251124) is not supported "
@@ -2538,9 +2618,7 @@ class AnthropicAPI(ModelAPI):
         | BetaToolTextEditor20250728Param
         | None
     ):
-        # See: https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/text-editor-tool#before-using-the-text-editor-tool
-        # TODO: It would be great to enhance our `is_claude_xxx` functions to help here.
-        if self.model_family().startswith(("claude-3-5-haiku", "claude-3-opus")):
+        if lacks_text_editor(self.model_family()):
             return None
 
         # check for compatible 'text editor' tool
@@ -2558,19 +2636,19 @@ class AnthropicAPI(ModelAPI):
                 ]
             )
         ):
-            return (
-                BetaToolTextEditor20250728Param(
-                    type="text_editor_20250728", name="str_replace_based_edit_tool"
-                )
-                if self.is_claude_4() or self.is_claude_5() or self.is_claude_latest()
-                else BetaToolTextEditor20241022Param(
-                    type="text_editor_20241022", name="str_replace_editor"
-                )
-                if self.is_claude_3_5()
-                else ToolTextEditor20250124Param(
-                    type="text_editor_20250124", name="str_replace_editor"
-                )
-            )
+            match self.claude_capabilities().text_editor:
+                case "text_editor_20250728":
+                    return BetaToolTextEditor20250728Param(
+                        type="text_editor_20250728", name="str_replace_based_edit_tool"
+                    )
+                case "text_editor_20241022":
+                    return BetaToolTextEditor20241022Param(
+                        type="text_editor_20241022", name="str_replace_editor"
+                    )
+                case "text_editor_20250124":
+                    return ToolTextEditor20250124Param(
+                        type="text_editor_20250124", name="str_replace_editor"
+                    )
         # not a text_editor tool
         else:
             return None
@@ -2590,7 +2668,7 @@ class AnthropicAPI(ModelAPI):
             tool.name == "web_search"
             and tool.options
             and "anthropic" in tool.options
-            and (_supports_web_search(self.model_family()) or self.is_claude_frontier())
+            and self.claude_capabilities().web_search
         ):
             # Bedrock rejects the web search and web fetch tools with a 400
             if self.is_bedrock():
@@ -2609,7 +2687,9 @@ class AnthropicAPI(ModelAPI):
             # do we support dynamic filtering? (claude 4.6 and later; not
             # available on vertex)
             # https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool#dynamic-filtering
-            web_search_filtering = self.is_claude_frontier() and not self.is_vertex()
+            web_search_filtering = (
+                self.claude_capabilities().web_search_filtering and not self.is_vertex()
+            )
             return _web_search_tool_params(
                 tool.options["anthropic"], web_search_filtering
             )
@@ -2621,7 +2701,9 @@ class AnthropicAPI(ModelAPI):
     ) -> BetaCodeExecutionTool20250825Param | None:
         if (
             tool.name == "code_execution"
-            and _supports_code_interpreter(self.model_family())
+            and self.claude_capabilities().code_execution
+            # Bedrock rejects the code execution tool with a 400
+            and not self.is_bedrock()
             and tool.options
             and "anthropic" in tool.options.get("providers", {})
         ):
@@ -2650,8 +2732,8 @@ class AnthropicAPI(ModelAPI):
                 ]
             )
         ):
-            # memory tool supported on Claude 4+ models
-            if _supports_memory(self.model_family()):
+            caps = self.claude_capabilities()
+            if caps.memory_on_bedrock if self.is_bedrock() else caps.memory:
                 return BetaMemoryTool20250818Param(
                     type="memory_20250818",
                     name="memory",
@@ -2683,51 +2765,6 @@ def _messages_contain_compaction(messages: list[ChatMessage]) -> bool:
                 if _is_compaction_content(content):
                     return True
     return False
-
-
-def _is_claude_5(model_name: str) -> bool:
-    """Check if a model name is a Claude 5 model.
-
-    Claude 5 model names carry no tier word (e.g. claude-fable-5,
-    claude-mythos-5); match any claude-<name>-5. This deliberately also matches
-    point-release, tier-named, and new-codename variants (claude-fable-5-1,
-    claude-opus-5, claude-saga-5) so they are treated as known Claude 5 models
-    without requiring a package update. Existing names with a digit before the
-    trailing -5 (claude-haiku-4-5, claude-3-5-*) do not match.
-    """
-    return re.search(r"claude-[a-zA-Z]+-5", model_name) is not None
-
-
-def _supports_web_search(model_name: str) -> bool:
-    """Check if the model supports Anthropic's native web search tool."""
-    # https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/web-search-tool#supported-models
-    # https://docs.anthropic.com/en/docs/about-claude/models/overview#model-aliases
-    # https://docs.anthropic.com/en/docs/about-claude/model-deprecations
-    return model_name.startswith(
-        ("claude-opus-4", "claude-sonnet-4", "claude-haiku-4", "claude-3-7-sonnet")
-    ) or model_name in ("claude-3-5-sonnet-latest", "claude-3-5-haiku-latest")
-
-
-def _supports_code_interpreter(model_name: str) -> bool:
-    # https://platform.claude.com/docs/en/agents-and-tools/tool-use/code-execution-tool#model-compatibility
-    # (all Claude 5 models — Opus, Sonnet, Fable, Mythos — support it)
-    return model_name.startswith(
-        (
-            "claude-opus-4",
-            "claude-sonnet-4",
-            "claude-haiku-4",
-            "claude-3-7-sonnet",
-            "claude-3-5-haiku-latest",
-        )
-    ) or _is_claude_5(model_name)
-
-
-def _supports_memory(model_name: str) -> bool:
-    """Check if the model supports Anthropic's native memory tool."""
-    # https://docs.claude.com/en/docs/agents-and-tools/tool-use/memory-tool
-    return model_name.startswith(
-        ("claude-sonnet-4", "claude-opus-4", "claude-haiku-4")
-    ) or _is_claude_5(model_name)
 
 
 _WEB_SEARCH_TOOL_TYPES = ("web_search_20250305", "web_search_20260209")
@@ -2920,6 +2957,35 @@ _ADVISOR_TOOL_OPTION = "anthropic_advisor"
 
 def is_advisor_tool(param: ToolParamDef) -> TypeGuard[BetaAdvisorTool20260301Param]:
     return param.get("type") == ADVISOR_TOOL_TYPE
+
+
+# `ToolInfo.options` key for a tool the model loads on demand through tool
+# search: the provider sends it with `defer_loading: true`.
+DEFER_LOADING_TOOL_OPTION = "defer_loading"
+
+
+def deferred_tool_options(param: Mapping[str, Any]) -> dict[str, Any] | None:
+    """`ToolInfo.options` for a client tool declaration that sets `defer_loading`."""
+    return {DEFER_LOADING_TOOL_OPTION: True} if param.get("defer_loading") else None
+
+
+def is_deferred_tool_info(tool: ToolInfo) -> bool:
+    return (tool.options or {}).get(DEFER_LOADING_TOOL_OPTION) is True
+
+
+def last_cacheable_tool_param(
+    tools_params: Sequence["ToolParamDef"],
+) -> "ToolParamDef | None":
+    """The tool that takes the automatic tools cache breakpoint.
+
+    The API rejects `cache_control` on a tool with `defer_loading`, so the
+    breakpoint goes on the last tool that is loaded up front. None when every
+    tool is deferred.
+    """
+    for param in reversed(tools_params):
+        if not cast(Mapping[str, Any], param).get("defer_loading"):
+            return param
+    return None
 
 
 def advisor_tool_info(param: BetaAdvisorTool20260301Param) -> ToolInfo:
@@ -3625,12 +3691,16 @@ MessageBlock = Union[
     | BetaServerToolUseBlock
     | WebSearchToolResultBlock
     | BetaWebSearchToolResultBlock
+    | WebFetchToolResultBlock
+    | BetaWebFetchToolResultBlock
+    | CodeExecutionToolResultBlock
+    | BetaCodeExecutionToolResultBlock
+    | BashCodeExecutionToolResultBlock
+    | BetaBashCodeExecutionToolResultBlock
+    | TextEditorCodeExecutionToolResultBlock
+    | BetaTextEditorCodeExecutionToolResultBlock
     | BetaMCPToolUseBlock
     | BetaMCPToolResultBlock
-    | BetaBashCodeExecutionToolResultBlock
-    | BetaTextEditorCodeExecutionToolResultBlock
-    | CodeExecutionToolResultBlock
-    | BetaWebFetchToolResultBlock
     | BetaFallbackBlock
     | BetaAdvisorToolResultBlock
 ]
@@ -3669,83 +3739,89 @@ def _strip_text_block_citations(block: MessageBlockParam) -> MessageBlockParam:
     return block
 
 
+class _AssistantBlockClasses(NamedTuple):
+    non_beta: type[MessageBlock]
+    beta: type[MessageBlock]
+
+
+# Assistant wire block `type` -> (non-beta SDK class, beta SDK class).
+# Beta-only block types use their beta class on both paths.
+_ASSISTANT_BLOCK_CLASSES: dict[str, _AssistantBlockClasses] = {
+    "text": _AssistantBlockClasses(TextBlock, BetaTextBlock),
+    "thinking": _AssistantBlockClasses(ThinkingBlock, BetaThinkingBlock),
+    "redacted_thinking": _AssistantBlockClasses(
+        RedactedThinkingBlock, BetaRedactedThinkingBlock
+    ),
+    "tool_use": _AssistantBlockClasses(ToolUseBlock, BetaToolUseBlock),
+    "server_tool_use": _AssistantBlockClasses(
+        ServerToolUseBlock, BetaServerToolUseBlock
+    ),
+    "web_search_tool_result": _AssistantBlockClasses(
+        WebSearchToolResultBlock, BetaWebSearchToolResultBlock
+    ),
+    "web_fetch_tool_result": _AssistantBlockClasses(
+        WebFetchToolResultBlock, BetaWebFetchToolResultBlock
+    ),
+    "code_execution_tool_result": _AssistantBlockClasses(
+        CodeExecutionToolResultBlock, BetaCodeExecutionToolResultBlock
+    ),
+    "bash_code_execution_tool_result": _AssistantBlockClasses(
+        BashCodeExecutionToolResultBlock, BetaBashCodeExecutionToolResultBlock
+    ),
+    "text_editor_code_execution_tool_result": _AssistantBlockClasses(
+        TextEditorCodeExecutionToolResultBlock,
+        BetaTextEditorCodeExecutionToolResultBlock,
+    ),
+    "mcp_tool_use": _AssistantBlockClasses(BetaMCPToolUseBlock, BetaMCPToolUseBlock),
+    "mcp_tool_result": _AssistantBlockClasses(
+        BetaMCPToolResultBlock, BetaMCPToolResultBlock
+    ),
+    "compaction": _AssistantBlockClasses(BetaCompactionBlock, BetaCompactionBlock),
+    "advisor_tool_result": _AssistantBlockClasses(
+        BetaAdvisorToolResultBlock, BetaAdvisorToolResultBlock
+    ),
+    "fallback": _AssistantBlockClasses(BetaFallbackBlock, BetaFallbackBlock),
+}
+
+# Default fields synthesized when absent from stored params: `caller` defaults
+# to `direct` so rebuilt server tool uses carry a caller while preserving
+# recorded caller links (e.g. dynamic filtering), and `trigger` satisfies
+# BetaFallbackBlock's required field (added in anthropic 0.110.0; inspect only
+# round-trips `from`/`to`).
+_ASSISTANT_BLOCK_DEFAULTS: dict[str, dict[str, Any]] = {
+    "server_tool_use": {"caller": {"type": "direct"}},
+    "fallback": {"trigger": {"type": "refusal"}},
+}
+
+
+def _assistant_block_from_param(
+    block_param: MessageBlockParam, *, beta: bool
+) -> MessageBlock | None:
+    block_type = block_param["type"]
+    classes = _ASSISTANT_BLOCK_CLASSES.get(block_type)
+    if classes is None:
+        logger.warning(f"Unexpected assistant message block type: {block_type}")
+        return None
+
+    # `advisor` is a beta-only server tool name; non-beta ServerToolUseBlock
+    # rejects it, so validate with BetaServerToolUseBlock on both paths.
+    use_beta = beta or (
+        block_param["type"] == "server_tool_use" and block_param["name"] == "advisor"
+    )
+    block_cls = classes.beta if use_beta else classes.non_beta
+    defaults = _ASSISTANT_BLOCK_DEFAULTS.get(block_type)
+    payload = {**defaults, **block_param} if defaults else block_param
+    return block_cls.model_validate(payload)
+
+
 async def assistant_message_blocks(
     message: ChatMessageAssistant, *, beta: bool = False
 ) -> list[MessageBlock]:
     blocks: list[MessageBlock] = []
-    block_params = await assistant_message_block_params(message)
-    for block_param in block_params:
-        if block_param["type"] == "text":
-            text_cls = BetaTextBlock if beta else TextBlock
-            blocks.append(text_cls.model_validate(block_param))
-        elif block_param["type"] == "thinking":
-            thinking_cls = BetaThinkingBlock if beta else ThinkingBlock
-            blocks.append(thinking_cls.model_validate(block_param))
-        elif block_param["type"] == "redacted_thinking":
-            redacted_cls = BetaRedactedThinkingBlock if beta else RedactedThinkingBlock
-            blocks.append(redacted_cls.model_validate(block_param))
-        elif block_param["type"] == "tool_use":
-            if beta:
-                blocks.append(
-                    BetaToolUseBlock(
-                        id=block_param["id"],
-                        input=block_param["input"],
-                        name=block_param["name"],
-                        type=block_param["type"],
-                    )
-                )
-            else:
-                blocks.append(ToolUseBlock.model_validate(block_param))
-        elif block_param["type"] == "server_tool_use":
-            # preserve the caller link (e.g. web search w/ dynamic filtering is
-            # called from a code execution block) -- synthesize 'direct' only
-            # when the param doesn't carry a caller
-            blocks.append(
-                BetaServerToolUseBlock.model_validate(
-                    {"caller": {"type": "direct"}, **block_param}
-                )
-            )
-
-        elif block_param["type"] == "web_search_tool_result":
-            web_search_cls = (
-                BetaWebSearchToolResultBlock if beta else WebSearchToolResultBlock
-            )
-            blocks.append(web_search_cls.model_validate(block_param))
-        elif block_param["type"] == "bash_code_execution_tool_result":
-            blocks.append(
-                BetaBashCodeExecutionToolResultBlock.model_validate(block_param)
-            )
-        elif block_param["type"] == "text_editor_code_execution_tool_result":
-            blocks.append(
-                BetaTextEditorCodeExecutionToolResultBlock.model_validate(block_param)
-            )
-        elif block_param["type"] == "code_execution_tool_result":
-            blocks.append(CodeExecutionToolResultBlock.model_validate(block_param))
-        elif block_param["type"] == "mcp_tool_use":
-            blocks.append(BetaMCPToolUseBlock.model_validate(block_param))
-        elif block_param["type"] == "mcp_tool_result":
-            blocks.append(BetaMCPToolResultBlock.model_validate(block_param))
-        elif block_param["type"] == "web_fetch_tool_result":
-            blocks.append(BetaWebFetchToolResultBlock.model_validate(block_param))
-        elif block_param["type"] == "compaction":
-            blocks.append(BetaCompactionBlock.model_validate(block_param))
-        elif block_param["type"] == "advisor_tool_result":
-            blocks.append(BetaAdvisorToolResultBlock.model_validate(block_param))
-        elif block_param["type"] == "fallback":
-            # BetaFallbackBlock requires a server-side refusal `trigger` (added in
-            # anthropic 0.110.0); inspect only round-trips `from`/`to`, so
-            # synthesize one when the param doesn't carry it -- mirroring the
-            # server_tool_use "synthesize a default caller" pattern above.
-            blocks.append(
-                BetaFallbackBlock.model_validate(
-                    {"trigger": {"type": "refusal"}, **block_param}
-                )
-            )
-        else:
-            logger.warning(
-                f"Unexpecxted assistant message block type: {block_param['type']}"
-            )
-
+    for block_param in await assistant_message_block_params(message):
+        block = _assistant_block_from_param(block_param, beta=beta)
+        if block is not None:
+            blocks.append(block)
     return blocks
 
 
@@ -3848,11 +3924,11 @@ async def assistant_message_block_params(
 
     # move the first instance of thinking to the front (we only need to do this
     # for claude 3 models as we enable interleaved thinking for claude 4)
-    if message.model and message.model.startswith("claude-3"):
+    model = parse_claude_model(message.model) if message.model else None
+    if model is not None and model.major == 3:
         for i, c in enumerate(block_params):
-            if c["type"] in ["thinking", "redacted_thinking"] and i > 0:
-                block_params.pop(i)
-                block_params.insert(0, c)
+            if c["type"] in ["thinking", "redacted_thinking"]:
+                block_params.insert(0, block_params.pop(i))
                 break
 
     # filter out empty text content (sometimes claude passes empty text
@@ -4534,21 +4610,7 @@ async def model_output_from_message(
     if fail_fast_tools:
         asst_metadata[TOOL_CALLS_FAIL_FAST] = fail_fast_tools
 
-    # server-side refusal fallback: collect handoffs (in content order) so we
-    # can surface the serving model and a structured metadata entry. on a
-    # streaming mid-output decline `message.model` names the *requested* model,
-    # so the serving model is the final handoff's `to` model.
-    fallback_handoffs = [
-        {"from": from_model, "to": to_model}
-        for block in message.content
-        if getattr(block, "type", None) == "fallback"
-        for from_model, to_model in [_fallback_block_models(block)]
-    ]
-    serving_model = (
-        fallback_handoffs[-1]["to"] or message.model
-        if fallback_handoffs
-        else message.model
-    )
+    accounting = _message_accounting(message, model, reasoning_tokens)
 
     # resolve choice
     stop_reason, pause_turn = message_stop_reason(message)
@@ -4556,7 +4618,7 @@ async def model_output_from_message(
         message=ChatMessageAssistant(
             content=content,
             tool_calls=tool_calls,
-            model=serving_model,
+            model=accounting.serving_model,
             source="generate",
             metadata=asst_metadata or None,
         ),
@@ -4579,7 +4641,111 @@ async def model_output_from_message(
     if message.container is not None and choice.message.id is not None:
         assistant_internal().containers[choice.message.id] = message.container.id
 
-    # return ModelOutput
+    # Capture any undeclared fields on the Message (SDK uses extra="allow")
+    # so callers can read response fields we don't model explicitly.
+    extra_body = getattr(message, "model_extra", None) or {}
+    metadata: dict[str, Any] | None = (
+        {"extra_body": dict(extra_body)} if extra_body else None
+    )
+
+    # thinking block binding (Fable 5.1, Mythos 5.2, Opus/Sonnet/Haiku 5.5): with the
+    # thinking-binding beta, replayed thinking blocks the server dropped (e.g.
+    # after a history edit) are reported via input_transformations. Warn so callers know
+    # reasoning context was lost; the raw entries (including the message path
+    # of each dropped block) are captured under metadata["extra_body"] above.
+    for transformation in extra_body.get("input_transformations") or []:
+        if (
+            isinstance(transformation, dict)
+            and transformation.get("type") == "thinking_dropped"
+        ):
+            warn_once(
+                logger,
+                _THINKING_DROPPED_WARNING.format(
+                    model=message.model,
+                    reason=transformation.get("reason", "unspecified"),
+                ),
+            )
+
+    # Cache diagnostics: surface the `diagnostics` response field as a
+    # top-level metadata key (in addition to its automatic capture under
+    # extra_body), and emit a one-time warning when a cache miss is named.
+    # Routed through ModelOutput.metadata rather than the assistant message
+    # because diagnostics is per-response, not part of the next-turn input.
+    if cache_diagnostics:
+        diagnostics = getattr(message, "diagnostics", None)
+        if diagnostics is not None:
+            diag_dict = (
+                diagnostics.model_dump()
+                if hasattr(diagnostics, "model_dump")
+                else dict(diagnostics)
+            )
+            metadata = (metadata or {}) | {"diagnostics": diag_dict}
+            reason = diag_dict.get("cache_miss_reason")
+            reason_type = reason.get("type") if isinstance(reason, dict) else None
+            if reason_type:
+                warn_once(logger, _CACHE_MISS_WARNING.format(reason=reason_type))
+
+    return (
+        ModelOutput(
+            model=accounting.serving_model,
+            choices=[choice],
+            usage=accounting.usage,
+            input_context_tokens=accounting.input_context_tokens,
+            fallback=accounting.fallback,
+            metadata=metadata,
+            response_id=message.id,
+        ),
+        pause_turn,
+    )
+
+
+def _message_handoffs(message: Message) -> tuple[list[dict[str, Any]], str]:
+    """A message's refusal-fallback handoffs, in content order, and the model serving it."""
+    # server-side refusal fallback: collect handoffs (in content order) so we
+    # can surface the serving model and a structured metadata entry. on a
+    # streaming mid-output decline `message.model` names the *requested* model,
+    # so the serving model is the final handoff's `to` model.
+    fallback_handoffs: list[dict[str, Any]] = [
+        {"from": from_model, "to": to_model}
+        for block in message.content
+        if getattr(block, "type", None) == "fallback"
+        for from_model, to_model in [_fallback_block_models(block)]
+    ]
+    serving_model = (
+        fallback_handoffs[-1]["to"] or message.model
+        if fallback_handoffs
+        else message.model
+    )
+    return fallback_handoffs, serving_model
+
+
+def _is_fallback_iterations(iterations: Any) -> bool:
+    """Whether `usage.iterations` holds a server-side fallback's per-attempt usage."""
+    return isinstance(iterations, list) and any(
+        isinstance(it, dict) and it.get("type") == "fallback_message"
+        for it in iterations
+    )
+
+
+class _MessageAccounting(NamedTuple):
+    serving_model: str
+    usage: ModelUsage
+    input_context_tokens: int | None
+    fallback: ModelFallback | None
+
+
+def _message_accounting(
+    message: Message, model: str | None, reasoning_tokens: int
+) -> _MessageAccounting:
+    """The serving model, usage, input context size and refusal fallback a message reports.
+
+    Args:
+        message: The message, complete or as far as a stream delivered it.
+        model: The requested model.
+        reasoning_tokens: Reasoning tokens of the message's output.
+    """
+    fallback_handoffs, serving_model = _message_handoffs(message)
+
     usage = message.usage.model_dump()
     input_tokens_cache_write = usage.get("cache_creation_input_tokens", None)
     input_tokens_cache_read = usage.get("cache_read_input_tokens", None)
@@ -4592,10 +4758,7 @@ async def model_output_from_message(
     # unbilled refused attempt must NOT be summed in — so detect fallback by
     # the `fallback_message` marker and use the top-level usage as-is.
     iterations = usage.get("iterations", None)
-    is_fallback_iterations = isinstance(iterations, list) and any(
-        isinstance(it, dict) and it.get("type") == "fallback_message"
-        for it in iterations
-    )
+    is_fallback_iterations = _is_fallback_iterations(iterations)
     input_context_tokens: int | None = None
     if (
         isinstance(iterations, list)
@@ -4643,31 +4806,6 @@ async def model_output_from_message(
         + output_tokens  # includes reasoning tokens
     )
 
-    # Capture any undeclared fields on the Message (SDK uses extra="allow")
-    # so callers can read response fields we don't model explicitly.
-    extra_body = getattr(message, "model_extra", None) or {}
-    metadata: dict[str, Any] | None = (
-        {"extra_body": dict(extra_body)} if extra_body else None
-    )
-
-    # thinking block binding (Fable 5.1, Mythos 5.2, Opus/Sonnet/Haiku 5.5): with the
-    # thinking-binding beta, replayed thinking blocks the server dropped (e.g.
-    # after a history edit) are reported via input_transformations. Warn so callers know
-    # reasoning context was lost; the raw entries (including the message path
-    # of each dropped block) are captured under metadata["extra_body"] above.
-    for transformation in extra_body.get("input_transformations") or []:
-        if (
-            isinstance(transformation, dict)
-            and transformation.get("type") == "thinking_dropped"
-        ):
-            warn_once(
-                logger,
-                _THINKING_DROPPED_WARNING.format(
-                    model=message.model,
-                    reason=transformation.get("reason", "unspecified"),
-                ),
-            )
-
     # server-side refusal fallback: record a typed ModelFallback so log
     # analysis can detect a fallback without parsing assistant content. the
     # handoff chain and per-attempt `usage.iterations` are surfaced as
@@ -4688,44 +4826,63 @@ async def model_output_from_message(
             metadata={"handoffs": fallback_handoffs, "iterations": iterations},
         )
 
-    # Cache diagnostics: surface the `diagnostics` response field as a
-    # top-level metadata key (in addition to its automatic capture under
-    # extra_body), and emit a one-time warning when a cache miss is named.
-    # Routed through ModelOutput.metadata rather than the assistant message
-    # because diagnostics is per-response, not part of the next-turn input.
-    if cache_diagnostics:
-        diagnostics = getattr(message, "diagnostics", None)
-        if diagnostics is not None:
-            diag_dict = (
-                diagnostics.model_dump()
-                if hasattr(diagnostics, "model_dump")
-                else dict(diagnostics)
-            )
-            metadata = (metadata or {}) | {"diagnostics": diag_dict}
-            reason = diag_dict.get("cache_miss_reason")
-            reason_type = reason.get("type") if isinstance(reason, dict) else None
-            if reason_type:
-                warn_once(logger, _CACHE_MISS_WARNING.format(reason=reason_type))
-
-    return (
-        ModelOutput(
-            model=serving_model,
-            choices=[choice],
-            usage=ModelUsage(
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                total_tokens=total_tokens,
-                input_tokens_cache_write=input_tokens_cache_write,
-                input_tokens_cache_read=input_tokens_cache_read,
-                reasoning_tokens=reasoning_tokens if reasoning_tokens > 0 else None,
-            ),
-            input_context_tokens=input_context_tokens,
-            fallback=fallback,
-            metadata=metadata,
-            response_id=message.id,
+    return _MessageAccounting(
+        serving_model=serving_model,
+        usage=ModelUsage(
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            total_tokens=total_tokens,
+            input_tokens_cache_write=input_tokens_cache_write,
+            input_tokens_cache_read=input_tokens_cache_read,
+            reasoning_tokens=reasoning_tokens if reasoning_tokens > 0 else None,
         ),
-        pause_turn,
+        input_context_tokens=input_context_tokens,
+        fallback=fallback,
     )
+
+
+def _partial_output(model: str, progress: _RequestProgress) -> ModelOutput:
+    """The usage and fallback a request reported before it raised, as an output.
+
+    Usage is what a successful request would report from the message as far
+    as it arrived (none when no message arrived). Reasoning tokens are only
+    the count the API reported. See
+    `AnthropicAPI._failed_request_served_usage` for the model it is priced at.
+
+    Args:
+        model: The requested model.
+        progress: What the request delivered before it raised.
+    """
+    message = progress.message
+    if message is None:
+        return ModelOutput(model=model)
+    _patch_snapshot_iterations(message, progress.iterations)
+    details = message.usage.output_tokens_details
+    accounting = _message_accounting(
+        message, model, details.thinking_tokens if details is not None else 0
+    )
+    return ModelOutput(
+        model=accounting.serving_model,
+        usage=accounting.usage,
+        input_context_tokens=accounting.input_context_tokens,
+        fallback=accounting.fallback,
+    )
+
+
+# Server tools whose result blocks are handled by
+# `content_and_tool_calls_from_assistant_content_blocks` (`advisor` is handled
+# ahead of the loop in `_advisor_block`). Other server tools (e.g. tool search)
+# have their results skipped by the default `case _:` arm, so their use blocks
+# are skipped too rather than left in an open span to replay without a result.
+_SUPPORTED_SERVER_TOOL_NAMES = frozenset(
+    {
+        "web_search",
+        "web_fetch",
+        "code_execution",
+        "bash_code_execution",
+        "text_editor_code_execution",
+    }
+)
 
 
 content_block_adapter = TypeAdapter[
@@ -4832,291 +4989,328 @@ def content_and_tool_calls_from_assistant_content_blocks(
             last_fallback_index = i
 
     for index, content_block in enumerate(content_blocks):
-        before_fallback_boundary = index < last_fallback_index
-        if before_fallback_boundary and isinstance(
-            content_block, (ThinkingBlock, RedactedThinkingBlock, ToolUseBlock)
-        ):
-            continue
         if isinstance(content_block, ContentData):
             content.append(content_block)
-        elif content_block.type == "mcp_tool_use":  # type: ignore[comparison-overlap]
-            tool_use_block = BetaMCPToolUseBlock.model_validate(
-                content_block.model_dump()
-            )
-            pending_mcp_tool_uses[tool_use_block.id] = tool_use_block
-        elif content_block.type == "mcp_tool_result":  # type: ignore[comparison-overlap]
-            tool_result_block = BetaMCPToolResultBlock.model_validate(
-                content_block.model_dump()
-            )
-            pending_mcp_tool_use = pending_mcp_tool_uses.pop(
-                tool_result_block.tool_use_id, None
-            )
-            if pending_mcp_tool_use is None:
-                raise RuntimeError(
-                    "MCPToolResultBlock without previous MCPToolUseBlock"
-                )
-
-            # record in internal
-            assistant_internal().server_mcp_tool_uses[tool_result_block.tool_use_id] = (
-                pending_mcp_tool_use.model_dump(exclude_none=True),
-                tool_result_block.model_dump(exclude_none=True),
-            )
-
-            content.append(
-                ContentToolUse(
-                    tool_type="mcp_call",
-                    id=tool_result_block.tool_use_id,
-                    name=pending_mcp_tool_use.name,
-                    context=pending_mcp_tool_use.server_name,
-                    arguments=to_json_str_safe(pending_mcp_tool_use.input),
-                    result=tool_result_block.content
-                    if isinstance(tool_result_block.content, str)
-                    else to_json_str_safe(
-                        [
-                            c.model_dump(exclude_none=True)
-                            for c in tool_result_block.content
-                        ]
-                    ),
-                    error="error" if tool_result_block.is_error else None,
-                )
-            )
-        elif content_block.type == "web_fetch_tool_result":
-            # confirm that there is a pending tool use
-            pending_tool_use = pending_tool_uses.pop(content_block.tool_use_id, None)
-            prior_turn_use = (
-                _prior_turn_server_tool_use(content_block.tool_use_id)
-                if pending_tool_use is None
-                else None
-            )
-            if pending_tool_use is None:
-                if prior_turn_use is None:
-                    raise RuntimeError(
-                        "BetaWebFetchToolResultBlock without previous ServerToolUseBlock"
-                    )
-                pending_tool_use = prior_turn_use
-
-            # record span block params for verbatim replay
-            fetch_result_param = cast(
-                BetaWebFetchToolResultBlockParam,
-                content_block.model_dump(exclude_none=True),
-            )
-            if prior_turn_use is not None:
-                span_recorder.add_prior_turn_result(
-                    fetch_result_param, pending_tool_use.id
-                )
-            else:
-                span_recorder.add_result(
-                    pending_tool_use, fetch_result_param, pending_tool_use.id
-                )
-
-            # append content
-            content.append(
-                ContentToolUse(
-                    tool_type="web_search",
-                    id=pending_tool_use.id,
-                    name="web_fetch",
-                    arguments=to_json_str_safe(pending_tool_use.input),
-                    result=to_json_tool_result_safe(content_block),
-                )
-            )
-
-        elif (
-            content_block.type == "bash_code_execution_tool_result"
-            or content_block.type == "text_editor_code_execution_tool_result"
-            or content_block.type == "code_execution_tool_result"
+            continue
+        if index < last_fallback_index and content_block.type in (
+            "thinking",
+            "redacted_thinking",
+            "tool_use",
         ):
-            # confirm that there is a pending tool use (falling back to a use
-            # block recorded in a prior turn -- the turn can end with the call
-            # still running, its result arriving in a later response)
-            pending_tool_use = pending_tool_uses.pop(content_block.tool_use_id, None)
-            prior_turn_use = (
-                _prior_turn_server_tool_use(content_block.tool_use_id)
-                if pending_tool_use is None
-                else None
-            )
-            if pending_tool_use is None:
-                if prior_turn_use is None:
+            continue
+        # dispatch on the wire `type` rather than the SDK class: the non-beta
+        # client parses a block type it doesn't know as a loose TextBlock
+        match content_block.type:
+            case "mcp_tool_use":
+                tool_use_block = BetaMCPToolUseBlock.model_validate(
+                    content_block.model_dump()
+                )
+                pending_mcp_tool_uses[tool_use_block.id] = tool_use_block
+            case "mcp_tool_result":
+                tool_result_block = BetaMCPToolResultBlock.model_validate(
+                    content_block.model_dump()
+                )
+                pending_mcp_tool_use = pending_mcp_tool_uses.pop(
+                    tool_result_block.tool_use_id, None
+                )
+                if pending_mcp_tool_use is None:
                     raise RuntimeError(
-                        "CodeExecutionToolResultBlock without previous ServerToolUseBlock"
+                        "MCPToolResultBlock without previous MCPToolUseBlock"
                     )
-                pending_tool_use = prior_turn_use
 
-            # record span block params for verbatim replay
-            code_result_param = cast(
-                BetaBashCodeExecutionToolResultBlockParam
-                | BetaTextEditorCodeExecutionToolResultBlockParam
-                | CodeExecutionToolResultBlockParam,
-                content_block.model_dump(exclude_none=True),
-            )
-            if prior_turn_use is not None:
-                span_recorder.add_prior_turn_result(
-                    code_result_param, pending_tool_use.id
-                )
-            else:
-                span_recorder.add_result(
-                    pending_tool_use, code_result_param, pending_tool_use.id
+                # record in internal
+                assistant_internal().server_mcp_tool_uses[
+                    tool_result_block.tool_use_id
+                ] = (
+                    pending_mcp_tool_use.model_dump(exclude_none=True),
+                    tool_result_block.model_dump(exclude_none=True),
                 )
 
-            # append to content
-            content.append(
-                ContentToolUse(
-                    tool_type="code_execution",
-                    id=pending_tool_use.id,
-                    name=pending_tool_use.name,
-                    arguments=to_json_str_safe(pending_tool_use.input),
-                    result=to_json_tool_result_safe(content_block),
-                )
-            )
-        elif content_block.type == "compaction":
-            content.append(_content_data_for_compaction(content_block))
-
-        elif content_block.type == "fallback":
-            # server-side refusal fallback handoff marker. wrap as ContentData
-            # (mirroring compaction) so it round-trips replay and the bridge.
-            # NOTE: this must precede the TextBlock branch — the non-beta SDK
-            # client parses the unknown block as a loose TextBlock.
-            content.append(_content_data_for_fallback(content_block))
-
-        elif isinstance(content_block, TextBlock):
-            if content_block.text is None:
-                continue
-            # if this was a tool call then remove <result></result> tags that
-            # claude sometimes likes to insert!
-            content_text = content_block.text
-            if len(tools) > 0:
-                content_text = content_text.replace("<result>", "").replace(
-                    "</result>", ""
-                )
-
-            for parsed_block in parse_content_with_internal_blocks(
-                content_text, CONTENT_INTERNAL_TAG
-            ):
                 content.append(
-                    ContentText(
-                        type="text",
-                        text=parsed_block.text,
-                        internal=parsed_block.internal,
-                        citations=(
+                    ContentToolUse(
+                        tool_type="mcp_call",
+                        id=tool_result_block.tool_use_id,
+                        name=pending_mcp_tool_use.name,
+                        context=pending_mcp_tool_use.server_name,
+                        arguments=to_json_str_safe(pending_mcp_tool_use.input),
+                        result=tool_result_block.content
+                        if isinstance(tool_result_block.content, str)
+                        else to_json_str_safe(
                             [
-                                to_inspect_citation(citation)
-                                for citation in content_block.citations
+                                c.model_dump(exclude_none=True)
+                                for c in tool_result_block.content
                             ]
-                            if content_block.citations
-                            else None
                         ),
+                        error="error" if tool_result_block.is_error else None,
                     )
                 )
-        elif isinstance(content_block, ToolUseBlock):
-            tool_calls = tool_calls or []
-            arguments: dict[str, Any] = content_block.model_dump().get("input", {})
-            if getattr(content_block, "toolset_name", None) == COMPUTER_TOOLSET_NAME:
-                # computer toolset member: dispatch to the inspect computer
-                # tool with the member name as its `action`
-                tool_name, internal_name = _names_for_computer_toolset_call(
-                    content_block.name, tools
+            case "web_fetch_tool_result":
+                # confirm that there is a pending tool use
+                pending_tool_use = pending_tool_uses.pop(
+                    content_block.tool_use_id, None
                 )
-                # the member name is authoritative for `action`
-                arguments = arguments | {"action": content_block.name}
-            else:
-                (tool_name, internal_name) = _names_for_tool_call(
-                    content_block.name, tools
+                prior_turn_use = (
+                    _prior_turn_server_tool_use(content_block.tool_use_id)
+                    if pending_tool_use is None
+                    else None
                 )
-            assistant_internal().tool_call_internal_names[content_block.id] = (
-                internal_name
-            )
-            # record where this client tool call sits in the content stream so
-            # the rebuild can splice it back at its interleaved position rather
-            # than front-loading the surrounding thinking blocks (see
-            # `_AssistantInternal.client_tool_call_positions`)
-            assistant_internal().client_tool_call_positions[content_block.id] = len(
-                content
-            )
-            assistant_internal().client_tool_call_functions[content_block.id] = (
-                tool_name
-            )
-            tool_calls.append(
-                ToolCall(
-                    id=content_block.id,
-                    function=tool_name,
-                    arguments=arguments,
+                if pending_tool_use is None:
+                    if prior_turn_use is None:
+                        raise RuntimeError(
+                            "BetaWebFetchToolResultBlock without previous ServerToolUseBlock"
+                        )
+                    pending_tool_use = prior_turn_use
+
+                # record span block params for verbatim replay
+                fetch_result_param = cast(
+                    BetaWebFetchToolResultBlockParam,
+                    content_block.model_dump(exclude_none=True),
                 )
-            )
-        elif isinstance(content_block, (ServerToolUseBlock, BetaServerToolUseBlock)):
-            pending_tool_uses[content_block.id] = content_block
-            span_recorder.add_use(content_block)
-        elif isinstance(
-            content_block, (WebSearchToolResultBlock, BetaWebSearchToolResultBlock)
-        ):
-            pending_tool_use = pending_tool_uses.pop(content_block.tool_use_id, None)
-            prior_turn_use = (
-                _prior_turn_server_tool_use(content_block.tool_use_id)
-                if pending_tool_use is None
-                else None
-            )
-            if pending_tool_use is None:
-                if prior_turn_use is None:
-                    raise RuntimeError(
-                        "WebSearchToolResultBlock without previous ServerToolUseBlock"
+                if prior_turn_use is not None:
+                    span_recorder.add_prior_turn_result(
+                        fetch_result_param, pending_tool_use.id
                     )
-                pending_tool_use = prior_turn_use
+                else:
+                    span_recorder.add_result(
+                        pending_tool_use, fetch_result_param, pending_tool_use.id
+                    )
 
-            # record span block params for verbatim replay
-            search_result_param = cast(
-                WebSearchToolResultBlockParam,
-                content_block.model_dump(exclude_none=True),
-            )
-            if prior_turn_use is not None:
-                span_recorder.add_prior_turn_result(
-                    search_result_param, pending_tool_use.id
+                # append content
+                content.append(
+                    ContentToolUse(
+                        tool_type="web_search",
+                        id=pending_tool_use.id,
+                        name="web_fetch",
+                        arguments=to_json_str_safe(pending_tool_use.input),
+                        result=to_json_tool_result_safe(content_block),
+                    )
                 )
-            else:
-                span_recorder.add_result(
-                    pending_tool_use, search_result_param, pending_tool_use.id
+
+            case (
+                "bash_code_execution_tool_result"
+                | "text_editor_code_execution_tool_result"
+                | "code_execution_tool_result"
+            ):
+                # confirm that there is a pending tool use (falling back to a use
+                # block recorded in a prior turn -- the turn can end with the call
+                # still running, its result arriving in a later response)
+                pending_tool_use = pending_tool_uses.pop(
+                    content_block.tool_use_id, None
+                )
+                prior_turn_use = (
+                    _prior_turn_server_tool_use(content_block.tool_use_id)
+                    if pending_tool_use is None
+                    else None
+                )
+                if pending_tool_use is None:
+                    if prior_turn_use is None:
+                        raise RuntimeError(
+                            "CodeExecutionToolResultBlock without previous ServerToolUseBlock"
+                        )
+                    pending_tool_use = prior_turn_use
+
+                # record span block params for verbatim replay
+                code_result_param = cast(
+                    BetaBashCodeExecutionToolResultBlockParam
+                    | BetaTextEditorCodeExecutionToolResultBlockParam
+                    | CodeExecutionToolResultBlockParam,
+                    content_block.model_dump(exclude_none=True),
+                )
+                if prior_turn_use is not None:
+                    span_recorder.add_prior_turn_result(
+                        code_result_param, pending_tool_use.id
+                    )
+                else:
+                    span_recorder.add_result(
+                        pending_tool_use, code_result_param, pending_tool_use.id
+                    )
+
+                # append to content
+                content.append(
+                    ContentToolUse(
+                        tool_type="code_execution",
+                        id=pending_tool_use.id,
+                        name=pending_tool_use.name,
+                        arguments=to_json_str_safe(pending_tool_use.input),
+                        result=to_json_tool_result_safe(content_block),
+                    )
+                )
+            case "compaction":
+                content.append(_content_data_for_compaction(content_block))
+
+            case "fallback":
+                # server-side refusal fallback handoff marker. wrap as ContentData
+                # (mirroring compaction) so it round-trips replay and the bridge.
+                content.append(_content_data_for_fallback(content_block))
+
+            case "text":
+                if content_block.text is None:
+                    continue
+                # if this was a tool call then remove <result></result> tags that
+                # claude sometimes likes to insert!
+                content_text = content_block.text
+                if len(tools) > 0:
+                    content_text = content_text.replace("<result>", "").replace(
+                        "</result>", ""
+                    )
+
+                citations = (
+                    [
+                        converted
+                        for citation in content_block.citations
+                        if (converted := to_inspect_citation(citation)) is not None
+                    ]
+                    if content_block.citations
+                    else None
+                )
+                for parsed_block in parse_content_with_internal_blocks(
+                    content_text, CONTENT_INTERNAL_TAG
+                ):
+                    content.append(
+                        ContentText(
+                            type="text",
+                            text=parsed_block.text,
+                            internal=parsed_block.internal,
+                            citations=list(citations) if citations else None,
+                        )
+                    )
+            case "tool_use":
+                tool_calls = tool_calls or []
+                arguments: dict[str, Any] = content_block.model_dump().get("input", {})
+                if (
+                    getattr(content_block, "toolset_name", None)
+                    == COMPUTER_TOOLSET_NAME
+                ):
+                    # computer toolset member: dispatch to the inspect computer
+                    # tool with the member name as its `action`
+                    tool_name, internal_name = _names_for_computer_toolset_call(
+                        content_block.name, tools
+                    )
+                    # the member name is authoritative for `action`
+                    arguments = arguments | {"action": content_block.name}
+                else:
+                    (tool_name, internal_name) = _names_for_tool_call(
+                        content_block.name, tools
+                    )
+                assistant_internal().tool_call_internal_names[content_block.id] = (
+                    internal_name
+                )
+                # record where this client tool call sits in the content stream so
+                # the rebuild can splice it back at its interleaved position rather
+                # than front-loading the surrounding thinking blocks (see
+                # `_AssistantInternal.client_tool_call_positions`)
+                assistant_internal().client_tool_call_positions[content_block.id] = len(
+                    content
+                )
+                assistant_internal().client_tool_call_functions[content_block.id] = (
+                    tool_name
+                )
+                tool_calls.append(
+                    ToolCall(
+                        id=content_block.id,
+                        function=tool_name,
+                        arguments=arguments,
+                    )
+                )
+            case "server_tool_use":
+                if content_block.name not in _SUPPORTED_SERVER_TOOL_NAMES:
+                    warn_once(
+                        logger,
+                        "Anthropic server tool "
+                        f"'{content_block.name}' is not supported and was skipped.",
+                    )
+                    continue
+                pending_tool_uses[content_block.id] = content_block
+                span_recorder.add_use(content_block)
+            case "web_search_tool_result":
+                pending_tool_use = pending_tool_uses.pop(
+                    content_block.tool_use_id, None
+                )
+                prior_turn_use = (
+                    _prior_turn_server_tool_use(content_block.tool_use_id)
+                    if pending_tool_use is None
+                    else None
+                )
+                if pending_tool_use is None:
+                    if prior_turn_use is None:
+                        raise RuntimeError(
+                            "WebSearchToolResultBlock without previous ServerToolUseBlock"
+                        )
+                    pending_tool_use = prior_turn_use
+
+                # record span block params for verbatim replay
+                search_result_param = cast(
+                    WebSearchToolResultBlockParam,
+                    content_block.model_dump(exclude_none=True),
+                )
+                if prior_turn_use is not None:
+                    span_recorder.add_prior_turn_result(
+                        search_result_param, pending_tool_use.id
+                    )
+                else:
+                    span_recorder.add_result(
+                        pending_tool_use, search_result_param, pending_tool_use.id
+                    )
+
+                content.append(
+                    ContentToolUse(
+                        tool_type="web_search",
+                        id=pending_tool_use.id,
+                        name=pending_tool_use.name,
+                        arguments=to_json_str_safe(pending_tool_use.input),
+                        result=web_search_result_block_adapter.dump_json(
+                            content_block.content, exclude_none=True
+                        ).decode(),
+                        error=content_block.content.error_code
+                        if isinstance(
+                            content_block.content,
+                            (WebSearchToolResultError, BetaWebSearchToolResultError),
+                        )
+                        else None,
+                    )
                 )
 
-            content.append(
-                ContentToolUse(
-                    tool_type="web_search",
-                    id=pending_tool_use.id,
-                    name=pending_tool_use.name,
-                    arguments=to_json_str_safe(pending_tool_use.input),
-                    result=web_search_result_block_adapter.dump_json(
-                        content_block.content, exclude_none=True
-                    ).decode(),
-                    error=content_block.content.error_code
-                    if isinstance(content_block.content, WebSearchToolResultError)
-                    else None,
+            case "thinking":
+                # anthropic reasoning is now always a summary (save for Sonnet 3.7):
+                # https://platform.claude.com/docs/en/build-with-claude/extended-thinking#differences-in-thinking-across-model-versions
+                content.append(
+                    ContentReasoning(
+                        summary=content_block.thinking,
+                        reasoning=content_block.signature,
+                        redacted=True,
+                    )
                 )
-            )
 
-        elif isinstance(content_block, ThinkingBlock):
-            # anthropic reasoning is now always a summary (save for Sonnet 3.7):
-            # https://platform.claude.com/docs/en/build-with-claude/extended-thinking#differences-in-thinking-across-model-versions
-            content.append(
-                ContentReasoning(
-                    summary=content_block.thinking,
-                    reasoning=content_block.signature,
-                    redacted=True,
+                # reasoning won't round trip through bridges w/ simplistic handling
+                # (e.g. OpenAI completions) so we also save for replay)
+                assistant_internal().thinking_blocks[
+                    mm3_hash(content_block.signature)
+                ] = cast(
+                    ThinkingBlockParam, content_block.model_dump(exclude_none=True)
                 )
-            )
 
-            # reasoning won't round trip through bridges w/ simplistic handling
-            # (e.g. OpenAI completions) so we also save for replay)
-            assistant_internal().thinking_blocks[mm3_hash(content_block.signature)] = (
-                cast(ThinkingBlockParam, content_block.model_dump(exclude_none=True))
-            )
+            case "redacted_thinking":
+                # redacted reasoning has no summary
+                content.append(
+                    ContentReasoning(reasoning=content_block.data, redacted=True)
+                )
 
-        elif isinstance(content_block, RedactedThinkingBlock):
-            # redacted reasoning has no summary
-            content.append(
-                ContentReasoning(reasoning=content_block.data, redacted=True)
-            )
-
-            # reasoning won't round trip through bridges w/ simplistic handling
-            # (e.g. OpenAI completions) so we also save for replay
-            assistant_internal().thinking_blocks[mm3_hash(content_block.data)] = cast(
-                RedactedThinkingBlockParam, content_block.model_dump(exclude_none=True)
-            )
+                # reasoning won't round trip through bridges w/ simplistic handling
+                # (e.g. OpenAI completions) so we also save for replay
+                assistant_internal().thinking_blocks[mm3_hash(content_block.data)] = (
+                    cast(
+                        RedactedThinkingBlockParam,
+                        content_block.model_dump(exclude_none=True),
+                    )
+                )
+            case _:
+                # skip rather than raise: the public converters read replies to
+                # requests Inspect didn't build, and the rest of the reply stands
+                warn_once(
+                    logger,
+                    "Anthropic assistant content block type "
+                    f"'{content_block.type}' is not supported and was skipped.",
+                )
 
     # locally recorded spans (history re-parse) fill gaps in the tool use id
     # index (spans recorded at generate time are keyed by message id by our
@@ -5459,13 +5653,35 @@ def _input_has_fallback(input: list[ChatMessage]) -> bool:
 def _warn_refusal_without_fallback(
     api: "AnthropicAPI", config: GenerateConfig, output: ModelOutput
 ) -> None:
-    """Suggest fallback_models when a rescuable classifier refusal occurs.
+    """Warn on a classifier refusal, tailored by refusal category.
 
-    Fires only when fallback could actually have been used: fallback_models
-    not configured, first-party non-batch API, and a requested model that
-    accepts the `fallbacks` param (Opus 4.7/4.8 emit the same refusal
-    stop_details but cannot fall back).
+    For `reasoning_extraction` refusals, always warn (once per model) that the
+    prompt asks the model to write its reasoning in the output — Anthropic's
+    docs recommend changing the prompt rather than using a fallback model.
+    For other classifier refusals, suggest `fallback_models` only when fallback
+    could actually have been used: fallback_models not configured, first-party
+    non-batch API, and a requested model that accepts the `fallbacks` param
+    (Opus 4.7/4.8 emit the same refusal stop_details but cannot fall back).
     """
+    # classifier refusal (stop_details.type == "refusal") distinguishes
+    # safety-classifier declines from other content_filter stops
+    choice = output.choices[0] if output.choices else None
+    if choice is None or choice.stop_reason != "content_filter":
+        return
+    details = choice.stop_details
+    if details is None or details.type != "refusal":
+        return
+    if details.category == "reasoning_extraction":
+        warn_once(
+            logger,
+            f"{output.model} declined this request with a safety classifier "
+            "refusal (category: reasoning_extraction). This usually happens "
+            "when the prompt asks the model to write its reasoning in the "
+            "output; change the prompt rather than relying on a fallback "
+            "model. Learn more at "
+            "https://platform.claude.com/docs/en/build-with-claude/refusals-and-fallback.",
+        )
+        return
     if config.fallback_models:
         return
     if api.is_bedrock() or api.is_vertex() or api.is_azure():
@@ -5474,14 +5690,6 @@ def _warn_refusal_without_fallback(
         return
     fallback = api.claude_capabilities().fallback
     if fallback is None:
-        return
-    # classifier refusal (stop_details.type == "refusal") distinguishes
-    # rescuable safety-classifier declines from other content_filter stops
-    choice = output.choices[0] if output.choices else None
-    if choice is None or choice.stop_reason != "content_filter":
-        return
-    details = choice.stop_details
-    if details is None or details.type != "refusal":
         return
     category = f" (category: {details.category})" if details.category else ""
     example = f" (e.g. --fallback-models {fallback.target})" if fallback.target else ""
@@ -5582,6 +5790,7 @@ def _strip_reasoning(message: ChatMessageAssistant) -> ChatMessageAssistant:
 
 async def _capture_compaction_from_stream(
     stream: AsyncMessageStream,
+    progress: _RequestProgress | None = None,
 ) -> tuple[Message, str | None]:
     """Consume a streaming response and capture content the SDK drops.
 
@@ -5595,6 +5804,8 @@ async def _capture_compaction_from_stream(
 
     Args:
         stream: The Anthropic AsyncMessageStream from messages.stream().
+        progress: Updated with the output and message snapshot received so
+            far, so that a caller can read them when the stream raises.
 
     Returns:
         A tuple of (message, compaction_content) where message is the final
@@ -5606,17 +5817,20 @@ async def _capture_compaction_from_stream(
     """
     compaction_content: str | None = None
     container: Container | None = None
-    iterations: Any = None
     # tool_use blocks by content index, so input_json_delta fragments can be
     # attributed to their call id / function when reported as stream deltas
     tool_blocks: dict[int, Any] = {}
 
     report_model_stream_start()
 
+    if progress is None:
+        progress = _RequestProgress()
+
     saw_event = False
     # Iterate through all streaming events to capture compaction_delta content
     async for event in stream:
         saw_event = True
+        _record_stream_progress(stream, event, progress)
         # WORKAROUND for an Anthropic python SDK bug: the non-beta stream
         # accumulator drops `message_delta.container`, so the final snapshot
         # always reports container=None even though the wire delivered the id
@@ -5668,7 +5882,6 @@ async def _capture_compaction_from_stream(
                 report_model_stream_progress()
         elif event.type == "message_delta":
             usage = getattr(event, "usage", None)
-            iterations = getattr(usage, "iterations", None) or iterations
             report_model_stream_progress(
                 getattr(usage, "output_tokens", None) if usage is not None else None
             )
@@ -5689,8 +5902,7 @@ async def _capture_compaction_from_stream(
         message.container = container
 
     # patch the usage.iterations the SDK snapshot dropped
-    if iterations is not None and getattr(message.usage, "iterations", None) is None:
-        setattr(message.usage, "iterations", iterations)
+    _patch_snapshot_iterations(message, progress.iterations)
 
     # Fix up compaction blocks with captured content
     if compaction_content is not None:
@@ -5700,6 +5912,32 @@ async def _capture_compaction_from_stream(
                 break
 
     return message, compaction_content
+
+
+def _record_stream_progress(
+    stream: AsyncMessageStream, event: Any, progress: _RequestProgress
+) -> None:
+    """Record the output, message snapshot and usage iterations a stream event delivered.
+
+    Events that only announce the message (`message_start`) or describe it
+    (`message_delta`) are not output; their usage is in the snapshot.
+    """
+    if event.type in ("content_block_start", "content_block_delta"):
+        progress.output = True
+    elif event.type == "message_delta":
+        usage = getattr(event, "usage", None)
+        progress.iterations = getattr(usage, "iterations", None) or progress.iterations
+    # the SDK keeps a snapshot from `message_start` on
+    if event.type == "message_start" or progress.message is not None:
+        progress.message = stream.current_message_snapshot
+        if event.type in ("message_start", "message_delta"):
+            progress.usage_model = _message_handoffs(progress.message)[1]
+
+
+def _patch_snapshot_iterations(message: Message, iterations: Any) -> None:
+    """Patch the `usage.iterations` the SDK's stream snapshot drops."""
+    if iterations is not None and getattr(message.usage, "iterations", None) is None:
+        setattr(message.usage, "iterations", iterations)
 
 
 def _internal_name_from_tool_call(tool_call: ToolCall) -> str | None:
@@ -5727,7 +5965,7 @@ def _computer_toolset_fail_fast_tools(
     member_ids = {
         block.id
         for block in message.content
-        if isinstance(block, ToolUseBlock)
+        if block.type == "tool_use"
         and getattr(block, "toolset_name", None) == COMPUTER_TOOLSET_NAME
     }
     if not member_ids:
@@ -5807,6 +6045,8 @@ def message_stop_reason(message: Message) -> tuple[StopReason, bool]:
             return message.stop_reason, False
         case "refusal":
             return "content_filter", False
+        case "model_context_window_exceeded":
+            return "model_length", False
         case _:
             return "unknown", message.stop_reason == "pause_turn"
 
@@ -5836,8 +6076,16 @@ web_search_result_block_param_adapter = TypeAdapter[
 
 
 web_search_result_block_adapter = TypeAdapter[
-    WebSearchToolResultError | list[WebSearchResultBlock]
-](WebSearchToolResultError | list[WebSearchResultBlock])
+    WebSearchToolResultError
+    | BetaWebSearchToolResultError
+    | list[WebSearchResultBlock]
+    | list[BetaWebSearchResultBlock]
+](
+    WebSearchToolResultError
+    | BetaWebSearchToolResultError
+    | list[WebSearchResultBlock]
+    | list[BetaWebSearchResultBlock]
+)
 
 
 beta_text_block_param_adapter = TypeAdapter[Union[str, Iterable[BetaTextBlockParam]]](

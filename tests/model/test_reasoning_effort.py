@@ -176,7 +176,14 @@ def test_anthropic_reasoning_effort_supported_on_claude_5():
 
 
 def _google_api(model_name: str) -> GoogleGenAIAPI:
-    return GoogleGenAIAPI(model_name=model_name, base_url=None, api_key="test-key")
+    vertex = model_name.startswith("vertex/")
+    return GoogleGenAIAPI(
+        model_name=model_name,
+        base_url=None,
+        api_key="test-key",
+        project="test-project" if vertex else None,
+        location="us-central1" if vertex else None,
+    )
 
 
 @pytest.mark.parametrize(
@@ -221,6 +228,8 @@ def test_google_gemini_2_5_reasoning_tokens_wins_over_effort():
         ("gemini-4-carbon", ThinkingLevel.LOW),
         ("gemini-4-hydrogen", ThinkingLevel.LOW),
         ("gemini-4-neon", ThinkingLevel.LOW),
+        ("gemini-helium", ThinkingLevel.MINIMAL),
+        ("gemini-4-helium", ThinkingLevel.MINIMAL),
     ],
 )
 def test_google_gemini_3_minimal_effort(
@@ -229,7 +238,7 @@ def test_google_gemini_3_minimal_effort(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Minimal maps to MINIMAL only where the API accepts it (3.7+ Flash rejects it)."""
+    """Minimal maps to MINIMAL only where the API accepts it (3.7+ Flash, Gemini 4 reject it)."""
     monkeypatch.setattr("inspect_ai._util.logger._warned", [])
     api = _google_api(model_name)
     with caplog.at_level(logging.WARNING):
@@ -241,6 +250,67 @@ def test_google_gemini_3_minimal_effort(
     assert thinking_config.thinking_budget is None
     downgraded = expected_level is ThinkingLevel.LOW
     assert ("does not support minimal thinking" in caplog.text) is downgraded
+
+
+@pytest.mark.parametrize("effort", ["xhigh", "max"])
+@pytest.mark.parametrize(
+    "model_name,expected_level",
+    [
+        ("gemini-4-hydrogen", ThinkingLevel.XHIGH),
+        ("gemini-helium", ThinkingLevel.XHIGH),
+        ("gemini-4-helium", ThinkingLevel.XHIGH),
+        ("gemini-4-example", ThinkingLevel.XHIGH),
+        ("gemini-5-example", ThinkingLevel.XHIGH),
+        ("gemini-example-preview", ThinkingLevel.XHIGH),
+        ("nimbus-preview", ThinkingLevel.XHIGH),
+        ("gemini-3-pro", ThinkingLevel.HIGH),
+        ("gemini-3.8-flash", ThinkingLevel.HIGH),
+        ("gemini-4-argon", ThinkingLevel.HIGH),
+        ("gemini-4-carbon", ThinkingLevel.HIGH),
+        ("gemini-flash-latest", ThinkingLevel.HIGH),
+        ("gemini-nano-banana-3", ThinkingLevel.HIGH),
+    ],
+)
+def test_google_gemini_3_xhigh_effort(
+    model_name: str,
+    effort: Literal["xhigh", "max"],
+    expected_level: ThinkingLevel,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("inspect_ai._util.logger._warned", [])
+    api = _google_api(model_name)
+    with caplog.at_level(logging.WARNING):
+        thinking_config = api.chat_thinking_config(
+            GenerateConfig(reasoning_effort=effort)
+        )
+    assert thinking_config is not None
+    assert thinking_config.thinking_level == expected_level
+    warned = [r.getMessage() for r in caplog.records]
+    assert warned == (
+        [f"Inspect maps xhigh and max to high for model {model_name}."]
+        if expected_level is ThinkingLevel.HIGH
+        else []
+    )
+
+
+@pytest.mark.parametrize("efforts", [("xhigh", "max"), ("max", "xhigh")])
+def test_google_xhigh_lowered_warns_once_per_model(
+    efforts: tuple[Literal["xhigh", "max"], ...],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("inspect_ai._util.logger._warned", [])
+    with caplog.at_level(logging.WARNING):
+        for model_name in ("gemini-4-carbon", "gemini-4-argon", "gemini-4-carbon"):
+            for effort in efforts:
+                _google_api(model_name).chat_thinking_config(
+                    GenerateConfig(reasoning_effort=effort)
+                )
+    assert [r.getMessage() for r in caplog.records] == [
+        "Inspect maps xhigh and max to high for model gemini-4-carbon.",
+        "Inspect maps xhigh and max to high for model gemini-4-argon.",
+    ]
 
 
 def test_google_gemini_3_uses_thinking_level_not_bridge():
@@ -270,7 +340,12 @@ def test_google_gemini_3_uses_thinking_level_not_bridge():
     ]
     + [
         (model_name, effort, level)
-        for model_name in ["gemini-4-hydrogen", "gemini-4-neon"]
+        for model_name in [
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-helium",
+            "gemini-4-helium",
+        ]
         for effort, level in [
             ("low", ThinkingLevel.LOW),
             ("medium", ThinkingLevel.MEDIUM),
@@ -312,6 +387,16 @@ def test_google_gemini_4_thinking_level(
             "vertex/projects/my-project/locations/us-central1/publishers/google/models/gemini-4-neon",
             True,
         ),
+        ("gemini-helium", True),
+        (
+            "vertex/projects/my-project/locations/us-central1/publishers/google/models/gemini-helium",
+            True,
+        ),
+        ("gemini-4-helium", True),
+        (
+            "vertex/projects/my-project/locations/us-central1/publishers/google/models/gemini-4-helium",
+            True,
+        ),
         ("gemini-3.8-flash", False),
         ("gemini-3.1-pro-preview", True),
         ("gemini-4-pro", True),
@@ -323,16 +408,9 @@ def test_google_reasoning_effort_none(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`none` disables thinking except on Pro models, Hydrogen and Neon, which warn instead."""
+    """`none` disables thinking except on Pro models, Hydrogen, Neon and Helium, which warn instead."""
     monkeypatch.setattr("inspect_ai._util.logger._warned", [])
-    vertex = model_name.startswith("vertex/")
-    api = GoogleGenAIAPI(
-        model_name=model_name,
-        base_url=None,
-        api_key="test-key",
-        project="test-project" if vertex else None,
-        location="us-central1" if vertex else None,
-    )
+    api = _google_api(model_name)
     with caplog.at_level(logging.WARNING):
         thinking_config = api.chat_thinking_config(
             GenerateConfig(reasoning_effort="none")
@@ -344,6 +422,53 @@ def test_google_reasoning_effort_none(
     else:
         assert thinking_config.thinking_budget == 0
         assert "Thinking cannot be disabled" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "config",
+    [GenerateConfig(reasoning_effort="none"), GenerateConfig(reasoning_tokens=0)],
+)
+@pytest.mark.parametrize(
+    "model_name,expected_budget,expected_level",
+    [
+        ("gemini-3.5-flash-lite", None, ThinkingLevel.MINIMAL),
+        (
+            "vertex/projects/my-project/locations/us-central1/publishers/google/models/gemini-3.5-flash-lite",
+            None,
+            ThinkingLevel.MINIMAL,
+        ),
+        ("gemini-3.5-flash", 0, None),
+        ("gemini-3.1-flash-lite", 0, None),
+        (
+            "vertex/projects/gemini-3.5-flash-lite/locations/us-central1/publishers/google/models/gemini-3.5-flash",
+            0,
+            None,
+        ),
+    ],
+)
+def test_google_disable_thinking_flash(
+    model_name: str,
+    config: GenerateConfig,
+    expected_budget: int | None,
+    expected_level: ThinkingLevel | None,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gemini 3.5 Flash-Lite rejects a zero thinking budget."""
+    monkeypatch.setattr("inspect_ai._util.logger._warned", [])
+    api = _google_api(model_name)
+    with caplog.at_level(logging.WARNING):
+        thinking_config = api.chat_thinking_config(config)
+        api.chat_thinking_config(config)
+    assert thinking_config is not None
+    assert thinking_config.include_thoughts is False
+    assert thinking_config.thinking_budget == expected_budget
+    assert thinking_config.thinking_level == expected_level
+    if expected_level is ThinkingLevel.MINIMAL:
+        assert len(caplog.records) == 1
+        assert "minimal" in caplog.text.lower()
+    else:
+        assert caplog.records == []
 
 
 # -- Groq / Ollama / SageMaker / SambaNova / Together clamping --
@@ -621,7 +746,8 @@ def _openai_responses_params(effort, supports_max):
     model_info.is_deep_research.return_value = False
     model_info.is_codex.return_value = False
     model_info.is_latest.return_value = False
-    model_info.supports_max_reasoning_effort.return_value = supports_max
+    model_info.top_reasoning_effort.return_value = "max" if supports_max else "xhigh"
+    model_info.accepted_reasoning_effort.side_effect = lambda effort: effort
     model_info.reasons_by_default.return_value = False
 
     return completion_params_responses(
@@ -660,6 +786,9 @@ def test_openai_responses_max_passed_through_when_supported():
     assert params["reasoning"]["effort"] == "max"
 
 
+_AZURE_URL = "https://test.openai.azure.com"
+
+
 def _responses_params_for(model_name, config):
     from openai._types import NOT_GIVEN
 
@@ -668,7 +797,11 @@ def _responses_params_for(model_name, config):
         completion_params_responses,
     )
 
-    api = OpenAIAPI(model_name=model_name, api_key="test-key")
+    api = OpenAIAPI(
+        model_name=model_name,
+        api_key="test-key",
+        base_url=_AZURE_URL if model_name.startswith("azure/") else None,
+    )
     return completion_params_responses(
         model_name,
         model_info=api,
@@ -690,6 +823,16 @@ def _responses_params_for(model_name, config):
         ("gpt-5.6", "max"),
         ("gpt-5.6-sol", "max"),
         ("gpt-5.5", "xhigh"),
+        ("gpt-5.2", "xhigh"),
+        # o-series, gpt-5.0 and gpt-5.1 top out at `high`
+        ("gpt-5.1", "high"),
+        ("gpt-5", "high"),
+        ("gpt-5-mini", "high"),
+        ("o3", "high"),
+        # an Azure deployment name need not name its model
+        ("azure/gpt-5.1", "xhigh"),
+        ("azure/o3", "xhigh"),
+        ("azure/gpt-5.6-sol", "max"),
         ("gpt-6-astra", "max"),
         ("gpt-6-sol", "max"),
         ("gpt-6-luna", "max"),
@@ -697,11 +840,95 @@ def _responses_params_for(model_name, config):
         ("gpt-6.1-terra", "max"),
         ("gpt-6.2-astra", "max"),
         ("gpt-6.2-sol", "max"),
+        ("gpt-6.3-astra", "max"),
     ],
 )
 def test_openai_responses_max_effort_by_model(model_name, expected):
     params = _responses_params_for(model_name, GenerateConfig(reasoning_effort="max"))
     assert params["reasoning"]["effort"] == expected
+
+
+@pytest.mark.parametrize(
+    "model_name,effort,expected",
+    [
+        ("gpt-5.1", "xhigh", "high"),
+        ("o3", "xhigh", "high"),
+        ("gpt-5.1", "high", "high"),
+        ("gpt-5.1", "low", "low"),
+        ("gpt-5.2", "xhigh", "xhigh"),
+        ("gpt-5.6-sol", "xhigh", "xhigh"),
+    ],
+)
+def test_openai_responses_effort_above_model_top(
+    model_name: str, effort: Literal["low", "high", "xhigh"], expected: str
+) -> None:
+    params = _responses_params_for(model_name, GenerateConfig(reasoning_effort=effort))
+    assert params["reasoning"]["effort"] == expected
+
+
+@pytest.mark.parametrize(
+    "model_name,effort,expected",
+    [
+        # from gpt-5.1 no model takes `minimal`
+        ("gpt-5.1", "minimal", "low"),
+        ("gpt-5.4-mini", "minimal", "low"),
+        ("gpt-5.3-codex", "minimal", "low"),
+        ("gpt-6-sol", "minimal", "low"),
+        ("gpt-6.3-astra", "minimal", "low"),
+        ("bedrock/gpt-5.5", "minimal", "low"),
+        # a `-pro` model takes nothing below `medium`
+        ("gpt-5.4-pro", "minimal", "medium"),
+        ("gpt-5.5-pro", "low", "medium"),
+        ("gpt-5.5-pro", "high", "high"),
+        ("gpt-5.4-pro-2026-03-05", "low", "medium"),
+        ("gpt-5.4-prod", "low", "low"),
+        ("gpt-5.4", "none", "none"),
+        ("gpt-6.1-terra", "none", "none"),
+        # a model that always reasons does not take `none`
+        ("gpt-6-astra", "none", None),
+        ("gpt-6.2-sol-healthcare", "none", None),
+        ("gpt-5.4-pro", "none", None),
+        ("bedrock/gpt-6.2-sol", "none", None),
+        ("gpt-5", "none", None),
+        ("o3", "none", None),
+        # sent as given: gpt-5.0, which takes `minimal`, and names that need
+        # not name the model
+        ("gpt-5", "minimal", "minimal"),
+        ("azure/gpt-5.4", "minimal", "minimal"),
+        ("azure/gpt-6-astra", "none", "none"),
+        ("foo-bar-22", "minimal", "minimal"),
+    ],
+)
+def test_openai_responses_effort_the_model_does_not_take(
+    model_name: str,
+    effort: Literal["none", "minimal", "low", "high"],
+    expected: str | None,
+) -> None:
+    from unittest.mock import patch
+
+    with patch("inspect_ai.model._openai_responses.warn_once") as mock_warn:
+        params = _responses_params_for(
+            model_name, GenerateConfig(reasoning_effort=effort)
+        )
+
+    assert params["reasoning"].get("effort") == expected
+    # only leaving `none` out warns: the model reasons when asked not to
+    ignored = [call for call in mock_warn.call_args_list if "ignored" in call.args[1]]
+    assert len(ignored) == (1 if expected is None else 0)
+
+
+def test_openai_responses_none_effort_for_a_model_with_no_reasoning_options() -> None:
+    # gpt-5.0 `-chat` names are read as always reasoning but take no reasoning
+    # options, so the only warning is that the options are ignored
+    from unittest.mock import patch
+
+    with patch("inspect_ai.model._openai_responses.warn_once") as mock_warn:
+        params = _responses_params_for(
+            "gpt-5-chat-latest", GenerateConfig(reasoning_effort="none")
+        )
+
+    assert "reasoning" not in params
+    assert not mock_warn.called
 
 
 # -- OpenAI Responses reasoning.mode (pro mode) --
@@ -730,6 +957,26 @@ def test_openai_responses_reasoning_mode_composes_with_effort():
     )
     assert params["reasoning"]["mode"] == "pro"
     assert params["reasoning"]["effort"] == "high"
+
+
+@pytest.mark.parametrize("model_name,sent", [("gpt-5.4", False), ("gpt-4.1", True)])
+def test_openai_responses_pro_mode_drops_sampling_params(
+    model_name: str, sent: bool
+) -> None:
+    # from gpt-5.1, pro mode reasons whatever the effort
+    params = _responses_params_for(
+        model_name,
+        GenerateConfig(reasoning_mode="pro", reasoning_effort="none", top_p=0.9),
+    )
+    assert ("top_p" in params) is sent
+
+
+def test_openai_responses_sampling_params_kept_before_gpt_5_1() -> None:
+    # an effort does not make a model before gpt-5.1 reason, unless it always does
+    params = _responses_params_for(
+        "gpt-4.1", GenerateConfig(reasoning_effort="low", top_p=0.9)
+    )
+    assert params["top_p"] == 0.9
 
 
 # -- OpenAI Responses `reasoning` object in extra_body --
@@ -826,6 +1073,7 @@ def test_openai_responses_explicit_none_effort_keeps_sampling_params():
         ("gpt-6.1-terra", True, True),
         ("gpt-6.2-astra", True, True),
         ("gpt-6.2-sol", True, True),
+        ("gpt-6.3-astra", True, True),
         ("gpt-5.6-chat", False, False),  # -chat variants don't reason
         ("gpt-4o", False, False),
         ("o3", False, False),
@@ -846,24 +1094,35 @@ def test_openai_reasons_by_default(model_name, api_expected, compat_expected):
 @pytest.mark.parametrize(
     "model_name,expected",
     [
-        ("gpt-5", False),
-        ("gpt-5.5", False),
-        ("gpt-5.5-pro", False),
-        ("gpt-5.6", True),
-        ("gpt-5.6-sol", True),
-        ("gpt-5.6-terra", True),
-        ("gpt-5.6-luna", True),
-        ("gpt-6", True),
-        ("gpt-4o", False),
-        ("o3", False),
-        ("foo-bar-22", True),  # codename frontier
+        ("gpt-5", "high"),
+        ("gpt-5-pro", "high"),
+        ("gpt-5.1", "high"),
+        ("gpt-5.2", "xhigh"),
+        ("gpt-5.3-codex", "xhigh"),
+        ("gpt-5.5", "xhigh"),
+        ("gpt-5.5-pro", "xhigh"),
+        ("azure/gpt-5.1", "xhigh"),
+        ("bedrock/gpt-5.5", "xhigh"),
+        ("gpt-5.6", "max"),
+        ("gpt-5.6-sol", "max"),
+        ("gpt-5.6-terra", "max"),
+        ("gpt-5.6-luna", "max"),
+        ("gpt-6", "max"),
+        ("gpt-4o", "xhigh"),
+        ("o3", "high"),
+        ("o3-pro", "high"),
+        ("foo-bar-22", "max"),  # codename frontier
     ],
 )
-def test_openai_supports_max_reasoning_effort(model_name, expected):
+def test_openai_top_reasoning_effort(model_name: str, expected: str) -> None:
     from inspect_ai.model._providers.openai import OpenAIAPI
 
-    api = OpenAIAPI(model_name=model_name, api_key="test-key")
-    assert api.supports_max_reasoning_effort() is expected
+    api = OpenAIAPI(
+        model_name=model_name,
+        api_key="test-key",
+        base_url=_AZURE_URL if model_name.startswith("azure/") else None,
+    )
+    assert api.top_reasoning_effort() == expected
 
 
 # -- OpenAI-compatible providers: `max` support hook reaches the Responses request --
@@ -891,6 +1150,22 @@ def test_openai_compatible_supports_max_reasoning_effort(model_name, expected):
     )
     assert api.supports_max_reasoning_effort() is expected
     assert ModelInfo(model_name).supports_max_reasoning_effort() is expected
+    assert ModelInfo(model_name).top_reasoning_effort() == (
+        "max" if expected else "xhigh"
+    )
+
+
+@pytest.mark.parametrize(
+    "model_name,effort",
+    [("gpt-5.4", "minimal"), ("gpt-6-astra", "none"), ("gpt-5.4-pro", "low")],
+)
+def test_openai_compatible_sends_low_efforts_as_given(
+    model_name: str, effort: Literal["none", "minimal", "low"]
+) -> None:
+    # what a compatible service takes for a model is not known from its name
+    from inspect_ai.model._providers.openai_compatible import ModelInfo
+
+    assert ModelInfo(model_name).accepted_reasoning_effort(effort) == effort
 
 
 @pytest.mark.parametrize("supports_max", [True, False])
@@ -1123,6 +1398,7 @@ def _assert_sampling_params_sent(params):
         "gpt-6.1-terra",
         "gpt-6.2-astra",
         "gpt-6.2-sol",
+        "gpt-6.3-astra",
         "gpt-6",
     ],
 )
@@ -1172,13 +1448,13 @@ def test_openai_responses_gpt_6_effort_drops_sampling_params(model_name, effort)
     _assert_sampling_params_dropped(params)
 
 
-@pytest.mark.parametrize("model_name", ["o3", "gpt-5"])
+@pytest.mark.parametrize("model_name", ["o3", "gpt-5", "gpt-5.4-pro"])
 @pytest.mark.parametrize("effort", [None, "none"])
 def test_openai_responses_always_reasoning_models_drop_sampling_params(
     model_name, effort
 ):
-    # o-series and gpt-5.0 can't turn reasoning off either; they share the
-    # always_reasons() gate with Astra, GPT-6.1 Sol, and GPT-6.2
+    # o-series, gpt-5.0 and `-pro` models can't turn reasoning off either; they
+    # share the always_reasons() gate with Astra, GPT-6.1 Sol, and GPT-6.2
     params = _responses_params_for(
         model_name, _SAMPLING_CONFIG.merge(GenerateConfig(reasoning_effort=effort))
     )
@@ -1200,20 +1476,22 @@ def test_openai_responses_always_reasoning_models_drop_sampling_params(
         "gpt-6.2-sol",
         "openai.gpt-6.2-sol",
         "my-gpt-6.2-sol-deployment",
+        "gpt-6.3-astra",
+        "openai.gpt-6.3-astra",
+        "my-gpt-6.3-astra-deployment",
     ],
 )
 @pytest.mark.parametrize("effort", [None, "none", "low", "max"])
 def test_openai_responses_always_reasoning_gpt_6_drops_sampling_params_regardless_of_effort(
     model_name, effort
 ):
-    # Astra, GPT-6.1 Sol, and GPT-6.2 reject sampling params even with `none`, which is
-    # passed through unchanged (the API rejects it)
+    # Astra, GPT-6.1 Sol, and GPT-6.2 reject sampling params at any effort, and
+    # reject `none`, which is left out
     params = _responses_params_for(
         model_name, _SAMPLING_CONFIG.merge(GenerateConfig(reasoning_effort=effort))
     )
     _assert_sampling_params_dropped(params)
-    if effort is not None:
-        assert params["reasoning"]["effort"] == effort
+    assert params["reasoning"].get("effort") == (None if effort == "none" else effort)
 
 
 @pytest.mark.parametrize(
@@ -1226,6 +1504,7 @@ def test_openai_responses_always_reasoning_gpt_6_drops_sampling_params_regardles
         "gpt-6.1-terra",
         "gpt-6.2-astra",
         "gpt-6.2-sol",
+        "gpt-6.3-astra",
     ],
 )
 def test_openai_compatible_model_info_gpt_6_is_gpt_5_plus(model_name):
@@ -1259,6 +1538,9 @@ def test_openai_compatible_model_info_gpt_6_is_gpt_5_plus(model_name):
         ("gpt-6.2-sol", True),
         ("openai.gpt-6.2-sol", True),
         ("my-gpt-6.2-sol-deployment", True),
+        ("gpt-6.3-astra", True),
+        ("openai.gpt-6.3-astra", True),  # bedrock api_model_name prefix
+        ("my-gpt-6.3-astra-deployment", True),  # azure deployment name
         ("gpt-6", False),
         ("gpt-5.6-sol", False),
         ("gpt-5.5", False),

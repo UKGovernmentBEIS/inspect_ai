@@ -14,11 +14,11 @@ bookkeeping directly so the isolation guarantees are easy to verify.
 from __future__ import annotations
 
 from contextlib import AsyncExitStack
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from mcp.types import ListToolsResult
 
 from inspect_ai.tool import Tool, ToolDef
 from inspect_ai.tool._mcp._local import (
@@ -102,7 +102,7 @@ def _local_session(
 
     async def connect(exit_stack: AsyncExitStack) -> Any:
         client = AsyncMock()
-        client.list_tools.return_value = SimpleNamespace(
+        client.list_tools.return_value = ListToolsResult(
             tools=[_mcp_tool(connections.pop(0))]
         )
         return client

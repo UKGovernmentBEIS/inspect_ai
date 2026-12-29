@@ -46,7 +46,7 @@ from inspect_ai.util._span import AgentSpans
 
 from ._anchor import AnchorEvent
 from ._branch import BranchEvent
-from ._compaction import CompactionEvent
+from ._compaction import CompactionEvent, compaction_failed
 from ._event import Event
 from ._model import ModelEvent
 from ._span import SpanBeginEvent
@@ -591,15 +591,14 @@ def _classify_spans(
 ) -> None:
     """Run all span classification passes on a root span.
 
-    With `continuity`, agent results are extracted first, while every model call is still in its span's content: a result can reach only a call continuity then wraps as utility, such as a summary call just after the sub-agent finished.
+    Agent results are extracted first, while every model call is still in its span's content: a result can reach only a call that is then wrapped as utility, such as a summary call just after the sub-agent finished.
+
+    A bridged request's `ModelEvent.utility` classification is not read here, so it changes nothing in the tree: depth-limited scans and replay read this tree, and the classification comes from a request the sandbox can shape. The viewer shows these calls as utility.
     """
-    if continuity:
-        _extract_agent_results(root, inputs)
+    _extract_agent_results(root, inputs)
     turns = _continuity(root, inputs) if continuity else None
     _wrap_utility_events(root, inputs, turns)
     _classify_utility_agents(root, inputs)
-    if not continuity:
-        _extract_agent_results(root, inputs)
 
 
 def _unwrap_solver_span(span: EventTreeSpan) -> EventTreeSpan:
@@ -1794,7 +1793,9 @@ def _continuity(
             if isinstance(item.event, ModelEvent):
                 if item.event.origin is not None or _is_warmup_call(item.event, inputs):
                     continue
-            elif not isinstance(item.event, CompactionEvent):
+            elif not isinstance(item.event, CompactionEvent) or compaction_failed(
+                item.event
+            ):
                 continue
             conversation = (id(owner), inputs.conversation(item.event))
             found.append((at, len(found), conversation, item.event))
@@ -2023,8 +2024,8 @@ def _wrap_utility_events(
         # Fall back to a position-derived id for uuid-less (legacy) events so
         # ids stay unique and deterministic across rebuilds.
         wrapper = TimelineSpan(
-            id=f"utility-{item.event.uuid or f'{agent.id}-{index}'}",
-            name="utility",
+            id=f"{_UTILITY_WRAPPER_PREFIX}{item.event.uuid or f'{agent.id}-{index}'}",
+            name=_UTILITY_WRAPPER_NAME,
             span_type="agent",
             content=[item],
         )
@@ -2074,6 +2075,29 @@ def _wrap_utility_events(
         _wrap_utility_events(item, inputs, turns)
     for branch in agent.branches:
         _wrap_utility_events(branch, inputs, turns)
+
+
+_UTILITY_WRAPPER_PREFIX = "utility-"
+_UTILITY_WRAPPER_NAME = "utility"
+
+
+def is_utility_wrapper(span: TimelineSpan) -> bool:
+    """Whether `span` is a span the timeline made to hold one utility call of the agent span it sits in, rather than an agent span of the log.
+
+    The wrapper's id is made from its call's uuid, and its call was recorded in the agent's span, not in one with the wrapper's id. An agent span of the log that has the wrapper's name and id prefix meets neither.
+    """
+    if not (
+        span.utility
+        and span.name == _UTILITY_WRAPPER_NAME
+        and span.id.startswith(_UTILITY_WRAPPER_PREFIX)
+        and len(span.content) == 1
+        and isinstance(span.content[0], TimelineEvent)
+    ):
+        return False
+    event = span.content[0].event
+    if event.span_id == span.id:
+        return False
+    return event.uuid is None or span.id == f"{_UTILITY_WRAPPER_PREFIX}{event.uuid}"
 
 
 def _may_be_turn(event: ModelEvent, inputs: _Inputs) -> bool:

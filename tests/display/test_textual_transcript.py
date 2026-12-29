@@ -5,6 +5,7 @@ from typing import Any, cast
 
 import pytest
 from rich.console import Console, Group
+from test_helpers.compaction import CompactionOutcome, native_compaction_emissions
 from test_helpers.utils import skip_if_trio
 from textual.app import App, ComposeResult
 from textual.widget import Widget
@@ -111,6 +112,43 @@ def test_render_tool_event_hides_only_operator_cancelled_events() -> None:
     )
     assert render_tool_event(operator_cancelled) is None
     assert render_tool_event(skipped) is not None
+
+
+_COMPACTION_STATUS = {
+    "compacted": ["(compaction request returned no message, 10 tokens)"],
+    "retried": [
+        "(compaction request failed)",
+        "(compaction request returned no message, 10 tokens)",
+    ],
+    "failed": ["(compaction request failed)"],
+    "not-applied": ["(compaction request failed, 10 tokens)"],
+}
+
+
+@pytest.mark.parametrize("outcome", list(_COMPACTION_STATUS))
+async def test_render_event_shows_a_native_compaction_request(
+    monkeypatch: pytest.MonkeyPatch, outcome: CompactionOutcome
+) -> None:
+    """A compaction request's event renders, pending and complete, with its status and usage."""
+    from inspect_ai._display.textual.widgets.transcript import render_event
+
+    rendered: list[str] = []
+    for event in await native_compaction_emissions(monkeypatch, outcome):
+        displays = render_event(event)
+        assert displays is not None
+        (display,) = displays
+        assert display.title == "model: mockllm/model"
+        console = Console(width=500, no_color=True)
+        with console.capture() as capture:
+            console.print(display.content)
+        text = capture.get()
+        # the request's input still renders
+        assert "Hello" in text
+        rendered.append(text.strip().splitlines()[-1])
+
+    statuses = _COMPACTION_STATUS[outcome]
+    pending = ["(compaction request in progress)"]
+    assert rendered == [line for status in statuses for line in pending + [status]]
 
 
 def _sentinel_text(event: SentinelEvent) -> str:

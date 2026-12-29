@@ -315,7 +315,7 @@ var AnsiDisplay_module_default = {
 	ansiDisplayContainer: "_ansiDisplayContainer_33le5_1",
 	ansiDisplay: "_ansiDisplay_33le5_1",
 	ansiDisplayRaw: "_ansiDisplayRaw_33le5_28",
-	"ansi-display-run-blink": "_ansi-display-run-blink_33le5_1"
+	"ansi-display-run-blink": "_ansi-display-run-blink_33le5_56"
 };
 var ToolButton_module_default = {
 	toolButton: "_toolButton_k7xmg_1",

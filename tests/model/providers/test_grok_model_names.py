@@ -2,7 +2,7 @@
 
 is_latest() recognizes xAI predeployment/codename models (names matching no
 known family) as the current frontier, mirroring the OpenAI provider's
-is_latest_model() and the Anthropic provider's is_claude_latest(). Codenames
+is_latest_model() and the Anthropic provider's unlisted releases. Codenames
 fall through is_at_least_grok_4() so they get frontier behavior (native web
 search, reasoning_effort), and input_tokens_name() aliases unknown grok-4-or-
 later names to the current frontier so the context window resolves correctly.

@@ -26,7 +26,8 @@ The design is one rule with two supports:
   source has is copied — completed samples included. Checkpoints are a
   permanent record (planned work allows branching from arbitrary
   checkpoints), so each attempt with a log is a complete,
-  self-contained archive and everything older is superseded. The one
+  self-contained archive and everything older is superseded, unless
+  ``retention="delete"`` removes it (see ``task_run``). The one
   exception: a sample that re-runs from scratch in this attempt (an
   invalidated prior, or a dir with no committed checkpoint) has its
   copied dir discarded before it starts.

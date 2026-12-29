@@ -4,12 +4,13 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Literal, cast
 
+import anyio
 import pytest
-from test_helpers.utils import skip_if_no_openai
+from test_helpers.utils import skip_if_no_openai, skip_if_trio, with_timeout
 
-from inspect_ai import Task, eval
+from inspect_ai import Task, eval, eval_async
 from inspect_ai._util.constants import NO_CONTENT
-from inspect_ai._util.content import ContentReasoning, ContentText
+from inspect_ai._util.content import ContentData, ContentReasoning, ContentText
 from inspect_ai.dataset import Sample
 from inspect_ai.model import GenerateConfig, ModelOutput, get_model
 from inspect_ai.model._chat_message import ChatMessageAssistant, ChatMessageTool
@@ -69,13 +70,29 @@ def test_openai_responses_assistant_messages():
 
 
 @skip_if_no_openai
-def test_openai_responses_pro_mode():
-    log = eval(
+@skip_if_trio
+@with_timeout(390)
+async def test_openai_responses_pro_mode():
+    # Pro mode polls a background response until OpenAI finishes it. The eval's
+    # attempt ends before the test's own timeout, so a response that never
+    # finishes fails the attempt by name and is cancelled. The flaky retry
+    # cancels any attempt still running at 800 s, leaving the eval's shielded
+    # cleanup time to finish before the 900 s pytest timeout.
+    logs = await eval_async(
         Task(dataset=[Sample(input="Please tell me your favorite color")]),
         model="openai/gpt-6.1-sol",
         reasoning_mode="pro",
-    )[0]
-    assert log.status == "success"
+        attempt_timeout=360,
+        max_retries=0,
+    )
+    # eval_async absorbs cancellation; re-raise it so the test timeout or the
+    # retry deadline reports itself
+    await anyio.lowlevel.checkpoint_if_cancelled()
+    assert logs and logs[0].status != "cancelled", "eval_async was cancelled"
+    # the traceback names the attempt timeout, which the message does not
+    assert logs[0].status == "success", (
+        logs[0].error.traceback if logs[0].error else None
+    )
 
 
 @skip_if_no_openai
@@ -501,8 +518,9 @@ async def _generate_responses_with_mock(
     config: GenerateConfig = GenerateConfig(),
     background: bool | None = None,
     capture_request: dict | None = None,
+    create_error: Exception | None = None,
 ):
-    """Run generate_responses() against a mocked client returning mock_response."""
+    """Run generate_responses() against a mocked client returning mock_response (or raising create_error)."""
     from unittest.mock import AsyncMock, MagicMock
 
     from openai._types import NOT_GIVEN
@@ -512,7 +530,9 @@ async def _generate_responses_with_mock(
 
     client = MagicMock()
     client.responses = MagicMock()
-    client.responses.create = AsyncMock(return_value=mock_response)
+    client.responses.create = AsyncMock(
+        return_value=mock_response, side_effect=create_error
+    )
 
     http_hooks = MagicMock(spec=HttpxHooks)
     http_hooks.request = MagicMock(return_value=nullcontext("req_1"))
@@ -618,6 +638,102 @@ async def test_responses_api_terminal_bio_policy_converts() -> None:
     assert "biological risk" in output.completion
     assert output.response_id == "resp_test"
     assert model_call.error is True
+
+
+@pytest.mark.parametrize(
+    "has_output,has_usage,background",
+    [
+        pytest.param(False, False, False, id="nothing"),
+        pytest.param(False, False, True, id="nothing-background"),
+        pytest.param(True, False, False, id="output"),
+        pytest.param(False, True, False, id="usage"),
+        pytest.param(True, True, True, id="output-and-usage-background"),
+    ],
+)
+async def test_responses_api_terminal_error_rejection_and_usage(
+    has_output: bool, has_usage: bool, background: bool
+) -> None:
+    """A terminal response error carries the response's usage, and is a rejection only without output or usage."""
+    from openai.types.responses import (
+        Response,
+        ResponseError,
+        ResponseOutputMessage,
+        ResponseOutputText,
+        ResponseUsage,
+    )
+
+    blocked_response = Response.model_construct(
+        id="resp_test",
+        created_at=0.0,
+        # the served model differs from the requested one
+        model="gpt-4o-2024-08-06",
+        object="response",
+        output=[
+            ResponseOutputMessage(
+                id="msg_1",
+                content=[
+                    ResponseOutputText(annotations=[], text="par", type="output_text")
+                ],
+                role="assistant",
+                status="incomplete",
+                type="message",
+            )
+        ]
+        if has_output
+        else [],
+        tools=[],
+        usage=ResponseUsage.model_validate(
+            dict(
+                input_tokens=10,
+                input_tokens_details=dict(cache_write_tokens=0, cached_tokens=0),
+                output_tokens=3,
+                output_tokens_details=dict(reasoning_tokens=0),
+                total_tokens=13,
+            )
+        )
+        if has_usage
+        else None,
+        error=ResponseError.model_construct(
+            code="content_policy_violation",
+            message="Your prompt was blocked by our content policy.",
+        ),
+        status="failed",
+    )
+    output, _ = await _generate_responses_with_mock(
+        blocked_response, background=background
+    )
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert output._rejection is (not has_output and not has_usage)
+    if has_usage:
+        assert output.usage is not None
+        assert output.usage.output_tokens == 3
+        # recovered usage names the model that served it
+        assert output.model == "gpt-4o-2024-08-06"
+    else:
+        assert output.usage is None
+        assert output.model == "gpt-4o"
+
+
+async def test_responses_api_bad_request_is_rejection() -> None:
+    """A converted status error is a rejection."""
+    import httpx2
+    from openai import BadRequestError
+
+    error = BadRequestError(
+        message="blocked",
+        response=httpx2.Response(
+            status_code=400, request=httpx2.Request("POST", "https://example.com")
+        ),
+        body=dict(
+            message="Your prompt was blocked by our content policy.",
+            code="content_policy_violation",
+        ),
+    )
+    output, _ = await _generate_responses_with_mock(None, create_error=error)
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert output._rejection is True
 
 
 async def test_responses_api_metadata_surfaced():
@@ -854,6 +970,91 @@ async def test_background_response_reraises_connection_error_on_exhaustion() -> 
     assert client.responses.retrieve.await_count == 5
 
 
+async def test_background_response_attempt_timeout_cancels_job(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """attempt_timeout ends a background response that never finishes.
+
+    It also cancels the job with OpenAI. `test_openai_responses_pro_mode`
+    relies on this to fail an attempt before its test timeout.
+    """
+    from unittest.mock import AsyncMock
+
+    import anyio
+    import tenacity
+
+    from inspect_ai.model._model import AttemptTimeoutError
+    from inspect_ai.model._providers.openai import OpenAIAPI
+
+    queued = _completed_mock_response().model_copy(update={"status": "queued"})
+    in_progress = queued.model_copy(update={"status": "in_progress"})
+    polled: list[str] = []
+    cancelled: list[str] = []
+
+    # the attempt's timeout scope, found by its distinct duration, so the test
+    # can expire it at a set point rather than race the wall clock
+    attempt_timeout = 3600
+    attempt_scopes: list[anyio.CancelScope] = []
+    real_move_on_after = anyio.move_on_after
+
+    def move_on_after(delay: float | None, shield: bool = False) -> anyio.CancelScope:
+        scope = real_move_on_after(delay, shield=shield)
+        if delay == attempt_timeout:
+            attempt_scopes.append(scope)
+        return scope
+
+    async def retrieve(response_id: str) -> Any:
+        polled.append(response_id)
+        if len(polled) > 1:
+            # still pending when the attempt times out
+            (scope,) = attempt_scopes
+            scope.deadline = anyio.current_time()
+            await anyio.Event().wait()
+        return in_progress
+
+    async def cancel(response_id: str) -> None:
+        # completes only if the cancel request is shielded from the timeout
+        await anyio.lowlevel.checkpoint()
+        cancelled.append(response_id)
+
+    real_sleep = anyio.sleep
+
+    async def short_sleep(delay: float) -> None:
+        await real_sleep(min(delay, 0.01))
+
+    model = get_model(
+        "openai/gpt-6.1-sol", api_key="test", memoize=False, responses_api=True
+    )
+    assert isinstance(model.api, OpenAIAPI)
+    responses = model.api.client.responses
+    create = AsyncMock(return_value=queued)
+    monkeypatch.setattr(responses, "create", create)
+    monkeypatch.setattr(responses, "retrieve", retrieve)
+    monkeypatch.setattr(responses, "cancel", cancel)
+    monkeypatch.setattr("inspect_ai.model._model.anyio.move_on_after", move_on_after)
+    monkeypatch.setattr(
+        "inspect_ai.model._providers.openai_responses.anyio.sleep", short_sleep
+    )
+    try:
+        # backstop in case the attempt timeout stops interrupting the poll
+        with anyio.fail_after(10), pytest.raises(tenacity.RetryError) as exc_info:
+            await model.generate(
+                "Please tell me your favorite color",
+                config=GenerateConfig(
+                    reasoning_mode="pro",
+                    attempt_timeout=attempt_timeout,
+                    max_retries=0,
+                ),
+            )
+    finally:
+        await model.api.aclose()
+
+    assert isinstance(exc_info.value.last_attempt.exception(), AttemptTimeoutError)
+    assert create.call_args.kwargs["background"] is True
+    assert polled == [queued.id, queued.id]
+    assert cancelled == [queued.id]
+
+
 def test_fix_function_tool_parameters_string_to_dict():
     """Test that string parameters in FunctionTool are parsed to dicts."""
     from openai.types.responses import FunctionTool, Response
@@ -937,6 +1138,119 @@ def test_chat_messages_from_compact_response():
     assert metadata["compaction_metadata"]["type"] == "openai_compact"
     assert metadata["compaction_metadata"]["id"] == "comp_123"
     assert metadata["compaction_metadata"]["encrypted_content"] == "encrypted_data_here"
+
+
+_COMPACTION_ITEMS = [
+    pytest.param(
+        {"type": "compaction", "id": "cmp_123", "encrypted_content": "encrypted"},
+        id="with an id",
+    ),
+    pytest.param(
+        {"type": "compaction", "id": None, "encrypted_content": "encrypted"},
+        id="with a null id",
+    ),
+    pytest.param(
+        {"type": "compaction", "encrypted_content": "encrypted"}, id="without an id"
+    ),
+]
+
+
+@pytest.mark.parametrize("compaction", _COMPACTION_ITEMS)
+async def test_a_compaction_item_in_input_is_read_as_the_provider_reads_one(
+    compaction: dict[str, Any],
+) -> None:
+    from openai.types.responses import CompactedResponse, ResponseCompactionItem
+
+    from inspect_ai.model import (
+        messages_from_openai_responses,
+        messages_to_openai_responses,
+    )
+    from inspect_ai.model._openai_responses import chat_messages_from_compact_response
+
+    # assistant items as clients write them, which wait to be grouped
+    items: list[Any] = [
+        {"role": "user", "content": "Earlier"},
+        {"role": "assistant", "content": "Before."},
+        compaction,
+        {"role": "assistant", "content": "After."},
+        {"role": "user", "content": "Go on"},
+    ]
+
+    messages = await messages_from_openai_responses(items, "gpt-5.4-mini")
+
+    assert [m.role for m in messages] == [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+        "user",
+    ]
+    # held as the provider holds the compaction endpoint's item, which always
+    # has an id
+    given = {"id": None, **compaction}
+    [held] = chat_messages_from_compact_response(
+        CompactedResponse.model_construct(
+            output=[ResponseCompactionItem.model_construct(**given)]
+        )
+    )
+    if "id" in compaction:
+        assert messages[2].content == held.content
+    else:
+        assert messages[2].content == [
+            ContentData(
+                data={
+                    "compaction_metadata": {
+                        "type": "openai_compact",
+                        "encrypted_content": "encrypted",
+                    }
+                }
+            )
+        ]
+    # written back as the item it was read from, in its place
+    written = await messages_to_openai_responses(messages)
+    assert [(item.get("type"), item.get("role")) for item in written] == [
+        ("message", "user"),
+        ("message", "assistant"),
+        ("compaction", None),
+        ("message", "assistant"),
+        ("message", "user"),
+    ]
+    assert dict(written[2]) == compaction
+
+
+@pytest.mark.parametrize(
+    ("compaction", "says"),
+    [
+        ({"type": "compaction", "id": "cmp_123"}, "encrypted_content must be a string"),
+        (
+            {"type": "compaction", "id": 7, "encrypted_content": "encrypted"},
+            "id must be a non-empty string or null",
+        ),
+        (
+            {"type": "compaction", "id": "", "encrypted_content": "encrypted"},
+            "id must be a non-empty string or null",
+        ),
+    ],
+    ids=["no encrypted_content", "an id that isn't a string", "an empty id"],
+)
+async def test_a_compaction_item_that_cannot_be_read_is_refused(
+    compaction: dict[str, Any], says: str
+) -> None:
+    from inspect_ai.model import messages_from_openai_responses
+
+    with pytest.raises(ValueError, match=says):
+        await messages_from_openai_responses([cast(Any, compaction)], "gpt-5.4-mini")
+
+
+def test_the_agent_bridge_still_refuses_a_compaction_item() -> None:
+    # A bridged agent's compaction item could reach a provider that can't
+    # take it, and would bypass the bridge's own compaction.
+    from inspect_ai.agent._bridge.responses_impl import messages_from_responses_input
+
+    compaction: Any = {"type": "compaction", "encrypted_content": "encrypted"}
+
+    with pytest.raises(RuntimeError, match="not supported by the agent bridge"):
+        messages_from_responses_input([compaction], tools=[])
 
 
 def test_chat_messages_from_compact_response_no_compaction_item():
@@ -3020,13 +3334,18 @@ async def test_responses_streaming_converts_mid_stream_safeguard_block() -> None
     assert model_call.error is True
 
 
-async def test_responses_streaming_converts_error_event_safeguard_block() -> None:
+@pytest.mark.parametrize("before_error", [None, "text_delta", "reasoning_item"])
+async def test_responses_streaming_converts_error_event_safeguard_block(
+    before_error: str | None,
+) -> None:
     """A safeguard block delivered as a ResponseErrorEvent becomes content_filter.
 
     Error events with the documented responses shape are yielded by the SDK as
     `ResponseErrorEvent` (rather than raised as `APIError`) and re-raised by
     inspect as `OpenAIResponseError`; recognized block codes must convert the
-    same way as the non-streaming 400 path.
+    same way as the non-streaming 400 path. The output is a rejection only
+    when no output (a delta, or an announced item even without text) came
+    before the error.
     """
     from unittest.mock import MagicMock
 
@@ -3035,12 +3354,16 @@ async def test_responses_streaming_converts_error_event_safeguard_block() -> Non
         Response,
         ResponseCreatedEvent,
         ResponseErrorEvent,
+        ResponseInProgressEvent,
+        ResponseOutputItemAddedEvent,
+        ResponseReasoningItem,
+        ResponseTextDeltaEvent,
     )
 
     from inspect_ai.model._providers.openai_responses import generate_responses
     from inspect_ai.model._providers.util.hooks import HttpxHooks
 
-    events = [
+    events: list[Any] = [
         ResponseCreatedEvent(
             type="response.created",
             response=Response.model_construct(
@@ -3062,6 +3385,35 @@ async def test_responses_streaming_converts_error_event_safeguard_block() -> Non
             sequence_number=1,
         ),
     ]
+    in_progress = ResponseInProgressEvent.model_construct(
+        type="response.in_progress",
+        response=events[0].response,
+        sequence_number=0,
+    )
+    if before_error == "text_delta":
+        events.insert(
+            1,
+            ResponseTextDeltaEvent(
+                content_index=0,
+                delta="par",
+                item_id="msg_1",
+                logprobs=[],
+                output_index=0,
+                sequence_number=0,
+                type="response.output_text.delta",
+            ),
+        )
+    elif before_error == "reasoning_item":
+        events.insert(
+            1,
+            ResponseOutputItemAddedEvent(
+                item=ResponseReasoningItem(id="rs_1", summary=[], type="reasoning"),
+                output_index=0,
+                sequence_number=0,
+                type="response.output_item.added",
+            ),
+        )
+    events.insert(1, in_progress)
 
     class _FakeStream:
         async def __aenter__(self) -> "_FakeStream":
@@ -3118,6 +3470,162 @@ async def test_responses_streaming_converts_error_event_safeguard_block() -> Non
     assert "blocked" in output.completion
     assert output.response_id == "resp_stream_blocked"
     assert model_call.error is True
+    assert output._rejection is (before_error is None)
+
+
+async def _generate_responses_from_events(events: list[Any]) -> Any:
+    """Run a streamed generate_responses() whose stream yields `events`."""
+    from unittest.mock import MagicMock
+
+    from openai._types import NOT_GIVEN
+
+    from inspect_ai.model._providers.openai_responses import generate_responses
+    from inspect_ai.model._providers.util.hooks import HttpxHooks
+
+    class _FakeStream:
+        async def __aenter__(self) -> "_FakeStream":
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+        def __aiter__(self) -> Any:
+            async def gen() -> Any:
+                for event in events:
+                    yield event
+
+            return gen()
+
+    class _FakeResponses:
+        async def create(self, **kwargs: Any) -> Any:
+            return _FakeStream()
+
+    http_hooks = MagicMock(spec=HttpxHooks)
+    http_hooks.request = MagicMock(return_value=nullcontext("req_1"))
+    http_hooks.end_request = MagicMock(return_value=None)
+    model_info = MagicMock()
+    model_info.is_o_series.return_value = False
+    model_info.is_gpt.return_value = True
+    model_info.is_gpt_5.return_value = False
+
+    client: Any = SimpleNamespace(responses=_FakeResponses())
+    return await generate_responses(
+        client=client,
+        http_hooks=http_hooks,
+        model_name="gpt-5",
+        input=[],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+        background=None,
+        service_tier=None,
+        prompt_cache_key=NOT_GIVEN,
+        prompt_cache_retention=NOT_GIVEN,
+        safety_identifier=NOT_GIVEN,
+        responses_store=None,
+        synthesize_phase=False,
+        model_info=model_info,
+        batcher=None,
+        streaming=True,
+    )
+
+
+@pytest.mark.parametrize("before_failed", ["bookkeeping", "text_delta", "usage"])
+async def test_responses_streaming_failed_response_rejection_and_usage(
+    before_failed: str,
+) -> None:
+    """A stream ending in `response.failed` keeps the output seen before it, and carries the failed response's usage and serving model."""
+    from openai.types.responses import (
+        Response,
+        ResponseCreatedEvent,
+        ResponseError,
+        ResponseFailedEvent,
+        ResponseInProgressEvent,
+        ResponseQueuedEvent,
+        ResponseTextDeltaEvent,
+        ResponseUsage,
+    )
+
+    def response(status: str, **fields: Any) -> Response:
+        values: dict[str, Any] = dict(
+            id="resp_failed",
+            created_at=0.0,
+            model="gpt-5",
+            object="response",
+            output=[],
+            tools=[],
+            status=status,
+        )
+        return Response.model_construct(**(values | fields))
+
+    events: list[Any] = [
+        ResponseCreatedEvent.model_construct(
+            type="response.created", response=response("queued"), sequence_number=0
+        ),
+        ResponseQueuedEvent.model_construct(
+            type="response.queued", response=response("queued"), sequence_number=1
+        ),
+        ResponseInProgressEvent.model_construct(
+            type="response.in_progress",
+            response=response("in_progress"),
+            sequence_number=2,
+        ),
+    ]
+    if before_failed == "text_delta":
+        events.append(
+            ResponseTextDeltaEvent(
+                content_index=0,
+                delta="par",
+                item_id="msg_1",
+                logprobs=[],
+                output_index=0,
+                sequence_number=3,
+                type="response.output_text.delta",
+            )
+        )
+    usage = (
+        ResponseUsage.model_validate(
+            dict(
+                input_tokens=10,
+                input_tokens_details=dict(cache_write_tokens=0, cached_tokens=0),
+                output_tokens=3,
+                output_tokens_details=dict(reasoning_tokens=0),
+                total_tokens=13,
+            )
+        )
+        if before_failed == "usage"
+        else None
+    )
+    # the failed response has no output items, and usage only in one case
+    events.append(
+        ResponseFailedEvent.model_construct(
+            type="response.failed",
+            response=response(
+                "failed",
+                usage=usage,
+                error=ResponseError.model_construct(
+                    code="content_policy_violation",
+                    message="Your prompt was blocked by our content policy.",
+                ),
+                **({"model": "gpt-5-2025-08-07"} if usage is not None else {}),
+            ),
+            sequence_number=4,
+        )
+    )
+
+    result = await _generate_responses_from_events(events)
+    assert isinstance(result, tuple)
+    output = result[0]
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "content_filter"
+    assert output._rejection is (before_failed == "bookkeeping")
+    if usage is None:
+        assert output.usage is None
+        assert output.model == "gpt-5"
+    else:
+        assert output.usage is not None
+        assert output.usage.output_tokens == 3
+        assert output.model == "gpt-5-2025-08-07"
 
 
 @pytest.mark.parametrize(

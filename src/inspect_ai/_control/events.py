@@ -520,7 +520,9 @@ def _project(event: "Event", *, content: bool, full: bool) -> dict[str, Any]:
         if output is not None:
             usage = getattr(output, "usage", None)
             out["tokens"] = getattr(usage, "total_tokens", None) if usage else None
-            out["stop_reason"] = getattr(output, "stop_reason", None)
+            # a call with no choices (e.g. a native compaction request) has
+            # no stop reason, and `ModelOutput.stop_reason` raises for it
+            out["stop_reason"] = None if output.empty else output.stop_reason
             if content:
                 out["completion"] = _truncate(getattr(output, "completion", "") or "")
         error = getattr(event, "error", None)

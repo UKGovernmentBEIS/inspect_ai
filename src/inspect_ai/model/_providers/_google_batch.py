@@ -1,10 +1,12 @@
 import time
+from collections.abc import Mapping
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, TypeAlias
 
 import pydantic
 from google.genai import Client
-from google.genai.models import _GenerateContentResponse_from_mldev
+from google.genai.models import _GenerateContentResponse_from_mldev  # noqa: PLC2701  # google-genai has no public REST to SDK converter; without it batch results fail to parse when the API adds fields
 from google.genai.types import (
     Content,
     CreateBatchJobConfig,
@@ -77,6 +79,43 @@ def _normalize_system_instruction_for_batch(
     raise TypeError(f"Unexpected system_instruction type: {type(system_instruction)}")
 
 
+def normalize_google_key(key: str) -> str:
+    """Normalize a REST field name for case- and underscore-insensitive matching."""
+    return key.replace("_", "").lower()
+
+
+def _copy_extra_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {k: _copy_extra_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_copy_extra_value(v) for v in value]
+    return deepcopy(value)
+
+
+def merge_google_extra_body(
+    target: Mapping[str, Any], extra_body: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Deep-merge `extra_body` into a copy of `target`, aligning to target keys.
+
+    Mirrors `google-genai`'s `align_key_case` and `recursive_dict_update`
+    without mutating either input: key matching is anchored only to keys
+    already present in `target` (ignoring case and underscores), so sibling
+    keys introduced solely by `extra_body` (such as distinct `foo_bar` and
+    `foobar` schema or label keys) keep their own names. Nested dicts are
+    merged; lists and scalars in `extra_body` replace the target value.
+    """
+    merged: dict[str, Any] = _copy_extra_value(target)
+    key_map = {normalize_google_key(k): k for k in merged}
+    for key, value in extra_body.items():
+        dest_key = key_map.get(normalize_google_key(key), key)
+        existing = merged.get(dest_key)
+        if isinstance(existing, dict) and isinstance(value, Mapping):
+            merged[dest_key] = merge_google_extra_body(existing, value)
+        else:
+            merged[dest_key] = _copy_extra_value(value)
+    return merged
+
+
 def batch_request_dict(
     config: GenerateContentConfig, contents: list[Content]
 ) -> dict[str, Any]:
@@ -102,11 +141,15 @@ def batch_request_dict(
         for k, v in params.items()
         if k not in _REQUEST_TOP_LEVEL_FIELDS and k not in _SDK_ONLY_FIELDS
     }
-    return {
+    request: dict[str, Any] = {
         "contents": [c.model_dump(mode="json", exclude_none=True) for c in contents],
         **top_level,
         **({"generation_config": generation_config} if generation_config else {}),
     }
+    extra_body = config.http_options.extra_body if config.http_options else None
+    if extra_body:
+        return merge_google_extra_body(request, extra_body)
+    return request
 
 
 class GoogleBatcher(FileBatcher[GenerateContentResponse, CompletedBatchInfo]):
@@ -170,7 +213,7 @@ class GoogleBatcher(FileBatcher[GenerateContentResponse, CompletedBatchInfo]):
             # Route through the SDK's REST->SDK converter (as the live path does)
             # so unknown REST fields (e.g. usageMetadata.serviceTier) are dropped
             # instead of failing extra=forbid validation.
-            return key, GenerateContentResponse._from_response(
+            return key, GenerateContentResponse._from_response(  # noqa: SLF001  # google-genai has no public parser that drops unknown REST fields; model_validate rejects new fields, so batch results would fail to parse
                 response=_GenerateContentResponse_from_mldev(line_data["response"]),
                 kwargs={},
             )

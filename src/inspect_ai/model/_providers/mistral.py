@@ -298,14 +298,22 @@ class MistralAPI(ModelAPI):
                     request["max_tokens"] = config.max_tokens
                 if config.seed is not None:
                     request["random_seed"] = config.seed
+                if config.stop_seqs is not None:
+                    request["stop"] = config.stop_seqs
+                if config.presence_penalty is not None:
+                    request["presence_penalty"] = config.presence_penalty
+                if config.frequency_penalty is not None:
+                    request["frequency_penalty"] = config.frequency_penalty
+                if config.num_choices is not None:
+                    request["n"] = config.num_choices
                 if config.response_schema is not None:
                     request["response_format"] = MistralResponseFormat(
                         type="json_schema",
                         json_schema=MistralJSONSchema(
                             name=config.response_schema.name,
                             description=config.response_schema.description,
-                            schema_definition=config.response_schema.json_schema.model_dump(
-                                exclude_none=True
+                            schema_definition=json_schema_dump(
+                                config.response_schema.json_schema
                             ),
                             strict=config.response_schema.strict,
                         ),

@@ -1569,6 +1569,28 @@ def test_resolve_target_server_none_running_exits(
     assert "No running inspect processes found" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["task", "list"],
+        ["process", "list"],
+        ["process", "release"],
+        ["process", "anomalies"],
+    ],
+)
+def test_ctl_without_unix_sockets_says_why_nothing_is_listed(
+    monkeypatch: pytest.MonkeyPatch, command: list[str]
+) -> None:
+    monkeypatch.setattr("inspect_ai._cli.ctl._http.list_discovered_servers", lambda: [])
+    monkeypatch.setattr("inspect_ai._control.discovery.has_unix_sockets", lambda: False)
+
+    result = cli_runner().invoke(ctl_command, command)
+
+    output = " ".join(result.output.split())
+    assert "not available on native Windows" in output
+    assert "--ctl-server=keep" not in output
+
+
 # --- read timeout / retry behavior (issue #14) -----------------------------
 
 

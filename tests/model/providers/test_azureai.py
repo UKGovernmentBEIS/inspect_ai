@@ -722,7 +722,15 @@ _REAL_REPLY_CHUNK = {
 
 
 @pytest.fixture
-def azureai_server() -> Iterator[tuple[str, list[tuple[int, str, str]]]]:
+def azureai_requests() -> list[dict[str, Any]]:
+    """The request bodies `azureai_server` received, in order."""
+    return []
+
+
+@pytest.fixture
+def azureai_server(
+    azureai_requests: list[dict[str, Any]],
+) -> Iterator[tuple[str, list[tuple[int, str, str]]]]:
     """A local endpoint that answers from a script of (status, served_by, body).
 
     `body` is "whole", "cut" (the connection closes part-way through it) or
@@ -736,6 +744,7 @@ def azureai_server() -> Iterator[tuple[str, list[tuple[int, str, str]]]]:
 
         def do_POST(self) -> None:
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            azureai_requests.append(request)
             status, served_by, body_kind = script.pop(0)
             if status != 200:
                 content_type = "application/json"
@@ -876,3 +885,37 @@ async def test_azureai_real_client_cancelled_reading_a_body_keeps_the_headers(
 
     assert headers.latest is not None
     assert headers.latest["x-served-by"] == "gateway"
+
+
+@skip_if_trio
+@pytest.mark.parametrize(
+    "model_name,token_param",
+    [
+        ("gpt-5", "max_completion_tokens"),
+        ("o3", "max_completion_tokens"),
+        ("Llama-3.3-70B-Instruct", "max_tokens"),
+    ],
+)
+async def test_azureai_real_client_sends_max_tokens_in_the_request_body(
+    azureai_server: tuple[str, list[tuple[int, str, str]]],
+    azureai_requests: list[dict[str, Any]],
+    model_name: str,
+    token_param: str,
+) -> None:
+    from inspect_ai.model import ChatMessageUser
+
+    base_url, script = azureai_server
+    script.append((200, "gateway", "whole"))
+    api = AzureAIAPI(
+        model_name=model_name, base_url=base_url, api_key="test", extra_arg="kept"
+    )
+
+    await api.generate(
+        [ChatMessageUser(content="hello")], [], "auto", GenerateConfig(max_tokens=5)
+    )
+
+    [body] = azureai_requests
+    assert body[token_param] == 5
+    other_param = ({"max_tokens", "max_completion_tokens"} - {token_param}).pop()
+    assert other_param not in body
+    assert body["extra_arg"] == "kept"

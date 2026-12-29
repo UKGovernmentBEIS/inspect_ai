@@ -52,6 +52,7 @@ from acp.schema import (
     UserMessageChunk,
 )
 
+from inspect_ai._sentinel._scope import adds_no_turn
 from inspect_ai._util.content import (
     ContentAudio,
     ContentDocument,
@@ -619,6 +620,12 @@ def _map_model_event(
     seen_tool_call_ids: set[str],
     bridge: _BridgeToolState,
 ) -> Iterator[SessionNotification]:
+    # A call that adds no turn (a native compaction request) is not an
+    # assistant message, pending or complete. Its event has no message from
+    # its first emission; one whose pending marker did go out still gets
+    # its completion below.
+    if adds_no_turn(event) and event.uuid not in seen_pending_event_ids:
+        return
     # Emit any system / user messages that landed since the previous
     # turn BEFORE the assistant chunks. Both pending and completed
     # phases run this; per-id dedup keeps the second a no-op. Doing

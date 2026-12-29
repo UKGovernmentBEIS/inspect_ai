@@ -123,7 +123,7 @@ from inspect_ai.tool._tools._web_search._web_search import (
     _normalize_config,
 )
 from inspect_ai.util._json import JSONSchema
-from inspect_ai.util._limit import LimitExceededError
+from inspect_ai.util._limit import LimitExceededError, first_or_combined_limit
 from inspect_ai.util._span import current_agent_span_id, current_span_id
 
 if TYPE_CHECKING:
@@ -248,8 +248,9 @@ _ANNOTATIVE_SCHEMA_KEYWORDS = frozenset(
 def _unmodelled_schema_keywords(schema: Any) -> set[str]:
     """Collect keywords in a client schema that `JSONSchema` does not model.
 
-    `JSONSchema` is a pydantic model with the default `extra="ignore"`, so any
-    keyword it lacks a field for is dropped on validation rather than rejected.
+    `JSONSchema` keeps a keyword it lacks a field for as an extra field rather
+    than rejecting it, and `json_schema_dump` leaves extra fields out unless
+    asked, so the keyword is dropped from what most providers send.
     Walks the nested schema positions `JSONSchema` itself models; keys under
     `properties` are client-chosen property names rather than keywords, so only
     their values are inspected. Purely annotative keywords are not reported --
@@ -494,7 +495,8 @@ async def _apply_response_filter(
     Exceptions are classified after unwrapping by hand, not with `inner_exception`,
     which follows `__context__` and can pick the exception already being handled.
     A group of only limits, terminations and refusals (e.g. concurrent judges
-    through `collect()`) counts as its first. A group mixing them with any other
+    through `collect()`) counts as its first leaf, or as the combined error of
+    its limits when that leaf is a limit. A group mixing them with any other
     exception is a filter failure. Single-exception groups are unwrapped first only
     so that the `ResponseFilterError` message names the underlying exception.
 
@@ -522,9 +524,7 @@ async def _apply_response_filter(
         if isinstance(inner, ExceptionGroup):
             control, rest = inner.split(control_flow)
             if control is not None and rest is None:
-                inner = control
-                while isinstance(inner, ExceptionGroup):
-                    inner = inner.exceptions[0]
+                inner = cast(Exception, first_or_combined_limit(inner))
         if isinstance(inner, control_flow):
             raise_unwrapped(ex, inner)
         raise ResponseFilterError(f"{type(inner).__name__}: {inner}") from ex
@@ -792,6 +792,7 @@ _CLIENT_NEUTRAL_CONFIG_FIELDS = frozenset(
         "reasoning_history",
         # Inspect's own retries, timeouts and concurrency, never sent
         "max_retries",
+        "max_transient_retries",
         "timeout",
         "attempt_timeout",
         "stream_idle_timeout",
@@ -1245,6 +1246,25 @@ def withhold_client_request_settings(
             "set it with GenerateConfig extra_body or a provider model arg",
         )
     if not config.extra_body:
+        config.extra_body = None
+
+
+def drop_client_extra_body_for_google(model: Model, config: GenerateConfig) -> None:
+    """Drop foreign dialect `extra_body` fields before calling a Google model.
+
+    Non-Google bridge dialects copy dialect-specific client fields (such as
+    `metadata` or `prompt_cache_key`) into `config.extra_body`. Because the
+    Google provider forwards `extra_body` into `GenerateContentRequest`, those
+    fields fail with HTTP 400. Clearing them before `resolve_generate_config()`
+    preserves any `extra_body` configured by the eval.
+    """
+    if config.extra_body is None:
+        return
+    try:
+        from inspect_ai.model._providers.google import GoogleGenAIAPI
+    except Exception:
+        return
+    if isinstance(model.api, GoogleGenAIAPI):
         config.extra_body = None
 
 

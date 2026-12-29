@@ -25,6 +25,7 @@ from inspect_ai.log._recorders.eval import (
     SUMMARY_DIR,
     LogStart,
     _read_config_updates_async,
+    _read_header_member_json,
 )
 from inspect_ai.log._resolve import rebind_sample_timelines, resolve_sample_events_data
 
@@ -79,13 +80,13 @@ async def read_crashed_eval_log(location: str) -> CrashedEvalLog:
             (it completed) or is invalid (no start.json).
     """
     async with AsyncFilesystem() as fs:
-        reader = AsyncZipReader(fs, location)
+        reader = AsyncZipReader(fs, location, verify_crc=True)
         cd = await reader.entries()
         entry_names = {e.filename for e in cd.entries}
 
         header: EvalLog | None = None
         if HEADER_JSON in entry_names:
-            data = await _read_member_json(reader, HEADER_JSON)
+            data = await _read_header_member_json(reader, HEADER_JSON)
             if not isinstance(data, dict):
                 raise ValueError(f"Log is invalid ({HEADER_JSON} is not a JSON object)")
             if data.get("status") != "started":
@@ -102,7 +103,7 @@ async def read_crashed_eval_log(location: str) -> CrashedEvalLog:
 
         # Read start data
         start = LogStart.model_validate(
-            await _read_member_json(reader, start_path),
+            await _read_header_member_json(reader, start_path),
             context=get_deserializing_context(),
         )
 

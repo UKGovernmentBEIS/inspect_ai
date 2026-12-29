@@ -1784,3 +1784,32 @@ def test_conversations_sharing_an_output_add_its_rows_once(
 
     small, large = added(100), added(200)
     assert large <= 2.2 * small + 10, (small, large)
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_a_failed_compaction_does_not_settle_the_call_before_it(failed: bool) -> None:
+    # a summary compaction makes the call before it the summarizer when the
+    # next input holds its output; a failed one left the conversation as it was
+    from inspect_ai.event import CompactionEvent, SpanBeginEvent, SpanEndEvent
+    from inspect_ai.model import ChatMessageSystem, ChatMessageUser
+
+    system, go = ChatMessageSystem(content="main"), ChatMessageUser(content="Go.")
+    first = _assistant("Working on it.")
+    events: list[Any] = [
+        SpanBeginEvent(id="main", name="main", type="agent"),
+        _model("m1", "main", [system, go], first),
+        CompactionEvent(
+            span_id="main",
+            type="summary",
+            metadata={"error": "provider failed"} if failed else None,
+        ),
+        _model(
+            "m2",
+            "main",
+            [system, go, first, ChatMessageUser(content="continue")],
+            _assistant("done"),
+        ),
+        SpanEndEvent(id="main"),
+    ]
+    root = _timeline_build(events, continuity=True).root
+    assert _utility(root) == ([] if failed else ["m1"])

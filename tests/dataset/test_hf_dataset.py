@@ -428,6 +428,41 @@ def test_hf_dataset_limit(limit, expected, tmp_path, monkeypatch) -> None:
     assert len(dataset) == expected
 
 
+def test_hf_dataset_limit_exceeds_length(tmp_path, monkeypatch) -> None:
+    records = [
+        {"input": "a", "target": "1"},
+        {"input": "b", "target": "2"},
+        {"input": "c", "target": "3"},
+    ]
+
+    def fake_load_dataset(*_a, **_k):
+        return _FakeHFDataset(records)
+
+    _install_fake_datasets_full(
+        monkeypatch, tmp_path, fake_load_dataset, lambda *_a, **_k: None
+    )
+
+    from inspect_ai.dataset import hf_dataset
+
+    for limit, expected in [(100, 3), (3, 3), (2, 2), (0, 0)]:
+        ds = hf_dataset(
+            path="org/ds", split="test", limit=limit, cached=False, retry=False
+        )
+        assert len(ds) == expected
+
+    shuffled = hf_dataset(
+        path="org/ds",
+        split="test",
+        limit=100,
+        shuffle=True,
+        seed=0,
+        auto_id=True,
+        cached=False,
+        retry=False,
+    )
+    assert len(shuffled) == 3
+
+
 def test_hf_dataset_preserves_checkpoint_default_mapping(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

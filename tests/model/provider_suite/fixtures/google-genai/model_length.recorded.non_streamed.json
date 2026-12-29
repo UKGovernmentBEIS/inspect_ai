@@ -1,0 +1,24 @@
+{
+  "wire": "google-genai",
+  "case": "model_length",
+  "mode": "non_streamed",
+  "source": {
+    "kind": "recorded",
+    "date": "2026-12-04",
+    "model": "gemini-3.8-flash",
+    "sdk_version": "google-genai 3.6.1"
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json; charset=UTF-8"
+    },
+    "body": {
+      "error": {
+        "code": 400,
+        "message": "The input token count exceeds the maximum number of tokens allowed (1048576).",
+        "status": "INVALID_ARGUMENT"
+      }
+    }
+  }
+}

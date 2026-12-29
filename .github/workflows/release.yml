@@ -58,7 +58,7 @@ jobs:
     steps:
       - id: release
         if: ${{ !inputs.tag }}
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        uses: googleapis/release-please-action@551209b7dd10cb61b2fbcdce28aa097d1e689759 # v5.0.3
         with:
           # No release-type input: with a manifest it would override the
           # config file's package options.
@@ -133,16 +133,68 @@ jobs:
           python3 .github/scripts/release_workflow.py --repo "$GITHUB_REPOSITORY" \
             check-latest-published --run-id "$GITHUB_RUN_ID"
 
+  # The wheel ships the committed viewer bundle, so this job builds the viewer
+  # from the pinned ts-mono commit and fails unless the bundle is that build.
+  # That build runs npm code, so it has a job of its own: the build job below
+  # takes only this job's result and the commit it checked.
+  viewer:
+    name: Check viewer bundle
+    needs: release-please
+    if: needs.release-please.outputs.tag != ''
+    runs-on: ubuntu-latest
+    # No cache: a pull request could have written one, and a restored package
+    # store could make the build emit the committed bundle.
+    cache-mode: none
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      tag-commit: ${{ steps.tag.outputs.commit }}
+      commit: ${{ steps.check.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.release-please.outputs.tag }}
+          submodules: true
+          persist-credentials: false
+
+      # Both jobs check the tag out by name. The build job builds only this
+      # commit, so a tag moved after this job read it is not built. Recorded
+      # here, before any step from the tag runs and whether or not the tag has
+      # the check.
+      - name: Record the tag's commit
+        id: tag
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # The tag's own check, as the build job runs the tag's own build-dist. A
+      # recovery run for a tag older than the check has neither: this step is
+      # skipped and that tag's build-dist asks for no checked commit. A
+      # build-dist that has the check fails without one.
+      - id: check
+        if: hashFiles('.github/actions/check-viewer-dist/action.yml') != ''
+        uses: ./.github/actions/check-viewer-dist
+
+      - name: Report a tag without the check
+        if: steps.check.conclusion == 'skipped'
+        env:
+          TAG: ${{ needs.release-please.outputs.tag }}
+        run: echo "::notice::Viewer bundle check skipped; release $TAG predates it."
+
   # The build and publish jobs match publish.yml's: the build holds no
   # id-token, and both use the shared build-dist and publish-dist actions.
+  # The PyPI release script and the npm build use the commit this job checked,
+  # and PyPI verifies the distributions against the digests it records.
   build:
     name: Build and verify
-    needs: release-please
+    needs: [release-please, viewer]
     if: needs.release-please.outputs.tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
+      digests: ${{ steps.digests.outputs.digests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -152,19 +204,42 @@ jobs:
           submodules: true
           persist-credentials: false
 
+      # The last check is made here, not left to the tag's build-dist: a tag
+      # moved to a commit from before the viewer check has a build-dist that
+      # does not compare commits.
       - name: Check release tag
+        id: tag
         env:
           TAG: ${{ needs.release-please.outputs.tag }}
+          VIEWER_TAG_COMMIT: ${{ needs.viewer.outputs.tag-commit }}
         run: |
           fail() { echo "::error::$1"; exit 1; }
           [[ "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
             fail "Tag '$TAG' is not a release version (X.Y.Z)"
           git merge-base --is-ancestor HEAD origin/main ||
             fail "Tag $TAG is not on main"
+          COMMIT=$(git rev-parse HEAD)
+          [ "$COMMIT" = "$VIEWER_TAG_COMMIT" ] ||
+            fail "Tag $TAG is at $COMMIT, but the viewer job read it at '$VIEWER_TAG_COMMIT'"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
 
       - uses: ./.github/actions/build-dist
         with:
           version: ${{ needs.release-please.outputs.tag }}
+          viewer-commit: ${{ needs.viewer.outputs.commit }}
+
+      # A step of the workflow, not of the tag's build-dist, so a recovery run
+      # of an older tag records them too. publish-dist refuses any other files.
+      - name: Record distribution digests
+        id: digests
+        run: |
+          set -o pipefail
+          DIGESTS=$(cd dist && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum --)
+          {
+            echo "digests<<DIGESTS_EOF"
+            echo "$DIGESTS"
+            echo "DIGESTS_EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -186,9 +261,19 @@ jobs:
       name: pypi
       url: https://pypi.org/p/inspect-ai
     steps:
+      # An empty ref would check out the run's own commit instead.
+      - name: Check the release commit
+        env:
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] ||
+            { echo "::error::No release commit from the build job (got '$COMMIT')"; exit 1; }
+
+      # The commit the build job checked and built, not the tag: a tag moved
+      # after the build is never checked out here.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ needs.release-please.outputs.tag }}
+          ref: ${{ needs.build.outputs.commit }}
           sparse-checkout: |
             .github/actions
             scripts
@@ -207,6 +292,7 @@ jobs:
         uses: ./.ci/.github/actions/publish-dist
         with:
           version: ${{ needs.release-please.outputs.tag }}
+          digests: ${{ needs.build.outputs.digests }}
 
       # A Docker action, so it runs here rather than inside publish-dist.
       - name: Publish to PyPI
@@ -224,14 +310,15 @@ jobs:
     timeout-minutes: 5
     permissions: {}
     steps:
-      - uses: meridianlabs-ai/actions/slack-approval-ping@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main, 2026-11-02
+      - uses: meridianlabs-ai/actions/slack-approval-ping@3600437e862510966101566e3d02213d6f7e7fc7 # main, 2026-11-02
         with:
           webhook: ${{ secrets.SLACK_APPROVALS_WEBHOOK_URL }}
           approvers: "jjallaire dragonstyle epatey"
           message: ":rocket: *${{ github.repository }}* ${{ needs.release-please.outputs.tag }} — PyPI and npm publish *awaiting approval*."
           run-url: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
-  # Waits for the build so npm never gets a version that failed the PyPI gates.
+  # Waits for the build so npm never gets a version that failed the PyPI gates,
+  # and builds the commit the build job checked.
   publish-npm:
     name: Publish to npm
     needs: [release-please, build]
@@ -241,6 +328,7 @@ jobs:
     uses: ./.github/workflows/npm-publish.yml
     with:
       tag: ${{ needs.release-please.outputs.tag }}
+      commit: ${{ needs.build.outputs.commit }}
 
   # Announces the release in Slack once PyPI publishing succeeds, as
   # inspect_flow and inspect_swarm do. A re-run after PyPI already has the
@@ -273,7 +361,7 @@ jobs:
             echo "$delimiter"
           } >> "$GITHUB_OUTPUT"
 
-      - uses: meridianlabs-ai/actions/slack-release-announce@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main, 2026-11-02
+      - uses: meridianlabs-ai/actions/slack-release-announce@3600437e862510966101566e3d02213d6f7e7fc7 # main, 2026-11-02
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_URL }}
           title: ":rocket: inspect-ai ${{ needs.release-please.outputs.tag }} released"
@@ -317,7 +405,7 @@ jobs:
       contents: read
       pages: write
       id-token: write
-    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@509ef31bae2c635c9ae051b2b61c984756bfbfd6 # main, 2026-11-18
+    uses: meridianlabs-ai/actions/.github/workflows/publish-docs.yml@3600437e862510966101566e3d02213d6f7e7fc7 # main, 2026-11-18
     with:
       tag: ${{ needs.release-please.outputs.tag }}
       python-version: "3.11"

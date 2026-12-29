@@ -99,11 +99,13 @@ from inspect_ai.model._openai_responses import (
     TOOL_SEARCH_OPTIONS_MARKER,
     assistant_internal,
     code_interpreter_to_tool_use,
+    compaction_from_item,
     content_from_response_input_content_param,
     is_additional_tools,
     is_agent_message,
     is_assistant_message_param,
     is_code_interpreter_tool_param,
+    is_compaction_item,
     is_computer_call_output,
     is_computer_tool_param,
     is_custom_tool_call_output,
@@ -181,6 +183,7 @@ from .util import (
     client_request_string,
     client_response_schema,
     client_tool_options,
+    drop_client_extra_body_for_google,
     eval_tool_options,
     narrow_to_false,
     relax_tool_choice_for_withheld,
@@ -378,6 +381,7 @@ async def inspect_responses_api_request_impl(
         bridge, config, _eval_request_settings(model, has_computer_use)
     )
     validate_client_config(config)
+    drop_client_extra_body_for_google(model, config)
     config.extra_headers = headers
     if config.system_message:
         messages.insert(0, ChatMessageSystem(content=config.system_message))
@@ -1119,6 +1123,7 @@ def messages_from_responses_input(
     model_name: str | None = None,
     *,
     output_items: Mapping[str, ResponseInputItemParam] | None = None,
+    read_compactions: bool = False,
 ) -> list[ChatMessage]:
     # enture input is a list
     if isinstance(input, str):
@@ -1438,6 +1443,8 @@ def messages_from_responses_input(
                     ]
                 )
             )
+        elif read_compactions and is_compaction_item(item):
+            messages.append(ChatMessageUser(content=[compaction_from_item(item)]))
         elif is_response_input_message(item):
             # normalize item content
             item_content: list[ResponseInputContentParam] = (

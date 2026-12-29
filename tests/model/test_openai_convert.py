@@ -1,5 +1,6 @@
 """Tests for OpenAI model API conversion functions."""
 
+import pytest
 from openai.types.chat import (
     ChatCompletion,
     ChatCompletionMessage,
@@ -166,6 +167,51 @@ async def test_chat_completion_openrouter_reasoning_details() -> None:
     assert result.content[0].signature is not None
     assert isinstance(result.content[1], ContentText)
     assert result.content[1].text == "Final answer"
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["<think>The answer is Paris.</think>", "<think>The answer is Paris.</think>\n\n"],
+)
+def test_chat_message_assistant_from_openai_think_only(content: str) -> None:
+    message = ChatCompletionMessage(role="assistant", content=content)
+
+    result = chat_message_assistant_from_openai("model", message, [])
+
+    assert isinstance(result.content, list)
+    assert isinstance(result.content[0], ContentReasoning)
+    assert result.content[0].reasoning == "The answer is Paris."
+    assert isinstance(result.content[1], ContentText)
+    assert result.content[1].text == ""
+    assert result.text == ""
+
+
+def test_chat_message_assistant_from_openai_think_then_text() -> None:
+    message = ChatCompletionMessage(
+        role="assistant", content="<think>Capital of France.</think>\n\nParis"
+    )
+
+    result = chat_message_assistant_from_openai("model", message, [])
+
+    assert isinstance(result.content, list)
+    assert isinstance(result.content[0], ContentReasoning)
+    assert result.content[0].reasoning == "Capital of France."
+    assert isinstance(result.content[1], ContentText)
+    assert result.content[1].text == "Paris"
+
+
+def test_chat_message_assistant_from_openai_think_only_refusal() -> None:
+    message = ChatCompletionMessage(
+        role="assistant", content="<think>r</think>", refusal="I can't help"
+    )
+
+    result = chat_message_assistant_from_openai("model", message, [])
+
+    assert isinstance(result.content, list)
+    assert isinstance(result.content[0], ContentReasoning)
+    assert isinstance(result.content[1], ContentText)
+    assert result.content[1].text == "I can't help"
+    assert result.content[1].refusal is True
 
 
 async def test_model_output_from_openai_dict_input() -> None:

@@ -142,6 +142,18 @@ class TestGetModelInfo:
         assert info.knowledge_cutoff_date == knowledge_cutoff
         assert info.release_date == date(2026, 11, 17)
 
+    def test_gpt_6_3_astra_model_info(self) -> None:
+        info = get_model_info("openai/gpt-6.3-astra")
+        assert info is not None
+        assert info.model == "GPT-6.3 Astra"
+        assert info.context_length == 1050000
+        assert info.output_tokens == 128000
+        assert info.input_tokens == 922000
+        assert info.reasoning is True
+        assert info.reasoning_effort_default == "medium"
+        assert info.knowledge_cutoff_date == date(2026, 5, 18)
+        assert info.release_date == date(2026, 12, 11)
+
     def test_known_kimi_model(self):
         """Test lookup of a known Moonshot AI Kimi model."""
         info = get_model_info("moonshotai/kimi-k3")
@@ -164,10 +176,11 @@ class TestGetModelInfo:
         [
             ("kimi-k3.1-pro", "Kimi K3.1 Pro"),
             ("kimi-k3.1-pro-highspeed", "Kimi K3.1 Pro Highspeed"),
+            ("kimi-k3.2-flash", "Kimi K3.2 Flash"),
         ],
     )
-    def test_known_kimi_k3_1_pro_models(self, model, display_name):
-        """Test lookup of Kimi K3.1 Pro and its highspeed variant."""
+    def test_known_kimi_k3_series_models(self, model, display_name):
+        """Later K3-series models resolve to their own entry, not Kimi K3."""
         info = get_model_info(f"moonshot/{model}")
         assert info is not None
         assert info.organization == "Moonshot AI"
@@ -192,6 +205,24 @@ class TestGetModelInfo:
         assert info.organization == "Mistral"
         assert info.model == "Mistral Large 4"
         assert info.context_length == 1048576
+
+    @pytest.mark.parametrize(
+        "model,display_name",
+        [
+            ("mistral-5-flash", "Mistral 5 Flash"),
+            ("mistral-5-0-flash", "Mistral 5 Flash"),
+            ("mistral-5-nano", "Mistral 5 Nano"),
+            ("mistral-5-0-nano", "Mistral 5 Nano"),
+        ],
+    )
+    def test_known_mistral_5_model(self, model, display_name):
+        """Test lookup of the Mistral 5 models and their aliases."""
+        info = get_model_info(f"mistral/{model}")
+        assert info is not None
+        assert info.model == display_name
+        assert info.context_length == 1048576
+        assert info.output_tokens == 262144
+        assert info.reasoning_effort_default == "high"
 
     def test_known_deepseek_v4_model(self):
         """Test lookup of a known DeepSeek V4 model."""
@@ -743,6 +774,43 @@ class TestGetModelInputTokens:
         assert bedrock_info is not None
         assert bedrock_info.snapshot == "20260928"
 
+    def test_claude_opus_5_6(self):
+        """Test that Claude Opus 5.6 reports 1MM input tokens."""
+        model = get_model("anthropic/claude-opus-5-6")
+        tokens = get_model_input_tokens(model)
+        assert tokens == 1_000_000
+        # distinguishes the explicit entry from a fuzzy match of opus-5-5
+        info = get_model_info("anthropic/claude-opus-5-6")
+        assert info is not None
+        assert info.snapshot == "20261221"
+        assert str(info.release_date) == "2026-12-21"
+        assert str(info.knowledge_cutoff_date) == "2026-10-01"
+        assert info.output_tokens == 128_000
+        assert info.reasoning_effort_default == "medium"
+        # the Bedrock id resolves to the same entry via its alias
+        bedrock_info = get_model_info("bedrock/anthropic.claude-opus-5-6")
+        assert bedrock_info is not None
+        assert bedrock_info.snapshot == "20261221"
+
+    def test_claude_sonnet_5_6(self):
+        """Test that Claude Sonnet 5.6 reports 1MM input tokens."""
+        model = get_model("anthropic/claude-sonnet-5-6")
+        tokens = get_model_input_tokens(model)
+        assert tokens == 1_000_000
+        # distinguishes the explicit entry from a fuzzy match of sonnet-5-5
+        info = get_model_info("anthropic/claude-sonnet-5-6")
+        assert info is not None
+        assert info.snapshot == "20261221"
+        assert str(info.release_date) == "2026-12-21"
+        assert str(info.knowledge_cutoff_date) == "2026-10-01"
+        assert info.output_tokens == 128_000
+        # unlike Sonnet 5.5, whose default is `high`
+        assert info.reasoning_effort_default == "medium"
+        # the Bedrock id resolves to the same entry via its alias
+        bedrock_info = get_model_info("bedrock/anthropic.claude-sonnet-5-6")
+        assert bedrock_info is not None
+        assert bedrock_info.snapshot == "20261221"
+
     def test_claude_haiku_5_5(self):
         """Test that Claude Haiku 5.5 reports 1MM input tokens."""
         model = get_model("anthropic/claude-haiku-5-5")
@@ -905,19 +973,52 @@ class TestGetModelInputTokens:
         assert info.reasoning is True
         assert info.reasoning_effort_default == "high"
 
+    @pytest.mark.parametrize(
+        "model_name", ["google/gemini-helium", "google/gemini-4-helium"]
+    )
+    def test_gemini_helium(self, model_name: str) -> None:
+        """Gemini Helium (and gemini-4-helium alias) resolves to its own entry."""
+        model = get_model(model_name, api_key="test-key")
+        assert get_model_input_tokens(model) == 1_048_576
+        info = get_model_info(model_name)
+        assert info is not None
+        assert info.model == "Gemini Helium"
+        assert str(info.release_date) == "2026-12-18"
+        assert str(info.knowledge_cutoff_date) == "2026-03-01"
+        assert info.output_tokens == 65_536
+        assert info.reasoning is True
+        assert info.reasoning_effort_default == "high"
+
     def test_claude_latest_defaults_to_1m(self):
-        """An unknown/future Claude model (is_claude_latest) assumes the 1M frontier."""
-        # Use a hypothetical future model name that triggers is_claude_latest()
+        """An unknown/future Claude model assumes the 1M frontier."""
+        # A hypothetical future model name, which the capability table doesn't list
         model = get_model("anthropic/claude-sonnet-4-9")
         tokens = get_model_input_tokens(model)
         assert tokens == 1_000_000
+
+    @pytest.mark.parametrize(
+        "model_name,expected",
+        [
+            ("claude-opus-4.8", 1_000_000),
+            ("claude-sonnet-4.6", 1_000_000),
+            ("claude-sonnet-4.5", 200_000),
+            ("claude-4-sonnet-20250514", 200_000),
+            ("claude-3.7-sonnet", 200_000),
+        ],
+    )
+    def test_dotted_and_version_first_claude_names_have_their_window(
+        self, model_name: str, expected: int
+    ) -> None:
+        """A gateway spelling of a release has that release's context window."""
+        model = get_model(f"anthropic/{model_name}")
+        assert get_model_input_tokens(model) == expected
 
     def test_unregistered_claude_5_defaults_to_1m(self):
         """Unregistered Claude 5 variants assume the 1M frontier.
 
         Claude 5 detection matches any ``claude-*-5``, so a tier-named
         ``claude-opus-5-0`` or a new codename ``claude-saga-5`` is classified as
-        Claude 5 (is_claude_5) even though it is not in the database. The
+        Claude 5 even though it is not in the database. The
         input_tokens_name() fallback must still resolve such names to 1M rather
         than missing the database lookup entirely.
         """

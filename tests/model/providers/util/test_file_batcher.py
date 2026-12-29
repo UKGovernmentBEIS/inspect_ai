@@ -142,3 +142,22 @@ def test_openai_batch_non_numeric_error_code() -> None:
     assert isinstance(result, RuntimeError)
     assert "batch_expired" in str(result)
     assert "expired" in str(result)
+
+
+def test_openai_batch_line_merges_extra_body_into_body() -> None:
+    batcher = OpenAIBatcher(
+        AsyncOpenAI(api_key="test"), BatchConfig(), _retry_config(), _Result
+    )
+    send, receive = anyio.create_memory_object_stream[_Result | Exception](1)
+    request = BatchRequest[_Result](
+        request={"model": "gpt-4o", "input": "hi", "extra_body": {"custom": 1}},
+        result_stream=send,
+    )
+    try:
+        line = batcher._jsonl_line_for_request(request, "req")
+    finally:
+        send.close()
+        receive.close()
+    assert line["body"] == {"model": "gpt-4o", "input": "hi", "custom": 1}
+    # the request is left as is, for a retried submission
+    assert request.request["extra_body"] == {"custom": 1}

@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Literal, NoReturn
 import click
 from click.core import ParameterSource
 
-from inspect_ai._control.discovery import discovery_dir
+from inspect_ai._control.discovery import discovery_dir, unavailable_reason
 
 from ._failure import _fail
 from ._render import _echo
@@ -427,6 +427,13 @@ def _echo_no_running_evals() -> None:
     root = _log_dir_root()
     if root is not None:
         _echo(f"No eval logs found in {root}.")
+        return
+    if reason := unavailable_reason():
+        _echo(
+            f"{reason}\n"
+            "To read a run from its logs, use `task list` or the sample reads "
+            "with `--log-dir DIR`."
+        )
         return
     _echo(
         f"No running evals found in {discovery_dir()}.\n"

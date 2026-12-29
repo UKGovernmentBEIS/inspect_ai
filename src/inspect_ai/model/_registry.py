@@ -7,7 +7,7 @@ from inspect_ai._util.registry import (
     registry_tag,
 )
 
-from ._model import ModelAPI
+from ._model import ModelAPI, constructing_modelapi
 
 
 def modelapi_register(model_type: type[ModelAPI], name: str) -> type[ModelAPI]:
@@ -53,17 +53,10 @@ def modelapi(name: str) -> Callable[..., type[ModelAPI]]:
             else:
                 model_type = wrapped
 
-            model = model_type(*args, **kwargs)
-            registry_tag(
-                model_type,
-                model,
-                RegistryInfo(
-                    type="modelapi",
-                    name=model_api,
-                ),
-                *args,
-                **kwargs,
-            )
+            info = RegistryInfo(type="modelapi", name=model_api)
+            with constructing_modelapi(model_type, info):
+                model = model_type(*args, **kwargs)
+            registry_tag(model_type, model, info, *args, **kwargs)
             return model
 
         return modelapi_register(cast(type[ModelAPI], model_wrapper), model_api)

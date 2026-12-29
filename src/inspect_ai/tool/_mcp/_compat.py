@@ -40,6 +40,7 @@ from mcp.types import (
     CallToolResult,
     CreateMessageRequestParams,
     CreateMessageResult,
+    ListToolsResult,
 )
 from mcp.types import ImageContent as MCPImageContent
 from mcp.types import Tool as MCPTool
@@ -147,6 +148,11 @@ def tool_input_schema(tool: MCPTool) -> dict[str, Any]:
 def result_is_error(result: CallToolResult) -> bool:
     is_error: bool = getattr(result, "is_error" if MCP_V2 else "isError")
     return is_error
+
+
+def result_next_cursor(result: ListToolsResult) -> str | None:
+    next_cursor: str | None = getattr(result, "next_cursor" if MCP_V2 else "nextCursor")
+    return next_cursor
 
 
 def params_system_prompt(params: CreateMessageRequestParams) -> str | None:

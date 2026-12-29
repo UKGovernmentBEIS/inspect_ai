@@ -2,13 +2,18 @@ import pathlib
 
 import pytest
 import rich
-from test_helpers.utils import skip_if_no_openai
+from rich.prompt import Prompt
+from rich.text import Text
+from test_helpers.utils import skip_if_no_openai, symlink_or_skip
 
+from inspect_ai import Task, eval_async
 from inspect_ai._cli import score as score_cli
 from inspect_ai._cli.score import print_results, score
 from inspect_ai._display import display
 from inspect_ai._display.core.results import sample_coverage_messages
 from inspect_ai._eval.score import ScoreAction, score_async
+from inspect_ai._util.error import PrerequisiteError
+from inspect_ai.dataset import Sample
 from inspect_ai.log import EvalLog, read_eval_log_async, write_eval_log_async
 from inspect_ai.log._edit import (
     MetadataEdit,
@@ -166,9 +171,11 @@ async def test_score_stream_preserves_log_updates(
         action,
         copy,
         samples,
+        tamper_evident_store,
         _log_scorers,
     ):
         assert samples is not None
+        assert tamper_evident_store is None
         return log
 
     monkeypatch.setattr(score_cli, "score_async", fake_score_async)
@@ -282,9 +289,11 @@ async def test_score_stream_flushes_periodically(
         action,
         copy,
         samples,
+        tamper_evident_store,
         _log_scorers,
     ):
         assert samples is not None
+        assert tamper_evident_store is None
         for idx in range(10):
             async with samples(idx):
                 pass
@@ -355,6 +364,56 @@ async def test_score_stream_in_place_failure_leaves_the_log_unchanged(
         await recorders[-1].log_discard(log.eval, keep_destination=True)
 
 
+@pytest.mark.anyio
+@pytest.mark.parametrize("separate_output", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_score_refuses_a_linked_output_before_scoring(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+    separate_output: bool,
+) -> None:
+    log = await read_eval_log_async(str(LOG_SCORED))
+    real = tmp_path / "real.eval"
+    await write_eval_log_async(log, str(real))
+    original = real.read_bytes()
+    # square brackets in the name must survive the message's Rich markup
+    link = tmp_path / "latest[draft].eval"
+    symlink_or_skip(link, real)
+    # the link is the log being scored, or the output for another log
+    log_file = link
+    if separate_output:
+        log_file = tmp_path / "input.eval"
+        await write_eval_log_async(log, str(log_file))
+
+    async def score_async_not_reached(**kwargs: object) -> None:
+        raise AssertionError("scoring ran before the output file was refused")
+
+    monkeypatch.setattr(score_cli, "score_async", score_async_not_reached)
+
+    with pytest.raises(PrerequisiteError) as refused:
+        await score(
+            log_dir="",
+            log_file=str(log_file),
+            action="overwrite",
+            log_level=None,
+            output_file=str(link) if separate_output else None,
+            overwrite=True,
+            scorer="match",
+            s=(),
+            metric=None,
+            stream=stream,
+        )
+
+    assert Text.from_markup(str(refused.value.message)).plain == (
+        f"The output path {link} is a symbolic link."
+    )
+    assert link.is_symlink() and real.read_bytes() == original
+    assert sorted(path.name for path in tmp_path.iterdir()) == sorted(
+        {"latest[draft].eval", "real.eval", log_file.name}
+    )
+
+
 def early_stops(count: int) -> EarlyStoppingSummary:
     return EarlyStoppingSummary(
         manager="test",
@@ -375,6 +434,47 @@ def messages(
         early_stopping=early_stopping,
         score_on_error=score_on_error,
     )
+
+
+@pytest.mark.parametrize("taken", [False, True])
+@pytest.mark.parametrize("in_subdir", [False, True])
+def test_score_suggested_output_file_stays_beside_the_log(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    in_subdir: bool,
+    taken: bool,
+) -> None:
+    """Choosing "create" suggests a file next to the log, not at the root.
+
+    A bare file name (scoring from inside the log directory) has no directory
+    part, and must not get a leading separator.
+    """
+    monkeypatch.chdir(tmp_path)
+    log_dir = pathlib.Path("logs")
+    log_dir.mkdir()
+    log_file = (log_dir / "run.eval") if in_subdir else pathlib.Path("run.eval")
+    log_file.write_text("")
+    if taken:
+        # the "-scored-{count}" fallback must also keep the bare name prefix-free
+        (log_file.parent / "run-scored.eval").write_text("")
+
+    suggested: list[str] = []
+
+    def fake_ask(prompt: str, *args: object, **kwargs: object) -> str:
+        if "default" in kwargs and "choices" not in kwargs:
+            suggested.append(str(kwargs["default"]))
+            return str(kwargs["default"])
+        return "create"
+
+    monkeypatch.setattr(Prompt, "ask", fake_ask)
+
+    output = score_cli._resolve_output_file(
+        log_file.as_posix(), output_file=None, overwrite=False
+    )
+    name = "run-scored-1.eval" if taken else "run-scored.eval"
+    expected = (log_dir / name) if in_subdir else pathlib.Path(name)
+    assert suggested == [pathlib.Path(expected).as_posix()]
+    assert output == pathlib.Path(expected).as_posix()
 
 
 def test_no_messages_when_every_sample_completed() -> None:
@@ -634,3 +734,58 @@ async def test_score_keeps_recorded_score_names_only_when_overwriting(
     else:
         assert isinstance(scorers, list)
         assert len(scorers) == 3
+
+
+@pytest.mark.parametrize(
+    ("scored", "action"),
+    [(True, "overwrite"), (False, "overwrite"), (False, None)],
+    ids=["scored-overwrite", "unscored-overwrite", "unscored-default"],
+)
+@pytest.mark.parametrize("stream", [False, True], ids=["no-stream", "stream"])
+async def test_score_keeps_score_names_of_dict_scored_eval(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scored: bool,
+    action: ScoreAction | None,
+    stream: bool,
+) -> None:
+    """`inspect score` rescoring a dict-scored eval keeps the dict's score names."""
+    task = Task(
+        dataset=[
+            Sample(input="a", target="a", id=1),
+            Sample(input="b", target="b", id=2),
+        ],
+        scorer={"strict": match(location="end"), "loose": match(location="any")},
+    )
+    (log,) = await eval_async(
+        task, model="mockllm/model", log_dir=str(tmp_path / "logs"), score=scored
+    )
+
+    monkeypatch.setattr(score_cli, "init_eval_context", lambda *args, **kwargs: None)
+    monkeypatch.setattr(score_cli, "print_results", lambda *args, **kwargs: None)
+
+    output_file = tmp_path / "rescored.eval"
+    await score(
+        log_dir="",
+        log_file=log.location,
+        action=action,
+        log_level=None,
+        output_file=str(output_file),
+        overwrite=True,
+        scorer=None,
+        s=(),
+        metric=None,
+        stream=stream,
+    )
+
+    rescored = await read_eval_log_async(str(output_file))
+    assert rescored.samples is not None and rescored.results is not None
+    assert rescored.eval.scorers is not None and rescored.reductions is not None
+    for sample in rescored.samples:
+        assert list(sample.scores or {}) == ["strict", "loose"]
+    assert [s.name for s in rescored.results.scores] == ["strict", "loose"]
+    assert [r.scorer for r in rescored.reductions] == ["strict", "loose"]
+    assert [(s.name, s.score_name) for s in rescored.eval.scorers] == [
+        ("match", "strict"),
+        ("match", "loose"),
+    ]

@@ -31,7 +31,7 @@ from inspect_ai.agent._types import (
     AgentSubmit,
 )
 from inspect_ai.dataset import Sample
-from inspect_ai.event import CompactionEvent, ModelEvent
+from inspect_ai.event import CompactionEvent, ModelEvent, ScoreEvent
 from inspect_ai.log import EvalLog, read_eval_log
 from inspect_ai.model import (
     ChatCompletionChoice,
@@ -55,11 +55,13 @@ from inspect_ai.model._compaction.native import CompactionNative
 from inspect_ai.model._compaction.trim import CompactionTrim
 from inspect_ai.scorer import (
     CORRECT,
+    INCORRECT,
     Score,
     Scorer,
     Target,
     accuracy,
     includes,
+    match,
     scorer,
 )
 from inspect_ai.solver import Generate, Solver, TaskState, solver
@@ -122,6 +124,58 @@ AGENT_CONTINUE_MESSAGE = "Please proceed."
 
 AGENT_SUBMIT_TOOL_NAME = "agent_submit"
 AGENT_SUBMIT_TOOL_DESCRIPTION = "Submit an answer."
+
+
+@pytest.mark.parametrize(
+    ("message_limit", "parallel", "answer", "attempts", "expected_limit"),
+    [
+        pytest.param(5, False, "42", 1, "message", id="single-submit"),
+        pytest.param(6, True, "42", 1, "message", id="parallel-submit"),
+        pytest.param(5, False, "41", 2, "message", id="incorrect-with-attempts"),
+        pytest.param(6, False, "42", 1, None, id="within-limit"),
+        pytest.param(5, False, None, 1, "message", id="no-submit"),
+    ],
+)
+async def test_react_submit_at_message_limit(
+    message_limit: int,
+    parallel: bool,
+    answer: str | None,
+    attempts: int,
+    expected_limit: str | None,
+) -> None:
+    model_name = "mockllm/model"
+    arguments = {"x": 6, "y": 36}
+    first = ModelOutput.for_tool_call(model_name, "addition", arguments, content="")
+    last = (
+        ModelOutput.for_tool_call(model_name, "addition", arguments, content="working")
+        if answer is None
+        else ModelOutput.for_tool_call(
+            model_name, "submit", {"answer": answer}, content=""
+        )
+    )
+    if parallel:
+        assert last.message.tool_calls is not None
+        last.message.tool_calls.insert(
+            0, ToolCall(id="extra", function="addition", arguments=arguments)
+        )
+    task = Task(
+        dataset=[Sample(input="What is 6 + 36?", target="42")],
+        solver=react(tools=[addition()], attempts=attempts),
+        scorer=match(),
+        message_limit=message_limit,
+    )
+    model = get_model(model_name, custom_outputs=[first, last])
+    log = (await eval_async(task, model=model))[0]
+    assert log.status == "success"
+    assert log.samples
+    sample = log.samples[0]
+    assert (sample.limit.type if sample.limit else None) == expected_limit
+    expected_completion = answer if answer is not None else "working"
+    assert sample.output.completion == expected_completion
+    assert sample.output.message.text == expected_completion
+    assert sample.scores
+    assert sample.scores["match"].value == (CORRECT if answer == "42" else INCORRECT)
+    assert sum(isinstance(event, ScoreEvent) for event in sample.events) == 1
 
 
 def run_react_agent(
@@ -436,6 +490,39 @@ def test_react_agent_retries() -> None:
     assert model_events == 3
 
 
+@scorer(metrics=[accuracy()])
+def abstain() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score | None:
+        return None
+
+    return score
+
+
+def test_react_agent_attempts_when_no_scorer_returns_a_score() -> None:
+    task = Task(
+        dataset=addition_dataset(),
+        solver=react(tools=[addition()], attempts=3),
+        scorer=abstain(),
+    )
+    log = eval(task, mockllm_model_with_submissions(["5", "4", "2"]))[0]
+    assert log.status == "success"
+    assert log.samples
+    model_events = [e for e in log.samples[0].events if e.event == "model"]
+    assert len(model_events) == 1
+
+
+def test_react_agent_attempts_use_first_returned_score() -> None:
+    task = Task(
+        dataset=addition_dataset(),
+        solver=react(tools=[addition()], attempts=3),
+        scorer=[abstain(), includes()],
+    )
+    log = eval(task, mockllm_model_with_submissions(["5", "4", "2"]))[0]
+    assert log.samples
+    model_events = [e for e in log.samples[0].events if e.event == "model"]
+    assert len(model_events) == 3
+
+
 def test_react_agent_retries_with_custom_incorrect_message():
     async def async_custom_incorrect_message(state: AgentState, scores: list[Score]):
         return f"Your response to the input was incorrect: {scores[0].explanation}"
@@ -683,6 +770,23 @@ def test_react_agent_on_continue_func():
         is not None
     )
     assert messages[-1].text == "1"
+
+
+@pytest.mark.parametrize(
+    ("on_continue", "expected_error"),
+    [
+        ("keep going", "Passing a string to on_continue with no submit tool"),
+        (True, "The on_continue function must be async."),
+        (False, "The on_continue function must be async."),
+        (lambda _state: False, "The on_continue function must be async."),
+    ],
+    ids=["str", "true", "false", "sync-fn"],
+)
+def test_react_agent_no_submit_rejects_invalid_on_continue(
+    on_continue: Any, expected_error: str
+) -> None:
+    with pytest.raises(ValueError, match=expected_error):
+        react(submit=False, on_continue=on_continue)
 
 
 def test_react_agent_concatenates():
@@ -1181,7 +1285,7 @@ def test_react_agent_fail_on_refusal_no_retries() -> None:
 
 
 def test_react_agent_fail_on_refusal_no_submit() -> None:
-    """The react_no_submit() loop gets the same retry-then-fail behaviour."""
+    """react(submit=False) gets the same retry-then-fail behavior."""
     task = Task(
         dataset=addition_dataset(),
         solver=react(tools=[addition()], submit=False, retry_refusals=1),

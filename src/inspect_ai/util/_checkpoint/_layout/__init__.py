@@ -16,6 +16,7 @@ from .eval_checkpoints_dir import (
     eval_checkpoints_dir_from_config,
 )
 from .sample_checkpoints_dir import (
+    delete_eval_checkpoints_dir,
     delete_sample_checkpoints_dir,
     sample_checkpoints_dir,
     scan_latest_committed_checkpoint,
@@ -31,6 +32,7 @@ from .sample_checkpoints_dir import (
 # of the import statement.
 
 __all__ = [
+    "delete_eval_checkpoints_dir",
     "delete_sample_checkpoints_dir",
     "eval_checkpoints_dir",
     "eval_checkpoints_dir_from_config",

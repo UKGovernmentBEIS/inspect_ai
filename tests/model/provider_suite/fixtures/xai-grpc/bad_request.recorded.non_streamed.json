@@ -1,0 +1,22 @@
+{
+  "wire": "xai-grpc",
+  "case": "bad_request",
+  "mode": "non_streamed",
+  "source": {
+    "kind": "recorded",
+    "date": "2026-12-07",
+    "model": "grok-4.3",
+    "sdk_version": "xai-sdk 1.21.0"
+  },
+  "response": {
+    "status": 200,
+    "headers": {},
+    "grpc": {
+      "status": "INVALID_ARGUMENT",
+      "details": "Temperature must be less than 2 but temperature = 5",
+      "trailers": {
+        "x-request-id": "7237d668-cdfe-4c61-ba61-e2c6428ff316"
+      }
+    }
+  }
+}

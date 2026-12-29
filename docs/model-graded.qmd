@@ -211,3 +211,5 @@ For more reproducible grading:
 1.  Set `temperature=0`, where the model accepts it, so the grader is as deterministic as the provider allows.
 2.  Set a `seed` where the provider supports it.
 3.  Run multiple `epochs` and inspect grade variance — setting `temperature=0` reduces, but does not always eliminate, run-to-run disagreement.
+
+On some Claude models (such as `claude-fable-5-2` and `claude-mythos-5-2`), the default grading instructions — which ask the grader to write out step-by-step reasoning — can be refused by the safety classifier as `reasoning_extraction`. Refused grader calls return no grade and become `Score.unscored(reason="grader_failed")`, which metrics and reducers exclude rather than counting as incorrect; if refusals concentrate on particular items, aggregate scores shift toward the items that are not refused. See [Fallbacks](fallbacks.qmd#refusals) for how refusal categories are recorded on model outputs.

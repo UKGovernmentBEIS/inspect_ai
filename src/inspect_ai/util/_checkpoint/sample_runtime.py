@@ -115,10 +115,16 @@ def restore_sample_runtime(value: JsonValue | None, *, check: bool) -> None:
     origin, so a later ``_refresh_deadline()`` (a live ``time_limit``
     retune) cannot re-arm the spent budget either.
 
-    Enforcement order matters: the counted checks run before the deadline is
-    armed, so a resume over both a counted budget and the time limit reports
-    the counted limit rather than a time cancellation delivered at the next
-    ``await``.
+    A budget that is already spent raises ``LimitExceededError`` and arms
+    nothing, exactly as ``check=False``: the caller lets the agent restore its
+    state before the sample ends on the limit, so neither the working monitor
+    nor a deadline already in the past may cancel the sample first. The
+    counted limits are checked before working and time, so a resume over
+    several budgets reports a counted one.
+
+    Raises:
+        LimitExceededError: With ``check``, the restored usage already
+            exceeds a token, cost, turn, working or time limit.
     """
     if not isinstance(value, dict):
         return
@@ -127,6 +133,8 @@ def restore_sample_runtime(value: JsonValue | None, *, check: bool) -> None:
 
     from inspect_ai._sentinel._stats import restore_sentinel_stats
     from inspect_ai._util.working import sample_timing
+    from inspect_ai.event._sample_limit import SampleLimitEvent
+    from inspect_ai.log._transcript import transcript
     from inspect_ai.model._model import (
         sample_model_fallbacks_context_var,
         sample_model_usage_context_var,
@@ -134,6 +142,7 @@ def restore_sample_runtime(value: JsonValue | None, *, check: bool) -> None:
     )
     from inspect_ai.model._model_output import ModelUsage
     from inspect_ai.util._limit import (
+        LimitExceededError,
         _CostLimit,
         _TimeLimit,
         _TokenLimit,
@@ -185,11 +194,11 @@ def restore_sample_runtime(value: JsonValue | None, *, check: bool) -> None:
         time_root = None
 
     prior = _prior_attempts(payload)
+    working_root = _tree_root(working_limit_tree)
     if check:
         # `monitor_working_limit` polls the root once a second with no
         # attempt awareness, so seeding a spent working budget would cancel a
         # scoring resume's plan task group before it scores.
-        working_root = _tree_root(working_limit_tree)
         if (
             isinstance(working_root, _WorkingLimit)
             and working_root._start_time is not None
@@ -226,12 +235,32 @@ def restore_sample_runtime(value: JsonValue | None, *, check: bool) -> None:
     )
 
     if check:
-        check_token_limit()
-        check_cost_limit()
-        check_turn_limit()
-        check_working_limit()
-        # Last: arming an already-spent deadline does not raise, it schedules a
-        # cancellation for the next `await`.
+        try:
+            check_token_limit()
+            check_cost_limit()
+            check_turn_limit()
+            check_working_limit()
+            limit = time_root.limit if time_root is not None else None
+            if limit is not None and time_elapsed >= limit:
+                # what `_TimeLimit.__exit__` reports for a deadline that fired
+                message = f"Time limit exceeded. limit: {limit} seconds"
+                transcript()._event(
+                    SampleLimitEvent(type="time", message=message, limit=limit)
+                )
+                raise LimitExceededError(
+                    "time",
+                    value=time_elapsed,
+                    limit=limit,
+                    message=message,
+                    source=time_root,
+                )
+        except LimitExceededError:
+            if isinstance(working_root, _WorkingLimit):
+                working_root._prior_usage = 0.0
+            if time_root is not None:
+                time_root._start_time = anyio.current_time()
+                time_root._prior_elapsed = time_elapsed
+            raise
         if time_root is not None:
             time_root._refresh_deadline()
 

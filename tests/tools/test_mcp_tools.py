@@ -22,7 +22,7 @@ from inspect_ai._util.environ import environ_var
 from inspect_ai._util.exception import TerminateSampleError
 from inspect_ai.agent import react
 from inspect_ai.dataset import MemoryDataset, Sample
-from inspect_ai.model import ChatMessageTool, get_model
+from inspect_ai.model import ChatMessageTool, ContentText, get_model
 from inspect_ai.solver import solver
 from inspect_ai.tool import (
     MCPServer,
@@ -39,6 +39,7 @@ from inspect_ai.util import sandbox
 from inspect_ai.util._limit import LimitExceededError
 
 MCP_TEST_SERVER = str(Path(__file__).parent / "mcp_test_server.py")
+MCP_PAGED_SERVER = str(Path(__file__).parent / "mcp_paged_server.py")
 
 
 def _test_server() -> MCPServer:
@@ -76,6 +77,176 @@ async def test_mcp_filter():
         tools = await filtered.tools()
         tool_names = {ToolDef(t).name for t in tools}
         assert tool_names == {"get_status", "get_info"}
+
+
+def _paged_server() -> MCPServer:
+    return mcp_server_stdio(command=sys.executable, args=[MCP_PAGED_SERVER])
+
+
+def _skip_unless_mcp_v2() -> None:
+    from inspect_ai.tool._mcp._compat import MCP_V2
+
+    if not MCP_V2:
+        pytest.skip("the paged test server uses the mcp 2.x low-level server API")
+
+
+@skip_if_no_mcp_package
+@pytest.mark.parametrize("connected", [True, False])
+async def test_mcp_tools_follow_pagination(connected: bool) -> None:
+    """Tools on every page of `tools/list` are returned, not only the first."""
+    _skip_unless_mcp_v2()
+    server = _paged_server()
+    expected = ["search", "fetch", "delete", "rename"]
+
+    async with contextlib.AsyncExitStack() as stack:
+        if connected:
+            await stack.enter_async_context(mcp_connection(server))
+        assert [ToolDef(t).name for t in await server.tools()] == expected
+        assert [ToolDef(t).name for t in await mcp_tools(server).tools()] == expected
+
+
+@skip_if_no_mcp_package
+async def test_mcp_tool_from_later_page_can_be_called() -> None:
+    _skip_unless_mcp_v2()
+    server = _paged_server()
+    async with mcp_connection(server):
+        tools = await mcp_tools(server, tools=["rename"]).tools()
+        assert [ToolDef(t).name for t in tools] == ["rename"]
+        result = await tools[0]()
+        assert isinstance(result, list)
+        assert isinstance(result[0], ContentText)
+        assert result[0].text == "called rename"
+
+
+def _list_tools_result(names: list[str], next_cursor: str | None) -> Any:
+    from mcp.types import ListToolsResult
+
+    return ListToolsResult.model_validate(
+        {
+            "tools": [
+                {"name": name, "description": name, "inputSchema": {"type": "object"}}
+                for name in names
+            ],
+            "nextCursor": next_cursor,
+        }
+    )
+
+
+class _PagedSession:
+    """Stands in for `ClientSession.list_tools`, recording each requested cursor."""
+
+    def __init__(self, pages: dict[str | None, tuple[list[str], str | None]]) -> None:
+        self.pages = pages
+        self.cursors: list[str | None] = []
+
+    async def list_tools(self, *, params: Any = None) -> Any:
+        cursor = params.cursor if params is not None else None
+        self.cursors.append(cursor)
+        return _list_tools_result(*self.pages[cursor])
+
+
+def _local_session(name: str) -> Any:
+    from inspect_ai.tool._mcp._local import MCPServerLocalSession
+
+    def unused_client() -> Any:
+        raise AssertionError("client should not be invoked in this test")
+
+    return MCPServerLocalSession(unused_client, name=name, events=False)
+
+
+@skip_if_no_mcp_package
+@pytest.mark.parametrize(
+    ("pages", "expected_tools", "expected_cursors"),
+    [
+        ({None: (["a", "b"], None)}, ["a", "b"], [None]),
+        (
+            {None: (["a"], ""), "": (["b"], "c2"), "c2": (["c"], None)},
+            ["a", "b", "c"],
+            [None, "", "c2"],
+        ),
+        (
+            {None: (["a"], "c1"), "c1": ([], "c2"), "c2": (["b"], None)},
+            ["a", "b"],
+            [None, "c1", "c2"],
+        ),
+    ],
+    ids=["single-page", "empty-cursor", "empty-middle-page"],
+)
+async def test_mcp_list_tools_requests_each_cursor_once(
+    pages: dict[str | None, tuple[list[str], str | None]],
+    expected_tools: list[str],
+    expected_cursors: list[str | None],
+) -> None:
+    session = _PagedSession(pages)
+    tools = await _local_session("paged")._list_tools(cast(Any, session))
+    assert [tool.name for tool in tools] == expected_tools
+    assert session.cursors == expected_cursors
+
+
+@skip_if_no_mcp_package
+@pytest.mark.parametrize("cursor", ["c1", ""])
+async def test_mcp_list_tools_stops_on_repeated_cursor(cursor: str) -> None:
+    session = _PagedSession({None: (["a"], cursor), cursor: (["b"], cursor)})
+    with pytest.raises(
+        RuntimeError, match=f"repeated the tools/list cursor {cursor!r}"
+    ):
+        await _local_session("looping")._list_tools(cast(Any, session))
+    assert session.cursors == [None, cursor]
+
+
+@skip_if_no_mcp_package
+def test_mcp_tool_params_resolve_schema_refs() -> None:
+    """Pydantic-model arguments reach the model with their full schema.
+
+    The MCP SDK puts model-typed arguments in `$defs` and refers to them with
+    `$ref`, which `ToolParams` has no fields for.
+    """
+    from mcp.types import Tool as MCPTool
+
+    from inspect_ai.tool._mcp._local import MCPServerLocalSession
+
+    address = {
+        "type": "object",
+        "properties": {"street": {"type": "string"}, "city": {"type": "string"}},
+        "required": ["street", "city"],
+    }
+    session = MCPServerLocalSession(_no_transport_client, name="refs", events=False)
+    tool_def = session._tool_def_from_mcp_tool(
+        MCPTool.model_validate(
+            {
+                "name": "ship",
+                "inputSchema": {
+                    "$defs": {"Address": address},
+                    "type": "object",
+                    "properties": {
+                        "address": {"$ref": "#/$defs/Address"},
+                        "alt": {
+                            "anyOf": [{"$ref": "#/$defs/Address"}, {"type": "null"}],
+                            "default": None,
+                        },
+                        "many": {
+                            "type": "array",
+                            "items": {"$ref": "#/$defs/Address"},
+                        },
+                    },
+                    "required": ["address"],
+                    "title": "shipArguments",
+                },
+            }
+        )
+    )
+
+    params = tool_def.parameters.properties
+    assert params["address"].model_dump(exclude_none=True) == address | {
+        "description": "address"
+    }
+    alt = params["alt"].anyOf
+    assert alt is not None
+    assert alt[0].model_dump(exclude_none=True) == address
+    assert alt[1].type == "null"
+    items = params["many"].items
+    assert items is not None
+    assert items.model_dump(exclude_none=True) == address
 
 
 def _flatten_exc(exc: BaseException) -> list[BaseException]:

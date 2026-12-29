@@ -36,7 +36,7 @@ from inspect_ai._util.httpx import (
     httpx_should_retry,
     log_httpx_retry_attempt,
 )
-from inspect_ai._util.url import url_for_display
+from inspect_ai._util.redact import redact_url
 
 _CHUNK_SIZE = 1 << 20  # 1 MiB
 
@@ -84,7 +84,7 @@ def download(
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = _partial_path(dest)
-    shown_url = url_for_display(url)
+    shown_url = redact_url(url)
 
     @retry(
         wait=wait_exponential_jitter(),

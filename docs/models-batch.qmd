@@ -37,7 +37,7 @@ eval("arc.py", model="openai/gpt-6-luna", batch=True)
 eval("arc.py", model="openai/gpt-6-luna", batch=1000)
 ```
 
-If a provider does not support batch processing the `batch` option is ignored for that provider.
+If a provider does not support batch processing the `batch` option is ignored for that provider. Inspect still refuses `batch` together with `max_transient_retries` for any provider (see [Limiting Retries](models-concurrency.qmd#limiting-retries)).
 
 ## Batch Configuration
 

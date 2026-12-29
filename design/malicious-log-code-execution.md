@@ -375,7 +375,9 @@ log (`eval.scorers[*].name`, or `results.scores[*].name` for logs without
 registry, as score keys are ([above](#score-keys-are-registry-names)), and is
 never imported. `--scorer` goes through `scorer_from_spec()`, so
 `--scorer path.py@name` loads that file, and a bare `--scorer NAME` reaches
-`scorer_from_log_name()` (decision: Ransom, 2026-10-14).
+`scorer_from_log_name()` (decision: Ransom, 2026-10-14). A header scorer
+marked as built from a Hugging Face `eval.yaml` is rebuilt with the Hub rules
+instead, with no task-file fallback ([below](#eval-retry)).
 
 `scorer_from_log_name()` tries `scorer_from_registry()`; when that raises
 `ValueError` (not registered, or a registered factory rejecting the recorded
@@ -426,9 +428,15 @@ builds the log's model roles (see [Not this design](#not-this-design)).
 
 ### `eval-retry`
 
-A retry imports the recorded task file and solver file and uses the model,
-base URL, model args, sandbox, approval, review, sentinel and ACP settings
-from the log, which is its purpose. Its recovery passes `trust_log=True`
+A retry imports the recorded task file and uses the model, base URL, model
+args, sandbox, approval, review, sentinel and ACP settings from the log, which
+is its purpose. From the recorded solver spec (`solver_from_spec()`) it
+creates only a registered `@solver` or `@agent` factory: by name, or, for a
+file-based spec (`file.py` or `file.py@name`), one whose name the imported
+file gives a `@solver` or `@agent` decorator.
+Eval applies the same rule, so it records no other spec, and a retry never
+calls any other function the log names with the log's arguments. The imported
+file's top-level code still runs. A retry's recovery passes `trust_log=True`
 ([above](#callers-inside-inspect)). It prints no record: the retry's new log
 stores the task file, solver, model and base URL, sandbox, sentinel and ACP
 settings it used (decision: Ransom, 2026-10-27).
@@ -437,12 +445,43 @@ A log with no `task_file` whose task name starts with `hf/` is retried by
 downloading `eval.yaml` from the Hugging Face dataset repo the name selects.
 That file chooses the dataset (loaded with `trust=False`, so no dataset script
 runs) and the arguments of the solvers and scorers it names. The names are
-`Literal` allowlists of built-in solvers and scorers, validated before either
-loader sees them, but the loaders still pass them through `parse_spec_str()`,
-so a path in the working directory named exactly like an allowlisted solver or
-scorer shadows it; the repo chooses only the name. The arguments are not
-restricted, so a model dict among them builds a model with a base URL the repo
-chooses.
+`Literal` allowlists of built-in solvers and scorers, created from the
+registry under the name the built-in factory exported by `inspect_ai.solver`
+or `inspect_ai.scorer` registered (never parsed as a path, and never a
+same-name registration from another package; a registration that replaces the
+built-in entry is refused). Each name has an argument schema
+(`HF_SOLVER_ARGS`, `HF_SCORER_ARGS` in `_eval/task/hf.py`): the argument
+names it accepts, each a plain value (string, number, boolean or list of
+strings), checked with Pydantic strict validation. An unknown name or a value
+of the wrong type, or a missing required argument, is refused with a
+`PrerequisiteError` naming the task, the solver or scorer and the argument,
+with control characters, line separators and unpaired surrogates in those
+names escaped. The message is a plain string and prints like any other
+Inspect error.
+The schemas leave out `model` and `model_role`: a model-graded scorer uses the
+eval's grader role or model. When a spec names a grader `model` (which must be
+a valid Unicode string), the argument is dropped with a warning and the scorer is built with
+`ModelRole("grader", required=True)`, so it fails at scoring when no
+`grader` role is bound rather than grading with the evaluated model (decision:
+Ransom, 2026-12-14). `generate` takes only sampling settings, so a spec cannot supply headers,
+header values or routing configuration. A provider can still derive a header from an
+allowed sampling setting, such as Anthropic's output-length beta header from
+`max_tokens` when the eval enables thinking (decision: Ransom, 2026-12-14). The checked arguments are created
+with `create_registry_object(..., allowed_types=frozenset())`, so a model or
+registry dict cannot be built even if a schema admitted a dict, and inside
+`literal_resources()`, so `resource()` returns template arguments as literal
+text instead of reading a file or URL they name. These scorers carry
+`inspect_ai/eval_yaml: true` in their recorded metadata, and `resolve_scorers()`
+rebuilds a scorer so marked with the same rules when a log is scored again,
+keeping a recorded required `grader` role (exactly
+`{"name": "grader", "required": true}`) and refusing any other `model_role`
+(a log cannot use the marker to loosen them). A spec cannot build
+`multi_scorer()` or `cascade()`, so a Hub scorer that the user's own Python
+nests in one is rescored like any other Python scorer (decision: Ransom,
+2026-12-14). Inspect refuses a cached `eval.yaml` larger than 1 MiB before
+parsing it, reading at most one byte past the limit to tell; `hf_hub_download()`
+may still download and cache a larger file. YAML aliases are refused (decision:
+Ransom, 2026-12-11).
 
 ### What the docs say
 
@@ -464,7 +503,10 @@ retry or rescore runs from the original project directory. Resolving against
 the log's location would break every log kept in a `logs/` subdirectory, and
 requiring a user-supplied match adds a flag to every retry for no gain once
 read operations import nothing. Paths are not confined to a project root
-(decision: Ransom, 2026-10-06; see Alternatives considered).
+(decision: Ransom, 2026-10-06; see Alternatives considered). A recorded task
+or solver path can name any file on the machine, including one in an installed
+package, and importing it runs its top-level code, which is why retry and
+score trust the log.
 
 ## Registry names
 
@@ -512,6 +554,11 @@ factory does with ordinary string options.
   reached makes recovery warn and write without results.
 - 2026-10-27: the printed record is limited to `inspect score`; `eval-retry`
   prints none.
+- 2026-12-04: a retry trusts the log only for what it needs to reproduce the
+  recorded eval. A file-based solver spec creates only a registered `@solver`
+  or `@agent` factory the file names with that decorator, never another
+  function the log names;
+  undecorated agent functions are no longer bridged.
 
 ## Alternatives considered
 
@@ -593,6 +640,12 @@ see, by caller (the user docs linked in the Overview cover the fixes):
   names](#score-keys-are-registry-names)). A path-shaped name that is not
   registered under that literal name is no longer imported; it is handled as
   any unregistered name.
+- `--solver file.py` or `file.py@name` (and `eval(solver=SolverSpec(...))`)
+  whose file defines no `@solver` or `@agent`, or whose name is not one: a
+  `PrerequisiteError` at eval and at retry. An undecorated agent function
+  for the deprecated `bridge()` solver is no longer bridged; decorate it with
+  `@agent` and use `agent_bridge()`. `bridge(fn)` called from Python is
+  unchanged.
 
 A score-edit endpoint in the viewer
 ([viewer log editing](viewer_log_editing.md), Phase 3) must call
@@ -634,11 +687,18 @@ an eval set resumes from.
   `config_deserialize()` during parsing. A plugin that treats a string option
   as a path or model name is trusted installed code.
 - What remains in run operations is their purpose: the task file, the solver
-  file (retry), the Hugging Face repo and its `eval.yaml` (retry of an `hf/`
+  file and the registered `@solver` or `@agent` factory it names (retry),
+  the Hugging Face repo and its `eval.yaml` (retry of an `hf/`
   task), the model and its base URL and args, the model roles, the sandbox,
   approval and review policies, the sentinel configuration (installed monitor
   and protocol factories built with the log's parameters), and the ACP
   binding. The printed records show some of these but are not a safeguard.
+
+Operations that read a log directory (log reading, `inspect view`,
+`inspect view bundle`) must not follow a symbolic link in the log directory to
+a file outside it. This is a requirement that is not yet implemented: the view
+server and `inspect view bundle` do not enforce it, so a log directory holding
+such a link is not safe to serve or bundle.
 
 The viewer's rendering of log content is a separate threat (content, not
 code) and is not covered here.

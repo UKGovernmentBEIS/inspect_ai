@@ -1,0 +1,22 @@
+{
+  "wire": "xai-grpc",
+  "case": "model_length",
+  "mode": "non_streamed",
+  "source": {
+    "kind": "recorded",
+    "date": "2026-12-07",
+    "model": "grok-4.3",
+    "sdk_version": "xai-sdk 1.21.0"
+  },
+  "response": {
+    "status": 200,
+    "headers": {},
+    "grpc": {
+      "status": "INVALID_ARGUMENT",
+      "details": "Failed to start sampling: [input_too_large] The prompt is too long for this model's context window (1100193 tokens > 1000000 tokens)",
+      "trailers": {
+        "x-request-id": "ac1c47c5-d11e-9f31-996a-10d878728291"
+      }
+    }
+  }
+}

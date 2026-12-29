@@ -29,6 +29,7 @@ from test_helpers.litellm_proxy.proxy import (
     UpstreamExchange,
     isolate_model_info,
     run_litellm_proxy,
+    shared_litellm_proxy,
     skip_if_no_litellm_proxy,
     upstream_exchange,
 )
@@ -628,7 +629,6 @@ class Gap(NamedTuple):
 def known_gap(
     family: str,
     responses_api: bool,
-    stream: bool,
     scenario: str,
     *,
     redacted: bool,
@@ -643,13 +643,13 @@ def known_gap(
     Args:
         family: Provider wire format (a `FakeProvider` name).
         responses_api: Inspect uses the Responses API.
-        stream: Inspect streams.
         scenario: `tool_loop` or `text`.
         redacted: The provider returns redacted thinking.
         checked: Replayed reasoning is compared with the response (live
             streaming runs only check that the provider accepts the turn).
-        text_with_tools: The model may write text before its tool calls
-            (Gemini 2.5 then signs the text part rather than the call).
+        text_with_tools: The model may write text before its tool calls and
+            then signs the text part rather than the call (Gemini 2.5 does,
+            Gemini 3 signs the call).
     """
     if family == "bedrock" and redacted:
         # when redacted blocks sit between signed ones, Bedrock also rejects
@@ -661,12 +661,6 @@ def known_gap(
         )
     if not checked:
         return None
-    if family == "anthropic" and responses_api and stream:
-        return Gap(
-            "LiteLLM #43010: the streaming Responses bridge doubles the thinking text "
-            "(the signature chunk repeats the full text)",
-            ReplayError,
-        )
     if family == "gemini" and responses_api and (scenario == "text" or text_with_tools):
         return Gap(
             "LiteLLM #43011: the Responses bridge drops thought signatures on text "
@@ -684,7 +678,6 @@ def _matrix_param(
     gap = known_gap(
         provider.name,
         responses_api,
-        stream,
         scenario,
         redacted=True,
         checked=True,
@@ -853,6 +846,9 @@ class LiveProvider(NamedTuple):
     gap: Gap | None = None
     """A failure specific to this deployment, for every case."""
 
+    text_with_tools: bool = False
+    """The model signs text it writes before its tool calls, not the calls."""
+
 
 AWS_ENV = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_DEFAULT_REGION")
 
@@ -897,17 +893,7 @@ LIVE_PROVIDERS = [
             "api_key": "os.environ/GOOGLE_API_KEY",
         },
         check=check_gemini_replay,
-    ),
-    LiveProvider(
-        name="gpt-5-mini",
-        family="openai",
-        env=("OPENAI_API_KEY",),
-        litellm_params={
-            "model": "openai/gpt-5-mini",
-            "api_key": "os.environ/OPENAI_API_KEY",
-        },
-        check=check_openai_responses_replay,
-        responses_api=(True,),
+        text_with_tools=True,
     ),
     LiveProvider(
         name="bedrock-claude-sonnet-4-5",
@@ -1075,11 +1061,12 @@ def live_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LiteLLMProx
         ]
     }
     env_vars = sorted({name for p in available for name in p.env})
-    with run_litellm_proxy(
-        tmp_path_factory.mktemp("litellm-live"),
-        config,
-        capture=True,
-        env_vars=env_vars,
+    # an xdist worker's temp directory is inside the run's, which the workers share
+    run_dir = tmp_path_factory.getbasetemp()
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        run_dir = run_dir.parent
+    with shared_litellm_proxy(
+        run_dir / "litellm-live", config, env_vars=env_vars
     ) as proxy:
         yield proxy
 
@@ -1090,11 +1077,10 @@ def _live_param(
     gap = provider.gap or known_gap(
         provider.family,
         responses_api,
-        stream,
         "tool_loop" if scenario == "redacted_tool_loop" else scenario,
         redacted=scenario == "redacted_tool_loop",
         checked=not stream,
-        text_with_tools=True,
+        text_with_tools=provider.text_with_tools,
     )
     marks: list[Any] = [
         pytest.mark.api,
@@ -1203,11 +1189,20 @@ async def test_live_responses_default_round_trip(
         pytest.skip("the model returned no reasoning on the first turn")
 
 
+# generally available, unlike gpt-6-astra, so the key gate is enough; a lookup
+# by name fails collection if the deployment is renamed or removed
+LIVE_WEB_SEARCH = {p.name: p for p in LIVE_OPENAI}["gpt-5.5"]
+
+
 @skip_if_no_openai_package
 @skip_if_no_litellm_proxy
 @pytest.mark.parametrize(
     "provider",
-    [pytest.param(p, id=p.name, marks=_live_marks(p)) for p in LIVE_OPENAI[:1]],
+    [
+        pytest.param(
+            LIVE_WEB_SEARCH, id=LIVE_WEB_SEARCH.name, marks=_live_marks(LIVE_WEB_SEARCH)
+        )
+    ],
 )
 async def test_live_responses_default_web_search(
     live_proxy: LiteLLMProxy, provider: LiveProvider
@@ -1318,7 +1313,7 @@ LIVE_EFFORT_SENT: dict[str, dict[str, str | None]] = {
     "grok": {"none": None, "max": "xhigh"},
     "meta": {"none": None},
 }
-"""Efforts the upstream rejects, and what is sent instead (None: no effort)."""
+"""Efforts not sent as requested, and what is sent instead (None: no effort)."""
 
 
 @skip_if_no_openai_package

@@ -133,13 +133,20 @@ def test_meta_model_info(mock_meta_env):
     assert alias.context_length == 1048576
 
 
-def test_meta_muse_ember_model_info(mock_meta_env):
+@pytest.mark.parametrize(
+    "model,display_name,release_date",
+    [
+        ("muse-ember-1.1", "Muse Ember 1.1", "2026-12-08"),
+        ("muse-ember-1.0", "Muse Ember 1.0", "2026-11-09"),
+    ],
+)
+def test_meta_muse_ember_model_info(mock_meta_env, model, display_name, release_date):
     from inspect_ai.model._model_info import get_model_info
 
-    info = get_model_info("meta/muse-ember-1.0")
+    info = get_model_info(f"meta/{model}")
     assert info is not None
-    assert info.model == "Muse Ember 1.0"
-    assert str(info.release_date) == "2026-11-09"
+    assert info.model == display_name
+    assert str(info.release_date) == release_date
     assert info.context_length == 1048576
     assert info.output_tokens == 524288
     assert info.reasoning is True
@@ -186,6 +193,7 @@ def test_meta_tool_choice_auto_untouched(mock_meta_env, _warn_once_messages):
     [
         ("muse-spark-1.3", "meta/muse-spark-1.3"),
         ("muse-spark-1.2-contributor", "meta/muse-spark-1.2-contributor"),
+        ("muse-ember-1.1", "meta/muse-ember-1.1"),
         ("muse-ember-1.0", "meta/muse-ember-1.0"),
         ("muse-wonder-1.0", "meta/muse-wonder-1.0"),
         # not in the model info database: alias to the current frontier
@@ -227,11 +235,12 @@ def test_meta_unknown_model_explicit_info_wins(mock_meta_env):
         _result_cache.clear()
 
 
-# Meta documents `max` reasoning for muse-wonder-1.0, muse-ember-1.0 and
+# Meta documents `max` reasoning for muse-wonder-1.0, every Muse Ember version and
 # standard-tier muse-spark-1.3; later versions and unrecognized (codename)
 # standard-tier models are assumed frontier
 MAX_REASONING_MODELS = [
     "muse-wonder-1.0",
+    "muse-ember-1.1",
     "muse-ember-1.0",
     "muse-spark-1.3",
     "muse-spark-1.4",

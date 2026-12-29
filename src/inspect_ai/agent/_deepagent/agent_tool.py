@@ -765,7 +765,10 @@ async def _run_background(
             # deepcopy limits per dispatch — Limit objects are single-use
             limits = deepcopy(sa.limits) if sa.limits else []
 
-            with apply_limits(limits, catch_errors=True) as limit_scope:
+            # with no limits of its own, the child catches nothing (as
+            # `_dispatch()` runs it with `run(limits=None)`), so a limit
+            # entered inside it reaches the sample
+            with apply_limits(limits, catch_errors=bool(limits)) as limit_scope:
                 async with span(name=sa.name, type=AGENT_SPAN_TYPE, id=span_id):
                     if forked:
                         async with timeline_branch(
@@ -802,11 +805,12 @@ async def _run_background(
     ):
         # Sample-level control flow must propagate so the sample runner
         # records/enforces it (run.py catches these off sample.tg; from an
-        # owned task group they reach the deepagent's caller). The
-        # subagent's OWN limits were already caught into limit_scope by
-        # apply_limits(catch_errors=True), so any LimitExceededError that
-        # reaches here belongs to an outer (sample/parent) scope and must
-        # not be downgraded to a per-agent "errored" result. A refusal under
+        # owned task group they reach the deepagent's caller). A subagent
+        # with limits of its own already caught its limits (and those
+        # entered inside it) into limit_scope, so any LimitExceededError
+        # that reaches here belongs to an outer (sample/parent) scope, or
+        # to a subagent with no limits, and must not be downgraded to a
+        # per-agent "errored" result. A refusal under
         # fail_on_refusal, or a sentinel's own error, likewise fails the
         # sample wherever it occurs. The sample is terminating; record a
         # terminal status so the `finally: done.set()` below never wakes a

@@ -291,6 +291,77 @@ def test_deferred_label_is_case_insensitive():
     assert v.verdict == "close" and v.tier == "deferred"
 
 
+# --- maintainer-only veto: a linked issue reserved for maintainers closes
+# the PR for everyone below the qualified tier ---
+
+
+def test_maintainer_only_linked_issue_closes():
+    v = pr_gate.decide(make_ctx(linked_issues=[issue(["maintainer-only"])]))
+    assert v.verdict == "close" and v.tier == "maintainer-only"
+
+
+def test_maintainer_only_overrides_accepted_on_same_issue():
+    v = pr_gate.decide(make_ctx(linked_issues=[issue(["accepted", "maintainer-only"])]))
+    assert v.verdict == "close" and v.tier == "maintainer-only"
+
+
+def test_maintainer_only_overrides_good_first_issue():
+    v = pr_gate.decide(
+        make_ctx(linked_issues=[issue(["good first issue", "maintainer-only"])])
+    )
+    assert v.verdict == "close" and v.tier == "maintainer-only"
+
+
+def test_maintainer_only_overrides_trivial_carveout():
+    v = pr_gate.decide(
+        make_ctx(
+            files=[{"filename": "README.md", "additions": 2, "deletions": 0}],
+            linked_issues=[issue(["maintainer-only"])],
+        )
+    )
+    assert v.verdict == "close" and v.tier == "maintainer-only"
+
+
+def test_maintainer_only_label_is_case_insensitive():
+    v = pr_gate.decide(make_ctx(linked_issues=[issue(["Maintainer-Only"])]))
+    assert v.verdict == "close" and v.tier == "maintainer-only"
+
+
+def test_deferred_is_reported_ahead_of_maintainer_only():
+    v = pr_gate.decide(make_ctx(linked_issues=[issue(["maintainer-only", "deferred"])]))
+    assert v.verdict == "close" and v.tier == "deferred"
+
+
+def test_team_passes_despite_maintainer_only():
+    v = pr_gate.decide(
+        make_ctx(
+            author_association="MEMBER", linked_issues=[issue(["maintainer-only"])]
+        )
+    )
+    assert v.verdict == "pass" and v.tier == "qualified"
+
+
+def test_listed_account_passes_despite_maintainer_only():
+    v = pr_gate.decide(
+        make_ctx(author_id=111222, linked_issues=[issue(["maintainer-only"])])
+    )
+    assert v.verdict == "pass" and v.tier == "qualified"
+
+
+def test_qualified_label_passes_despite_maintainer_only():
+    v = pr_gate.decide(
+        make_ctx(pr_labels=["qualified"], linked_issues=[issue(["maintainer-only"])])
+    )
+    assert v.verdict == "pass" and v.tier == "qualified"
+
+
+def test_foreign_maintainer_only_issue_does_not_veto():
+    v = pr_gate.decide(
+        make_ctx(linked_issues=[issue(["maintainer-only"], repo=FOREIGN_REPO)])
+    )
+    assert v.verdict == "close" and v.tier == "needs-issue"
+
+
 def test_team_passes_despite_deferred():
     v = pr_gate.decide(
         make_ctx(author_association="MEMBER", linked_issues=[issue(["deferred"])])
@@ -460,6 +531,14 @@ def test_deferred_close_comment_is_distinct_and_marked():
     assert pr_gate.COMMENT_MARKER in body
     assert "deferred" in body
     assert body != pr_gate.close_comment()
+
+
+def test_maintainer_only_close_comment_is_distinct_and_marked():
+    body = pr_gate.maintainer_only_close_comment()
+    assert pr_gate.COMMENT_MARKER in body
+    assert "maintainer-only" in body
+    assert body != pr_gate.close_comment()
+    assert body != pr_gate.deferred_close_comment()
 
 
 # --- grandfathering ---
@@ -678,6 +757,15 @@ def test_deferred_close_uses_deferred_comment(monkeypatch):
     fake = run_gate(monkeypatch, make_ctx(linked_issues=[issue(["deferred"])]))
     assert len(fake.posted_comments) == 1
     assert fake.posted_comments[0][-1] == f"body={pr_gate.deferred_close_comment()}"
+    assert fake.closed
+
+
+def test_maintainer_only_close_uses_maintainer_only_comment(monkeypatch):
+    fake = run_gate(monkeypatch, make_ctx(linked_issues=[issue(["maintainer-only"])]))
+    assert len(fake.posted_comments) == 1
+    assert (
+        fake.posted_comments[0][-1] == f"body={pr_gate.maintainer_only_close_comment()}"
+    )
     assert fake.closed
 
 

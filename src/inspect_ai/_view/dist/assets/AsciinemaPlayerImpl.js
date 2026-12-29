@@ -402,7 +402,7 @@ function prepareRecording(recording, { startAt = 0, idleTimeLimit, inputOffset, 
 	if (!(events instanceof Stream)) events = new Stream(events);
 	startAt = startAt * 1e3;
 	idleTimeLimit = idleTimeLimit ?? recording.idleTimeLimit;
-	idleTimeLimit = idleTimeLimit !== void 0 ? idleTimeLimit * 1e3 : Infinity;
+	idleTimeLimit = idleTimeLimit !== void 0 ? idleTimeLimit * 1e3 : 1e400;
 	inputOffset = inputOffset !== void 0 ? inputOffset * 1e3 : void 0;
 	const limiterOutput = { offset: 0 };
 	events = events.map(timeLimiter(idleTimeLimit, startAt, limiterOutput));
@@ -1049,7 +1049,7 @@ function recording(src, { dispatch, logger }, { speed, idleTimeLimit, startAt, p
 	async function loadAudio(audioUrl) {
 		if (!audioUrl) return false;
 		ctx.audioElement = await createAudioElement(audioUrl);
-		ctx.audioSeekable = !Number.isNaN(ctx.audioElement.duration) && ctx.audioElement.duration !== Infinity && ctx.audioElement.seekable.length > 0 && ctx.audioElement.seekable.end(ctx.audioElement.seekable.length - 1) === ctx.audioElement.duration;
+		ctx.audioSeekable = !Number.isNaN(ctx.audioElement.duration) && ctx.audioElement.duration !== 1e400 && ctx.audioElement.seekable.length > 0 && ctx.audioElement.seekable.end(ctx.audioElement.seekable.length - 1) === ctx.audioElement.duration;
 		if (ctx.audioSeekable) {
 			ctx.audioElement.addEventListener("playing", onAudioPlaying);
 			ctx.audioElement.addEventListener("waiting", onAudioWaiting);
@@ -3920,7 +3920,7 @@ var cachedTextDecoder = new TextDecoder("utf-8", {
 	fatal: true
 });
 cachedTextDecoder.decode();
-var MAX_SAFARI_DECODE_BYTES = 2146435072;
+var MAX_SAFARI_DECODE_BYTES = 0x7ff00000;
 var numBytesDecoded = 0;
 function decodeText(ptr, len) {
 	numBytesDecoded += len;
@@ -5217,7 +5217,7 @@ function getVectorSymbolDef(codepoint) {
 		case 9700: return "<path d=\"M0,0 L1,0 L0,1 Z\" fill=\"currentColor\"/>" + stroked("M0,0 L1,0 L0,1 Z");
 		case 9701: return "<path d=\"M1,0 L1,1 L0,0 Z\" fill=\"currentColor\"/>" + stroked("M1,0 L1,1 L0,0 Z");
 		case 9871: {
-			const halfVerticalGap = .2 / 2;
+			const halfVerticalGap = .1;
 			const toViewBoxY = (offset) => .5 + offset * CELL_RATIO;
 			const leftX1 = .425;
 			const rightX0 = .575;
@@ -5597,8 +5597,8 @@ var LoaderOverlay = () => {
 var _tmpl$$4 = /*#__PURE__*/ template(`<div class="ap-overlay ap-overlay-info"><span>`);
 var InfoOverlay = (props) => {
 	return (() => {
-		var _el$ = _tmpl$$4(), _el$2 = _el$.firstChild;
-		insert(_el$2, () => props.message);
+		var _el$ = _tmpl$$4();
+		insert(_el$.firstChild, () => props.message);
 		createRenderEffect(() => _el$.classList.toggle("ap-was-playing", !!props.wasPlaying));
 		return _el$;
 	})();
@@ -5688,8 +5688,8 @@ function KeystrokePill(props) {
 		});
 	});
 	return (() => {
-		var _el$ = _tmpl$$1(), _el$2 = _el$.firstChild;
-		insert(_el$2, () => props.keystroke.label());
+		var _el$ = _tmpl$$1();
+		insert(_el$.firstChild, () => props.keystroke.label());
 		createRenderEffect(() => className(_el$, isFading() ? "ap-keystroke-pill fading" : "ap-keystroke-pill"));
 		return _el$;
 	})();
@@ -6170,7 +6170,7 @@ var Player = (props) => {
 	};
 	const updateTime = () => {
 		const time = getTime(timing());
-		setCurrentTime(time === null ? null : Math.max(0, Math.min(time, duration() ?? Infinity)));
+		setCurrentTime(time === null ? null : Math.max(0, Math.min(time, duration() ?? 1e400)));
 	};
 	const onUserActive = (show) => {
 		clearTimeout(userActivityTimeoutId);

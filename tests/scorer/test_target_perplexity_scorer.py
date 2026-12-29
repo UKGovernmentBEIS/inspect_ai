@@ -7,6 +7,7 @@ import pytest
 from test_helpers.utils import simple_task_state
 
 from inspect_ai.model._model_output import Logprob, Logprobs
+from inspect_ai.scorer import _target_perplexity as target_perplexity_module
 from inspect_ai.scorer._target import Target
 from inspect_ai.scorer._target_perplexity import target_perplexity
 from inspect_ai.solver._task_state import TaskState
@@ -115,8 +116,8 @@ async def test_defaults_to_1_without_metadata() -> None:
 
 
 @pytest.mark.anyio
-async def test_auto_tokenizes_target_text() -> None:
-    """Calls api.tokenize() when target_text is in metadata."""
+async def test_uses_prompt_logprob_boundary_for_target_text() -> None:
+    """Counts target tokens as tokenized in the prompt, not in isolation."""
     lps = [
         Logprob(token="prompt", logprob=-1.0),
         Logprob(token=" The", logprob=-0.8),
@@ -141,9 +142,184 @@ async def test_auto_tokenizes_target_text() -> None:
     assert result.as_float() == pytest.approx(expected_nll)
     assert result.metadata is not None
     assert result.metadata["num_tokens"] == 2
+    mock.api.tokenize.assert_not_awaited()
 
-    # Verify tokenize was called with the target text
-    mock.api.tokenize.assert_awaited_once_with("The answer")
+
+@pytest.mark.anyio
+async def test_target_boundary_ignores_preceding_context_token() -> None:
+    """A target merged with context in isolation still scores one token."""
+    lps = [
+        Logprob(token="The", logprob=-0.1),
+        Logprob(token=" answer", logprob=-0.2),
+        Logprob(token=" is", logprob=-0.3),
+        Logprob(token=" banana", logprob=-2.0),
+    ]
+    state = _state_with_prompt_logprobs(lps, metadata={"target_text": "banana"})
+
+    result = await target_perplexity()(state, Target(["banana"]))
+
+    assert result is not None
+    assert result.as_float() == pytest.approx(2.0)
+    assert result.metadata is not None
+    assert result.metadata["num_tokens"] == 1
+
+
+@pytest.mark.anyio
+async def test_target_boundary_counts_empty_tokens() -> None:
+    """Empty decoded tokens are part of the target when one character spans tokens."""
+    lps = [
+        Logprob(token="", logprob=-0.1),
+        Logprob(token="", logprob=-0.2),
+        Logprob(token="🦄", logprob=-0.3),
+    ]
+    state = _state_with_prompt_logprobs(lps, metadata={"target_text": "🦄"})
+
+    result = await target_perplexity()(state, Target(["🦄"]))
+
+    assert result is not None
+    assert result.as_float() == pytest.approx(0.2)
+    assert result.metadata is not None
+    assert result.metadata["num_tokens"] == 3
+
+
+@pytest.mark.anyio
+async def test_long_context_scan_stops_at_target_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A long prompt must not be scanned to resolve a one-token target."""
+    calls = 0
+    decode = target_perplexity_module._token_text
+
+    def counting_decode(lp: Logprob) -> str:
+        nonlocal calls
+        calls += 1
+        return decode(lp)
+
+    monkeypatch.setattr(target_perplexity_module, "_token_text", counting_decode)
+
+    lps = [Logprob(token=" context", logprob=-0.1)] * 200_000
+    lps.append(Logprob(token="banana", logprob=-2.0))
+    state = _state_with_prompt_logprobs(lps, metadata={"target_text": "banana"})
+
+    result = await target_perplexity()(state, Target(["banana"]))
+
+    assert result is not None
+    assert result.as_float() == pytest.approx(2.0)
+    assert result.metadata is not None
+    assert result.metadata["num_tokens"] == 1
+    # Target token, first context token, then one look-behind check. The
+    # remaining 199,999 tokens are never examined.
+    assert calls == 3
+
+
+@pytest.mark.anyio
+async def test_long_context_scan_preserves_split_character_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty decoded tokens before the target stay in the target span."""
+    calls = 0
+    decode = target_perplexity_module._token_text
+
+    def counting_decode(lp: Logprob) -> str:
+        nonlocal calls
+        calls += 1
+        return decode(lp)
+
+    monkeypatch.setattr(target_perplexity_module, "_token_text", counting_decode)
+
+    lps = [Logprob(token=" context", logprob=-0.1)] * 200_000
+    lps.extend(
+        [
+            Logprob(token="", logprob=-0.1),
+            Logprob(token="", logprob=-0.2),
+            Logprob(token="🦄", logprob=-0.3),
+        ]
+    )
+    state = _state_with_prompt_logprobs(lps, metadata={"target_text": "🦄"})
+
+    result = await target_perplexity()(state, Target(["🦄"]))
+
+    assert result is not None
+    assert result.as_float() == pytest.approx(0.2)
+    assert result.metadata is not None
+    assert result.metadata["num_tokens"] == 3
+    # Target, two empty tokens, the context token that ends the scan, and
+    # the look-behind checks that extend the span over the empty tokens.
+    assert calls == 7
+
+
+@pytest.mark.anyio
+async def test_target_boundary_ignores_preceding_non_empty_context() -> None:
+    """A preceding context token is not counted as part of the target."""
+    lps = [
+        Logprob(token=" ", logprob=-0.1),
+        Logprob(token="hi", logprob=-0.2),
+    ]
+    state = _state_with_prompt_logprobs(lps, metadata={"target_text": "hi"})
+
+    result = await target_perplexity()(state, Target(["hi"]))
+
+    assert result is not None
+    assert result.metadata is not None
+    assert result.metadata["num_tokens"] == 1
+
+
+@pytest.mark.anyio
+async def test_target_boundary_handles_gpt2_space_markers() -> None:
+    """GPT-2 style space markers are decoded before matching the target."""
+    lps = [
+        Logprob(token="The", logprob=-0.1),
+        Logprob(token="Ġbanana", logprob=-2.0),
+    ]
+    # Some providers emit byte values above 255 in `bytes`; they must not
+    # break boundary matching.
+    lps[1].bytes = [ord(c) for c in "Ġbanana"]
+    state = _state_with_prompt_logprobs(lps, metadata={"target_text": "banana"})
+
+    result = await target_perplexity()(state, Target(["banana"]))
+
+    assert result is not None
+    assert result.as_float() == pytest.approx(2.0)
+    assert result.metadata is not None
+    assert result.metadata["num_tokens"] == 1
+
+
+@pytest.mark.anyio
+async def test_target_boundary_handles_gpt2_newline_marker() -> None:
+    """GPT-2 newline markers are decoded before matching the target."""
+    lps = [
+        Logprob(token="a", logprob=-0.1),
+        Logprob(token="Ċb", logprob=-0.2),
+    ]
+    state = _state_with_prompt_logprobs(lps, metadata={"target_text": "a\nb"})
+
+    result = await target_perplexity()(state, Target(["a\nb"]))
+
+    assert result is not None
+    assert result.metadata is not None
+    assert result.metadata["num_tokens"] == 2
+
+
+@pytest.mark.anyio
+async def test_falls_back_to_tokenize_when_boundary_unknown() -> None:
+    """Provider tokenization is used when prompt logprobs cannot locate a boundary."""
+    lps = [
+        Logprob(token="a", logprob=-1.0),
+        Logprob(token="b", logprob=-2.0),
+    ]
+    state = _state_with_prompt_logprobs(lps, metadata={"target_text": "some text"})
+    mock = _mock_model_with_tokenize([101, 202])
+
+    with patch(
+        "inspect_ai.scorer._target_perplexity.get_model",
+        return_value=mock,
+    ):
+        result = await target_perplexity()(state, Target(["b"]))
+
+    assert result is not None
+    assert result.metadata is not None
+    assert result.metadata["num_tokens"] == 2
+    mock.api.tokenize.assert_awaited_once_with("some text")
 
 
 @pytest.mark.anyio

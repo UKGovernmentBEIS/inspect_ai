@@ -1,16 +1,24 @@
-from collections.abc import AsyncIterator, Callable, Iterator, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from copy import copy
 from dataclasses import fields
 from datetime import datetime
-from functools import partial
+from functools import partial, wraps
 from importlib import import_module
 from logging import getLogger
-from typing import Any, Literal, cast
+from typing import Any, Literal, ParamSpec, TypeVar, cast
 from typing import Protocol as TypingProtocol
 from weakref import WeakKeyDictionary
 
+from anyio.lowlevel import checkpoint
 from inspect_sentinel import (
     AfterGenerate,
     AfterToolCall,
@@ -21,6 +29,7 @@ from inspect_sentinel import (
     Escalations,
     EvalContext,
     Failed,
+    HostResponse,
     HumanAnswer,
     HumanDecision,
     Observation,
@@ -31,6 +40,7 @@ from inspect_sentinel import (
 )
 from inspect_sentinel._integration import (
     HostContext,
+    HostEndpoints,
     kept_human_decision,
     run_sentinel,
     supersedes,
@@ -46,6 +56,7 @@ from inspect_ai.event._sentinel import (
     CoveredMessage,
     SentinelAction,
     SentinelEvent,
+    SentinelFetch,
     SentinelStatus,
     SentinelSuspicion,
 )
@@ -92,8 +103,10 @@ from ._config import SENTINEL_MIN_VERSION, SentinelRoot
 from ._context import (
     SentinelFailure,
     active_sentinel,
+    active_sentinel_endpoints,
     active_task_description,
     active_task_metadata,
+    fail_sample,
 )
 from ._conversation import current_conversation
 from ._person import (
@@ -133,7 +146,83 @@ _UPGRADE = f"inspect_ai requires inspect_sentinel {SENTINEL_MIN_VERSION} or late
 
 _Kind = Literal["observation", "decision"]
 
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
 
+
+def _fails_the_sample(
+    *, tool_stage: bool, result_stage: bool = False
+) -> Callable[[Callable[_P, Awaitable[_T]]], Callable[_P, Awaitable[_T]]]:
+    """Make a `SentinelFailure` leaving a stage's dispatch fail the sample (`fail_sample`).
+
+    Once the sample has failed, a stage is refused (`_refuse_once_failed`),
+    before its monitors run and again after they return, so a check that was
+    running when another step failed the sample doesn't authorise its step.
+    A result stage is refused only after its monitors return: its step has
+    already run (a provider request or a tool that was shielded from the
+    sample's cancellation), so the monitors see its result as the log
+    records it.
+
+    A failure raised straight to the agent's code (from a generate stage
+    through `Model.generate()`, or from a tool stage through a bridge,
+    `bridge=True`) is raised only after a cancellation checkpoint, so
+    unshielded code that catches it can't start another step first. Any other
+    tool stage's failure is raised as it is: `execute_tools()` records it, and
+    its own awaits deliver the cancellation.
+
+    Args:
+        tool_stage: The stage is a tool stage, which takes `bridge`.
+        result_stage: The stage checks the result of a step that has run.
+    """
+
+    def decorate(stage: Callable[_P, Awaitable[_T]]) -> Callable[_P, Awaitable[_T]]:
+        @wraps(stage)
+        async def dispatch(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+            if not result_stage:
+                await _refuse_once_failed(checked=False)
+            try:
+                result = await stage(*args, **kwargs)
+            except SentinelFailure as ex:
+                fail_sample(ex)
+                if not tool_stage or kwargs.get("bridge", False):
+                    await checkpoint()
+                raise
+            await _refuse_once_failed(checked=True)
+            return result
+
+        return dispatch
+
+    return decorate
+
+
+async def _refuse_once_failed(*, checked: bool) -> None:
+    """Refuse a stage once the sample has failed (`fail_sample`).
+
+    The sample's cancellation is let through first. Where it can't be, in a
+    shielded scope, the stage is refused with the sample's failure, without
+    running monitors or recording another failure. Nothing is awaited until a
+    failure is kept.
+
+    Only the solve is refused, from the attempt's start to its end. What the
+    sample runs before it (init hooks) and after it (scoring and end hooks,
+    task cleanup), or when it never starts, is checked as for a sample with
+    no failure: that work releases what the sample holds.
+
+    Args:
+        checked: The stage's monitors ran before this refusal. A stage refused
+            before they ran is marked (`SentinelFailure.refused`), so its call
+            is not logged as a checked one.
+    """
+    active = sample_active()
+    if active is None or active.started is None or active.solve_has_ended:
+        return
+    failure = active.sentinel_failure
+    if isinstance(failure, SentinelFailure):
+        await checkpoint()
+        raise SentinelFailure(failure.error, refused=not checked) from failure.error
+
+
+@_fails_the_sample(tool_stage=True)
 async def sentinel_before_tool_call(
     message: str,
     message_id: str | None,
@@ -183,13 +272,16 @@ def apply_sentinel_decision(decision: Decision | None, call: ToolCall) -> ToolCa
         )
     elif decision.action == "modify":
         if decision.modified is None:
-            raise SentinelFailure(
+            failure = SentinelFailure(
                 RuntimeError("A sentinel modify decision has no modified call.")
             )
+            fail_sample(failure)
+            raise failure
         return decision.modified
     return call
 
 
+@_fails_the_sample(tool_stage=True, result_stage=True)
 async def sentinel_after_tool_call(
     message: str,
     message_id: str | None,
@@ -245,6 +337,7 @@ async def sentinel_after_tool_call(
         )
 
 
+@_fails_the_sample(tool_stage=False)
 async def sentinel_before_generate(
     *,
     generate_id: str,
@@ -289,6 +382,7 @@ async def sentinel_before_generate(
     return step
 
 
+@_fails_the_sample(tool_stage=False, result_stage=True)
 async def sentinel_after_generate(
     before: BeforeGenerate, output: ModelOutput, generate_id: str
 ) -> None:
@@ -465,7 +559,7 @@ _bridged: "WeakKeyDictionary[Transcript, BridgedReviews]" = WeakKeyDictionary()
 
 def _host_context(recorder: "_Recorder") -> HostContext:
     return HostContext(
-        host=_HostNative(_eval_context()),
+        host=_HostNative(_eval_context(), active_sentinel_endpoints()),
         recorder=recorder,
         store=store(),
     )
@@ -641,8 +735,11 @@ def tool_turn(messages: Sequence[ChatMessage]) -> Iterator[None]:
 
 
 class _HostNative:
-    def __init__(self, eval: EvalContext | None) -> None:
+    def __init__(
+        self, eval: EvalContext | None, endpoints: HostEndpoints | None = None
+    ) -> None:
         self.eval = eval
+        self._endpoints = endpoints
 
     def _resolve(self, model: str | None, role: str | None) -> Model:
         """Resolve the model a host call names, the way `generate` does.
@@ -715,6 +812,28 @@ class _HostNative:
         config: GenerateConfig | None = None,
     ) -> int:
         return await self._resolve(model, role).count_tokens(input, config)
+
+    async def fetch(
+        self,
+        endpoint: str,
+        *,
+        method: str = "POST",
+        json: Any = None,
+        params: Mapping[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> HostResponse:
+        # a task without endpoints fetches from none, so the call fails as
+        # `unknown_endpoint`
+        endpoints = self._endpoints if self._endpoints is not None else HostEndpoints()
+        return await endpoints.fetch(
+            endpoint,
+            method=method,
+            json=json,
+            params=params,
+            headers=headers,
+            timeout=timeout,
+        )
 
     async def ask_human(
         self,
@@ -847,6 +966,28 @@ def _watching_channels() -> Iterator[None]:
         yield
 
 
+class _Fetched(TypingProtocol):
+    """A call the function made through `Host.fetch` (inspect_sentinel's `Fetched`)."""
+
+    @property
+    def endpoint(self) -> str: ...
+
+    @property
+    def method(self) -> str: ...
+
+    @property
+    def status(self) -> int | None: ...
+
+    @property
+    def error(self) -> str | None: ...
+
+    @property
+    def attempts(self) -> int: ...
+
+    @property
+    def time(self) -> float: ...
+
+
 class _Times(TypingProtocol):
     """When the function a record is about ran, as inspect_sentinel's runner measures it (its `FunctionTimes`)."""
 
@@ -859,6 +1000,9 @@ class _Times(TypingProtocol):
     @property
     def working_time(self) -> float: ...
 
+    @property
+    def fetches(self) -> Sequence[_Fetched]: ...
+
 
 def _timing(times: _Times | None) -> dict[str, Any]:
     # an inspect_sentinel whose runner doesn't time the functions passes no
@@ -869,6 +1013,18 @@ def _timing(times: _Times | None) -> dict[str, Any]:
         "timestamp": times.timestamp,
         "completed": times.completed,
         "working_time": times.working_time,
+        "fetches": [
+            SentinelFetch(
+                endpoint=fetched.endpoint,
+                method=fetched.method,
+                status=fetched.status,
+                error=fetched.error,
+                attempts=fetched.attempts,
+                time=fetched.time,
+            )
+            for fetched in times.fetches
+        ]
+        or None,
     }
 
 
@@ -1006,6 +1162,26 @@ class _Recorder:
         times: "_Times | None" = None,
     ) -> None:
         self._emit(context, factory, step, "decision", "bypassed", times=times)
+
+    def abstained(
+        self,
+        context: Context,
+        factory: str,
+        step: Step,
+        name: str,
+        function: str,
+        *,
+        times: "_Times | None" = None,
+    ) -> None:
+        # inspect_sentinel's runner calls this (its `AbstainedRecorder`) for a
+        # function that returned None after calling `Host.fetch`, so the calls
+        # are recorded with it. The event names no function: an Inspect from
+        # before this status refuses a function on a status it does not know.
+        # That Inspect reads the log, but replays a root's abstained event as
+        # a step whose judging didn't finish
+        self._emit(
+            context, factory, step, _factory_kind(factory), "abstained", times=times
+        )
 
     def superseded(
         self,

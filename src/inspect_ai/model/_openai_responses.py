@@ -159,6 +159,7 @@ from inspect_ai._util.content import (
 )
 from inspect_ai._util.images import inline_media_data_uri
 from inspect_ai._util.json import json_equal, to_json_str_safe
+from inspect_ai._util.logger import warn_once
 from inspect_ai._util.text import truncate_string_to_bytes
 from inspect_ai.model._agent_message import validate_agent_message
 from inspect_ai.model._call_tools import parse_tool_call, repeated_call_ids
@@ -187,7 +188,11 @@ from inspect_ai.model._model_output import (
     TopLogprob,
     collect_stop_details,
 )
-from inspect_ai.model._openai import is_gpt_5_model
+from inspect_ai.model._openai_models import (
+    ReasoningEffort,
+    TopEffort,
+    is_gpt_5_model,
+)
 from inspect_ai.model._tool_search_policy import apply_tool_search_tools_policy
 from inspect_ai.tool._mcp._remote import is_mcp_server_tool, mcp_server_config
 from inspect_ai.tool._tool_call import ToolCall
@@ -197,7 +202,7 @@ from inspect_ai.tool._tool_params import ToolParam as InspectToolParam
 from inspect_ai.tool._tool_params import ToolParams
 from inspect_ai.util._json import json_schema_dump
 
-from ._openai import _cache_breakpoint
+from ._openai import _cache_breakpoint, count_cache_breakpoints
 from ._providers._openai_computer_use import (
     computer_call_output,
     maybe_computer_use_tool,
@@ -240,7 +245,13 @@ class ResponsesModelInfo(Protocol):
     def is_gpt_5_plus(self) -> bool: ...
     def always_reasons(self) -> bool: ...
     def is_gpt_5_pro(self) -> bool: ...
-    def supports_max_reasoning_effort(self) -> bool: ...
+    def top_reasoning_effort(self) -> TopEffort: ...
+    def accepted_reasoning_effort(
+        self, effort: ReasoningEffort
+    ) -> ReasoningEffort | None:
+        """The effort to send for `effort`, or None to send none."""
+        ...
+
     def reasons_by_default(self) -> bool: ...
     def is_gpt_5_chat(self) -> bool: ...
     def is_o_series(self) -> bool: ...
@@ -268,6 +279,72 @@ class ResponsesModelInfo(Protocol):
         ...
 
 
+def reasoning_effort_to_send(
+    model_info: ResponsesModelInfo, model_name: str, effort: ReasoningEffort
+) -> ReasoningEffort | None:
+    """The effort the model takes for `effort`, or None to send none.
+
+    Warns when `none` is left out because the model always reasons. A model
+    with no reasoning options gets `effort` unchanged.
+    """
+    if not model_info.has_reasoning_options():
+        return effort
+    accepted = model_info.accepted_reasoning_effort(effort)
+    if accepted is None:
+        warn_once(
+            logger,
+            f"{model_name} always reasons, so reasoning_effort='none' is ignored and the model's default applies.",
+        )
+    return accepted
+
+
+def reasons_at_effort(model_info: ResponsesModelInfo, effort: str | None) -> bool:
+    """Whether a model with reasoning options reasons at this `reasoning_effort`.
+
+    While it does, the API rejects sampling params (`temperature`, `top_p`,
+    logprobs) on both the Responses and Chat Completions APIs.
+    """
+    return model_info.always_reasons() or (
+        model_info.is_gpt_5_plus()
+        and (
+            effort not in [None, "none"]
+            or (effort is None and model_info.reasons_by_default())
+        )
+    )
+
+
+def compaction_content_data(
+    encrypted_content: str, id: str | None, *, has_id: bool = True
+) -> ContentData:
+    """Hold an OpenAI compaction item in a message's content.
+
+    `_extract_compaction_from_content_data()` reads it back into the item, so
+    the provider replays it natively. With `has_id` false, the item had no
+    `id`, and none is kept or replayed.
+    """
+    metadata: dict[str, JsonValue] = {"type": "openai_compact"}
+    if has_id:
+        metadata["id"] = id
+    metadata["encrypted_content"] = encrypted_content
+    return ContentData(data={"compaction_metadata": metadata})
+
+
+def compaction_from_item(item: ResponseCompactionItemParamParam) -> ContentData:
+    """Hold a `compaction` input item as the provider holds one it receives.
+
+    Raises:
+        ValueError: If `encrypted_content` is not a string, or `id` is neither a
+            non-empty string nor null.
+    """
+    encrypted_content = item.get("encrypted_content")
+    if not isinstance(encrypted_content, str):
+        raise ValueError("A compaction item's encrypted_content must be a string.")
+    id = item.get("id")
+    if id is not None and (not isinstance(id, str) or not id):
+        raise ValueError("A compaction item's id must be a non-empty string or null.")
+    return compaction_content_data(encrypted_content, id, has_id="id" in item)
+
+
 def _extract_compaction_from_content_data(
     content: str | list[Content],
 ) -> ResponseCompactionItemParamParam | None:
@@ -290,11 +367,14 @@ def _extract_compaction_from_content_data(
                 and isinstance(metadata, dict)
                 and metadata.get("type") == "openai_compact"
             ):
-                return ResponseCompactionItemParamParam(
+                compaction = ResponseCompactionItemParamParam(
                     type="compaction",
-                    id=str(metadata.get("id")) if metadata.get("id") else None,
                     encrypted_content=str(metadata["encrypted_content"]),
                 )
+                # an id the item was read without stays out of it
+                if "id" in metadata:
+                    compaction["id"] = str(metadata["id"]) if metadata["id"] else None
+                return compaction
     return None
 
 
@@ -333,6 +413,35 @@ def message_bypasses_content_conversion(message: ChatMessage) -> bool:
         _extract_compaction_from_content_data(message.content) is not None
         or _extract_agent_message_from_internal(message.content) is not None
     )
+
+
+def has_bypassed_cache_breakpoint(messages: Sequence[ChatMessage]) -> bool:
+    """Whether any cache breakpoint sits on a message that bypasses content conversion.
+
+    Covers natively replayed user messages (compaction markers, stashed Codex
+    `agent_message`) and tool results whose call replays as `computer_call` or
+    `tool_search_call` (which emit screenshot/tool-list payloads instead of
+    converting `message.content` text parts).
+    """
+    from_call: set[str] = set()
+    for message in messages:
+        if isinstance(message, ChatMessageAssistant):
+            for call in message.tool_calls or []:
+                _cached_call_replay(call, from_call)
+        elif isinstance(message, ChatMessageTool):
+            cached = _cached_call_for_result(message, from_call)
+            if (
+                cached is not None
+                and cached["type"] in ("tool_search_call", "computer_call")
+                and count_cache_breakpoints([message]) > 0
+            ):
+                return True
+        elif (
+            message_bypasses_content_conversion(message)
+            and count_cache_breakpoints([message]) > 0
+        ):
+            return True
+    return False
 
 
 async def openai_responses_inputs(
@@ -437,7 +546,9 @@ async def _openai_input_item_from_chat_message(
                     call_id=message.tool_call_id or str(message.function),
                     output=message.error.message
                     if message.error is not None
-                    else await _openai_responses_custom_tool_call_output(message),
+                    else await _openai_responses_custom_tool_call_output(
+                        message, cache_breakpoints
+                    ),
                 )
             ]
         else:
@@ -447,7 +558,9 @@ async def _openai_input_item_from_chat_message(
                     call_id=message.tool_call_id or str(message.function),
                     output=message.error.message
                     if message.error is not None
-                    else await _openai_responses_function_call_output(message),
+                    else await _openai_responses_function_call_output(
+                        message, cache_breakpoints
+                    ),
                 )
             ]
 
@@ -509,8 +622,18 @@ def _tool_search_output_param_from_tool_message(
     )
 
 
+def _apply_cache_breakpoint(
+    part: ResponseInputTextParam | ResponseInputTextContentParam,
+    content: ContentText,
+    cache_breakpoints: bool,
+) -> None:
+    if cache_breakpoints and _cache_breakpoint(content):
+        part["prompt_cache_breakpoint"] = {"mode": "explicit"}
+
+
 async def _openai_responses_function_call_output(
     message: ChatMessageTool,
+    cache_breakpoints: bool = False,
 ) -> str | ResponseFunctionCallOutputItemListParam:
     if isinstance(message.content, str):
         return message.content
@@ -518,9 +641,9 @@ async def _openai_responses_function_call_output(
         outputs: ResponseFunctionCallOutputItemListParam = []
         for c in message.content:
             if isinstance(c, ContentText):
-                outputs.append(
-                    ResponseInputTextContentParam(type="input_text", text=c.text)
-                )
+                part = ResponseInputTextContentParam(type="input_text", text=c.text)
+                _apply_cache_breakpoint(part, c, cache_breakpoints)
+                outputs.append(part)
             elif isinstance(c, ContentImage):
                 outputs.append(
                     ResponseInputImageContentParam(
@@ -534,6 +657,7 @@ async def _openai_responses_function_call_output(
 
 async def _openai_responses_custom_tool_call_output(
     message: ChatMessageTool,
+    cache_breakpoints: bool = False,
 ) -> str | Iterable[OutputOutputContentList]:
     if isinstance(message.content, str):
         return message.content
@@ -541,7 +665,9 @@ async def _openai_responses_custom_tool_call_output(
         outputs: list[OutputOutputContentList] = []
         for c in message.content:
             if isinstance(c, ContentText):
-                outputs.append(ResponseInputTextParam(type="input_text", text=c.text))
+                part = ResponseInputTextParam(type="input_text", text=c.text)
+                _apply_cache_breakpoint(part, c, cache_breakpoints)
+                outputs.append(part)
             elif isinstance(c, ContentImage):
                 outputs.append(
                     ResponseInputImageParam(
@@ -569,8 +695,7 @@ async def _openai_responses_content_param(
 ) -> ResponseInputContentParam:  # type: ignore[return]
     if isinstance(content, ContentText):
         part = ResponseInputTextParam(type="input_text", text=content.text)
-        if cache_breakpoints and _cache_breakpoint(content):
-            part["prompt_cache_breakpoint"] = {"mode": "explicit"}
+        _apply_cache_breakpoint(part, content, cache_breakpoints)
         return part
     elif isinstance(content, ContentImage):
         return ResponseInputImageParam(
@@ -1062,7 +1187,8 @@ def content_from_response_input_content_param(
 def responses_model_usage(usage: ModelUsage | None) -> ResponseUsage | None:
     if usage is not None:
         return ResponseUsage(
-            input_tokens=usage.input_tokens,
+            # the Responses prompt total includes cache reads, `input_tokens` doesn't
+            input_tokens=usage.input_tokens + (usage.input_tokens_cache_read or 0),
             input_tokens_details=InputTokensDetails(
                 cached_tokens=usage.input_tokens_cache_read or 0,
                 cache_write_tokens=usage.input_tokens_cache_write or 0,
@@ -2595,6 +2721,14 @@ def is_item_reference(
     return param.get("type") == "item_reference"
 
 
+def is_compaction_item(
+    param: ResponseInputItemParam,
+) -> TypeGuard[ResponseCompactionItemParamParam]:
+    # tolerate items without a "type" key (e.g. simple user messages) since this
+    # is scanned over raw input items, some of which omit "type"
+    return param.get("type") == "compaction"
+
+
 def is_agent_message(param: ResponseInputItemParam) -> bool:
     # tolerate items without a "type" key (e.g. simple user messages) since this
     # is scanned over raw input items, some of which omit "type". The OpenAI SDK
@@ -2824,20 +2958,9 @@ def chat_messages_from_compact_response(
             flush_pending_items()
 
             found_compaction = True
-            # Add the compaction item as a ChatMessageUser with ContentData
             messages.append(
                 ChatMessageUser(
-                    content=[
-                        ContentData(
-                            data={
-                                "compaction_metadata": {
-                                    "type": "openai_compact",
-                                    "id": item.id,
-                                    "encrypted_content": item.encrypted_content,
-                                }
-                            }
-                        )
-                    ],
+                    content=[compaction_content_data(item.encrypted_content, item.id)],
                     source="generate",
                 )
             )

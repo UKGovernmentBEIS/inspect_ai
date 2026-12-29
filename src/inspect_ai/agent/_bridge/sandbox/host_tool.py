@@ -24,6 +24,7 @@ from inspect_ai.model._call_tools import (
     _exceeds_max_depth,
     _max_depth_parse_error,
     decisive_tool_exception,
+    owned_by_call,
     tool_call_error,
     tool_result_content_list,
     truncate_tool_output,
@@ -33,7 +34,7 @@ from inspect_ai.tool._tool import Tool, ToolError, ToolParsingError, ToolResult
 from inspect_ai.tool._tool_call import ToolCallContent, ToolCallError
 from inspect_ai.tool._tool_def import ToolDef
 from inspect_ai.util._anyio import inner_exception
-from inspect_ai.util._limit import LimitExceededError
+from inspect_ai.util._limit import LimitExceededError, limit_scope_marker
 from inspect_ai.util._sandbox.service import find_control_flow
 from inspect_ai.util._span import parent_span, span
 
@@ -74,8 +75,14 @@ async def execute_host_tool(
     propagate unchanged as the RPC error the scaffold reads as tool output,
     except a `LimitExceededError`, bare or deciding a group: it is raised as a
     `ToolError` with the native message, as the service dispatcher would route
-    a `LimitExceededError` to the sample, where natively the model reads it as
-    a tool error and the agent continues. A termination
+    a `LimitExceededError` to the sample. If the call does not own every limit
+    in it (`owned_by_call()`), the bridge also keeps the error and raises it
+    after the agent unwinds, where a native call would propagate it at once.
+    Once the bridge has kept a limit, a request that passes the checks above
+    (and consumes its grant) runs nothing, not even input validation: it is
+    recorded as rejected with a `limit` error saying the tool was not run, and
+    answered with that error as a `ToolError`.
+    A termination
     (`TerminateSampleError`, anywhere in the exception as `find_control_flow`
     finds it, a limit's history included) also propagates unchanged: the
     service dispatcher answers the RPC and propagates the termination out of
@@ -319,6 +326,30 @@ async def _execute_granted(
     view = grant.proposal.call.view if grant is not None else None
     call_message_id = grant.proposal.message_id if grant is not None else None
 
+    kept = bridge.generation_limit
+    if kept is not None:
+        # the agent is ending: nothing the call would run (the tool, its
+        # input validation, a model call of its own) runs
+        error = ToolCallError(
+            "limit",
+            f"Tool was not run because a {kept.type} limit of {kept.limit_str} "
+            "was reached.",
+        )
+        refused = ToolError(error.message)
+        await _record_rejection(
+            bridge,
+            tool,
+            arguments if isinstance(arguments, dict) else {},
+            error,
+            metadata,
+            event_id=event_id,
+            view=view,
+            call_message_id=call_message_id,
+            grant=grant,
+            raised=refused,
+        )
+        raise refused
+
     try:
         tool_def = ToolDef(tool_fn)
         # jsonschema reports a non-object as a validation error like any other
@@ -384,7 +415,10 @@ async def _execute_granted(
         async with span(name=tool, type="tool"):
             transcript()._event(event)
             recorded = True
-            with observer.track_tool_call(event.id, event):
+            with (
+                observer.track_tool_call(event.id, event),
+                limit_scope_marker() as call_marker,
+            ):
                 try:
                     with scope:
                         event._set_cancel_fn(scope.cancel)
@@ -404,7 +438,9 @@ async def _execute_granted(
                     # which strips its cancellation from a Trio task group's
                     # mixed exception group
                     if not scope.cancel_called:
-                        outcome = _raised(ex, tool, tool_def.max_output)
+                        outcome = _raised(
+                            ex, tool, tool_def.max_output, bridge, call_marker
+                        )
                         raised = outcome.raised
                         if raised is not None and raised is not ex:
                             raise raised from ex
@@ -519,7 +555,13 @@ def _received(
     return _Received(text[:_RESULT_EVIDENCE])
 
 
-def _raised(ex: Exception, tool: str, max_output: int | None) -> _Outcome:
+def _raised(
+    ex: Exception,
+    tool: str,
+    max_output: int | None,
+    bridge: SandboxAgentBridge,
+    marker: object,
+) -> _Outcome:
     """A call whose tool (or reply) raised `ex`, which the RPC raises.
 
     A group is handled as its decisive leaf would be if raised bare, but the
@@ -528,6 +570,12 @@ def _raised(ex: Exception, tool: str, max_output: int | None) -> _Outcome:
     service dispatcher routes a `LimitExceededError` to the sample. A
     termination anywhere in `ex` (including a limit's history) still leaves
     the original to the dispatcher.
+
+    The scaffold gets the same reply whether or not the call owns the limit
+    (`owned_by_call()`, with the call's scope `marker`); the limits of one it
+    does not own are added to the bridge's kept limits
+    (`SandboxAgentBridge.keep_limits()`), which reach their owner once the
+    agent has unwound.
     """
     decisive = decisive_tool_exception(ex)
     mapped = tool_call_error(decisive, tool)
@@ -535,6 +583,8 @@ def _raised(ex: Exception, tool: str, max_output: int | None) -> _Outcome:
         # a termination is the service dispatcher's to enact
         fatal = decisive if find_control_flow(ex) is None else None
         return _Outcome(failed=True, raised=ex, fatal=fatal)
+    if isinstance(decisive, LimitExceededError) and not owned_by_call(decisive, marker):
+        bridge.keep_limits(decisive)
     output, truncated = _recorded_result(tool, mapped.result or "", max_output)
     raised = (
         ToolError(mapped.error.message)

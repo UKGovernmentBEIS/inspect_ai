@@ -76,7 +76,8 @@ def _sha256_of_file(path: Path) -> str:
 def _sha256_of_s3_object(filename: str) -> str | None:
     """Return the digest of a published object, or None if it isn't published.
 
-    Objects are public-read, so this needs no credentials.
+    The bucket policy makes release objects publicly readable, so this needs
+    no credentials.
     """
     try:
         hasher = hashlib.sha256()
@@ -231,14 +232,14 @@ def main() -> None:
     if args.dry_run:
         if to_upload:
             print(
-                f"Dry run: {len(to_upload)} of {len(filenames)} artifacts are not "
-                f"yet published. SHA256SUMS was written but is not committable "
-                f"until a real upload publishes them."
+                f"--dry-run: uploaded nothing. {len(to_upload)} of {len(filenames)} "
+                f"artifacts are not yet published, so do not commit SHA256SUMS "
+                f"until they are."
             )
         else:
             print(
-                "Dry run: all four artifacts are already published with matching "
-                "bytes. SHA256SUMS was written and is committable."
+                "--dry-run: uploaded nothing. All four artifacts are already "
+                "published with matching bytes, so SHA256SUMS is committable."
             )
         return
 
@@ -264,8 +265,6 @@ def main() -> None:
             filename,
             "--body",
             str(BINARIES_DIR / filename),
-            "--acl",
-            "public-read",
             "--if-none-match",
             "*",
         ]

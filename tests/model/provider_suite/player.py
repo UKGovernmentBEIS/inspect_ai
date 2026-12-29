@@ -26,9 +26,10 @@ def bypass_proxies(monkeypatch: pytest.MonkeyPatch) -> None:
     """Add the player's host to `NO_PROXY`, so no configured proxy sees its requests.
 
     Clients keep their production construction: they read the proxy
-    variables from the environment as they would in an eval.
+    variables from the environment as they would in an eval. gRPC reads
+    `no_grpc_proxy` before `no_proxy`, so it gets the host too.
     """
-    for name in ("NO_PROXY", "no_proxy"):
+    for name in ("NO_PROXY", "no_proxy", "no_grpc_proxy"):
         current = os.environ.get(name)
         value = f"{current},{LOOPBACK_HOSTS}" if current else LOOPBACK_HOSTS
         monkeypatch.setenv(name, value)
@@ -58,7 +59,14 @@ class Delivery:
         if self.fixture is None and self.fault != "drop":
             raise ValueError("only a dropped connection serves no fixture")
         if self.fault == "empty" and (
-            self.fixture is None or self.fixture.response.events is None
+            self.fixture is None
+            or (
+                self.fixture.response.events is None
+                and (
+                    self.fixture.response.grpc is None
+                    or self.fixture.response.grpc.chunks is None
+                )
+            )
         ):
             raise ValueError("the empty fault applies to a streamed fixture")
 
@@ -179,7 +187,7 @@ class Player:
         number = self.requests
         self._arrived(number).set()
         path = target.split("?", 1)[0]
-        if method != "POST" or path not in self.wire.endpoints:
+        if method != "POST" or not self.wire.is_endpoint(path):
             self.errors.append(
                 f"request {number}: {method} {path} is not a {self.wire.name} "
                 "generate endpoint"
@@ -203,7 +211,7 @@ class Player:
                     f"{self.requests} arrived within {HOLD_TIMEOUT}s"
                 )
                 return
-        await _write_delivery(writer, delivery)
+        await _write_delivery(writer, self.wire, delivery)
 
 
 async def _finish(work: Coroutine[Any, Any, None]) -> None:
@@ -231,7 +239,9 @@ async def _wait_closed(writer: asyncio.StreamWriter) -> None:
         pass
 
 
-async def _write_delivery(writer: asyncio.StreamWriter, delivery: Delivery) -> None:
+async def _write_delivery(
+    writer: asyncio.StreamWriter, wire: Wire, delivery: Delivery
+) -> None:
     if delivery.fault == "drop":
         return
     fixture = delivery.fixture
@@ -239,7 +249,7 @@ async def _write_delivery(writer: asyncio.StreamWriter, delivery: Delivery) -> N
     response = fixture.response
     headers = dict(response.headers)
     if response.events is not None:
-        headers.setdefault("content-type", "text/event-stream")
+        headers.setdefault("content-type", wire.stream_content_type)
         headers["transfer-encoding"] = "chunked"
         writer.write(_head(response.status, headers))
         chunks = [] if delivery.fault == "empty" else fixture.encode_events()

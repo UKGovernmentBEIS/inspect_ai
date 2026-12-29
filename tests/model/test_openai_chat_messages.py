@@ -8,8 +8,13 @@ from openai.types.chat import (
     ChatCompletionMessageParam,
 )
 
-from inspect_ai._util.content import ContentAudio, ContentReasoning, ContentText
-from inspect_ai.model._chat_message import ChatMessageAssistant
+from inspect_ai._util.content import (
+    ContentAudio,
+    ContentDocument,
+    ContentReasoning,
+    ContentText,
+)
+from inspect_ai.model._chat_message import ChatMessageAssistant, ChatMessageUser
 from inspect_ai.model._internal import content_internal_tag
 from inspect_ai.model._openai import (
     messages_from_openai,
@@ -410,6 +415,57 @@ async def test_user_input_audio_is_normalized_to_data_uri():
 
     serialized = await openai_chat_completion_part(audio)
     assert serialized["input_audio"] == {"data": audio_data, "format": "mp3"}
+
+
+_PDF_DATA_URI = "data:application/pdf;base64," + base64.b64encode(b"%PDF-1.4").decode()
+
+
+async def test_user_file_part_round_trips_as_document():
+    document = ContentDocument(document=_PDF_DATA_URI, filename="report.pdf")
+    messages = await messages_to_openai(
+        [ChatMessageUser(content=[ContentText(text="Summarize this."), document])]
+    )
+
+    chat_msgs = await messages_from_openai(messages)
+
+    content = chat_msgs[0].content
+    assert isinstance(content, list)
+    assert isinstance(content[0], ContentText)
+    restored = content[1]
+    assert isinstance(restored, ContentDocument)
+    assert restored.document == _PDF_DATA_URI
+    assert restored.filename == "report.pdf"
+    assert restored.mime_type == "application/pdf"
+
+
+async def test_user_file_part_without_filename():
+    messages = [
+        DummyMessage(
+            "user",
+            content=[{"type": "file", "file": {"file_data": _PDF_DATA_URI}}],
+        ),
+    ]
+
+    chat_msgs = await messages_from_openai(messages)
+
+    content = chat_msgs[0].content
+    assert isinstance(content, list)
+    document = content[0]
+    assert isinstance(document, ContentDocument)
+    assert document.document == _PDF_DATA_URI
+    assert document.mime_type == "application/pdf"
+
+
+async def test_user_file_part_with_file_id_is_rejected():
+    messages = [
+        DummyMessage(
+            "user",
+            content=[{"type": "file", "file": {"file_id": "file-abc123"}}],
+        ),
+    ]
+
+    with pytest.raises(ValueError, match="file-abc123.*file_data"):
+        await messages_from_openai(messages)
 
 
 def _gemini_tool_call_message() -> ChatMessageAssistant:

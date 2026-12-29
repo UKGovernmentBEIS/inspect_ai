@@ -122,6 +122,11 @@ _REFERENCES = [
 ]
 
 
+_FETCH: dict[str, Any] = dict(
+    endpoint="classifier", method="POST", status=200, attempts=1, time=0.1
+)
+
+
 def _observation(**kwargs: Any) -> SentinelEvent:
     fields: dict[str, Any] = dict(kind="observation", action=None, suspicion=0.5)
     fields.update(kwargs)
@@ -157,6 +162,20 @@ def _observation(**kwargs: Any) -> SentinelEvent:
         ),
         # a status a later Inspect adds records no report
         _sentinel_event(status="paused", function=None, action=None),
+        _observation(
+            status="abstained",
+            suspicion=None,
+            function=None,
+            explanation=None,
+            fetches=[_FETCH],
+        ),
+        _sentinel_event(
+            status="abstained",
+            function=None,
+            action=None,
+            explanation=None,
+            fetches=[_FETCH],
+        ),
     ],
 )
 def test_sentinel_event_round_trips(event: SentinelEvent) -> None:
@@ -228,6 +247,35 @@ def test_sentinel_event_without_report_rejects_report_fields(
     _sentinel_event(**fields)
     fields[field] = value
     with pytest.raises(ValidationError, match=field):
+        _sentinel_event(**fields)
+
+
+@pytest.mark.parametrize("kind", ["observation", "decision"])
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        (dict(suspicion=0.5), "suspicion"),
+        (dict(action="proceed"), "action"),
+        (dict(references=_REFERENCES), "references"),
+        (dict(explanation="why"), "explanation"),
+        (dict(audit=True), "audit"),
+        (dict(function="check"), "function"),
+    ],
+)
+def test_sentinel_abstained_records_no_function_and_no_report(
+    kind: str, overrides: dict[str, Any], match: str
+) -> None:
+    fields: dict[str, Any] = dict(
+        kind=kind,
+        status="abstained",
+        function=None,
+        action=None,
+        explanation=None,
+        fetches=[_FETCH],
+    )
+    _sentinel_event(**fields)
+    fields.update(overrides)
+    with pytest.raises(ValidationError, match=match):
         _sentinel_event(**fields)
 
 
