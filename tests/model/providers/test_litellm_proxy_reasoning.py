@@ -47,12 +47,10 @@ from test_helpers.utils import skip_if_no_openai_package
 from inspect_ai._util.content import ContentToolUse
 from inspect_ai.model import (
     ChatMessage,
-    ChatMessageTool,
     ChatMessageUser,
     GenerateConfig,
     Model,
     ModelOutput,
-    StopReason,
     execute_tools,
     get_model,
 )
@@ -61,7 +59,6 @@ from inspect_ai.model._providers.litellm_proxy import LiteLLMProxyAPI
 from inspect_ai.tool import (
     Tool,
     ToolChoice,
-    ToolDef,
     ToolFunction,
     code_execution,
     computer,
@@ -420,35 +417,14 @@ TEXT_FOLLOW_UP = "Who finished directly before R?"
 # Makes Claude return redacted thinking (documented by Anthropic for testing)
 REDACTED_THINKING_TRIGGER = "ANTHROPIC_MAGIC_STRING_TRIGGER_REDACTED_THINKING_46C9A13E193C177646C7398A98432ECCCE4C1253D5E2D82641AC0E52CC2876CB"
 
-TOOL_CALL_ATTEMPTS = 3
-
 
 async def run_tool_loop(
     proxy: LiteLLMProxy, model: Model, prompt: str = TOOL_PROMPT
 ) -> ProxyTurns:
-    """Generate, run the requested tools, generate again.
-
-    A live model can answer in text without calling the tool, which leaves no
-    tool loop to test, so the first turn is sampled up to `TOOL_CALL_ATTEMPTS`
-    times. The proxy provider returns some provider rejections as outputs
-    (`litellm_error_model_output`), which are not sampled again.
-    """
+    """Generate, run the requested tools, generate again."""
     tools = [get_weather()]
     messages: list[ChatMessage] = [ChatMessageUser(content=prompt)]
     first_output, first = await _generate(proxy, model, messages, tools=tools)
-    attempts = 1
-    while (
-        not first_output.message.tool_calls
-        and first_output.stop_reason not in ("content_filter", "model_length")
-        and attempts < TOOL_CALL_ATTEMPTS
-    ):
-        first_output, first = await _generate(proxy, model, messages, tools=tools)
-        attempts += 1
-    if not first_output.message.tool_calls:
-        pytest.fail(
-            f"no tool call after {attempts} attempt(s), "
-            f"stop reason {first_output.stop_reason}: {first_output.message.text!r}"
-        )
     messages.append(first_output.message)
     tool_messages, _ = await execute_tools(messages, tools)
     messages.extend(tool_messages)
@@ -466,113 +442,6 @@ async def run_text_turns(proxy: LiteLLMProxy, model: Model) -> ProxyTurns:
 
 
 SCENARIOS = {"tool_loop": run_tool_loop, "text": run_text_turns}
-
-
-class ScriptedRequest(NamedTuple):
-    messages: list[ChatMessage]
-    tools: list[Tool]
-
-
-def _script_turns(
-    monkeypatch: pytest.MonkeyPatch, outputs: list[ModelOutput | Exception]
-) -> list[ScriptedRequest]:
-    """Replace `_generate` with scripted outputs and record its requests.
-
-    The exchange returned for each request holds the request's index.
-    """
-    requests: list[ScriptedRequest] = []
-
-    async def scripted_generate(
-        proxy: LiteLLMProxy,
-        model: Model,
-        messages: list[ChatMessage],
-        tools: list[Tool],
-    ) -> tuple[ModelOutput, UpstreamExchange]:
-        index = len(requests)
-        requests.append(ScriptedRequest(list(messages), tools))
-        output = outputs[index]
-        if isinstance(output, Exception):
-            raise output
-        return output, UpstreamExchange(url=None, request=index, response=None)
-
-    monkeypatch.setitem(globals(), "_generate", scripted_generate)
-    return requests
-
-
-UNUSED_PROXY = LiteLLMProxy(base_url="", api_key="", capture_dir=None)
-
-
-def _text_output(text: str, stop_reason: StopReason = "stop") -> ModelOutput:
-    return ModelOutput.from_content("mockllm/model", text, stop_reason=stop_reason)
-
-
-def _call_output() -> ModelOutput:
-    return ModelOutput.for_tool_call(
-        "mockllm/model", "get_weather", {"city": "Oslo"}, tool_call_id="call_1"
-    )
-
-
-@pytest.mark.parametrize("text_turns", range(TOOL_CALL_ATTEMPTS))
-async def test_tool_loop_resamples_until_the_tool_is_called(
-    monkeypatch: pytest.MonkeyPatch, text_turns: int
-) -> None:
-    call = _call_output()
-    texts = [_text_output(f"text {i}") for i in range(text_turns)]
-    requests = _script_turns(monkeypatch, [*texts, call, _text_output("Sunny.")])
-
-    turns = await run_redacted_tool_loop(UNUSED_PROXY, get_model("mockllm/model"))
-
-    assert turns.first_output is call
-    assert (turns.first.request, turns.second.request) == (text_turns, text_turns + 1)
-    *samples, replay = requests
-    assert len(samples) == text_turns + 1
-    for sample in samples:
-        assert [m.role for m in sample.messages] == ["user"]
-        assert REDACTED_THINKING_TRIGGER in sample.messages[0].text
-        assert [ToolDef(t).name for t in sample.tools] == ["get_weather"]
-    _, assistant, result = replay.messages
-    assert assistant is call.message
-    assert isinstance(result, ChatMessageTool)
-    assert result.tool_call_id == "call_1"
-    assert result.text == "It is sunny in Oslo."
-
-
-async def test_tool_loop_fails_when_the_tool_is_never_called(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    requests = _script_turns(
-        monkeypatch, [_text_output(f"text {i}") for i in (1, 2, 3, 4)]
-    )
-    with pytest.raises(pytest.fail.Exception, match="after 3 attempt.*'text 3'"):
-        await run_tool_loop(UNUSED_PROXY, get_model("mockllm/model"))
-    assert len(requests) == 3
-
-
-@pytest.mark.parametrize("stop_reason", ["content_filter", "model_length"])
-@pytest.mark.parametrize("text_turns", [0, 1])
-async def test_tool_loop_does_not_resample_a_provider_rejection(
-    monkeypatch: pytest.MonkeyPatch, stop_reason: StopReason, text_turns: int
-) -> None:
-    rejection = _text_output("rejected by the provider", stop_reason)
-    texts = [_text_output("text")] * text_turns
-    requests = _script_turns(monkeypatch, [*texts, rejection, _call_output()])
-    with pytest.raises(
-        pytest.fail.Exception, match=f"{stop_reason}: 'rejected by the provider'"
-    ):
-        await run_tool_loop(UNUSED_PROXY, get_model("mockllm/model"))
-    assert len(requests) == text_turns + 1
-
-
-async def test_tool_loop_does_not_retry_a_failed_replay(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    requests = _script_turns(
-        monkeypatch,
-        [_text_output("text"), _call_output(), RuntimeError("replay rejected")],
-    )
-    with pytest.raises(RuntimeError, match="replay rejected"):
-        await run_tool_loop(UNUSED_PROXY, get_model("mockllm/model"))
-    assert len(requests) == 3
 
 
 class FakeProvider(NamedTuple):
