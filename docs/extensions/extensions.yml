@@ -543,3 +543,9 @@
     Runs each sample in its own Sidehop sandbox (`inspect-sidehop`), a CPU virtual machine or a container with a GPU, billed by the second and stopped when the sample ends.
   author: "[Sidehop](https://sidehop.com)"
   categories: ["Sandboxes"]
+
+- name: "[Afterword](https://github.com/swestfall/afterword)"
+  description: |
+    Saves model answers from Inspect logs before a model is retired, then replays them through a local server so the same evaluation can be rerun. Only exact repeat requests are answered.
+  author: "[Stephen Westfall](https://github.com/swestfall)"
+  categories: ["Analysis"]
