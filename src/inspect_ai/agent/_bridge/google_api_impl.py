@@ -606,9 +606,9 @@ def messages_from_google_contents(
 ) -> list[ChatMessage]:
     """Inspect messages for Google contents.
 
-    Unless they are `for_google`, model turns keep only text and function
-    calls. Other providers reject the rest, such as Gemini's server tool calls
-    and signatures.
+    Unless they are `for_google`, model turns keep only text, thoughts and
+    function calls with their signatures. Other providers reject the rest, such
+    as Gemini's server tool calls.
 
     With `handed` (the functions of the calls the bridge handed over under
     an id, `_Handouts.wire_names`), a call takes the id its `functionCall`
