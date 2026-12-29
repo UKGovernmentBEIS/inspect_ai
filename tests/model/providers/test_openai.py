@@ -1,8 +1,9 @@
 import base64
 import json
 from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import httpx2
 import openai
@@ -10,7 +11,11 @@ import pytest
 from click.testing import CliRunner
 from openai import DefaultAsyncHttpxClient
 from test_helpers.output_cache import check_output_cache_round_trip
-from test_helpers.utils import skip_if_no_openai, skip_if_no_openai_model
+from test_helpers.utils import (
+    skip_if_no_openai,
+    skip_if_no_openai_model,
+    written_text,
+)
 
 from inspect_ai import Task, eval, eval_retry, score, task
 from inspect_ai._util.content import (
@@ -42,6 +47,7 @@ from inspect_ai.model._internal import (
     parse_content_with_internal,
     parse_content_with_internal_blocks,
 )
+from inspect_ai.model._model_config import ModelConfig
 from inspect_ai.model._openai import openai_completion_params
 from inspect_ai.model._openai_responses import (
     REASONING_ENCRYPTED_CONTENT,
@@ -3134,6 +3140,54 @@ def _eval_with_token_provider(log_dir: Path) -> EvalLog:
         model_args={"azure_ad_token_provider": lambda: "my-token"},
         log_dir=str(log_dir),
     )[0]
+
+
+@dataclass
+class _DataclassTokenProvider:
+    value: str
+
+    def __call__(self) -> str:
+        return self.value
+
+
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+def test_azure_ad_token_provider_is_not_written_to_logs(
+    azure_requests: _AzureRequests, tmp_path: Path, log_format: Literal["eval", "json"]
+) -> None:
+    """A provider with fields is logged as `None`, as a plain function is."""
+    model = get_model(
+        "openai/azure/gpt-4o",
+        azure_ad_token_provider=_DataclassTokenProvider("my-token"),
+    )
+    log = eval(
+        _hello_task(),
+        model=model,
+        model_roles={"grader": model},
+        log_dir=str(tmp_path),
+        log_format=log_format,
+    )[0]
+    assert azure_requests.auth == [("Bearer my-token", None)]
+
+    assert "my-token" not in written_text(tmp_path)
+    logged = read_eval_log(log.location).eval
+    assert logged.model_args == {"azure_ad_token_provider": None}
+    assert logged.model_roles is not None
+    grader = logged.model_roles["grader"]
+    assert isinstance(grader, ModelConfig)
+    assert grader.args == {"azure_ad_token_provider": None}
+
+
+async def test_azure_ad_token_provider_of_none_sends_no_request(
+    azure_requests: _AzureRequests,
+) -> None:
+    """The error fits a caller who passes `None` as well as a model from a log."""
+    model = get_model("openai/azure/gpt-4o", azure_ad_token_provider=None)
+    with pytest.raises(PrerequisiteError) as ex:
+        await model.generate("hello")
+    message = str(ex.value)
+    assert "Pass a function that returns a token" in message
+    assert "If the model was created from an eval log" in message
+    assert azure_requests.auth == []
 
 
 @pytest.mark.parametrize("command", [False, True])

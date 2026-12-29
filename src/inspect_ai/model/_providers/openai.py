@@ -196,16 +196,18 @@ def _is_stream_rejected_error(
 
 
 def _unavailable_token_provider() -> str:
-    """Stand in for the token provider of a model created from an eval log.
+    """Stand in for a token provider that is `None`.
 
-    Logs record the function as `None`. Refusing here, when a request is about to
-    be sent, keeps the model from using another credential but still lets a log be
-    scored by scorers that don't call it.
+    Logs record the function as `None`, so a model created from one has no
+    provider. Refusing here, when a request is about to be sent, keeps the model
+    from using another credential but still lets a log be scored by scorers that
+    don't call it.
     """
     raise PrerequisiteError(
-        "This model can't send requests: azure_ad_token_provider is None. Eval logs "
-        "don't record the function, so a model created from a log doesn't have it. "
-        "Run the eval again with the function, or resume it as an eval set."
+        "This model can't send requests: azure_ad_token_provider is None. Pass a "
+        "function that returns a token. If the model was created from an eval log, "
+        "the log doesn't record the function: run the eval again with it, or resume "
+        "it as an eval set."
     )
 
 
@@ -279,8 +281,7 @@ class OpenAIAPI(ModelAPI):
             raise ValueError("responses_phase must be a bool")
         self.responses_phase: bool = responses_phase
 
-        # an Azure AD credential passed as a model arg is the only one used (see
-        # `_apply_api_key_overrides()`, which the super constructor calls)
+        # an Azure AD credential passed as a model arg is the only one used
         self.token_provider: Callable[[], str | Awaitable[str]] | None = None
         if self.is_azure() and "azure_ad_token_provider" in model_args:
             token_provider = model_args.pop("azure_ad_token_provider")
@@ -301,7 +302,10 @@ class OpenAIAPI(ModelAPI):
             model_name=model_name,
             base_url=base_url,
             api_key=api_key,
-            api_key_vars=[
+            # a key from a hook would conflict with the Azure AD credential
+            api_key_vars=[]
+            if self._azure_ad_auth
+            else [
                 OPENAI_API_KEY,
                 AZURE_OPENAI_API_KEY,
                 AZUREAI_OPENAI_API_KEY,
@@ -468,12 +472,6 @@ class OpenAIAPI(ModelAPI):
                 else NOT_GIVEN,
                 **self.model_args,
             )
-
-    @override
-    def _apply_api_key_overrides(self) -> None:
-        # a key from a hook would conflict with the caller's Azure AD credential
-        if not self._azure_ad_auth:
-            super()._apply_api_key_overrides()
 
     def initialize(self) -> None:
         super().initialize()
