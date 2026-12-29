@@ -2500,15 +2500,15 @@ async def content(
                     if not parts_to_append:
                         continue
 
-                    if (
-                        signed_media
-                        and is_final_media(content)
-                        and not (
-                            working_reasoning_block is not None
-                            and is_media_signature(working_reasoning_block)
+                    if is_final_media(content) and (
+                        working_reasoning_block is None
+                        or (
+                            signed_media
+                            and not is_media_signature(working_reasoning_block)
                         )
                     ):
-                        # a filter added or replaced it, and Gemini rejects it unsigned
+                        # a filter added it, replaced it or removed its signature,
+                        # and Gemini 3's image models reject it unsigned
                         parts_to_append[0].thought_signature = _PLACEHOLDER_SIGNATURE
                         working_reasoning_block = None
 

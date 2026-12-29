@@ -845,12 +845,12 @@ def server_tool_parts(tool: ContentToolUse) -> list[dict[str, Any]] | None:
             match _camel(name):
                 case "toolCall":
                     if tool.arguments != json.dumps(payload.get("args") or {}):
-                        args = _json_object(tool.arguments)
+                        args = json_object(tool.arguments)
                         if args is not None:
                             payload["args"] = args
                 case "toolResponse":
                     if tool.result != json.dumps(payload.get("response")):
-                        response = _json_object(tool.result)
+                        response = json_object(tool.result)
                         payload["response"] = (
                             {"result": tool.result} if response is None else response
                         )
@@ -863,7 +863,7 @@ def server_tool_parts(tool: ContentToolUse) -> list[dict[str, Any]] | None:
     return parts
 
 
-def _json_object(text: str) -> dict[str, Any] | None:
+def json_object(text: str) -> dict[str, Any] | None:
     try:
         value = json.loads(text)
     except ValueError:

@@ -1486,6 +1486,15 @@ _BRIDGED_TURNS: dict[str, list[types.Part]] = {
         _SIGNED_IMAGE,
         _call_with_id(),
     ],
+    "signed text, signed image between signed calls": [
+        types.Part(text="Here:", thought_signature=b"text"),
+        _call_with_id(signed=True),
+        _SIGNED_IMAGE,
+        types.Part(
+            function_call=types.FunctionCall(id="call-2", name="draw", args={}),
+            thought_signature=b"call 2",
+        ),
+    ],
     "two signed texts, each with a signed image": [
         types.Part(text="Here:", thought_signature=b"text"),
         _SIGNED_IMAGE,
@@ -1551,6 +1560,7 @@ async def test_gemini_turn_survives_the_bridge(turn: str, sdk_client: bool) -> N
 
     # Go and Java clients read only standard base64
     for part in wire["parts"]:
+        assert part.get("thoughtSignature") != ""
         base64.b64decode(part.get("thoughtSignature", ""), validate=True)
 
     # Gemini doesn't need its thoughts back
@@ -1980,6 +1990,19 @@ async def test_google_bridge_sends_calls_in_the_order_a_filter_left_them() -> No
     assert not any("thoughtSignature" in c for c in calls)
 
 
+def test_calls_that_share_an_id_beside_a_signed_image_are_unsigned() -> None:
+    """Which of them Gemini signed can't be told."""
+    output = _gemini_output(_SIGNED_TEXT, _SIGNED_IMAGE, _call_with_id(signed=True))
+    [call] = output.message.tool_calls or []
+    added = ToolCall(call.id, call.function, {"path": "other"})
+    output.message.tool_calls = [added, call]
+    response = gemini_response_from_output(output, "model", from_gemini=True)
+    parts = response["candidates"][0]["content"]["parts"]
+    calls = [part for part in parts if "functionCall" in part]
+    assert len(calls) == 2
+    assert not any("thoughtSignature" in part for part in calls)
+
+
 def test_google_response_sends_an_image_without_a_mime_type() -> None:
     output = ModelOutput.from_content("mockllm/model", "")
     output.message.content = [ContentImage(image="data:;base64,iVBORw0KGgo=")]
@@ -2076,6 +2099,17 @@ def test_a_call_signature_from_an_old_log_does_not_sign_an_image() -> None:
         if "thoughtSignature" in part
     ]
     assert signed == [["functionCall"]]
+
+
+async def test_an_image_from_an_old_log_keeps_its_signature() -> None:
+    message = ChatMessageAssistant(
+        content=[
+            ContentReasoning(reasoning="c2ln", redacted=True),
+            ContentImage(image="data:image/png;base64,AAAA"),
+        ]
+    )
+    [image] = (await google_content(MagicMock(), message)).parts or []
+    assert image.thought_signature == b"sig"
 
 
 async def test_an_imported_draft_image_goes_only_to_gemini() -> None:
@@ -2638,6 +2672,27 @@ async def test_an_image_a_filter_adds_to_a_history_has_the_placeholder_signature
     assert parts == [_SIGNED_TEXT, *images]
 
 
+@pytest.mark.parametrize("bridged", [True, False])
+async def test_an_image_a_filter_removes_the_signature_of_has_the_placeholder(
+    bridged: bool,
+) -> None:
+    """Gemini rejects an unsigned image, even if nothing else is signed."""
+    output = _gemini_output(_SIGNED_TEXT, _SIGNED_IMAGE)
+    message = output.message
+    if bridged:
+        response = gemini_response_from_output(output, "model", from_gemini=True)
+        turn = response["candidates"][0]["content"]
+        [read] = messages_from_google_contents([turn], None)
+        assert isinstance(read, ChatMessageAssistant)
+        message = read
+    assert isinstance(message.content, list)
+    message.content = [
+        c for c in message.content if not isinstance(c, ContentReasoning)
+    ]
+    replayed = (await google_content(MagicMock(), message)).parts or []
+    assert [p.thought_signature for p in replayed] == [_PLACEHOLDER, _PLACEHOLDER]
+
+
 async def test_a_removed_texts_signature_does_not_sign_an_added_image() -> None:
     message = _gemini_output(_SIGNED_TEXT, _SIGNED_IMAGE).message
     _add_image(message, "replace")
@@ -2716,6 +2771,16 @@ async def test_the_provider_replays_the_server_tool_uses_a_filter_edits() -> Non
     assert [p.thought_signature for p in replayed] == [
         p.thought_signature for p in parts
     ]
+
+
+def test_a_client_gets_a_search_with_its_arguments_formatted_another_way() -> None:
+    output = _gemini_output(*_GEMINI_SEARCH)
+    [search] = output.message.content
+    assert isinstance(search, ContentToolUse)
+    search.arguments = '{"queries":["y"]}'
+    wire = gemini_response_from_output(output, "model", from_gemini=True)
+    [call, _] = wire["candidates"][0]["content"]["parts"]
+    assert call["toolCall"]["args"] == {"queries": ["y"]}
 
 
 @pytest.mark.parametrize(

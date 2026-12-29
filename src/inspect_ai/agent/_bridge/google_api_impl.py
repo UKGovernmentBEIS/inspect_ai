@@ -49,6 +49,7 @@ from inspect_ai.model._google_parts import (
     is_media_signature,
     is_unsigned_final,
     join_streamed_turns,
+    json_object,
     mark_gemini_only,
     mark_turn_gemini_only,
     media_content,
@@ -64,7 +65,10 @@ from inspect_ai.model._model_output import ModelOutput, ModelUsage, StopReason
 from inspect_ai.model._providers._google_computer_use import (
     gemini_action_from_tool_call,
 )
-from inspect_ai.model._providers._google_reasoning import gemini_anchor_call_id
+from inspect_ai.model._providers._google_reasoning import (
+    gemini_anchor_call_id,
+    gemini_shared_call_ids,
+)
 from inspect_ai.model._reasoning import (
     ReasoningCapsule,
     parse_content_with_reasoning,
@@ -1241,7 +1245,12 @@ def _server_tool_parts(tool_use: ContentToolUse) -> list[Any]:
         and isinstance(read[0], ContentToolUse)
         and all(
             getattr(read[0], field) == getattr(tool_use, field)
-            for field in ("tool_type", "id", "name", "arguments", "error")
+            for field in ("tool_type", "id", "name", "error")
+        )
+        # JSON arguments can come back formatted another way
+        and (
+            read[0].arguments == tool_use.arguments
+            or json_object(tool_use.arguments) is not None
         )
     ):
         _warn_not_sent(tool_use, "a filter edited it")
@@ -1311,6 +1320,7 @@ def gemini_response_from_output(
         else output.message.content
     )
     signed_in_place = any(map(is_media_signature, contents))
+    shared_ids = gemini_shared_call_ids(output.message)
     contents = place_media_signatures(contents)
     part_signature: str | None = None
     for i, c in enumerate(contents):
@@ -1339,6 +1349,10 @@ def gemini_response_from_output(
                     # the call goes where the model made it, after any that a
                     # filter put before it
                     append_calls(ids.index(call_id) + 1)
+                    if signed_in_place and c.reasoning and call_id not in shared_ids:
+                        parts[-1]["thoughtSignature"] = _encode_thought_signature(
+                            c.reasoning
+                        )
                 elif not c.redacted or not c.reasoning or call_id is not None:
                     pass
                 elif is_media_signature(c) or (
