@@ -20,6 +20,7 @@ description: Task scoring and metrics.
 ### multi_scorer
 ### cascade
 ### precomputed_scores
+### scorer_with
 
 ## Metrics
 

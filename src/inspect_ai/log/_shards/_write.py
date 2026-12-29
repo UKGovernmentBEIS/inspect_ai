@@ -161,7 +161,7 @@ def _task_score_names(task: "Task") -> list[str]:
     from inspect_ai._eval.task.task import task_score_names
     from inspect_ai.scorer._scorer import unique_scorer_name
 
-    # a dict of scorers names its scores; otherwise names are generated
+    # a dict of scorers or scorer_with() names its scores; otherwise names are generated
     named = task_score_names(task)
     if named is not None:
         return named

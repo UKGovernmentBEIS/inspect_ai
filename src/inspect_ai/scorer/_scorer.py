@@ -179,13 +179,20 @@ def scorer(
                     f"'{scorer_name}' is not declared as an async callable."
                 )
 
+            from ._scorer_with import scorer_metrics_override
+
+            override_metrics = scorer_metrics_override(scorer)
+            resolved_metrics = (
+                override_metrics if override_metrics is not None else metrics
+            )
+
             registry_tag(
                 scorer_type,
                 scorer,
                 RegistryInfo(
                     type="scorer",
                     name=scorer_name,
-                    metadata={SCORER_METRICS: metrics} | metadata,
+                    metadata={SCORER_METRICS: resolved_metrics} | metadata,
                 ),
                 *args,
                 **kwargs,

@@ -1086,7 +1086,7 @@ class EvalScorer(BaseModel):
     """Scorer name"""
 
     score_name: str | None = Field(default=None)
-    """Name of this scorer's scores, if recorded: its key in a dict of scorers passed to `Task` or `score()`, or the name generated for it when appended to a log that records names."""
+    """Name of this scorer's scores, if recorded: its key in a dict of scorers passed to `Task` or `score()`, a name set via `scorer_with()`, or the name generated for it when appended to a log that records names."""
 
     options: dict[str, Any] | None = Field(default=None)
     """Scorer arguments"""

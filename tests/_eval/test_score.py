@@ -48,7 +48,7 @@ from inspect_ai.model._chat_message import (
     ChatMessageAssistant,
     ChatMessageUser,
 )
-from inspect_ai.scorer import accuracy, exact, includes, match, std
+from inspect_ai.scorer import accuracy, exact, includes, match, mean, scorer_with, std
 from inspect_ai.scorer._metric import SampleScore, Score, ScoreEdit
 from inspect_ai.scorer._scorer import Scorer, scorer
 from inspect_ai.scorer._target import Target
@@ -3259,3 +3259,397 @@ async def test_score_appends_to_dict_scored_eval(tmp_path: pathlib.Path) -> None
         ("match", "loose"),
         ("match", "match"),
     ]
+
+
+@pytest.mark.parametrize("extension", ["eval", "json"])
+async def test_score_scorer_with_names_round_trip_and_rescore(
+    tmp_path: pathlib.Path, extension: str
+) -> None:
+    """`scorer_with()` names work in `score_async()`, round-trip logs, and rescore."""
+    log = await read_eval_log_async(LOG_SCORED)
+    scored = await score_async(
+        log,
+        [
+            scorer_with(match(location="end"), "accuracy_strict"),
+            scorer_with(match(location="begin"), "accuracy_loose"),
+        ],
+        model="mockllm/model",
+    )
+    expected = ["match", "accuracy_strict", "accuracy_loose"]
+    assert _sample_score_keys(scored) == [expected] * len(scored.samples or [])
+    assert _header_score_name_pairs(scored) == [
+        ("match", None),
+        ("match", "accuracy_strict"),
+        ("match", "accuracy_loose"),
+    ]
+
+    location = tmp_path / f"scorer_with.{extension}"
+    await write_eval_log_async(scored, location)
+    reloaded = await read_eval_log_async(location)
+    recompute_metrics(reloaded)
+    assert [entry["name"] for entry in _score_entries(reloaded)] == expected
+
+    rebuilt = named_scorers_from_log_header(reloaded, resolve_scorers(reloaded))
+    assert isinstance(rebuilt, dict)
+    assert list(rebuilt) == expected
+    rescored = await score_async(
+        reloaded, rebuilt, action="overwrite", model="mockllm/model"
+    )
+    assert [entry["name"] for entry in _score_entries(rescored)] == expected
+
+
+async def test_score_scorer_with_mixed_append_conflict_and_overwrite() -> None:
+    """`scorer_with()` validates append conflicts, handles mixed lists, and supports overwrite."""
+    log = await read_eval_log_async(LOG_SCORED)
+
+    with pytest.raises(ValueError, match="already in the log: match"):
+        await score_async(
+            log,
+            [scorer_with(match(location="begin"), "match")],
+            model="mockllm/model",
+            action="append",
+        )
+
+    with pytest.raises(ValueError, match="Duplicate score names: dup"):
+        await score_async(
+            log,
+            [
+                scorer_with(match(location="end"), "dup"),
+                scorer_with(includes(), "dup"),
+            ],
+            model="mockllm/model",
+        )
+
+    mixed = await score_async(
+        log,
+        [match(location="end"), scorer_with(match(location="begin"), "loose")],
+        model="mockllm/model",
+        action="append",
+    )
+    assert [entry["name"] for entry in _score_entries(mixed)] == [
+        "match",
+        "match1",
+        "loose",
+    ]
+    recompute_metrics(mixed)
+    assert [entry["name"] for entry in _score_entries(mixed)] == [
+        "match",
+        "match1",
+        "loose",
+    ]
+
+    overwritten = await score_async(
+        log,
+        scorer_with(match(location="begin"), "match"),
+        model="mockllm/model",
+        action="overwrite",
+    )
+    assert [entry["name"] for entry in _score_entries(overwritten)] == ["match"]
+    assert _header_score_name_pairs(overwritten) == [("match", "match")]
+
+
+@pytest.mark.parametrize("scored", [True, False], ids=["scored", "unscored"])
+async def test_score_scorer_with_metrics_survive_resolve_and_rescore(
+    tmp_path: pathlib.Path, scored: bool
+) -> None:
+    """`resolve_scorers()` preserves `scorer_with()` metric overrides (including empty) on rescore."""
+    task = Task(
+        dataset=[
+            Sample(input="a", target="a", id=1),
+            Sample(input="b", target="b", id=2),
+        ],
+        scorer=[
+            scorer_with(match(location="end"), "strict_mean", metrics=[mean()]),
+            scorer_with(match(location="any"), "loose_empty", metrics=[]),
+        ],
+    )
+    (log,) = await eval_async(
+        task, model="mockllm/model", log_dir=str(tmp_path), score=scored
+    )
+    assert log.eval.metrics is None
+    assert _header_score_name_pairs(log) == [
+        ("match", "strict_mean"),
+        ("match", "loose_empty"),
+    ]
+
+    location = tmp_path / f"scorer_with_metrics_{scored}.eval"
+    await write_eval_log_async(log, location)
+    reloaded = await read_eval_log_async(location)
+
+    rebuilt = named_scorers_from_log_header(reloaded, resolve_scorers(reloaded))
+    assert isinstance(rebuilt, dict)
+    assert list(rebuilt) == ["strict_mean", "loose_empty"]
+
+    rescored = await score_async(reloaded, rebuilt, action="overwrite")
+    assert _sample_score_keys(rescored) == [["strict_mean", "loose_empty"]] * 2
+    assert [(s["name"], list(s["metrics"])) for s in _score_entries(rescored)] == [
+        ("strict_mean", ["mean"]),
+    ]
+    assert rescored.eval.scorers is not None
+    assert [s.score_name for s in rescored.eval.scorers] == [
+        "strict_mean",
+        "loose_empty",
+    ]
+    assert rescored.eval.scorers[1].metrics == []
+
+    recompute_metrics(rescored)
+    assert [(s["name"], list(s["metrics"])) for s in _score_entries(rescored)] == [
+        ("strict_mean", ["mean"]),
+    ]
+
+
+async def test_resolve_scorers_loads_custom_task_file_metric_for_scorer_with(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`resolve_scorers()` imports the task file once when a recorded scorer metric isn't registered."""
+    from inspect_ai._util.registry import _registry, registry_key
+
+    metric_name = "scorer_with_rescore_custom_metric"
+    task_file = tmp_path / "custom_scorer_with_metric_task.py"
+    task_file.write_text(
+        f"""
+from inspect_ai import Task, task
+from inspect_ai.dataset import Sample
+from inspect_ai.scorer import Metric, SampleScore, match, metric, scorer_with
+
+
+@metric
+def {metric_name}() -> Metric:
+    def compute(scores: list[SampleScore]) -> float:
+        return 0.75
+
+    return compute
+
+
+@task
+def custom_scorer_with_metric_task() -> Task:
+    return Task(
+        dataset=[Sample(input="a", target="a", id=1)],
+        scorer=scorer_with(match(), "custom_m", metrics=[{metric_name}()]),
+    )
+""",
+        encoding="utf-8",
+    )
+
+    try:
+        (log,) = await eval_async(
+            task_file.as_posix(),
+            model="mockllm/model",
+            log_dir=str(tmp_path),
+        )
+        assert log.results is not None
+        assert log.results.scores[0].metrics[metric_name].value == 0.75
+
+        _registry.pop(registry_key("metric", metric_name), None)
+        rebuilt = named_scorers_from_log_header(log, resolve_scorers(log))
+        rescored = await score_async(log, rebuilt, action="overwrite")
+        assert rescored.results is not None
+        assert rescored.results.scores[0].name == "custom_m"
+        assert rescored.results.scores[0].metrics[metric_name].value == 0.75
+    finally:
+        _registry.pop(registry_key("metric", metric_name), None)
+
+
+def test_resolve_scorers_hf_does_not_trust_recorded_metrics_or_import_task_file(
+    tmp_path: pathlib.Path,
+) -> None:
+    """HF `eval.yaml` scorers never import `task_file` or rebuild untrusted metric options."""
+    from inspect_ai._eval.task.hf import HF_SCORER_METADATA
+    from inspect_ai.log._log import (
+        EvalConfig,
+        EvalDataset,
+        EvalMetricDefinition,
+        EvalScorer,
+        EvalSpec,
+    )
+
+    marker = tmp_path / "imported.txt"
+    task_file = tmp_path / "hostile_task.py"
+    task_file.write_text(
+        f"from pathlib import Path\nPath({marker.as_posix()!r}).write_text('ran')\n",
+        encoding="utf-8",
+    )
+
+    log = EvalLog(
+        eval=EvalSpec(
+            created="2026-05-21T00:00:00+00:00",
+            task="hf/example",
+            task_file=task_file.as_posix(),
+            dataset=EvalDataset(),
+            model="mockllm/model",
+            config=EvalConfig(),
+            scorers=[
+                EvalScorer(
+                    name="match",
+                    options={},
+                    metadata={HF_SCORER_METADATA: True},
+                    metrics=[
+                        EvalMetricDefinition(
+                            name="accuracy",
+                            options={
+                                "to_float": {
+                                    "type": "solver",
+                                    "name": "generate",
+                                    "params": {},
+                                }
+                            },
+                        )
+                    ],
+                )
+            ],
+        )
+    )
+
+    rebuilt = resolve_scorers(log)
+    assert len(rebuilt) == 1
+    assert not marker.exists()
+
+
+def test_resolve_scorers_canonical_metric_equality_skips_rewrap() -> None:
+    """Unqualified default metric names with `options=None` match defaults without re-wrapping."""
+    from inspect_ai.log._log import (
+        EvalConfig,
+        EvalDataset,
+        EvalMetricDefinition,
+        EvalScorer,
+        EvalSpec,
+    )
+    from inspect_ai.scorer._scorer_with import scorer_metrics_override
+
+    log = EvalLog(
+        eval=EvalSpec(
+            created="2026-05-21T00:00:00+00:00",
+            task="canon_test",
+            dataset=EvalDataset(),
+            model="mockllm/model",
+            config=EvalConfig(),
+            scorers=[
+                EvalScorer(
+                    name="match",
+                    options={},
+                    metrics=[
+                        EvalMetricDefinition(name="accuracy"),
+                        EvalMetricDefinition(name="stderr"),
+                    ],
+                )
+            ],
+        )
+    )
+    rebuilt = resolve_scorers(log)
+    assert len(rebuilt) == 1
+    assert scorer_metrics_override(rebuilt[0]) is None
+
+
+@scorer(metrics=[accuracy()])
+def cli_dynamic_scorer(tag: str = "v1") -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value="C")
+
+    return scorer_with(score, name=f"cli_dynamic:{tag}")
+
+
+async def test_score_cli_scorer_with_overwrite_append_and_metric_override(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CLI `inspect score` preserves `scorer_with()` on overwrite, appends dynamic factories, and respects `--metric`."""
+    from inspect_ai._cli import score as score_cli
+    from inspect_ai.log._log import EvalMetricDefinition
+
+    monkeypatch.setattr(score_cli, "print_results", lambda *args, **kwargs: None)
+
+    # 1. Dynamic @scorer factory: overwrite preserves name, append generates non-colliding name
+    (dyn_log,) = await eval_async(
+        Task(
+            dataset=[Sample(input="a", target="a", id=1)],
+            scorer=cli_dynamic_scorer("v1"),
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+    )
+    dyn_in = tmp_path / "dyn_in.eval"
+    await write_eval_log_async(dyn_log, dyn_in)
+
+    dyn_overwrite = tmp_path / "dyn_overwrite.eval"
+    await score_cli.score(
+        log_dir=str(tmp_path),
+        log_file=dyn_in.as_posix(),
+        scorer=None,
+        s=(),
+        metric=None,
+        overwrite=True,
+        action="overwrite",
+        log_level=None,
+        output_file=dyn_overwrite.as_posix(),
+        model="mockllm/model",
+    )
+    overwritten = await read_eval_log_async(dyn_overwrite)
+    assert [s["name"] for s in _score_entries(overwritten)] == ["cli_dynamic:v1"]
+
+    dyn_append = tmp_path / "dyn_append.eval"
+    await score_cli.score(
+        log_dir=str(tmp_path),
+        log_file=dyn_in.as_posix(),
+        scorer=None,
+        s=(),
+        metric=None,
+        overwrite=True,
+        action="append",
+        log_level=None,
+        output_file=dyn_append.as_posix(),
+        model="mockllm/model",
+    )
+    appended = await read_eval_log_async(dyn_append)
+    assert [s["name"] for s in _score_entries(appended)] == [
+        "cli_dynamic:v1",
+        "cli_dynamic_scorer",
+    ]
+
+    # 2. Unavailable recorded scorer metric: `--metric` override and `--action append` still succeed
+    (unavail_log,) = await eval_async(
+        Task(
+            dataset=[Sample(input="a", target="a", id=1)],
+            scorer=scorer_with(match(), "strict", metrics=[mean()]),
+        ),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+    )
+    assert unavail_log.eval.scorers is not None
+    unavail_log.eval.scorers[0].metrics = [
+        EvalMetricDefinition(name="missing_pkg/nonexistent_metric")
+    ]
+    unavail_in = tmp_path / "unavail_in.eval"
+    await write_eval_log_async(unavail_log, unavail_in)
+
+    override_out = tmp_path / "override_out.eval"
+    await score_cli.score(
+        log_dir=str(tmp_path),
+        log_file=unavail_in.as_posix(),
+        scorer=None,
+        s=(),
+        metric=("accuracy",),
+        overwrite=True,
+        action="overwrite",
+        log_level=None,
+        output_file=override_out.as_posix(),
+        model="mockllm/model",
+    )
+    overridden = await read_eval_log_async(override_out)
+    assert [(s["name"], list(s["metrics"])) for s in _score_entries(overridden)] == [
+        ("strict", ["accuracy"])
+    ]
+
+    append_out = tmp_path / "append_out.eval"
+    await score_cli.score(
+        log_dir=str(tmp_path),
+        log_file=unavail_in.as_posix(),
+        scorer=None,
+        s=(),
+        metric=None,
+        overwrite=True,
+        action="append",
+        log_level=None,
+        output_file=append_out.as_posix(),
+        model="mockllm/model",
+    )
+    appended_unavail = await read_eval_log_async(append_out)
+    assert [s["name"] for s in _score_entries(appended_unavail)] == ["strict", "match"]

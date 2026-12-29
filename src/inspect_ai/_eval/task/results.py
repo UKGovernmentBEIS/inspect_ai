@@ -43,6 +43,7 @@ from inspect_ai.scorer._scorer import (
     scorer_metrics,
     unique_scorer_name,
 )
+from inspect_ai.scorer._scorer_with import resolve_scorer_score_names
 from inspect_ai.util._early_stopping import EarlyStoppingSummary
 
 logger = logging.getLogger(__name__)
@@ -119,6 +120,13 @@ def eval_results(
         metadata=metadata,
     )
     reductions = None
+
+    if (
+        scorer_names is None
+        and scorers
+        and all(not isinstance(s, ScorerInfo) for s in scorers)
+    ):
+        scorer_names = resolve_scorer_score_names(cast(list[Scorer], scorers))
 
     # extract scorers info from scorers then create scorers info for any
     # scores not already accounted for by a scorer name
