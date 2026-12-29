@@ -379,6 +379,7 @@ class MemoryDataset(Dataset):
         key: Callable[[Sample], "SupportsRichComparison"] = sample_input_len,
     ) -> None:
         self.samples.sort(reverse=reverse, key=key)
+        self._shuffled = False
 
     @override
     def filter(
