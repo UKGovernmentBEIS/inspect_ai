@@ -606,12 +606,20 @@ def test_missing_release_branch_dispatches_nothing() -> None:
     assert _dispatch(gh) == []
 
 
-def test_renamed_release_branch_dispatches_nothing() -> None:
+@pytest.mark.parametrize(
+    "name",
+    ["renamed", "release\u00a0archive", f"{BRANCH}\u00a0"],
+    ids=["renamed", "inner-space", "trailing-space"],
+)
+def test_renamed_release_branch_dispatches_nothing(
+    capsys: pytest.CaptureFixture[str], name: str
+) -> None:
     # GitHub answers a lookup of the old name with the renamed branch.
     gh = FakeGitHub()
-    gh.branch_name = "renamed"
+    gh.branch_name = name
     assert _dispatch(gh) == []
     assert len(gh.calls) == 1
+    assert f"No branch {BRANCH};" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(

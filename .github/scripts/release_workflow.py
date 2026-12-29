@@ -302,10 +302,12 @@ def dispatch_checks(
         ReleaseError: If any run lookup or dispatch failed (after trying all).
     """
     try:
-        name, sha = run_(
+        output = run_(
             ["gh", "api", f"repos/{repo}/branches/{branch}"]
             + ["--jq", ".name, .commit.sha"]
-        ).split()
+        )
+        # Not split(): a branch name can contain Unicode spaces.
+        name, sha = output.rstrip("\n").split("\n")
     except subprocess.CalledProcessError as e:
         # A missing repository is "Not Found (HTTP 404)" and still fails.
         if "Branch not found (HTTP 404)" not in (e.stderr or ""):
