@@ -14,7 +14,9 @@ from urllib.parse import urlsplit
 import boto3
 import pytest
 from pydantic import JsonValue
+from rich.text import Text
 from test_helpers.chunked_corpus import CORPUS_SMALL_CHUNK_SIZE, ChunkedCorpus
+from test_helpers.utils import symlink_or_skip
 
 from inspect_ai import Task
 from inspect_ai import eval as inspect_eval
@@ -166,6 +168,61 @@ _CONVERTERS: dict[str, Callable[[str, str], None]] = {
     "convert": lambda path, output_dir: convert_eval_logs(path, "json", output_dir),
     "chunked": convert_eval_logs_to_chunked,
 }
+
+
+def test_convert_file_refuses_a_link_at_the_output(tmp_path: pathlib.Path) -> None:
+    input_file = (
+        _TESTS_DIR
+        / "test_list_logs/2024-11-05T13-32-37-05-00_input-task_hxs4q9azL3ySGkjJirypKZ.eval"
+    )
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    link = output_dir / f"{input_file.stem}.json"
+    symlink_or_skip(link, outside / "referent")
+
+    # `inspect log convert` reports the link before it converts
+    with pytest.raises(PrerequisiteError, match="symbolic link"):
+        convert_eval_logs(str(input_file), "json", str(output_dir))
+
+    assert link.is_symlink()
+    assert list(outside.iterdir()) == []
+    assert not list(output_dir.glob(".inspect_tmp_*"))
+
+
+@pytest.mark.parametrize("overwrite", [True, False], ids=["overwrite", "no-overwrite"])
+@pytest.mark.parametrize("stream", [False, 1], ids=["no-stream", "stream"])
+@pytest.mark.parametrize("to", ["eval", "json"])
+def test_convert_reports_a_linked_output_file(
+    tmp_path: pathlib.Path,
+    to: Literal["eval", "json"],
+    stream: int | bool,
+    overwrite: bool,
+) -> None:
+    source_file = tmp_path / "source" / "log.json"
+    _write_sample_log(str(source_file), [1])
+    # the output name is a link to a log of another sample
+    linked_log = tmp_path / "other" / f"log.{to}"
+    _write_sample_log(str(linked_log), [2])
+    original = linked_log.read_bytes()
+    output_dir = tmp_path / "out"
+    output_dir.mkdir()
+    link = output_dir / f"log.{to}"
+    symlink_or_skip(link, linked_log)
+
+    # reported as a link even without overwrite, which would not get past it
+    with pytest.raises(PrerequisiteError) as refused:
+        convert_eval_logs(
+            str(source_file), to, str(output_dir), overwrite=overwrite, stream=stream
+        )
+
+    stated = " is a symbolic link."
+    shown = Text.from_markup(str(refused.value.message)).plain
+    assert shown.startswith("The output path ") and shown.endswith(stated)
+    assert pathlib.Path(shown.removeprefix("The output path ")[: -len(stated)]) == link
+    assert link.is_symlink() and linked_log.read_bytes() == original
+    assert [path.name for path in output_dir.iterdir()] == [link.name]
 
 
 def _nested_log_dir(tmp_path: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
@@ -490,15 +547,36 @@ def test_convert_in_place_preserves_reductions(
     assert converted.reductions == log.reductions
 
 
-def _write_four_sample_log(location: str) -> None:
+def test_convert_in_place_through_a_link_unstreamed_is_refused(
+    tmp_path: pathlib.Path,
+) -> None:
+    real_file = tmp_path / "real" / "log.eval"
+    _write_sample_log(str(real_file), [1])
+    original = real_file.read_bytes()
+    link_file = tmp_path / "log.eval"
+    symlink_or_skip(link_file, real_file)
+
+    # the streamed form replaces the file the link points to
+    with pytest.raises(PrerequisiteError, match="is a symbolic link"):
+        convert_eval_logs(str(link_file), "eval", str(tmp_path), overwrite=True)
+
+    assert link_file.is_symlink() and real_file.read_bytes() == original
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["log.eval", "real"]
+
+
+def _write_sample_log(location: str, ids: list[int]) -> None:
     input_file = (
         _TESTS_DIR
         / "test_list_logs/2024-11-05T13-32-37-05-00_input-task_hxs4q9azL3ySGkjJirypKZ.eval"
     )
     log = read_eval_log(str(input_file))
     assert log.samples
-    log.samples = [log.samples[0].model_copy(update={"id": id}) for id in range(1, 5)]
+    log.samples = [log.samples[0].model_copy(update={"id": id}) for id in ids]
     write_eval_log(log, location)
+
+
+def _write_four_sample_log(location: str) -> None:
+    _write_sample_log(location, [1, 2, 3, 4])
 
 
 @pytest.mark.parametrize("stream", [1, 2])

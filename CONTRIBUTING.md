@@ -66,6 +66,11 @@ can't merge.
 4. Once your issue is `accepted`, comment to claim it, then open a PR that
    references it (`Fixes #NNN`).
 
+Until a maintainer has labeled an issue, please don't add reproductions,
+proposed fixes or claims to it. The report already carries a reproduction,
+and claims are taken only after `accepted`. The same goes for an issue
+labeled `deferred`: comment only with new evidence of real impact.
+
 ## What we accept
 
 Accepting an issue commits maintainer time to reviewing a fix, so `accepted`
@@ -79,22 +84,33 @@ report is correct. We accept issues that meet at least one of these:
   ordinary use of Inspect, not only through an unusual construction.
 - **It is a regression.** It worked in an earlier release and no longer does.
   Tell us the last version that worked.
-- **It silently gives a wrong score.** A built-in scorer, metric or reducer,
-  used as documented, produces a wrong value without an error, on input that
-  a real dataset or model actually produces. Show that input in the report,
-  for example a real model completion or a row from a real dataset; an input
-  constructed to reach the code path does not count. We take these even when
-  nobody has reported hitting one, because a silently wrong score is the
-  failure nobody can report. Crashes, hangs, usage accounting, custom
-  scorers and crafted inputs are judged by the other criteria.
+- **It changes a benchmark result.** A built-in scorer, metric or reducer,
+  used as documented and suited to the task, gives a wrong value without an
+  error, and the report shows the effect on a whole run: an existing public
+  benchmark, scored the way its task scores it, with the number of samples
+  affected out of the total and the change in the headline metric. Wrong
+  answers scored correct weigh more than right answers scored incorrect. A
+  few rows found by searching a dataset or a dump of model outputs for a
+  format the scorer misses do not qualify, and neither do questions written
+  for the report. Crashes, hangs, usage accounting and custom scorers are
+  judged by the other criteria.
+
+`match()`, `exact()`, `f1()`, `math()` and the other text-matching scorers
+find and compare answers with heuristics. They do not recognise every way an
+answer can be written, and a format they miss is a limit of the scorer, not a
+bug. When a task's answers come in such a format, the fix belongs in the
+task: a prompt that asks for a format, `pattern()`, a custom scorer or a
+model-graded scorer. Reports of one more unhandled format (currency, locale,
+digit grouping, LaTeX wrappers, units, punctuation) are closed as not planned
+unless they meet the benchmark criterion above.
 
 Reports that are technically correct but meet none of these are usually
 labeled `deferred`. That covers most findings from reading or scanning the
 code: edge cases that need a mock model or a hand-built input to trigger,
 inconsistencies with no visible effect, and small gaps between the docs and
 the code. Findings from reading or scanning the code are labeled `deferred`
-without individual review unless they meet the silently-wrong-score
-criterion above. Deferred is not rejected. If you later hit the problem in
+without individual review unless they meet the benchmark criterion
+above. Deferred is not rejected. If you later hit the problem in
 real use, comment with what happened and we will look again.
 
 Some changes make things worse even when they are correct. Tutorials and

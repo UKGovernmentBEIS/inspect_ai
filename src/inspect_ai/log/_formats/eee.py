@@ -34,6 +34,9 @@ class EEEFiles(NamedTuple):
     instances: str | None
     """Instance-level rows (`<uuid>_samples.jsonl`), if any were written."""
 
+    traces: str | None = None
+    """Traces file. Always `None`: Inspect writes EEE 0.3.0, which has no traces file."""
+
 
 def write_eee(
     log: str,

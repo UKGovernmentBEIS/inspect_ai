@@ -2544,3 +2544,27 @@ async def test_the_bridges_tag_beside_a_signed_image_is_not_text() -> None:
     content = wire["candidates"][0]["content"]
     assert content["parts"][1]["text"].startswith("<think")
     assert await _echoed_to_gemini(content) == turn
+
+
+@pytest.mark.parametrize("key", ["parametersJsonSchema", "parameters_json_schema"])
+def test_google_bridge_keeps_json_schema_parameters_as_sent(key: str) -> None:
+    from inspect_ai.agent._bridge.google_api_impl import tools_from_google_tools
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "unit": {"type": "string", "enum": ["Celsius"], "default": "Celsius"},
+            "place": {"$ref": "#/$defs/Place"},
+        },
+        "required": ["place"],
+        "additionalProperties": False,
+        "$defs": {"Place": {"type": "object", "minProperties": 1}},
+    }
+    tools = tools_from_google_tools(
+        [{"functionDeclarations": [{"name": "weather", key: schema}]}],
+        web_search_providers=None,
+        code_execution_providers=None,
+    )
+    assert len(tools) == 1
+    assert isinstance(tools[0], ToolInfo)
+    assert tools[0].parameters.model_dump(exclude_none=True) == schema

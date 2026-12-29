@@ -196,6 +196,136 @@ def test_file_dataset_url_query_uses_path_extension(
 
 
 @pytest.mark.parametrize(
+    ("file", "reader", "file_argument"),
+    [
+        (r"C:\Users\alice\run#1\data.csv", "csv_dataset", "csv_file"),
+        ("s3://my-bucket/run#1/data.json", "json_dataset", "json_file"),
+        ("s3://my-bucket/run?v=1/data.jsonl", "json_dataset", "json_file"),
+        ("/tmp/dir?x/data.tsv", "csv_dataset", "csv_file"),
+    ],
+)
+def test_file_dataset_hash_or_question_in_earlier_segment(
+    file: str,
+    reader: str,
+    file_argument: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = object()
+    mock_reader = Mock(return_value=expected)
+    monkeypatch.setattr(f"inspect_ai.dataset._sources.file.{reader}", mock_reader)
+
+    assert file_dataset(file) is expected
+    assert mock_reader.call_args.kwargs[file_argument] == file
+
+
+@pytest.mark.parametrize(
+    ("address", "contents"),
+    [
+        (
+            "http://example.test/data.json?download=copy.csv",
+            '[{"input":"hello","target":"world"}]',
+        ),
+        (
+            "https://example.test/data.json#copy.tsv",
+            '[{"input":"hello","target":"world"}]',
+        ),
+        (
+            "https://example.test/data.tsv?next=/copy.csv",
+            "input\ttarget\nhello\tworld\n",
+        ),
+        ("https://example.test/data.csv#copy.tab", "input,target\nhello,world\n"),
+    ],
+)
+def test_file_dataset_conflicting_url_suffix(
+    address: str, contents: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "records"
+    source.write_text(contents, encoding="utf-8")
+
+    def open_local(url: str, *args: Any, **kwargs: Any) -> Any:
+        assert url == address
+        return file(str(source), *args, **kwargs)
+
+    monkeypatch.setattr("inspect_ai.dataset._sources.json.file", open_local)
+    monkeypatch.setattr("inspect_ai.dataset._sources.csv.file", open_local)
+    dataset = file_dataset(address)
+    assert len(dataset) == 1
+    assert dataset[0].input == "hello"
+    assert dataset[0].target == "world"
+
+
+def test_file_dataset_rejects_unknown_url_path_before_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opener = Mock(side_effect=AssertionError("unexpected open"))
+    monkeypatch.setattr("inspect_ai.dataset._sources.csv.file", opener)
+    monkeypatch.setattr("inspect_ai.dataset._sources.json.file", opener)
+    with pytest.raises(
+        ValueError, match=r"No dataset reader for file with extension \.txt"
+    ):
+        file_dataset("https://example.test/data.txt?download=copy.csv")
+
+
+@pytest.mark.parametrize(
+    ("address", "contents"),
+    [
+        (
+            "s3://my-bucket/data.csv?versionId=abc123",
+            "input,target\nhello,world\n",
+        ),
+        (
+            "s3://my-bucket/data.csv?versionId=copy.json",
+            "input,target\nhello,world\n",
+        ),
+        (
+            "s3://my-bucket/run#1/data.tsv?versionId=abc123",
+            "input\ttarget\nhello\tworld\n",
+        ),
+    ],
+)
+def test_file_dataset_s3_version_selector(
+    address: str, contents: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "records"
+    source.write_text(contents, encoding="utf-8")
+
+    def open_local(url: str, *args: Any, **kwargs: Any) -> Any:
+        assert url == address
+        return file(str(source), *args, **kwargs)
+
+    monkeypatch.setattr("inspect_ai.dataset._sources.json.file", open_local)
+    monkeypatch.setattr("inspect_ai.dataset._sources.csv.file", open_local)
+    dataset = file_dataset(address)
+    assert len(dataset) == 1
+    assert dataset[0].input == "hello"
+    assert dataset[0].target == "world"
+
+
+def test_file_dataset_rejects_unknown_s3_key_before_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opener = Mock(side_effect=AssertionError("unexpected open"))
+    monkeypatch.setattr("inspect_ai.dataset._sources.csv.file", opener)
+    monkeypatch.setattr("inspect_ai.dataset._sources.json.file", opener)
+    with pytest.raises(
+        ValueError, match=r"No dataset reader for file with extension \.txt"
+    ):
+        file_dataset("s3://my-bucket/data.txt?versionId=copy.csv")
+
+
+def test_file_dataset_reads_csv_under_hash_directory(tmp_path: Path) -> None:
+    hash_dir = tmp_path / "dir#1"
+    hash_dir.mkdir()
+    csv_file = hash_dir / "data.csv"
+    csv_file.write_text("input,target\nhello,world\n", encoding="utf-8")
+
+    dataset = file_dataset(str(csv_file))
+
+    assert len(dataset) == 1
+    assert dataset[0].input == "hello"
+
+
+@pytest.mark.parametrize(
     ("suffix", "delimiter"),
     [(".csv", None), (".tsv", "\t"), (".tab", "\t")],
 )

@@ -442,10 +442,14 @@ def tools_from_google_tools(
             for func_decl in function_declarations:
                 # Parameters can be in "parameters" or "parametersJsonSchema"
                 parameters = func_decl.get(
-                    "parameters", func_decl.get("parametersJsonSchema", {})
+                    "parameters", func_decl.get("parametersJsonSchema")
                 )
                 # Convert Google SDK enum types to strings before validation
                 parameters = _convert_google_enums(parameters)
+                if parameters is None:
+                    # The Google SDK's name for "parametersJsonSchema". Not converted:
+                    # a Python function's enum default in it is case-sensitive.
+                    parameters = func_decl.get("parameters_json_schema")
                 tools.append(
                     ToolInfo(
                         name=func_decl.get("name", ""),
