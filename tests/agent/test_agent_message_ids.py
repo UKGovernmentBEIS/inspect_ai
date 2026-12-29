@@ -1980,7 +1980,7 @@ async def test_checkpoint_with_legacy_hashes_restores_message_ids() -> None:
         scaffold = _Scaffold(
             AgentBridge(AgentState(messages=[task]), checkpointer=checkpointer)
         )
-        main = [task, first, _result("call_1")]
+        main: list[ChatMessage] = [task, first, _result("call_1")]
         await scaffold.request([task], first)
         before = await scaffold.request(main, second)
         [side_id] = await scaffold.request([side], ChatMessageAssistant(content="OK"))
