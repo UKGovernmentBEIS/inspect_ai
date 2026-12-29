@@ -47,12 +47,13 @@ from inspect_ai.model._google_parts import (
     is_gemini_only,
     is_gemini_thought,
     is_media_signature,
+    is_unsigned_final,
     join_streamed_turns,
     mark_gemini_only,
     mark_turn_gemini_only,
-    may_be_unmarked_draft,
     media_content,
     parts_to_inspect_content,
+    place_media_signatures,
     server_tool_results,
     signature_text,
 )
@@ -1085,7 +1086,11 @@ def _extract_model_parts(
     model_parts: list[GooglePart] = []
     embedded_capsule: ReasoningCapsule | None = None
     capsule_idx = 0
-    for part in map(_bridge_part, parts):
+    read = [_bridge_part(part) for part in parts]
+    signed_image = any(
+        isinstance(part, InlineMediaPart) and part.thought_signature for part in read
+    )
+    for part in read:
         signed = isinstance(part, TextPart) and part.thought_signature is not None
         if not for_google and isinstance(part, TextPart):
             part = replace(part, thought_signature=None)
@@ -1094,7 +1099,9 @@ def _extract_model_parts(
         # the bridge signs no text that has its tag
         if isinstance(part, TextPart) and not part.thought and not signed:
             text, capsule = parse_content_with_reasoning(part.text)
-            if capsule is not None:
+            if capsule is not None and signed_image and not capsule.redacted:
+                pass  # the bridge's tag beside a signed image is a signature
+            elif capsule is not None:
                 if embedded_capsule is None and (
                     for_google or not is_gemini_only(capsule)
                 ):
@@ -1255,9 +1262,9 @@ def gemini_response_from_output(
     with the call and its response.
 
     In a response with an image Gemini signed, each text, image and call has its
-    own signature instead, which Gemini requires back. Images `from_gemini` that may
-    be drafts are left out (`may_be_unmarked_draft`). A Gemini server tool call is
-    the parts Gemini sent.
+    own signature instead, which Gemini requires back. An image `from_gemini` that
+    has no signature is left out unless Gemini sent it so (`is_unsigned_final`).
+    A Gemini server tool call is the parts Gemini sent.
     Thoughts are left out. So is content with no Gemini form, with a warning.
     """
     parts: list[dict[str, Any]] = []
@@ -1285,20 +1292,26 @@ def gemini_response_from_output(
         else output.message.content
     )
     signed_in_place = any(map(is_media_signature, contents))
+    contents = place_media_signatures(contents)
     part_signature: str | None = None
     for i, c in enumerate(contents):
         match c:
             case ContentText():
                 signature, part_signature = part_signature, None
+                text_part: dict[str, Any] = {"text": c.text}
                 if signature is not None:
-                    parts.append(
-                        {
-                            "text": c.text,
-                            "thoughtSignature": _encode_thought_signature(signature),
-                        }
-                    )
-                elif c.text:
-                    parts.append({"text": c.text})
+                    text_part["thoughtSignature"] = _encode_thought_signature(signature)
+                if (
+                    signed_in_place
+                    and parts
+                    and "text" in parts[-1]
+                    and not ("thoughtSignature" in parts[-1] and signature is not None)
+                ):
+                    # Gemini CLI joins texts and keeps only the first one's signature
+                    before = parts.pop()
+                    text_part = {**before, **text_part, "text": before["text"] + c.text}
+                if text_part["text"] or "thoughtSignature" in text_part:
+                    parts.append(text_part)
             case ContentReasoning():
                 ids = [tc.id for tc in calls]
                 call_id = gemini_anchor_call_id(c)
@@ -1309,11 +1322,9 @@ def gemini_response_from_output(
                     append_calls(ids.index(call_id) + 1)
                 elif not c.redacted or not c.reasoning or call_id is not None:
                     pass
-                elif is_media_signature(c):
-                    # a filter can remove the image
-                    if isinstance(following, ContentImage):
-                        part_signature = c.reasoning
-                elif signed_in_place and isinstance(following, ContentText):
+                elif is_media_signature(c) or (
+                    signed_in_place and isinstance(following, ContentText)
+                ):
                     part_signature = c.reasoning
                 elif not has_calls:
                     working_reasoning_block = c
@@ -1322,8 +1333,8 @@ def gemini_response_from_output(
                 signature, part_signature = part_signature, None
                 if is_gemini_thought(c):
                     continue
-                if from_gemini and may_be_unmarked_draft(c):
-                    _warn_not_sent(c, "it may be a draft, from an older cached reply")
+                if from_gemini and signature is None and not is_unsigned_final(c):
+                    _warn_not_sent(c, "it is a draft or has lost its signature")
                     continue
                 if (image := _image_part(c)) is None:
                     continue
@@ -1357,11 +1368,9 @@ def gemini_response_from_output(
                 working_reasoning_block.reasoning
             )
             reasoning_pos = first_call
-        # Gemini CLI would join the tag to a signed text before the call. A client
-        # that keeps the text's signature keeps the call's too.
-        if first_call is None or not any(
-            "text" in p and "thoughtSignature" in p for p in parts
-        ):
+        # Gemini CLI would join the tag to a signed text. A client that keeps the
+        # text's signature keeps the call's too.
+        if not any("text" in p and "thoughtSignature" in p for p in parts):
             parts.insert(reasoning_pos, {"text": think_tag})
 
     if not parts:

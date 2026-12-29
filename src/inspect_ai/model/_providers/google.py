@@ -125,8 +125,9 @@ from inspect_ai.model._google_parts import (
     google_part,
     is_gemini_thought,
     is_media_signature,
-    mark_final_images,
+    mark_unsigned_finals,
     parts_to_inspect_content,
+    place_media_signatures,
 )
 from inspect_ai.model._model import RetryDecision
 from inspect_ai.model._model_call import ModelCall
@@ -2412,7 +2413,7 @@ async def content(
                 gemini_anchor_call_id(c) is not None or is_media_signature(c)
                 for c in message.content
             )
-            for i, content in enumerate(message.content):
+            for content in place_media_signatures(message.content):
                 if isinstance(content, ContentReasoning):
                     if emulate_reasoning:
                         # Gemini position anchors are protocol state (a function_call
@@ -2523,6 +2524,7 @@ async def content(
             content_parts = _replay_server_tool_responses_after_unsigned_calls(
                 content_parts
             )
+            _sign_text_before_signed_image(content_parts)
 
         # Now handle tool calls
         if message.tool_calls is not None:
@@ -2591,6 +2593,19 @@ async def content(
                 if isinstance(item, ContentImage):
                     parts.append(await content_part(client, item))
         return Content(role="user", parts=parts)
+
+
+def _sign_text_before_signed_image(parts: list[Part]) -> None:
+    """Give a turn's first text the signature of its first signed image.
+
+    Gemini signs both, and rejects the turn if the first text is unsigned, such as
+    one a filter added. It takes the image's signature there.
+    """
+    first = next((part for part in parts if not part.thought), None)
+    if first is not None and first.text is not None and not first.thought_signature:
+        first.thought_signature = next(
+            (part.thought_signature for part in parts if part.inline_data), None
+        )
 
 
 def function_response_body(message: ChatMessageTool) -> dict[str, object]:
@@ -2764,7 +2779,7 @@ def completion_choice_from_candidate(
     content, tool_calls = parts_to_inspect_content(
         [_response_part(part) for part in parts], computer_use=computer_use
     )
-    mark_final_images(content)
+    mark_unsigned_finals(content)
 
     # distribute citations to individual ContentText parts with adjusted indexes
     citations = get_candidate_citations(candidate)

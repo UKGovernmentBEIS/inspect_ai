@@ -255,19 +255,29 @@ def is_gemini_thought(content: Content) -> bool:
     )
 
 
-def mark_final_images(reply: Sequence[Content]) -> None:
-    """Mark the images of a Gemini reply that are not from a thought.
+def mark_unsigned_finals(reply: Sequence[Content]) -> None:
+    """Mark the images of a Gemini reply that are not drafts and have no signature.
 
-    A cached reply from an older version has no mark on either.
+    Without the mark, an image has a signature before it, is a draft, or is in a
+    reply that an older version cached, which doesn't say which images are drafts.
     """
+    signed = False
     for content in reply:
-        if isinstance(content, ContentImage) and not is_gemini_thought(content):
+        if (
+            isinstance(content, ContentImage)
+            and not signed
+            and not is_gemini_thought(content)
+        ):
             content.internal = {_THOUGHT_KEY: False}
+        signed = is_media_signature(content)
 
 
-def may_be_unmarked_draft(content: Content) -> bool:
-    """Whether an image of a Gemini reply has no mark (`mark_final_images`)."""
-    return not (isinstance(content.internal, dict) and _THOUGHT_KEY in content.internal)
+def is_unsigned_final(content: Content) -> bool:
+    """Whether Gemini sent the image as final and unsigned (`mark_unsigned_finals`)."""
+    return (
+        isinstance(content.internal, dict)
+        and content.internal.get(_THOUGHT_KEY) is False
+    )
 
 
 _GEMINI_ONLY_KEY = "gemini_only"
@@ -315,6 +325,30 @@ def is_media_signature(content: Content) -> bool:
     )
 
 
+def place_media_signatures(turn: Sequence[Content]) -> list[Content]:
+    """The turn with each media signature directly before its image or audio.
+
+    A filter can put text between them, or remove the media. Without its media, a
+    signature is removed, as it is for no other part.
+    """
+    placed: list[Content] = []
+    pending: Content | None = None
+    for content in turn:
+        if is_media_signature(content):
+            pending = content
+            continue
+        if not isinstance(content, ContentText):
+            if (
+                pending is not None
+                and isinstance(content, ContentImage | ContentAudio)
+                and not is_gemini_thought(content)
+            ):
+                placed.append(pending)
+            pending = None
+        placed.append(content)
+    return placed
+
+
 def is_reasoning(content: Content) -> bool:
     """Whether the content is reasoning, which a draft image from a thought is too."""
     return isinstance(content, ContentReasoning) or is_gemini_thought(content)
@@ -327,6 +361,7 @@ def without_reasoning(turn: Sequence[Content]) -> list[Content]:
     signature in a turn with an image or audio that Gemini signed. Without them,
     Gemini rejects the turn.
     """
+    turn = place_media_signatures(turn)
     signed_media = any(is_media_signature(content) for content in turn)
     kept: list[Content] = []
     for content in turn:

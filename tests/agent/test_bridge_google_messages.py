@@ -1465,7 +1465,7 @@ _GEMINI = "google/gemini-3-pro-preview"
 
 # turns as Gemini sends them
 _BRIDGED_TURNS: dict[str, list[types.Part]] = {
-    "text, signed image": [types.Part(text="Here:"), _SIGNED_IMAGE],
+    "signed image": [_SIGNED_IMAGE],
     "signed text, signed image": [
         types.Part(text="Here:", thought_signature=b"text"),
         _SIGNED_IMAGE,
@@ -1485,10 +1485,17 @@ _BRIDGED_TURNS: dict[str, list[types.Part]] = {
         _SIGNED_IMAGE,
         _call_with_id(),
     ],
-    "signed image between signed texts": [
+    "two signed texts, each with a signed image": [
         types.Part(text="Here:", thought_signature=b"text"),
         _SIGNED_IMAGE,
-        types.Part(text="Done.", thought_signature=b"end"),
+        types.Part(text="Again:", thought_signature=b"text 2"),
+        _SIGNED_IMAGE,
+    ],
+    "signed texts with a thought between them, signed image": [
+        types.Part(text="Here:", thought_signature=b"text"),
+        types.Part(text="Hm.", thought=True),
+        types.Part(text="Done:", thought_signature=b"text 2"),
+        _SIGNED_IMAGE,
     ],
     "code execution": [_CODE, _CODE_RESULT, types.Part(text="1")],
     "code execution in a thought": [
@@ -2317,27 +2324,121 @@ async def test_gemini_cli_joins_no_tag_to_a_signed_text(image_removed: bool) -> 
     assert await _echoed_to_gemini(echoed) == [*image, joined, call]
 
 
+_LITERAL_TAG = "The literal tag is <think>example</think>."
+
+
+@pytest.mark.parametrize("client", ["sdk", "cli"])
 @pytest.mark.parametrize("for_google", [True, False])
-def test_a_think_tag_in_signed_text_is_text(for_google: bool) -> None:
-    """The bridge signs no text that has its own tag."""
-    text = "The literal tag is <think>example</think>."
-    output = _gemini_output(
-        types.Part(text=text, thought_signature=b"text"), _SIGNED_IMAGE
-    )
+@pytest.mark.parametrize("prefix_at", [None, 0, 1])
+async def test_a_think_tag_in_signed_text_is_text(
+    prefix_at: int | None, for_google: bool, client: str
+) -> None:
+    """The bridge signs no text that has its own tag, and a filter can add text.
+
+    Gemini CLI joins the texts with only the first one's signature.
+    """
+    caption = types.Part(text=_LITERAL_TAG, thought_signature=b"text")
+    output = _gemini_output(caption, _SIGNED_IMAGE)
+    prefix = "" if prefix_at is None else "Prefix. "
+    if prefix_at is not None:
+        # before the caption's signature, or between it and the caption
+        assert isinstance(output.message.content, list)
+        output.message.content.insert(prefix_at, ContentText(text=prefix))
     wire = gemini_response_from_output(output, "model", from_gemini=True)
-    [echoed] = messages_from_google_contents(
-        [wire["candidates"][0]["content"]], None, for_google=for_google
+    content = wire["candidates"][0]["content"]
+    if client == "cli":
+        content = _gemini_cli_merged(content)
+    if for_google:
+        joined = types.Part(text=prefix + _LITERAL_TAG, thought_signature=b"text")
+        assert await _echoed_to_gemini(content) == [joined, _SIGNED_IMAGE]
+    else:
+        [echoed] = messages_from_google_contents([content], None, for_google=False)
+        assert echoed.content == [ContentText(text=prefix + _LITERAL_TAG)]
+
+
+async def test_a_removed_texts_signature_is_not_joined_to_another_text() -> None:
+    """A response filter can remove a text and leave its signature."""
+    end = types.Part(text="End.", thought_signature=b"end")
+    output = _gemini_output(_SIGNED_IMAGE, _SIGNED_TEXT, _THOUGHT, end)
+    assert isinstance(output.message.content, list)
+    assert output.message.content.pop() == ContentText(text="End.")
+    wire = gemini_response_from_output(output, "model", from_gemini=True)
+    echoed = _gemini_cli_merged(wire["candidates"][0]["content"])
+    assert await _echoed_to_gemini(echoed) == [_SIGNED_IMAGE, _SIGNED_TEXT]
+
+
+@pytest.mark.parametrize("client", ["sdk", "cli"])
+@pytest.mark.parametrize("label_at", [0, 1], ids=["first", "before the image"])
+async def test_gemini_takes_an_image_reply_a_filter_adds_text_to(
+    label_at: int, client: str
+) -> None:
+    """Gemini rejects the turn if the image or the text before it is unsigned."""
+    output = _gemini_output(_SIGNED_IMAGE)
+    assert isinstance(output.message.content, list)
+    output.message.content.insert(label_at, ContentText(text=_LITERAL_TAG))
+    wire = gemini_response_from_output(output, "model", from_gemini=True)
+    content = wire["candidates"][0]["content"]
+    if client == "cli":
+        content = _gemini_cli_merged(content)
+    label = types.Part(text=_LITERAL_TAG, thought_signature=b"image")
+    assert await _echoed_to_gemini(content) == [label, _SIGNED_IMAGE]
+
+
+def test_a_signed_image_is_not_sent_if_a_filter_removes_its_signature() -> None:
+    """Gemini rejects the image without it."""
+    output = _gemini_output(_SIGNED_TEXT, _SIGNED_IMAGE)
+    assert isinstance(output.message.content, list)
+    output.message.content = [
+        c for c in output.message.content if not isinstance(c, ContentReasoning)
+    ]
+    wire = gemini_response_from_output(output, "model", from_gemini=True)
+    assert wire["candidates"][0]["content"]["parts"] == [{"text": "Here:"}]
+
+
+@pytest.mark.parametrize("reader", ["import", "bridge"])
+@pytest.mark.parametrize("clear", ["all", "none", "last", "edit"])
+@pytest.mark.parametrize("signature", [None, b"tail"])
+async def test_a_signature_goes_with_the_image_a_request_filter_removes(
+    signature: bytes | None, clear: Literal["all", "none", "last", "edit"], reader: str
+) -> None:
+    from inspect_ai.model import (
+        CompactionEdit,
+        GenerateConfig,
+        get_model,
+        messages_from_google,
     )
-    assert echoed.text == text
-    assert not any(
-        isinstance(c, ContentReasoning) and not c.redacted for c in echoed.content
+
+    tail = types.Part(text="tail", thought_signature=signature)
+    turn = types.Content(role="model", parts=[_SIGNED_IMAGE, tail])
+    [older] = (
+        await messages_from_google([turn])
+        if reader == "import"
+        else messages_from_google_contents(
+            [turn.model_dump(mode="json", exclude_none=True)], None
+        )
     )
+    assert isinstance(older.content, list)
+    older.content = [c for c in older.content if not isinstance(c, ContentImage)]
+    user = ChatMessageUser(content="Go.")
+    newer = ChatMessageAssistant(content=[ContentReasoning(reasoning="hmm")])
+    messages: list[ChatMessage] = [user, older, user, newer, user]
+    model = get_model(_GEMINI, api_key="unused", memoize=False)
+    if clear == "edit":
+        strategy = CompactionEdit(keep_thinking_turns=1)
+        messages = list((await strategy.compact(model, messages, []))[0])
+    else:
+        config = GenerateConfig(reasoning_history=clear)
+        messages = (await model._prepare_input(messages, [], None, config)).input
+    replayed = messages[1]
+    assert isinstance(replayed, ChatMessageAssistant)
+    expected = tail if clear == "all" else types.Part(text="tail")
+    assert (await google_content(MagicMock(), replayed)).parts == [expected]
 
 
 @pytest.mark.parametrize(
     "rest",
     [
-        [types.Part(text="Hi"), _SIGNED_IMAGE],
+        [types.Part(text="Hi")],
         [_CODE, _CODE_RESULT, _SIGNED_TEXT, _SIGNED_IMAGE],
     ],
     ids=["text", "code"],
@@ -2346,7 +2447,8 @@ async def test_a_removed_images_signature_goes_on_no_other_part(
     rest: list[types.Part],
 ) -> None:
     """A response filter can remove an image and leave its signature."""
-    output = _gemini_output(_SIGNED_IMAGE, *rest)
+    removed = types.Part(inline_data=_PNG, thought_signature=b"removed")
+    output = _gemini_output(removed, *rest)
     assert isinstance(output.message.content, list)
     first = next(
         i for i, c in enumerate(output.message.content) if isinstance(c, ContentImage)

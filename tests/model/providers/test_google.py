@@ -2236,7 +2236,7 @@ _SIGNED_IMAGE = Part(
 # signed non-text parts as a stream delivers them, each after other output
 _SIGNED_NON_TEXT_PARTS = {
     "image-after-thinking": [_thought("thinking"), _SIGNED_IMAGE],
-    "image-after-text": [Part(text="here:"), _SIGNED_IMAGE],
+    "image-after-text": [Part(text="here:", thought_signature=b"T"), _SIGNED_IMAGE],
     "code-execution": [
         Part(text="here:"),
         Part(
