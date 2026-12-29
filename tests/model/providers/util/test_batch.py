@@ -991,9 +991,10 @@ class TestBatcher:
 
             assert len(results) == 3
 
-            # Should still complete reasonably quickly despite slow tick
-            # May take a few tick cycles to detect completion
-            assert elapsed < 1.0  # Should complete within reasonable time
+            # May take a few tick cycles to detect completion. Nominal is ~45ms;
+            # a loaded runner has stalled it to ~2s. This bound still catches the
+            # configured tick being ignored for the 15s DEFAULT_BATCH_TICK.
+            assert elapsed < 10.0
 
         await self._run_with_task_group(test_logic)
 
