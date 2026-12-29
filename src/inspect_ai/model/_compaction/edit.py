@@ -258,14 +258,7 @@ def is_result_cleared(content: ContentToolUse) -> bool:
 
 
 def _clear_reasoning(msg: ChatMessageAssistant) -> ChatMessageAssistant:
-    """Remove ContentReasoning from message content.
-
-    Provider-specific replay anchors are preserved: the Google provider uses
-    ``ContentReasoning(redacted=True, internal={"gemini_function_call_id": ...})``
-    as a positional anchor that links a function_call to the thought_signature
-    Gemini's verifier requires on the next turn. Stripping the anchor would
-    orphan the matching tool call and break replay with 400 INVALID_ARGUMENT.
-    """
+    """Remove reasoning from message content, except signatures Gemini needs back."""
     if isinstance(msg.content, str):
         return msg  # No reasoning in string content
     new_content = without_reasoning(msg.content)

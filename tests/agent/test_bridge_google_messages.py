@@ -1779,7 +1779,11 @@ async def test_reasoning_history_removes_a_readable_thought_that_anchors_a_call(
     model = get_model(_GEMINI, api_key="unused", memoize=False)
     config = GenerateConfig(reasoning_history="none")
     prepared = await model._prepare_input(messages, [], None, config)
-    assert "hmm" not in str(prepared.input[1].content)
+    turn = prepared.input[1]
+    assert isinstance(turn, ChatMessageAssistant)
+    assert "hmm" not in str(turn.content)
+    first, *_ = (await google_content(MagicMock(), turn)).parts or []
+    assert first.function_call
 
 
 async def test_an_image_keeps_its_signature_if_a_filter_adds_a_call() -> None:

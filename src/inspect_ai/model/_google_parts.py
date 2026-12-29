@@ -300,8 +300,9 @@ def is_media_signature(content: Content) -> bool:
 def without_reasoning(turn: Sequence[Content]) -> list[Content]:
     """The turn without its reasoning, except what Gemini needs back.
 
-    That is a function call's signature and place in the turn, and every
-    signature in a turn with an image or audio that Gemini signed.
+    That is the signature and place of a function call with an anchor, and every
+    signature in a turn with an image or audio that Gemini signed. Without them,
+    Gemini rejects the turn.
     """
     signed_media = any(is_media_signature(content) for content in turn)
     kept: list[Content] = []
