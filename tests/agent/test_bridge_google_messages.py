@@ -2300,10 +2300,18 @@ def test_a_call_keeps_its_tag_when_a_filter_removes_the_image() -> None:
     assert tag["text"].startswith("<think") and "functionCall" in call
 
 
-async def test_gemini_cli_keeps_an_image_turn_with_a_call_whole() -> None:
-    """Gemini CLI joins neighboring texts, so no tag can follow the signed text."""
+@pytest.mark.parametrize("image_removed", [False, True])
+async def test_gemini_cli_joins_no_tag_to_a_signed_text(image_removed: bool) -> None:
+    """Gemini CLI joins neighboring texts, and a response filter can remove an image."""
     turn = [_SIGNED_IMAGE, _SIGNED_TEXT, _call_with_id(signed=True)]
-    wire = gemini_response_from_output(_gemini_output(*turn), "model", from_gemini=True)
+    output = _gemini_output(*turn)
+    if image_removed:
+        assert isinstance(output.message.content, list)
+        output.message.content = [
+            c for c in output.message.content if not isinstance(c, ContentImage)
+        ]
+        turn = turn[1:]
+    wire = gemini_response_from_output(output, "model", from_gemini=True)
     echoed = _gemini_cli_merged(wire["candidates"][0]["content"])
     assert await _echoed_to_gemini(echoed) == turn
 

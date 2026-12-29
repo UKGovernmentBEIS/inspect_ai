@@ -125,6 +125,7 @@ from inspect_ai.model._google_parts import (
     google_part,
     is_gemini_thought,
     is_media_signature,
+    mark_final_images,
     parts_to_inspect_content,
 )
 from inspect_ai.model._model import RetryDecision
@@ -2763,6 +2764,7 @@ def completion_choice_from_candidate(
     content, tool_calls = parts_to_inspect_content(
         [_response_part(part) for part in parts], computer_use=computer_use
     )
+    mark_final_images(content)
 
     # distribute citations to individual ContentText parts with adjusted indexes
     citations = get_candidate_citations(candidate)

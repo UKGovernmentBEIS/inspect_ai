@@ -1357,11 +1357,10 @@ def gemini_response_from_output(
                 working_reasoning_block.reasoning
             )
             reasoning_pos = first_call
-        # a client that keeps an image's signature keeps the call's, and Gemini CLI
-        # would join the tag to a signed text before it
-        if first_call is None or not any(
-            "inlineData" in p and "thoughtSignature" in p for p in parts
-        ):
+        # Gemini CLI would join the tag to a signed text before the call. A client
+        # that keeps the text's signature keeps the call's too.
+        before_call = parts[first_call - 1] if first_call else {}
+        if not ("text" in before_call and "thoughtSignature" in before_call):
             parts.insert(reasoning_pos, {"text": think_tag})
 
     if not parts:

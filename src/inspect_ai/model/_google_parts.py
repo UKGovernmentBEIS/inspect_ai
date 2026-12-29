@@ -255,11 +255,18 @@ def is_gemini_thought(content: Content) -> bool:
     )
 
 
-def may_be_unmarked_draft(content: Content) -> bool:
-    """Whether media in a Gemini reply doesn't say if it is from a thought.
+def mark_final_images(reply: Sequence[Content]) -> None:
+    """Mark the images of a Gemini reply that are not from a thought.
 
-    Older versions, which can have cached the reply, didn't store that.
+    A cached reply from an older version has no mark on either.
     """
+    for content in reply:
+        if isinstance(content, ContentImage) and not is_gemini_thought(content):
+            content.internal = {_THOUGHT_KEY: False}
+
+
+def may_be_unmarked_draft(content: Content) -> bool:
+    """Whether an image of a Gemini reply has no mark (`mark_final_images`)."""
     return not (isinstance(content.internal, dict) and _THOUGHT_KEY in content.internal)
 
 
@@ -541,8 +548,8 @@ def parts_to_inspect_content(
                         # Gemini rejects its image without it, so compaction keeps it
                         signed = sign(part.thought_signature)
                         signed.internal = {_MEDIA_SIGNATURE_KEY: True}
-                    if isinstance(part, InlineMediaPart):
-                        media.internal = {_THOUGHT_KEY: part.thought}
+                    if isinstance(part, InlineMediaPart) and part.thought:
+                        media.internal = {_THOUGHT_KEY: True}
                     content.append(media)
                     thought = None
 
