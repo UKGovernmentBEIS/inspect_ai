@@ -392,8 +392,13 @@ def _resolve_model_info(
     # Fall back to full provider instantiation (requires SDK)
     # This handles cases where the model name needs provider-specific canonicalization
     try:
-        resolved = get_model(model, api_key=MODEL_INFO_LOOKUP_API_KEY)
-        name = resolved.canonical_name()
+        if model.startswith("sglang/"):
+            # creating an SGLang model can start a server, and its canonical
+            # name is the name without the provider
+            name = model.removeprefix("sglang/")
+        else:
+            resolved = get_model(model, api_key=MODEL_INFO_LOOKUP_API_KEY)
+            name = resolved.canonical_name()
 
         if name in _custom_models:
             return _custom_models[name]

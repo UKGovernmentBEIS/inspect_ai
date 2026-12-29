@@ -110,6 +110,24 @@ def test_start_failure_does_not_expose_api_key(
     assert "vllm serve my-model" in error
 
 
+@pytest.mark.parametrize("name", ["api_key", "api-key"])
+def test_server_args_cannot_set_a_second_api_key(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, name: str
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=local_server.__name__)
+    popen_calls, _ = _start_with_mocks(
+        monkeypatch,
+        _FakeProcess(returncode=1),
+        server_args={name: "other-key-value", "seed": 1},
+    )
+    command = popen_calls[0]
+    assert command.count("--api-key") == 1
+    assert command[command.index("--api-key") + 1] == SECRET
+    assert command[command.index("--seed") + 1] == "1"
+    assert f"Ignoring '{name}'" in caplog.text
+    assert "other-key-value" not in caplog.text
+
+
 def test_start_timeout_does_not_expose_api_key(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

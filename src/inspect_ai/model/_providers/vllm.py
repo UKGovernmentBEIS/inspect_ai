@@ -185,10 +185,6 @@ class VLLMAPI(OpenAICompatibleAPI):
         if base_url and port:
             raise ValueError("base_url and port cannot both be provided.")
 
-        # the model info lookup placeholder is not a key
-        if api_key == MODEL_INFO_LOOKUP_API_KEY:
-            api_key = None
-
         # whether a key was configured: only an unconfigured key is replaced
         # with a random one when this process starts the server
         self._api_key_configured = bool(api_key or os.environ.get("VLLM_API_KEY"))
@@ -257,7 +253,9 @@ class VLLMAPI(OpenAICompatibleAPI):
                 self._apply_api_key_overrides()
                 # no key was configured or supplied by a hook: a server this
                 # process starts gets a random one, not a known default
-                if not self._api_key_configured and self.api_key == "inspectai":
+                if self.api_key in (None, "", MODEL_INFO_LOOKUP_API_KEY) or (
+                    not self._api_key_configured and self.api_key == "inspectai"
+                ):
                     self.api_key = secrets.token_hex(32)
             server.api_key = self.api_key
             if external_url:

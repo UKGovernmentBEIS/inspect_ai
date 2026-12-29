@@ -133,8 +133,7 @@ class SGLangAPI(OpenAICompatibleAPI):
         except PrerequisiteError:
             self.server_found = False
 
-        # a model info lookup needs only the model's name, so starts no server
-        if not self.server_found and api_key != MODEL_INFO_LOOKUP_API_KEY:
+        if not self.server_found:
             logger.warning(
                 f"Existing SGLang server not found. Starting new server for {model_name}."
             )

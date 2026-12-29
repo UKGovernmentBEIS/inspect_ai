@@ -729,17 +729,82 @@ def test_vllm_started_server_keeps_an_explicit_old_default_key(
     assert api.api_key == "inspectai"
 
 
-def test_vllm_started_server_replaces_model_info_placeholder_key(
+def _use_api_key_hook(monkeypatch: pytest.MonkeyPatch, key: str) -> None:
+    from inspect_ai.hooks import _hooks
+
+    monkeypatch.setattr(_hooks, "has_api_key_override", lambda: True)
+    monkeypatch.setattr(_hooks, "override_api_key", lambda var, value: key)
+
+
+@pytest.mark.parametrize(
+    "source", ["arg", "arg_blank_env", "arg_other_env", "env", "hook", "blank_env"]
+)
+def test_vllm_started_server_replaces_unusable_key(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """The model info placeholder or a blank key is replaced, whatever set it."""
+    from unittest.mock import Mock
+
+    from inspect_ai.model._providers import vllm as _vllm
+
+    env = {
+        "env": MODEL_INFO_LOOKUP_API_KEY,
+        "arg_blank_env": "",
+        "blank_env": "",
+        "arg_other_env": "env-key",
+    }.get(source)
+    if env is None:
+        monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_API_KEY", env)
+    if source == "hook":
+        _use_api_key_hook(monkeypatch, MODEL_INFO_LOOKUP_API_KEY)
+    kwargs = {"api_key": MODEL_INFO_LOOKUP_API_KEY} if source.startswith("arg") else {}
+    generator = Mock(token_hex=Mock(side_effect=["generated-1", "generated-2"]))
+    monkeypatch.setattr(_vllm, "secrets", generator)
+    for generated in ("generated-1", "generated-2"):
+        api, cmd, captured = _capture_vllm_launch(monkeypatch, **kwargs)
+        assert _flag(cmd, "--api-key") == generated
+        assert captured["api_key"] == generated
+        assert api._server.api_key == generated
+        assert api.api_key == api.client.api_key == generated
+
+
+def test_vllm_started_server_uses_hook_key_over_placeholder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("VLLM_API_KEY", raising=False)
-    api, cmd, captured = _capture_vllm_launch(
-        monkeypatch, api_key=MODEL_INFO_LOOKUP_API_KEY
+    _use_api_key_hook(monkeypatch, "hook-key")
+    api, cmd, _ = _capture_vllm_launch(monkeypatch, api_key=MODEL_INFO_LOOKUP_API_KEY)
+    assert _flag(cmd, "--api-key") == "hook-key"
+    assert api.api_key == "hook-key"
+
+
+@pytest.mark.parametrize("source", ["base_url", "port", "env"])
+def test_vllm_named_server_keeps_explicit_key(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    from unittest.mock import Mock
+
+    from inspect_ai.model._providers import vllm as _vllm
+
+    monkeypatch.setenv("VLLM_API_KEY", "env-key")
+    monkeypatch.delenv("VLLM_BASE_URL", raising=False)
+    monkeypatch.setattr(_vllm, "_vllm_servers", {})
+    start_server = Mock(side_effect=RuntimeError("server started"))
+    monkeypatch.setattr(VLLMAPI, "_start_server", start_server)
+    kwargs: dict[str, Any] = {}
+    if source == "base_url":
+        kwargs["base_url"] = "http://localhost:8000/v1"
+    elif source == "port":
+        kwargs["port"] = 8000
+    else:
+        monkeypatch.setenv("VLLM_BASE_URL", "http://localhost:8000/v1")
+    api = VLLMAPI(
+        "org/model", api_key=MODEL_INFO_LOOKUP_API_KEY, lazy_init=False, **kwargs
     )
-    key = _flag(cmd, "--api-key")
-    assert key != MODEL_INFO_LOOKUP_API_KEY and len(key) >= 32
-    assert api.api_key == key
-    assert captured["api_key"] == key
+    assert api.api_key == api.client.api_key == MODEL_INFO_LOOKUP_API_KEY
+    start_server.assert_not_called()
 
 
 def test_vllm_generated_key_is_never_parsed_as_a_flag(
