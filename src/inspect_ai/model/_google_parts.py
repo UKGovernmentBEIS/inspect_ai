@@ -255,14 +255,14 @@ def is_gemini_thought(content: Content) -> bool:
     )
 
 
-def mark_unsigned_finals(reply: Sequence[Content]) -> None:
-    """Mark the images of a Gemini reply that are not drafts and have no signature.
+def mark_unsigned_finals(turn: Sequence[Content]) -> None:
+    """Mark the images of a Gemini turn that are not drafts and have no signature.
 
     Without the mark, an image has a signature before it, is a draft, or is in a
     reply that an older version cached, which doesn't say which images are drafts.
     """
     signed = False
-    for content in reply:
+    for content in turn:
         if (
             isinstance(content, ContentImage)
             and not signed
@@ -298,6 +298,7 @@ def mark_turn_gemini_only(turn: Sequence[Content], *, unsigned_media: bool) -> N
     server tool uses. Media without a signature is marked if `unsigned_media` or
     if it is from a thought.
     """
+    mark_unsigned_finals(turn)
     signs_media = False
     for content in turn:
         match content:

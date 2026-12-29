@@ -2397,9 +2397,17 @@ def test_a_signed_image_is_not_sent_if_a_filter_removes_its_signature() -> None:
 
 @pytest.mark.parametrize("reader", ["import", "bridge"])
 @pytest.mark.parametrize("clear", ["all", "none", "last", "edit"])
-@pytest.mark.parametrize("signature", [None, b"tail"])
+@pytest.mark.parametrize(
+    "rest",
+    [
+        [types.Part(text="tail")],
+        [types.Part(text="tail", thought_signature=b"tail")],
+        [types.Part(text="tail"), types.Part(inline_data=_PNG)],
+    ],
+    ids=["text", "signed text", "text, unsigned image"],
+)
 async def test_a_signature_goes_with_the_image_a_request_filter_removes(
-    signature: bytes | None, clear: Literal["all", "none", "last", "edit"], reader: str
+    rest: list[types.Part], clear: Literal["all", "none", "last", "edit"], reader: str
 ) -> None:
     from inspect_ai.model import (
         CompactionEdit,
@@ -2408,8 +2416,7 @@ async def test_a_signature_goes_with_the_image_a_request_filter_removes(
         messages_from_google,
     )
 
-    tail = types.Part(text="tail", thought_signature=signature)
-    turn = types.Content(role="model", parts=[_SIGNED_IMAGE, tail])
+    turn = types.Content(role="model", parts=[_SIGNED_IMAGE, *rest])
     [older] = (
         await messages_from_google([turn])
         if reader == "import"
@@ -2418,7 +2425,7 @@ async def test_a_signature_goes_with_the_image_a_request_filter_removes(
         )
     )
     assert isinstance(older.content, list)
-    older.content = [c for c in older.content if not isinstance(c, ContentImage)]
+    del older.content[1]  # the signed image
     user = ChatMessageUser(content="Go.")
     newer = ChatMessageAssistant(content=[ContentReasoning(reasoning="hmm")])
     messages: list[ChatMessage] = [user, older, user, newer, user]
@@ -2431,8 +2438,9 @@ async def test_a_signature_goes_with_the_image_a_request_filter_removes(
         messages = (await model._prepare_input(messages, [], None, config)).input
     replayed = messages[1]
     assert isinstance(replayed, ChatMessageAssistant)
-    expected = tail if clear == "all" else types.Part(text="tail")
-    assert (await google_content(MagicMock(), replayed)).parts == [expected]
+    if clear != "all":
+        rest = [p.model_copy(update={"thought_signature": None}) for p in rest]
+    assert (await google_content(MagicMock(), replayed)).parts == rest
 
 
 @pytest.mark.parametrize(
@@ -2477,3 +2485,10 @@ async def test_text_added_before_a_draft_has_the_final_images_signature() -> Non
     [prefix, *_, image] = (await google_content(MagicMock(), message)).parts or []
     assert prefix == types.Part(text="Prefix.", thought_signature=b"image")
     assert image == _SIGNED_IMAGE
+
+
+def test_the_replys_text_has_a_signed_caption_that_starts_with_a_tag() -> None:
+    caption = types.Part(text="<think> is a tag.", thought_signature=b"text")
+    output = _gemini_output(caption, _SIGNED_IMAGE)
+    wire = gemini_response_from_output(output, "model", from_gemini=True)
+    assert wire["text"] == caption.text

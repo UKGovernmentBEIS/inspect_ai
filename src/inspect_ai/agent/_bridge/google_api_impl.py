@@ -1418,7 +1418,7 @@ def gemini_response_from_output(
         for p in parts
         if isinstance(p, dict)
         and "text" in p
-        and not p["text"].strip().startswith("<think")
+        and ("thoughtSignature" in p or not p["text"].strip().startswith("<think"))
     )
     if text_content:
         response["text"] = text_content
