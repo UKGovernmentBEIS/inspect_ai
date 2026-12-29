@@ -482,6 +482,9 @@ def test_percentage_suffixes_are_normalized(answer: str, target: str) -> None:
         ("(1,2)+1", r"5.6\%"),
         (r"\{1,2\}\%", r"5.6\%"),
         (r"\begin{pmatrix}1&2\\3&4\end{pmatrix}^2\%", r"5.6\%"),
+        (r"(10, 20)\%", "10"),
+        (r"\{10, 20\}\%", "10"),
+        (r"1 - 0.9 = 0.1 = 10\%", "10"),
     ],
 )
 def test_percentage_mismatches_stay_incorrect(answer: str, target: str) -> None:
@@ -512,6 +515,79 @@ def test_percentage_mismatches_stay_incorrect(answer: str, target: str) -> None:
 def test_percentages_in_expressions(answer: str, target: str, status: str) -> None:
     assert _score_answer(answer, (target,)).status == status
     assert _score_answer(target, (answer,)).status == status
+
+
+@pytest.mark.parametrize(
+    ("answer", "target", "status"),
+    [
+        # Boxed answers in NuminaMath-CoT and MATH
+        (r"x = 10\%", r"10\%", "correct"),
+        (r"0.56 = 56\%", "0.56", "correct"),
+        (r"\dfrac{2}{10}=20%", "20%", "correct"),
+        (r"\frac{60}{160} \times 100 = 37.5\%", "37.5%", "correct"),
+        (r"x = 10\%", r"x = 10\%", "correct"),
+        (r"x = 10 \text{ percent}", "0.1", "correct"),
+        (r"0.56 = 55\%", "0.56", "incorrect"),
+        (r"x = 10\%", "10", "incorrect"),
+        (r"x = 10\%", "0.2", "incorrect"),
+        # The percentage grades as its decimal value
+        ("x = 5.6%", "0.056", "correct"),
+        ("x = 5.6%", "x = 0.056", "correct"),
+        ("x = 5.6%", "x = 0.0561", "incorrect"),
+        ("x = 0%", "x = 0", "correct"),
+        ("x = - 10%", "-0.1", "correct"),
+        (r"x = 10\,\%", "0.1", "correct"),
+        ("x = 900719925474099300%", "9007199254740993", "correct"),
+        ("x = 900719925474099300%", "9007199254740992", "incorrect"),
+        (r"x = 10\%", r"y = 10\%", "incorrect"),
+        (r"0.5 = 50\%", r"0.25 = 25\%", "incorrect"),
+        # Inequalities keep their operator
+        (r"x > 10\%", "x > 0.1", "correct"),
+        (r"x \ge 5.6\%", "x >= 0.056", "correct"),
+        (r"x \ge 10\%", "x > 0.1", "incorrect"),
+        (r"x \le 10\%", "x < 0.1", "incorrect"),
+        (r"x < 10\%", "x <= 0.1", "incorrect"),
+        (r"x < 10\%", "x < 0.1", "correct"),
+        ("x >= 10%", "x >= 0.1", "correct"),
+        ("x >= 10%", "x > 0.1", "incorrect"),
+        ("x <= 10%", "x < 0.1", "incorrect"),
+        (r"x \ne 10\%", r"x \ne 0.1", "correct"),
+        (r"x \ge 100.00000000000000000000000001\%", "x >= 1", "incorrect"),
+        (r"x > 10\%", "x < 0.1", "incorrect"),
+        (r"x > 10\%", r"10\%", "incorrect"),
+        # Unless the right side is a plain number, the sign's scope is unclear
+        (r"x = 10\% + 5\%", r"x = 10\% + 5\%", "correct"),
+        (r"x = 10\% + 5\%", "0.051", "incorrect"),
+        (r"x = 10\% + 5\%", "0.05", "incorrect"),
+        ("x = 10% + 5%", "0", "incorrect"),
+        ("x = 0/(2-2)%", "0", "incorrect"),
+        ("x = 2 1/2%", "0.015", "incorrect"),
+        ("x = 2 1/2%", r"x = \frac{3}{2}\%", "incorrect"),
+        (r"x = 30 \div 50\%", r"x = \frac{3}{5}\%", "incorrect"),
+        (".5x = 1/2%", "5x = 1/2%", "incorrect"),
+        ("X = 1/2%", "x = 1/2%", "incorrect"),
+        ("(10, 20)%", r"(10,20)\%", "correct"),
+        (r"\{10, 20\}\%", r"\{20, 10\}\%", "correct"),
+        ("0 < x < 10%", "0<x<10%", "correct"),
+        (r"x = 30 \div 50\%", "0.006", "incorrect"),
+        ("10 < x > 10%", "x > 0.1", "incorrect"),
+        (r"x = \frac{1}{4}\%", r"x = \frac{1}{4}\%", "correct"),
+        (r"x = \frac{1}{4}\%", "0.25", "incorrect"),
+        (r"1 - 0.9 = 0.1 = 10\%", "10", "incorrect"),
+        (r"x = \sqrt{2}\%", "2", "incorrect"),
+        # Only a parsed relation is rewritten, and long ones don't stop the eval
+        ("1, x > 10%", "(1, x > 10)%", "correct"),
+        ("1, x > 10%", "1, x > 0.1", "incorrect"),
+        ("x = " + "1 + " * 32 + "1/2%", "0.5", "incorrect"),
+    ],
+)
+def test_percentages_in_equations(answer: str, target: str, status: str) -> None:
+    assert _score_answer(answer, (target,)).status == status
+    assert _score_answer(target, (answer,)).status == status
+
+
+def test_percentage_equation_keeps_the_original_answer() -> None:
+    assert _score_answer(r"\boxed{x = 10\%}", ("0.1",)).answer == r"x = 10\%"
 
 
 def test_percentage_is_removed_before_latex_parser(
@@ -1091,6 +1167,36 @@ def test_over_length_output_is_scored_in_eval(
     assert log.results is not None
     assert log.results.completed_samples == 2
     assert log.results.scores[0].metrics["accuracy"].value == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize(
+    ("completion", "target", "value"),
+    [
+        (r"\boxed{x = 10\%}", r"10\%", CORRECT),
+        (r"\boxed{10\%}", r"x = 10\%", CORRECT),
+        (r"The area decreased by $1 - 0.9 = 0.1 = 10\%$.", "7", INCORRECT),
+    ],
+)
+def test_percentage_equations_do_not_end_the_eval(
+    tmp_path: Path, completion: str, target: str, value: str
+) -> None:
+    log = eval(
+        Task(
+            dataset=[Sample(input="question", target=target)],
+            solver=generate(),
+            scorer=math(timeout=LOAD_TOLERANT_TIMEOUT),
+        ),
+        model=get_model(
+            "mockllm/model",
+            custom_outputs=[ModelOutput.from_content("mockllm/model", completion)],
+        ),
+        display="none",
+        log_dir=str(tmp_path),
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples and log.samples[0].scores
+    assert log.samples[0].scores["math"].value == value
 
 
 @pytest.mark.parametrize("fail_on_error", [True, False])
