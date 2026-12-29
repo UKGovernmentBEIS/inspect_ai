@@ -183,14 +183,16 @@ Upstream APIs accept only `low` / `medium` / `high`. Inspect clamps the extended
 
 #### Ollama
 
-Ollama accepts `none` (at least since Ollama 0.12.6) as well as `low` / `medium` / `high`. Inspect sends `none` as-is, which turns thinking off, and clamps the extended values:
+Ollama accepts `none` (at least since Ollama 0.12.6) as well as `low` / `medium` / `high`. Inspect sends `none` as-is and clamps the extended values:
 
 | Inspect input            | API value             |
 |--------------------------|-----------------------|
-| `none`                   | `none` (thinking off) |
+| `none`                   | `none`                |
 | `minimal` / `low`        | `low`                 |
 | `medium`                 | `medium`              |
 | `high` / `xhigh` / `max` | `high`                |
+
+`none` turns thinking off only for models that can turn it off; for models that cannot, such as gpt-oss, Ollama [uses the lowest supported level](https://docs.ollama.com/capabilities/thinking).
 
 #### Together
 
