@@ -24,6 +24,7 @@ from inspect_ai import (
 )
 from inspect_ai._control.cancel import drain_task
 from inspect_ai._control.eval_state import get_eval_state
+from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.file import local_path
 from inspect_ai._util.log_layout import check_checkpoint_path
 from inspect_ai.dataset import Sample
@@ -1738,6 +1739,37 @@ async def test_s3_checkpoint_refuses_link_in_staging_context_at_next_fire(
     names = [obj["Key"].rsplit("/", 1)[-1] for obj in listed.get("Contents", [])]
     assert [n for n in names if n.startswith("ckpt-")] == ["ckpt-00001.json"]
     assert sorted(p.name for p in outside.iterdir()) == ["keep"]
+
+
+async def test_s3_prefix_holding_double_colon_checkpoints_and_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mock_s3: None
+) -> None:
+    """An S3 checkpoints location holding ``::`` is not refused, as on main.
+
+    The ``::`` refusal is for local paths; S3 takes the prefix as a key.
+    """
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    monkeypatch.setattr(
+        "inspect_ai.util._checkpoint._layout.staging_dir.inspect_cache_dir",
+        lambda *_, **__: staging,
+    )
+    attempts_file = tmp_path / "attempts.txt"
+    log_dir = str(tmp_path / "logs")
+    (log,) = await eval_async(
+        _checkpoint_store_task(
+            str(attempts_file), ["s"], ["s"], "s3://test-bucket/group::project"
+        ),
+        model="mockllm/model",
+        log_dir=log_dir,
+    )
+    assert log.status == "error"
+    assert log.error is not None and "holds '::'" not in log.error.message
+
+    async with AsyncFilesystem():
+        (retried,) = await eval_retry_async(log, log_dir=log_dir)
+    assert retried.status == "success"
+    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
 
 
 async def test_retry_of_a_log_without_location_does_not_resume(

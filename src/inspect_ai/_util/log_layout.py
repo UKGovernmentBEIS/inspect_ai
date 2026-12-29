@@ -175,10 +175,13 @@ def eval_checkpoints_dir(
 def check_checkpoint_path(path: str, what: str) -> None:
     """Refuse a local checkpoint path holding ``::``, which fsspec reads as a chained URL.
 
+    A remote location (``s3://`` and other filesystems) is not checked:
+    there ``::`` is part of the key, as on main.
+
     Raises:
-        ValueError: ``path`` holds ``::``.
+        ValueError: ``path`` is local and holds ``::``.
     """
-    if "::" in path:
+    if "::" in path and is_local_location(path):
         raise ValueError(
             f"{what} {path} holds '::', which fsspec reads as a chained URL. "
             "Give the location without '::'."
