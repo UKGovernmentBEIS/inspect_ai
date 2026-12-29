@@ -79,22 +79,25 @@ class SampleArtifacts:
         error = f"Cannot read {artifact_of} from the log the sample was read from"
         member = artifact_member_name(source.sample_id, source.epoch, artifact.sha256)
         data: bytes | None = None
-        async with AsyncFilesystem() as fs:
-            reader = AsyncZipReader(fs, source.location)
-            entry = (await reader.entries()).entry(member) if member else None
-            if entry is not None:
-                # checked here, as a filesystem can raise NotImplementedError too
-                try:
-                    ZipCompressionMethod(entry.compression_method)
-                except ValueError as ex:
-                    raise ValueError(
-                        f"{error}: unknown compression method "
-                        f"{entry.compression_method}."
-                    ) from ex
-                try:
+        try:
+            async with AsyncFilesystem() as fs:
+                reader = AsyncZipReader(fs, source.location)
+                entry = (await reader.entries()).entry(member) if member else None
+                if entry is not None:
+                    # checked here, as a filesystem can raise NotImplementedError too
+                    try:
+                        ZipCompressionMethod(entry.compression_method)
+                    except ValueError as ex:
+                        raise ValueError(
+                            f"{error}: unknown compression method "
+                            f"{entry.compression_method}."
+                        ) from ex
                     data = await reader.read_member_fully(entry, max_size=artifact.size)
-                except (DecompressedSizeError, zlib.error, zstandard.ZstdError) as ex:
-                    raise ValueError(f"{error}: {ex}") from ex
+        except DecompressedSizeError as ex:
+            raise ValueError(f"{error}: {ex}") from ex
+        except (zlib.error, zstandard.ZstdError) as ex:
+            # without the error's text, which a filesystem can put the log's path in
+            raise ValueError(f"{error}: the content could not be decompressed.") from ex
         if data is None:
             raise ValueError(f"{error}: the log does not hold its content.")
 

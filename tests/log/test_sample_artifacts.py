@@ -6,18 +6,20 @@ import io
 import json
 import os
 import struct
+import zlib
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 import pytest
+import zstandard
 from pydantic import ValidationError
 
 from inspect_ai import Task, eval_async
 from inspect_ai._util._async import current_async_backend
 from inspect_ai._util.async_zip import AsyncZipReader
-from inspect_ai._util.asyncfiles import AsyncFilesystem
+from inspect_ai._util.asyncfiles import AsyncFilesystem, SuffixResult
 from inspect_ai._util.file import file
 from inspect_ai._util.registry import _registry
 from inspect_ai._util.zipfile import zipfile_compress_kwargs
@@ -176,7 +178,8 @@ def test_sync_readers_give_samples_a_source(log_file: str) -> None:
         *read_eval_log_samples(log_file),
         *(read_eval_log(log_file).samples or []),
     ]
-    assert [s._artifact_source for s in samples] == [(log_file, "1", 1)] * 3
+    source = (Path(log_file).as_posix(), "1", 1)
+    assert [s._artifact_source for s in samples] == [source] * 3
 
 
 @pytest.fixture
@@ -200,7 +203,8 @@ async def test_samples_returned_by_eval_have_a_source(
     task = Task(dataset=[Sample(id="x", input="q", target="a")])
     [log] = await eval_async(task, model="mockllm/model", log_dir=str(tmp_path))
     assert log.samples
-    assert log.samples[0]._artifact_source == (log.location, "x", 1)
+    location = Path(log.location).as_posix()
+    assert log.samples[0]._artifact_source == (location, "x", 1)
     # the in-process sample has none, though its log is now written
     assert [sample._artifact_source for sample in ended_samples] == [None]
 
@@ -219,6 +223,40 @@ async def test_source_survives_copies_and_directory_changes(
     renamed = sample.model_copy(update={"id": "renamed", "epoch": 2})
     for s in [sample, log.samples[0], renamed, copy.deepcopy(sample)]:
         assert await sample_artifacts(s).read("repo") == CONTENT
+
+
+@pytest.mark.parametrize("reader", ["full", "sample", "supplied reader"])
+async def test_directory_change_during_the_read(
+    reader: str, log_file: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The sample and its source are the log the path named at the start."""
+    path = Path(log_file)
+    other = path.parent / "other"
+    other.mkdir()
+    monkeypatch.chdir(path.parent)
+    read_suffix = AsyncFilesystem.read_file_suffix
+
+    async def change_directory(
+        fs: AsyncFilesystem, name: str, size: int
+    ) -> SuffixResult:
+        monkeypatch.chdir(other)
+        return await read_suffix(fs, name, size)
+
+    monkeypatch.setattr(AsyncFilesystem, "read_file_suffix", change_directory)
+    if reader == "full":
+        log = await read_eval_log_async(path.name)
+        assert log.location == path.name
+        assert log.samples
+        [sample] = log.samples
+    elif reader == "sample":
+        sample = await read_eval_log_sample_async(path.name, 1)
+    else:
+        async with AsyncFilesystem() as fs:
+            sample = await read_eval_log_sample_async(
+                path.name, 1, reader=AsyncZipReader(fs, log_file)
+            )
+    assert Path.cwd() == other
+    assert await sample_artifacts(sample).read("repo") == CONTENT
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlinks need a privilege")
@@ -381,13 +419,22 @@ def tampered_log(tmp_path: Path, request: pytest.FixtureRequest) -> str:
     [
         (None, "does not hold its content"),
         (b"x" * len(CONTENT), "does not match"),
-        (CONTENT[:-1], "does not match"),
         (CONTENT + b"x", "larger than 13,000 bytes"),
     ],
     indirect=["tampered_log"],
 )
 async def test_content_is_verified(tampered_log: str, match: str) -> None:
     await check_unreadable(tampered_log, match)
+
+
+async def test_listed_size_is_verified(log_file: str) -> None:
+    """The bytes match the digest, and are fewer than the listed size."""
+    sample = await read_eval_log_sample_async(log_file, 1)
+    assert sample.artifacts
+    repo = sample.artifacts[0]
+    sample.artifacts = [repo.model_copy(update={"size": repo.size + 1})]
+    with pytest.raises(ValueError, match="does not match the listed size"):
+        await sample_artifacts(sample).read("repo")
 
 
 @pytest.fixture(
@@ -412,7 +459,7 @@ def corrupt_log(tmp_path: Path, request: pytest.FixtureRequest) -> str:
 
 
 async def test_corrupt_member(corrupt_log: str) -> None:
-    await check_unreadable(corrupt_log, "does not match|decompress")
+    await check_unreadable(corrupt_log, "does not match|could not be decompressed")
 
 
 def edit_directory_entry(path: str, name: str, field: int, value: int) -> None:
@@ -557,6 +604,36 @@ async def test_unsupported_storage_read_is_not_a_content_error(
     with pytest.raises(NotImplementedError) as ex:
         await sample_artifacts(sample).read("repo")
     assert ex.value is refused
+
+
+@pytest.mark.parametrize("error", [zlib.error, zstandard.ZstdError])
+@pytest.mark.parametrize("failing", ["read_file_suffix", "read_file_bytes_fully"])
+async def test_decompression_error_from_storage_is_a_content_error(
+    failing: str,
+    error: type[Exception],
+    log_file: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """As from a compressed container, for the log's directory or the member."""
+    sample = await read_eval_log_sample_async(log_file, 1)
+    with ZipFile(log_file) as zip:
+        offset = zip.getinfo(member("1", CONTENT)).header_offset
+    read = getattr(AsyncFilesystem, failing)
+
+    async def damaged(
+        fs: AsyncFilesystem, name: str, start: int, *args: Any, **kwargs: Any
+    ) -> Any:
+        if failing == "read_file_suffix" or start == offset:
+            raise error(f"invalid block in {name}")
+        return await read(fs, name, start, *args, **kwargs)
+
+    monkeypatch.setattr(AsyncFilesystem, failing, damaged)
+    with pytest.raises(ValueError) as ex:
+        await sample_artifacts(sample).read("repo")
+    assert str(ex.value) == (
+        "Cannot read artifact 'repo' of sample 1 (epoch 1) from the log the sample "
+        "was read from: the content could not be decompressed."
+    )
 
 
 @pytest.fixture(params=[digest(CONTENT).upper(), "../" + digest(CONTENT), ""])

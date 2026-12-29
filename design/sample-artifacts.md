@@ -278,7 +278,8 @@ An `EvalSample` read from an `.eval` file or URL remembers, in a private
 attribute, its **source**: the log's absolute location and the record key it
 was read under. A location containing `::`, such as `simplecache::log.eval`, is
 saved exactly as given, so a relative path in it stops working when the process
-changes directory. That source is how its artifacts are read and copied; it
+changes directory. Artifacts cannot be read from a log passed inline as a
+`data:` URL. That source is how its artifacts are read and copied; it
 survives `model_copy`. A pydantic private attribute takes part in model
 equality, so `EvalSample` gets an `__eq__` that leaves out only the source and
 compares everything else as today, its existing private attributes included;

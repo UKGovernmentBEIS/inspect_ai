@@ -63,13 +63,7 @@ from inspect_ai._util.constants import (
     get_deserializing_context,
 )
 from inspect_ai._util.error import EvalError, WriteConflictError
-from inspect_ai._util.file import (
-    FileSystem,
-    dirname,
-    file,
-    filesystem,
-    local_path,
-)
+from inspect_ai._util.file import FileSystem, dirname, file, filesystem, local_path
 from inspect_ai._util.json import (
     ExcludingObjectBuilder,
     is_ijson_float_overflow_error,
@@ -423,6 +417,7 @@ class EvalRecorder(FileRecorder):
         header_only: bool = False,
         exclude_fields: set[str] | None = None,
     ) -> EvalLog:
+        source = _source_location(location)
         async with AsyncFilesystem() as async_fs:
             # if the log is not stored in the local filesystem then download it
             # first, and then read it from a temp file (eliminates the possiblity
@@ -449,12 +444,13 @@ class EvalRecorder(FileRecorder):
                             await async_fs.read_file_into(location, dest)
 
                 # read log (use temp_log if we have it)
-                read_location = temp_log or location
+                read_location = temp_log or (source if fs.is_local() else location)
                 reader = AsyncZipReader(async_fs, read_location)
                 cd = await reader.entries()
                 log = await _read_log(
                     reader, cd.entries, location, header_only, exclude_fields
                 )
+                _set_artifact_sources(log.samples or [], source)
 
                 if etag is not None:
                     log.etag = etag
@@ -486,15 +482,21 @@ class EvalRecorder(FileRecorder):
         exclude_fields: set[str] | None = None,
         reader: AsyncZipReader | None = None,
     ) -> EvalSample:
-        if not reader:
+        source = _source_location(location)
+        if reader:
+            sample = await cls._read_log_sample_impl(
+                reader, location, id, epoch, uuid, exclude_fields
+            )
+        else:
+            # fsspec reads an inline `data:` log only as given
+            read_location = location if location.startswith("data:") else source
             async with AsyncFilesystem() as fs:
-                reader = AsyncZipReader(fs, location)
-                return await cls._read_log_sample_impl(
+                reader = AsyncZipReader(fs, read_location)
+                sample = await cls._read_log_sample_impl(
                     reader, location, id, epoch, uuid, exclude_fields
                 )
-        return await cls._read_log_sample_impl(
-            reader, location, id, epoch, uuid, exclude_fields
-        )
+        _set_artifact_sources([sample], source)
+        return sample
 
     @classmethod
     async def _read_log_sample_impl(
@@ -533,11 +535,7 @@ class EvalRecorder(FileRecorder):
                 data = json.loads(
                     await reader.read_member_fully(_sample_filename(id, epoch))
                 )
-            eval_sample = EvalSample.model_validate(
-                data, context=get_deserializing_context()
-            )
-            _set_artifact_sources([eval_sample], location)
-            return eval_sample
+            return EvalSample.model_validate(data, context=get_deserializing_context())
         except KeyError:
             raise IndexError(
                 f"Sample id {id} for epoch {epoch} not found in log {location}"
@@ -1657,7 +1655,9 @@ class ZipLogFile:
                     eval_log = _read_log_from_bytes(
                         self._temp_file, self._file, header_only=False
                     )
-                    _set_artifact_sources(eval_log.samples or [], self._file)
+                    _set_artifact_sources(
+                        eval_log.samples or [], _source_location(self._file)
+                    )
                     eval_log.etag = self._etag
                     return eval_log
                 # Always read header only from temp file (fast path)
@@ -2119,7 +2119,6 @@ async def _read_log(
                     ),
                 )
         sort_samples(samples)
-        _set_artifact_sources(samples, location)
         eval_log.samples = samples
 
     return eval_log
@@ -2397,12 +2396,20 @@ def _sample_key(filename: str) -> SampleRecordKey | None:
     return SampleRecordKey(match[1], int(match[2])) if match else None
 
 
+def _source_location(location: str) -> str:
+    """Location to save as the source of the samples read from a log.
+
+    Call this before awaiting the read, which can span a directory change.
+    """
+    # a URL, or an fsspec wrapper such as `simplecache::/x`, is kept as given
+    if "://" in location or "::" in location:
+        return location
+    # not resolve(): a link is followed when the artifact is read
+    return Path(location).absolute().as_posix()
+
+
 def _set_artifact_sources(samples: Iterable[EvalSample], location: str) -> None:
     """Record the log that samples were read from, for reading their artifacts."""
-    # a URL, or an fsspec wrapper such as `simplecache::/x`, is kept as given
-    if "://" not in location and "::" not in location:
-        # not resolve(): a link is followed when the artifact is read
-        location = Path(location).absolute().as_posix()
     for sample in samples:
         sample._artifact_source = ArtifactSource(location, str(sample.id), sample.epoch)
 
