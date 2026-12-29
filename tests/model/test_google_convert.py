@@ -1278,6 +1278,17 @@ async def test_streamed_turn_joins_the_pieces_of_a_text(reader: str) -> None:
     assert message.text == (await _read_model_turn("provider", unsplit)).text
 
 
+def test_joining_a_streamed_turn_does_not_hide_a_malformed_text() -> None:
+    call, response = _search("a")
+    chunks = [
+        {"role": "model", "parts": [part.model_dump(mode="json")]}
+        for part in (call, response, Part(text="value="))
+    ]
+    malformed = {"role": "model", "parts": [{"text": 0}]}
+    with pytest.raises(BridgePolicyError, match="text: input should be a string"):
+        messages_from_google_contents([*chunks, malformed], None)
+
+
 @pytest.mark.parametrize("reader", ["provider", "convert", "bridge camelCase"])
 async def test_a_result_that_compaction_cleared_is_replayed_as_removed(
     reader: str,
