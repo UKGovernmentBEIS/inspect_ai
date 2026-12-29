@@ -214,11 +214,13 @@ def test_file_uri_location_is_decoded_with_local_path() -> None:
     ["/ckpts", "file:///ckpts", "s3://bucket/ckpts"],
     ids=["local", "file_uri", "s3"],
 )
-def test_file_uri_log_name_under_an_override_is_decoded(override: str) -> None:
-    """Under a local override, a ``file://`` log's name comes from its decoded path.
+def test_file_uri_log_name_is_decoded_only_under_a_file_uri_override(
+    override: str,
+) -> None:
+    """Under a ``file://`` override, a ``file://`` log's name is percent-decoded.
 
-    That is the name the startup copy used on main. An S3 override keeps
-    the name as written.
+    That is the name the startup copy used on main. A plain path or S3
+    override keeps the name as written, as main does.
     """
     log = (Path(os.path.abspath(os.sep)) / "logs" / "a b.eval").as_uri()
     decoded = {
@@ -234,6 +236,8 @@ def test_file_uri_log_name_under_an_override_is_decoded(override: str) -> None:
             assert eval_checkpoints_dir(location, override) == (
                 f"{override}/{name}.checkpoints"
             )
+        elif override == "/ckpts":
+            assert _ckpt(location, override) == _local("/ckpts", f"{name}.checkpoints")
         else:
             assert _ckpt(location, override) == _local(
                 "/ckpts", f"{local_name}.checkpoints"
@@ -1202,6 +1206,36 @@ async def test_listed_json_log_with_an_override_resumes(tmp_path: Path) -> None:
     assert "logs %41" in info.name
 
     (retried,) = await eval_retry_async(info, log_dir=log_dir)
+    assert retried.status == "success"
+    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
+
+
+async def test_listed_json_log_with_a_literal_escape_in_its_name_resumes(
+    tmp_path: Path,
+) -> None:
+    """A listed JSON log whose name holds a literal ``%41`` resumes under a plain override.
+
+    As on main, the name is kept as written, so the checkpoints are found
+    at ``...pct%41.json.checkpoints``, not ``...pctA.json.checkpoints``.
+    """
+    log_dir = tmp_path / "logs"
+    ckpts = tmp_path / "ckpts"
+    attempts_file = tmp_path / "attempts.txt"
+    (log,) = await eval_async(
+        _checkpoint_store_task(str(attempts_file), ["s"], ["s"], str(ckpts)),
+        model="mockllm/model",
+        log_dir=str(log_dir),
+        log_format="json",
+    )
+    assert log.status == "error"
+    written = Path(log.location)
+    name = f"{written.stem}-pct%41.json"
+    written.rename(written.with_name(name))
+    (ckpts / f"{written.name}.checkpoints").rename(ckpts / f"{name}.checkpoints")
+    (info,) = list_eval_logs(str(log_dir))
+    assert info.name.endswith(f"/{name}")
+
+    (retried,) = await eval_retry_async(info, log_dir=str(log_dir))
     assert retried.status == "success"
     assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
 

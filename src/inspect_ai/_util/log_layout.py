@@ -134,9 +134,11 @@ def eval_checkpoints_dir(
     extra "directory").
 
     A ``file://`` result is converted with ``local_path``. With
-    ``override_root``, only the override is converted, and a ``file://``
-    log's name is the last component of its URI, percent-decoded, so a
-    raw ``#`` or ``?`` in the log's directory does not cut it. A relative
+    ``override_root``, only the override is converted, and the log's name
+    is the last component of its location, so a raw ``#`` or ``?`` in the
+    log's directory does not cut it. That name is percent-decoded only
+    when both the log and the override are ``file://`` URIs; under any
+    other override it is kept as written, as main does. A relative
     path that names no filesystem (no ``name:`` prefix) is joined onto
     ``base_dir`` (or the current directory). Any other spelling, ``~``
     and ``local://`` included, is returned as main derives it.
@@ -151,7 +153,7 @@ def eval_checkpoints_dir(
     if not is_local_location(path):
         return path
     if override_root:
-        if log_location.startswith("file://"):
+        if log_location.startswith("file://") and override_root.startswith("file://"):
             name = f"{log_basename(unquote(basename(log_location)))}.checkpoints"
         path = f"{local_path(parent)}/{name}"
     else:
