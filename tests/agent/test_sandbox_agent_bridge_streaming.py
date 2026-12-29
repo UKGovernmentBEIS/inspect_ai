@@ -22,20 +22,33 @@ from inspect_ai.util import sandbox
 REPLY = "The reply is long enough to be split over several text deltas: é."
 
 # Posts each [path, body] in argv[2] to the proxy at argv[1] and prints each
-# response as [status, content type, text].
+# response as [status, content type, text]. The bridge does not wait for the
+# proxy to listen, so refused connections are retried for up to 15 seconds.
 _CLIENT = """
-import json, sys, urllib.error, urllib.request
+import json, sys, time, urllib.error, urllib.request
+deadline = time.monotonic() + 15
+
+def send(request):
+    while True:
+        try:
+            return urllib.request.urlopen(request)
+        except urllib.error.HTTPError as ex:
+            return ex
+        except urllib.error.URLError as ex:
+            refused = isinstance(ex.reason, ConnectionRefusedError)
+            if not refused or time.monotonic() > deadline:
+                raise
+            time.sleep(0.1)
+
 results = []
 for path, body in json.loads(sys.argv[2]):
-    request = urllib.request.Request(
-        f"http://127.0.0.1:{sys.argv[1]}{path}",
-        data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"},
+    response = send(
+        urllib.request.Request(
+            f"http://127.0.0.1:{sys.argv[1]}{path}",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
     )
-    try:
-        response = urllib.request.urlopen(request)
-    except urllib.error.HTTPError as ex:
-        response = ex
     results.append(
         [response.status, response.headers["Content-Type"], response.read().decode()]
     )
@@ -152,8 +165,10 @@ def test_sandbox_bridge_streams_each_api_and_forwards_provider_errors() -> None:
         assert json.loads(body)["error"]["type"] == "api_error"
         assert "provider overloaded" in json.loads(body)["error"]["message"]
     assert anthropic[0] == 200
-    start, error = _events(anthropic[2])
+    # A slow reply puts pings between the two.
+    start, *pings, error = _events(anthropic[2])
     assert start["type"] == "message_start"
+    assert all(ping["type"] == "ping" for ping in pings)
     assert error["type"] == "error"
     assert error["error"]["type"] == "overloaded_error"
     assert google[0] == 529

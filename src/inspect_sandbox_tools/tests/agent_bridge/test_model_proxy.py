@@ -790,6 +790,40 @@ async def test_model_proxy_openai_sdk_streaming(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("include_usage", [True, False])
+async def test_model_proxy_chat_completions_streams_usage_only_when_requested(
+    proxy_server: tuple[AsyncHTTPServer, str], include_usage: bool
+) -> None:
+    """The usage chunk comes last, and only for `stream_options.include_usage`."""
+    _server, base_url = proxy_server
+    body: dict[str, Any] = {
+        "model": "gpt-4o",
+        "stream": True,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    if include_usage:
+        body["stream_options"] = {"include_usage": True}
+
+    async with ClientSession() as session:
+        async with session.post(
+            f"{base_url}/v1/chat/completions", json=body
+        ) as response:
+            assert response.status == 200
+            text = await response.text()
+
+    *data, done = [line for line in text.splitlines() if line]
+    assert done == "data: [DONE]"
+    chunks = [json.loads(line.removeprefix("data: ")) for line in data]
+    usage_chunks = [chunk for chunk in chunks if "usage" in chunk]
+    if include_usage:
+        assert usage_chunks == [chunks[-1]]
+        assert chunks[-1]["choices"] == []
+        assert chunks[-1]["usage"]["total_tokens"] == 25
+    else:
+        assert usage_chunks == []
+
+
+@pytest.mark.asyncio
 async def test_model_proxy_openai_sdk_error_handling(
     http_server: tuple[AsyncHTTPServer, str],
 ) -> None:
@@ -3424,6 +3458,53 @@ async def test_anthropic_streaming_provider_error_emits_sse_error() -> None:
     assert "event: error" in text
     assert "rate_limit_error" in text
     assert "overloaded" in text
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stream_starts_and_pings_before_generation_completes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pending generation is announced and pinged, and cancelled on disconnect."""
+    cancelled = asyncio.Event()
+
+    async def pending_service(method: str, **params: Any) -> dict[str, Any]:
+        try:
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+        finally:
+            cancelled.set()
+
+    real_wait_for = asyncio.wait_for
+
+    async def short_wait_for(awaitable: Any, timeout: float) -> Any:
+        return await real_wait_for(awaitable, timeout=0.01)
+
+    server = await model_proxy_server(
+        port=0, call_bridge_model_service_async=pending_service
+    )
+    body = {
+        "model": "claude-x",
+        "max_tokens": 8,
+        "stream": True,
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    response = await server.routes["POST"]["/v1/messages"](
+        {"json": body, "headers": {}}
+    )
+    stream = response["body_iter"]
+    # the proxy pings every 5 seconds
+    monkeypatch.setattr(proxy_module.asyncio, "wait_for", short_wait_for)
+
+    [start] = _parse_sse_events((await anext(stream)).decode())
+    assert start["type"] == "message_start"
+    assert start["message"]["model"] == "claude-x"
+    ping_event = await real_wait_for(anext(stream), timeout=5)
+    [ping] = _parse_sse_events(ping_event.decode())
+    assert ping == {"type": "ping"}
+    assert not cancelled.is_set()
+
+    await stream.aclose()
+    assert cancelled.is_set()
 
 
 # (forwarded provider HTTP status, the Anthropic error type a bridged client must

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
@@ -23,11 +24,14 @@ logger = logging.getLogger(__name__)
 
 # The build adds the wire module shared with inspect_ai to the package. These
 # tests run without a build, so add it here, as a file because some of them run
-# the package's CLI in a subprocess.
+# the package's CLI in a subprocess. Replace it in one step, so that a process
+# sharing this install never imports a partly written module.
+_wire_target = Path(inspect_sandbox_tools.__file__).parent / "_agent_bridge/wire.py"
+_wire_copy = _wire_target.with_name(f"wire-{uuid.uuid4().hex}.tmp")
 shutil.copyfile(
-    Path(__file__).parents[2] / "inspect_ai/agent/_bridge/_wire.py",
-    Path(inspect_sandbox_tools.__file__).parent / "_agent_bridge/wire.py",
+    Path(__file__).parents[2] / "inspect_ai/agent/_bridge/_wire.py", _wire_copy
 )
+_wire_copy.replace(_wire_target)
 
 # Test configuration constants
 DEFAULT_RPC_TIMEOUT = 10
