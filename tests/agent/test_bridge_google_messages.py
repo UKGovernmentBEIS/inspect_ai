@@ -2245,3 +2245,32 @@ async def test_a_call_a_filter_adds_to_an_image_reply_is_unsigned() -> None:
     text, image, call = (await google_content(MagicMock(), echoed)).parts or []
     assert [text, image] == [_SIGNED_TEXT, _SIGNED_IMAGE]
     assert call.function_call and call.thought_signature is None
+
+
+async def test_a_cached_image_reply_keeps_every_signature() -> None:
+    """Versions before the mark on an image's signature stored it without one."""
+    parts = [_SIGNED_TEXT, _SIGNED_IMAGE]
+    output = _gemini_output(*parts)
+    for content in output.message.content:
+        assert isinstance(content, (ContentReasoning, ContentText, ContentImage))
+        content.internal = None
+    wire = gemini_response_from_output(output, "model", from_gemini=True)
+    [echoed] = messages_from_google_contents([wire["candidates"][0]["content"]], None)
+    assert isinstance(echoed, ChatMessageAssistant)
+    assert (await google_content(MagicMock(), echoed)).parts == parts
+
+
+async def test_a_removed_images_signature_goes_on_no_text() -> None:
+    """A response filter can remove an image and leave its signature."""
+    unsigned = types.Part(text="Hi")
+    output = _gemini_output(_SIGNED_IMAGE, unsigned, _SIGNED_IMAGE)
+    assert isinstance(output.message.content, list)
+    first = next(
+        i for i, c in enumerate(output.message.content) if isinstance(c, ContentImage)
+    )
+    del output.message.content[first]
+    wire = gemini_response_from_output(output, "model", from_gemini=True)
+    [echoed] = messages_from_google_contents([wire["candidates"][0]["content"]], None)
+    assert isinstance(echoed, ChatMessageAssistant)
+    replayed = (await google_content(MagicMock(), echoed)).parts
+    assert replayed == [unsigned, _SIGNED_IMAGE]

@@ -1280,7 +1280,14 @@ def gemini_response_from_output(
         if isinstance(output.message.content, str)
         else output.message.content
     )
-    signed_in_place = from_gemini and any(map(is_media_signature, contents))
+    signed_in_place = from_gemini and any(
+        isinstance(c, ContentReasoning)
+        and _is_native_signature(c)
+        and gemini_anchor_call_id(c) is None
+        and c is not working_reasoning_block
+        and isinstance(following, ContentImage)
+        for c, following in zip(contents, contents[1:])
+    )
     part_signature: str | None = None
     for i, c in enumerate(contents):
         match c:
@@ -1305,10 +1312,14 @@ def gemini_response_from_output(
                     append_calls(ids.index(call_id) + 1)
                 elif not c.redacted or not c.reasoning or call_id is not None:
                     pass
-                elif signed_in_place and isinstance(
-                    following, (ContentText, ContentImage)
+                elif (
+                    signed_in_place
+                    and c is not working_reasoning_block
+                    and isinstance(following, (ContentText, ContentImage))
                 ):
-                    part_signature = c.reasoning
+                    # not one left by an image that a filter removed
+                    if isinstance(following, ContentImage) or not is_media_signature(c):
+                        part_signature = c.reasoning
                 elif not has_calls:
                     working_reasoning_block = c
                     reasoning_pos = len(parts)
