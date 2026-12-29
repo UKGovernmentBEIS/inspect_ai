@@ -1179,11 +1179,8 @@ def _extract_model_parts(
     converted, tool_calls = _model_content(model_parts)
 
     # Without anchors, replay puts the calls last and the turn's signature on the
-    # first. That is wrong if a server tool ran, or a later call or other content
-    # is signed.
-    call_parts = [part for part in model_parts if isinstance(part, FunctionCallPart)]
-    later_call_signed = any(part.thought_signature for part in call_parts[1:])
-    anchored = (for_google and later_call_signed) or any(
+    # first. That is wrong if a server tool ran or other content is signed.
+    anchored = any(
         isinstance(c, ContentToolUse)
         or (
             isinstance(c, ContentReasoning)
@@ -1309,7 +1306,11 @@ def gemini_response_from_output(
             function_call: dict[str, Any] = {"name": name, "args": args}
             if tc.id:
                 function_call = {"id": tc.id, **function_call}
-            parts.append({"functionCall": function_call})
+            part: dict[str, Any] = {"functionCall": function_call}
+            anchor = anchors.get(tc.id)
+            if anchor is not None and gemini_anchor_fits(anchor, tc):
+                part["thoughtSignature"] = _encode_thought_signature(anchor.reasoning)
+            parts.append(part)
         del calls[:count]
 
     contents: Sequence[Content] = (
@@ -1318,8 +1319,16 @@ def gemini_response_from_output(
         else output.message.content
     )
     signed_in_place = any(map(is_media_signature, contents))
-    shared_ids = gemini_shared_call_ids(output.message)
     contents = place_media_signatures(contents)
+    # the signatures of the calls beside a signed image
+    anchors: dict[str, ContentReasoning] = {}
+    if any(map(is_media_signature, contents)):
+        shared_ids = gemini_shared_call_ids(output.message)
+        for c in contents:
+            if isinstance(c, ContentReasoning) and c.reasoning:
+                call_id = gemini_anchor_call_id(c)
+                if call_id is not None and call_id not in shared_ids:
+                    anchors[call_id] = c
     part_signature: str | None = None
     for i, c in enumerate(contents):
         match c:
@@ -1346,18 +1355,7 @@ def gemini_response_from_output(
                 if call_id in ids:
                     # the call goes where the model made it, after any that a
                     # filter put before it
-                    index = ids.index(call_id)
-                    call = calls[index]
-                    append_calls(index + 1)
-                    if (
-                        signed_in_place
-                        and c.reasoning
-                        and call_id not in shared_ids
-                        and gemini_anchor_fits(c, call)
-                    ):
-                        parts[-1]["thoughtSignature"] = _encode_thought_signature(
-                            c.reasoning
-                        )
+                    append_calls(ids.index(call_id) + 1)
                 elif not c.redacted or not c.reasoning or call_id is not None:
                     pass
                 elif is_media_signature(c) or (

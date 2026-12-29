@@ -2112,7 +2112,46 @@ async def test_a_call_a_filter_renames_beside_a_signed_image_is_unsigned() -> No
     assert "thoughtSignature" not in renamed
 
 
-async def test_a_later_calls_signature_stays_on_it_if_a_filter_removes_the_image() -> (
+async def test_calls_keep_their_signatures_if_a_filter_reorders_them() -> None:
+    turn = _BRIDGED_TURNS["signed text, signed image between signed calls"]
+    output = _gemini_output(*turn)
+    first, second = output.message.tool_calls or []
+    check = ToolCall(id="check", function="check", arguments={})
+    output.message.tool_calls = [check, second, first]
+    response = gemini_response_from_output(output, "model", from_gemini=True)
+    parts = await _echoed_to_gemini(response["candidates"][0]["content"])
+    assert {
+        part.function_call.id: part.thought_signature
+        for part in parts
+        if part.function_call
+    } == {
+        "check": None,
+        "call-1": _call_with_id(signed=True).thought_signature,
+        "call-2": b"call 2",
+    }
+
+
+async def test_an_image_a_filter_adds_beside_a_bridged_call_has_the_placeholder() -> (
+    None
+):
+    call = _call_with_id(signed=True)
+    output = _gemini_output(call)
+    response = gemini_response_from_output(output, "model", from_gemini=True)
+    [*_, message] = messages_from_google_contents(
+        [response["candidates"][0]["content"]],
+        None,
+        handed=lambda _: frozenset({"read_file"}),
+    )
+    assert isinstance(message, ChatMessageAssistant)
+    assert isinstance(message.content, list)
+    data = base64.b64encode(b"other").decode()
+    message.content.append(ContentImage(image=f"data:image/png;base64,{data}"))
+    parts = (await google_content(MagicMock(), message)).parts
+    added = types.Part(inline_data=_OTHER_PNG, thought_signature=_PLACEHOLDER)
+    assert parts == [added, call]
+
+
+async def test_a_calls_signature_stays_off_another_if_a_filter_removes_the_image() -> (
     None
 ):
     output = _gemini_output(_SIGNED_IMAGE, _call_with_id(signed=True))
@@ -2122,9 +2161,9 @@ async def test_a_later_calls_signature_stays_on_it_if_a_filter_removes_the_image
     added = ToolCall(id="check", function="check", arguments={})
     message.tool_calls = [added, *(message.tool_calls or [])]
     response = gemini_response_from_output(output, "model", from_gemini=True)
-    check, call = await _echoed_to_gemini(response["candidates"][0]["content"])
+    *_, check, call = await _echoed_to_gemini(response["candidates"][0]["content"])
     assert check.function_call and check.thought_signature is None
-    assert call == _call_with_id(signed=True)
+    assert call == _call_with_id()
 
 
 async def test_audio_gemini_sent_unsigned_stays_unsigned() -> None:
