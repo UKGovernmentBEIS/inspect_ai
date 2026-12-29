@@ -306,7 +306,7 @@ def _join_text(parts: list[Any]) -> list[Any]:
 
 
 def _is_text(part: Any) -> bool:
-    """Whether a part has text, or a signature on its own, and nothing else."""
+    """Whether a part's content is text, or only a signature."""
     fields = part if isinstance(part, dict) else getattr(part, "__dict__", None)
     if fields is None or not isinstance(_field(part, "text") or "", str):
         return False
@@ -315,6 +315,8 @@ def _is_text(part: Any) -> bool:
         "thought",
         "thought_signature",
         "thoughtSignature",
+        "part_metadata",
+        "partMetadata",
     }
 
 

@@ -1260,7 +1260,7 @@ async def test_streamed_turn_joins_the_pieces_of_a_text(reader: str) -> None:
     def text(text: str, thought: bool | None = None) -> Part:
         return Part(text=text, thought=thought)
 
-    signature = Part(text="", thought_signature=_SIGNATURE)
+    signature = Part(thought_signature=_SIGNATURE, part_metadata={"a": "b"})
     chunks = [
         *[text("Let me "), _CODE, _CODE_RESULT, text("Pl", True), text("an", True)],
         *[text('{"a":"he'), text('llo"}'), signature, text("Do"), text("ne")],

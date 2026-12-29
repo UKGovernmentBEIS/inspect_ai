@@ -222,10 +222,15 @@ async def inspect_google_api_request_impl(
     transported = messages_from_google_contents(
         [wire_content], None, handed=handed, for_google=for_google
     )
+    forms: list[
+        tuple[dict[str, Any], Callable[[str], AbstractSet[str] | None] | None]
+    ] = [(wire_content, handed)]
     # a scaffold that drops the call ids sends the reply back in this form
-    without_ids = _without_call_ids(wire_content)
-    for form, form_handed in ((wire_content, handed), (without_ids, None)):
-        for content in (form, _gemini_cli_merged(form)):
+    if (without_ids := _without_call_ids(wire_content)) != wire_content:
+        forms.append((without_ids, None))
+    for form, form_handed in forms:
+        merged = _gemini_cli_merged(form)
+        for content in [form] if merged == form else [form, merged]:
             # the next request can go to another provider's model
             for next_for_google in (True, False):
                 bridge._record_transported_reply(
