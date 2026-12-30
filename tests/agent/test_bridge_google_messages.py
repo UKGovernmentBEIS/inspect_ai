@@ -1456,6 +1456,7 @@ _CODE_RESULT = types.Part(
     )
 )
 _SIGNED_IMAGE = types.Part(inline_data=_PNG, thought_signature=b"image")
+_PLACEHOLDER = b"skip_thought_signature_validator"
 
 
 def _call_with_id(signed: bool = False) -> types.Part:
@@ -1484,10 +1485,11 @@ _BRIDGED_TURNS: dict[str, list[types.Part]] = {
         _SIGNED_IMAGE,
         _call_with_id(signed=True),
     ],
-    "signed text, signed image, unsigned call": [
+    "signed text, signed image, signed and unsigned call": [
         types.Part(text="Here:", thought_signature=b"text"),
         _SIGNED_IMAGE,
-        _call_with_id(),
+        _call_with_id(signed=True),
+        types.Part(function_call=types.FunctionCall(id="call-2", name="draw", args={})),
     ],
     "signed text, signed image between signed calls": [
         types.Part(text="Here:", thought_signature=b"text"),
@@ -1774,7 +1776,8 @@ async def test_reasoning_history_keeps_an_image_turns_signatures_for_gemini(
 
     model = get_model(model_name, api_key="unused", memoize=False)
     call = types.Part(
-        function_call=types.FunctionCall(id="call-1", name="bash", args={})
+        function_call=types.FunctionCall(id="call-1", name="bash", args={}),
+        thought_signature=b"call",
     )
     text = types.Part(text="Here:", thought_signature=b"text")
     provider_turn = _gemini_output(
@@ -1826,7 +1829,37 @@ async def test_reasoning_history_removes_a_readable_thought_that_anchors_a_call(
     assert first.function_call
 
 
-@pytest.mark.parametrize("reader", ["provider", "import", "bridge"])
+@pytest.mark.parametrize(
+    "turn,signatures",
+    [
+        ("call, image", [_PLACEHOLDER]),
+        ("signed call, image, call", [b"call", _PLACEHOLDER]),
+        ("call, image, signed call", [_PLACEHOLDER, b"call"]),
+        ("call, signed call, image", [None, b"call"]),
+        ("signed call, call, image", [b"call", None]),
+        ("call, call", [None, None]),
+    ],
+)
+async def test_each_group_of_calls_beside_a_signed_image_has_a_signature(
+    turn: str, signatures: list[bytes | None]
+) -> None:
+    """Gemini rejects the turn if one has none."""
+    parts = [
+        _SIGNED_IMAGE
+        if kind == "image"
+        else types.Part(
+            function_call=types.FunctionCall(id=f"call-{i}", name="bash", args={}),
+            thought_signature=b"call" if kind == "signed call" else None,
+        )
+        for i, kind in enumerate(turn.split(", "))
+    ]
+    replayed = (await google_content(MagicMock(), _gemini_output(*parts).message)).parts
+    assert [
+        p.thought_signature for p in replayed or [] if p.function_call
+    ] == signatures
+
+
+@pytest.mark.parametrize("reader", ["provider", "import", "bridge", "reply"])
 @pytest.mark.parametrize("clear", ["all", "none", "last", "edit"])
 @pytest.mark.parametrize(
     "turn",
@@ -1842,13 +1875,23 @@ async def test_calls_a_filter_adds_beside_a_signed_image_borrow_no_signature(
     clear: Literal["all", "none", "last", "edit"],
     reader: str,
 ) -> None:
-    """Gemini rejects a turn whose first call is unsigned."""
-    message = await _read_turn(reader, *turn)
+    """Gemini rejects the turn if neither call is signed."""
+    output = _gemini_output(*turn)
+    message = output.message if reader == "reply" else await _read_turn(reader, *turn)
     assert isinstance(message.content, list)
     message.content = [c for c in message.content if not isinstance(c, ContentText)]
     message.tool_calls = [
         ToolCall(id=id, function="check", arguments={}) for id in ("added", "also")
     ]
+    if reader == "reply":
+        wire = gemini_response_from_output(output, "model", from_gemini=True)
+        *_, echoed = messages_from_google_contents(
+            [wire["candidates"][0]["content"]],
+            None,
+            handed=lambda _: frozenset({"check"}),
+        )
+        assert isinstance(echoed, ChatMessageAssistant)
+        message = echoed
     message = await _with_old_reasoning_cleared(message, clear)
     image, *calls = (await google_content(MagicMock(), message)).parts or []
     assert image == _SIGNED_IMAGE
@@ -2449,7 +2492,7 @@ async def test_another_provider_gets_the_thought_before_a_signature(
     assert ContentReasoning(reasoning="Drawing.") in redirected.content
 
 
-async def test_a_call_a_filter_adds_to_an_image_reply_is_unsigned() -> None:
+async def test_a_call_a_filter_adds_to_an_image_reply_has_the_placeholder() -> None:
     output = _gemini_output(_SIGNED_TEXT, _SIGNED_IMAGE)
     output.message.tool_calls = [ToolCall(id="added", function="bash", arguments={})]
     wire = gemini_response_from_output(output, "model", from_gemini=True)
@@ -2460,7 +2503,7 @@ async def test_a_call_a_filter_adds_to_an_image_reply_is_unsigned() -> None:
     assert isinstance(echoed, ChatMessageAssistant)
     text, image, call = (await google_content(MagicMock(), echoed)).parts or []
     assert [text, image] == [_SIGNED_TEXT, _SIGNED_IMAGE]
-    assert call.function_call and call.thought_signature is None
+    assert call.function_call and call.thought_signature == _PLACEHOLDER
 
 
 @pytest.mark.parametrize("signed", ["draft", "final", "call", "none"])
@@ -2532,7 +2575,6 @@ async def test_gemini_cli_joins_no_tag_to_a_signed_text(image_removed: bool) -> 
     assert await _echoed_to_gemini(echoed) == [*image, joined, call]
 
 
-_PLACEHOLDER = b"skip_thought_signature_validator"
 _OTHER_PNG = types.Blob(mime_type="image/png", data=b"other")
 _LITERAL_TAG = "The literal tag is <think>example</think>."
 

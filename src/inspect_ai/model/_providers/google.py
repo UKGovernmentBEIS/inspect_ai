@@ -12,6 +12,7 @@ from copy import copy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from io import BytesIO
+from itertools import groupby
 from logging import getLogger
 from typing import Any, Literal, NamedTuple, Sequence, cast
 
@@ -2557,11 +2558,7 @@ async def content(
             # If a working_reasoning_block is in flight (visible thought-text
             # consolidation), its signature goes on the first call; the rest
             # stay unsigned, as Gemini sends parallel calls. In a turn with signed
-            # media, that signature is of a text a filter removed, and the call is
-            # one it added. Gemini rejects the turn if its first call is unsigned.
-            needs_placeholder = signed_media and not any(
-                part.function_call for part in content_parts
-            )
+            # media, that signature is of a text a filter removed.
             for tool_call in message.tool_calls:
                 if id(tool_call) in emitted_tool_calls:
                     continue
@@ -2569,15 +2566,14 @@ async def content(
                 part = part_from_tool_call(tool_call)
 
                 # handle reasoning block if available
-                if signed_media:
-                    if needs_placeholder:
-                        part.thought_signature = _PLACEHOLDER_SIGNATURE
-                        needs_placeholder = False
-                elif working_reasoning_block is not None:
+                if working_reasoning_block is not None and not signed_media:
                     apply_reasoning_signature(part, working_reasoning_block)
                     working_reasoning_block = None
 
                 content_parts.append(part)
+
+        if signed_media:
+            _sign_calls_beside_signed_media(content_parts)
         return Content(role="model", parts=content_parts)
 
     elif isinstance(message, ChatMessageTool):
@@ -2643,6 +2639,18 @@ def _sign_text_before_signed_image(parts: list[Part]) -> None:
         and any(part.inline_data and part.thought_signature for part in answer[first:])
     ):
         answer[first].thought_signature = _PLACEHOLDER_SIGNATURE
+
+
+def _sign_calls_beside_signed_media(parts: list[Part]) -> None:
+    """Sign the first of each group of neighboring calls if none of them is signed.
+
+    In a turn with a signed image, Gemini rejects such a group. A filter can add the
+    call or remove its signature, and Gemini sometimes leaves a signature out.
+    """
+    for is_call, group in groupby(parts, lambda part: part.function_call is not None):
+        calls = list(group)
+        if is_call and not any(call.thought_signature for call in calls):
+            calls[0].thought_signature = _PLACEHOLDER_SIGNATURE
 
 
 def function_response_body(message: ChatMessageTool) -> dict[str, object]:
