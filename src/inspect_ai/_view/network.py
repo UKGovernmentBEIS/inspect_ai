@@ -66,9 +66,10 @@ def resolve_viewer_network_policy(
     viewer's log directory. The restriction always applies without request
     authorization and on a bind beyond loopback, where every client an
     authenticating proxy admits holds the authorization value. With
-    authorization on a loopback bind it is off unless asked for (`True`): the
-    VS Code extension starts the viewer that way and opens logs wherever the
-    user asks. `False` is accepted only in that configuration.
+    authorization on a loopback bind, and no trusted origin or host given, it
+    is off unless asked for (`True`): the VS Code extension starts the viewer
+    that way and opens logs wherever the user asks. `False` is accepted only
+    with authorization on a loopback bind.
     """
     if not 1 <= port <= 65535:
         raise ViewerNetworkPolicyError(f"Invalid viewer port: {port}")
@@ -134,11 +135,16 @@ def resolve_viewer_network_policy(
         raise ViewerNetworkPolicyError(
             "Inspect View can serve paths outside its log directory only when "
             "bound to loopback with request authorization. Remove "
-            "--no-restrict-log-dir (or INSPECT_VIEW_RESTRICT_LOG_DIR). "
-            f"See {_VIEW_DOCS_URL}."
+            "--no-restrict-log-dir, or unset INSPECT_VIEW_RESTRICT_LOG_DIR if "
+            f"it is set to false. See {_VIEW_DOCS_URL}."
         )
     if restrict_to_log_dir is None:
-        restrict_to_log_dir = not may_lift_restriction
+        # A trusted origin or host says something other than the local editor
+        # reaches this viewer (a proxy on the same machine, say), so the
+        # restriction stays on unless it is lifted explicitly.
+        restrict_to_log_dir = not (
+            may_lift_restriction and not trusted_hosts and not trusted_origins
+        )
 
     return ViewerNetworkPolicy(
         bind_host=canonical_bind_host,
@@ -148,6 +154,20 @@ def resolve_viewer_network_policy(
         authorization=authorization,
         unsafe_allow_unauthenticated=unsafe_allow_unauthenticated,
         restrict_to_log_dir=restrict_to_log_dir,
+    )
+
+
+def serves_only_log_dir(policy: ViewerNetworkPolicy) -> bool:
+    """Whether the viewer must refuse paths outside its log directory.
+
+    Checked again here, and not only where the policy is resolved, so a policy
+    built by hand cannot lift the restriction without request authorization or
+    on a bind beyond loopback.
+    """
+    return (
+        policy.restrict_to_log_dir
+        or policy.authorization is None
+        or not _is_loopback_host(policy.bind_host)
     )
 
 

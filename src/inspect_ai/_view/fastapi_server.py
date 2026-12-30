@@ -80,6 +80,7 @@ from .network import (
     SecurityHeadersMiddleware,
     ViewerNetworkPolicy,
     resolve_viewer_network_policy,
+    serves_only_log_dir,
     unsafe_network_warning,
 )
 from .notify import view_last_eval_time
@@ -901,7 +902,9 @@ def standalone_view_app(
     api = view_server_app(
         mapping_policy=None,
         access_policy=(
-            OnlyDirAccessPolicy(log_dir) if network_policy.restrict_to_log_dir else None
+            OnlyDirAccessPolicy(log_dir)
+            if serves_only_log_dir(network_policy)
+            else None
         ),
         default_dir=log_dir,
         recursive=recursive,

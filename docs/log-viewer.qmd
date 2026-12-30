@@ -74,9 +74,9 @@ $ INSPECT_VIEW_AUTHORIZATION_TOKEN="$UPSTREAM_SECRET" \
 
 Load `UPSTREAM_SECRET` through your normal secret-management mechanism and set it to the complete expected `Authorization` header value (for example, `Bearer ...`). The proxy must authenticate the external user, preserve the configured public `Host`, set the public request scheme from a trusted proxy address, remove any client-supplied copy of the upstream authorization header, and inject the configured value. A browser pointed directly at an authorization-protected viewer cannot add this header to its initial navigation.
 
-A viewer bound beyond loopback serves only its log directory: a request for a log, a directory listing, an edit or a delete that names a path outside it is refused, with or without authorization. Everyone the proxy admits can read, edit and delete the logs in that directory, so the proxy should admit only people meant to have that access.
+A viewer bound beyond loopback restricts log requests to its log directory: a request for a log, a directory listing, an edit or a delete that names a path outside it is refused, with or without authorization. Everyone the proxy admits can read, edit and delete the logs in that directory, so the proxy should admit only people meant to have that access.
 
-A viewer bound to loopback with an authorization value serves any path the request names, because that is how the VS Code extension opens logs in other folders. If the proxy runs on the same machine as a loopback-bound viewer, add `--restrict-log-dir` (or set `INSPECT_VIEW_RESTRICT_LOG_DIR=true`) to apply the log directory restriction there too:
+A viewer bound to loopback with an authorization value and no `--trusted-origin` or `--trusted-host` serves any path the request names, because that is how the VS Code extension opens logs in other folders. Giving a trusted origin or host turns the log directory restriction on. If the proxy runs on the same machine as a loopback-bound viewer, add `--restrict-log-dir` (or set `INSPECT_VIEW_RESTRICT_LOG_DIR=true`) so the restriction does not depend on that:
 
 ``` bash
 $ INSPECT_VIEW_AUTHORIZATION_TOKEN="$UPSTREAM_SECRET" \

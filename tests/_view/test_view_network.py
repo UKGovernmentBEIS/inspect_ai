@@ -26,6 +26,7 @@ from inspect_ai._view.network import (
     ViewerNetworkPolicy,
     ViewerNetworkPolicyError,
     resolve_viewer_network_policy,
+    serves_only_log_dir,
     unsafe_network_warning,
 )
 
@@ -766,14 +767,66 @@ def test_log_dir_restriction_resolution(
     requested: bool | None,
     restricted: bool,
 ) -> None:
+    loopback = bind_host in ("127.0.0.1", "localhost", "::1")
     policy = _policy(
         bind_host=bind_host,
-        trusted_origins=(_PROXY_ORIGIN,),
+        # a wildcard bind needs a trusted origin; on loopback one would
+        # itself turn the restriction on (tested below)
+        trusted_origins=() if loopback else (_PROXY_ORIGIN,),
         authorization=authorization,
         unsafe_allow_unauthenticated=unsafe,
         restrict_to_log_dir=requested,
     )
     assert policy.restrict_to_log_dir is restricted
+
+
+@pytest.mark.parametrize(
+    ("trusted_origins", "trusted_hosts"),
+    [
+        ((_PROXY_ORIGIN,), ()),
+        ((), ("inspect.example",)),
+    ],
+)
+def test_trusted_origin_or_host_keeps_authorized_loopback_restricted(
+    trusted_origins: tuple[str, ...], trusted_hosts: tuple[str, ...]
+) -> None:
+    """A trusted origin or host means something other than the editor is a client."""
+    default = _policy(
+        authorization="secret",
+        trusted_origins=trusted_origins,
+        trusted_hosts=trusted_hosts,
+    )
+    lifted = _policy(
+        authorization="secret",
+        trusted_origins=trusted_origins,
+        trusted_hosts=trusted_hosts,
+        restrict_to_log_dir=False,
+    )
+    assert default.restrict_to_log_dir is True
+    assert lifted.restrict_to_log_dir is False
+
+
+@pytest.mark.parametrize(
+    ("bind_host", "authorization", "restricted"),
+    [
+        ("0.0.0.0", "secret", True),
+        ("192.0.2.10", "secret", True),
+        ("127.0.0.1", None, True),
+        ("127.0.0.1", "secret", False),
+    ],
+)
+def test_policy_built_directly_cannot_lift_the_restriction_elsewhere(
+    bind_host: str, authorization: str | None, restricted: bool
+) -> None:
+    policy = ViewerNetworkPolicy(
+        bind_host=bind_host,
+        port=7575,
+        trusted_hosts=frozenset(),
+        trusted_origins=frozenset(),
+        authorization=authorization,
+        restrict_to_log_dir=False,
+    )
+    assert serves_only_log_dir(policy) is restricted
 
 
 @pytest.mark.parametrize(
