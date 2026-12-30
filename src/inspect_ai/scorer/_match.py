@@ -34,7 +34,9 @@ def match(
           word that contains it. When the output should be only a
           class label, use "exact"; for free-form answers with
           overlapping labels, extract the full label before comparing.
-          Use `includes()` for plain substring
+          Canonically equivalent spellings, such as a precomposed
+          accented letter and the same letter with a combining accent,
+          compare as the same text. Use `includes()` for plain substring
           matching anywhere in the output, with no word or number
           boundary.
        ignore_case: Do case insensitive comparison.

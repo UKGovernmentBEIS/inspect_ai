@@ -1,5 +1,6 @@
 import math
 import re
+import unicodedata
 from decimal import Decimal, InvalidOperation
 from typing import Callable, Literal
 
@@ -87,6 +88,13 @@ def match_str(
     if ignore_case:
         v = v.casefold()
         t = t.casefold()
+    # Compare canonically equivalent spellings as the same text. Without
+    # this, a decomposed accented letter (e plus a combining acute) is a
+    # separate character from the letter before the target, so the word
+    # boundary check sees no split and "de\u0301faire" matches "faire"
+    # while the precomposed spelling does not.
+    v = unicodedata.normalize("NFC", v)
+    t = unicodedata.normalize("NFC", t)
     if numeric:
         t = strip_numeric_punctuation(t)
     if numeric and _is_number(t):
