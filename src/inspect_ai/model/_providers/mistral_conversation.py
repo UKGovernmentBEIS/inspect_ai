@@ -472,7 +472,7 @@ async def completion_choices_from_conversation_response(
                 tool_calls=tool_calls if len(tool_calls) > 0 else None,
                 model=model,
             ),
-            stop_reason="stop",
+            stop_reason="tool_calls" if tool_calls else "stop",
         )
     ]
 
