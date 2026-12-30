@@ -232,8 +232,8 @@ def scanner_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         envvar="INSPECT_EVAL_SCAN_FILTER",
         help=(
             "SQL WHERE clause(s) applied per-sample to skip transcripts that "
-            "don't match (e.g. -F \"error IS NULL OR error = ''\" to scan only "
-            "samples without an error)."
+            "don't match (e.g. -F \"error IS NULL OR error = ''\" to scan "
+            "samples whose error message is missing or empty)."
         ),
     )
     @click.option(
