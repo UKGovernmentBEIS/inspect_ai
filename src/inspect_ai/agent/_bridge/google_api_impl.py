@@ -1265,6 +1265,25 @@ def _standard_signature(part: Any) -> Any:
     return {**part, "thoughtSignature": signature_text(decoded)}
 
 
+def _images_to_send(contents: list[Content], from_gemini: bool) -> list[Content]:
+    """The content without the images that a client doesn't get.
+
+    Those are drafts and, in a reply `from_gemini`, images without a signature
+    that Gemini didn't send so (`is_unsigned_final`).
+    """
+    kept: list[Content] = []
+    for c in contents:
+        if isinstance(c, ContentImage):
+            if is_gemini_thought(c):
+                continue
+            signed = bool(kept) and is_media_signature(kept[-1])
+            if from_gemini and not signed and not is_unsigned_final(c):
+                _warn_not_sent(c, "it is a draft, or a filter added or changed it")
+                continue
+        kept.append(c)
+    return kept
+
+
 def _warn_not_sent(content: Content, reason: str | None = None) -> None:
     logger.warning(
         f"The Google agent bridge can't send {content.type} content to its client"
@@ -1319,7 +1338,7 @@ def gemini_response_from_output(
         else output.message.content
     )
     signed_in_place = any(map(is_media_signature, contents))
-    contents = place_media_signatures(contents)
+    contents = _images_to_send(place_media_signatures(contents), from_gemini)
     # the signatures of the calls beside a signed image
     anchors: dict[str, ContentReasoning] = {}
     if any(map(is_media_signature, contents)):
@@ -1367,11 +1386,6 @@ def gemini_response_from_output(
                     reasoning_pos = len(parts)
             case ContentImage():
                 signature, part_signature = part_signature, None
-                if is_gemini_thought(c):
-                    continue
-                if from_gemini and signature is None and not is_unsigned_final(c):
-                    _warn_not_sent(c, "it is a draft, or a filter added or changed it")
-                    continue
                 if (image := _image_part(c)) is None:
                     continue
                 if signature is not None:

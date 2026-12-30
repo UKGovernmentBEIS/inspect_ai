@@ -344,28 +344,35 @@ def place_media_signatures(turn: Sequence[Content]) -> list[Content]:
     """The turn with each media signature directly before the media it signs.
 
     A filter can add, move, replace or remove media. A signature whose media is gone
-    is removed, as it is for no other part.
+    is removed, as it is for no other part. So is one that could be for any of
+    several identical images.
     """
-    signatures = [content for content in turn if is_media_signature(content)]
+    signatures = {i: c for i, c in enumerate(turn) if is_media_signature(c)}
     if not signatures:
         return list(turn)
+    signed = {i: _signed_hash(signature) for i, signature in signatures.items()}
+    media = {i: _media_hash(c) for i, c in enumerate(turn) if is_final_media(c)}
+    signature_of = {i + 1: i for i in signed if signed[i] == media.get(i + 1)}
+    # the rest, which an edit separated
+    for i in signature_of.values():
+        del signed[i]
+    apart = {i: media[i] for i in media if i not in signature_of}
+    for i, media_hash in apart.items():
+        found = [s for s in signed if signed[s] == media_hash]
+        if len(found) == 1 and list(apart.values()).count(media_hash) == 1:
+            signature_of[i] = found[0]
     placed: list[Content] = []
-    for content in turn:
-        if is_media_signature(content):
-            continue
-        if is_final_media(content):
-            signature = next((s for s in signatures if _signs(s, content)), None)
-            if signature is not None:
-                signatures = [s for s in signatures if s is not signature]
-                placed.append(signature)
-        placed.append(content)
+    for i, content in enumerate(turn):
+        if i in signature_of:
+            placed.append(turn[signature_of[i]])
+        if i not in signatures:
+            placed.append(content)
     return placed
 
 
-def _signs(signature: Content, media: Content) -> bool:
-    return isinstance(signature.internal, dict) and (
-        signature.internal.get(_MEDIA_SIGNATURE_KEY) == _media_hash(media)
-    )
+def _signed_hash(signature: Content) -> object:
+    assert isinstance(signature.internal, dict)
+    return signature.internal[_MEDIA_SIGNATURE_KEY]
 
 
 def _media_hash(media: Content) -> str:

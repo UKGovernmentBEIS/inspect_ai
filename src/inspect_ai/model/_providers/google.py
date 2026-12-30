@@ -2509,8 +2509,9 @@ async def content(
                         # a filter added it, replaced it or removed its signature,
                         # and Gemini 3's image models reject it unsigned
                         parts_to_append[0].thought_signature = _PLACEHOLDER_SIGNATURE
-                        if signatures_in_place:
-                            working_reasoning_block = None
+                        # a signature before it is for the content after it
+                        content_parts.extend(parts_to_append)
+                        continue
 
                     # If previously there was a reasoning block, we need to set the "thought_signature"
                     # using the reasoning from that block.

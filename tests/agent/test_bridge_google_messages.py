@@ -56,7 +56,10 @@ from inspect_ai.model._chat_message import (
     ChatMessageTool,
     ChatMessageUser,
 )
-from inspect_ai.model._google_parts import without_gemini_only_content
+from inspect_ai.model._google_parts import (
+    without_gemini_only_content,
+    without_reasoning,
+)
 from inspect_ai.model._message_ids import content_hash
 from inspect_ai.model._model import Model
 from inspect_ai.model._model_output import Logprob, Logprobs, ModelOutput, TopLogprob
@@ -2711,19 +2714,9 @@ async def test_an_image_a_filter_adds_to_a_history_has_the_placeholder_signature
         CompactionEdit,
         GenerateConfig,
         get_model,
-        messages_from_google,
     )
 
-    turn = types.Content(role="model", parts=[_SIGNED_TEXT, _SIGNED_IMAGE])
-    older: ChatMessage
-    if reader == "provider":
-        older = _gemini_output(_SIGNED_TEXT, _SIGNED_IMAGE).message
-    elif reader == "import":
-        [older] = await messages_from_google([turn])
-    else:
-        wire = turn.model_dump(mode="json", exclude_none=True)
-        [older] = messages_from_google_contents([wire], None)
-    assert isinstance(older, ChatMessageAssistant)
+    older = await _read_turn(reader, _SIGNED_TEXT, _SIGNED_IMAGE)
     _add_image(older, edit)
 
     user = ChatMessageUser(content="Go.")
@@ -2768,6 +2761,98 @@ async def test_an_image_a_filter_removes_the_signature_of_has_the_placeholder(
     ]
     replayed = (await google_content(MagicMock(), message)).parts or []
     assert [p.thought_signature for p in replayed] == [_PLACEHOLDER, _PLACEHOLDER]
+
+
+_IMAGE_A = types.Part(inline_data=_PNG, thought_signature=b"A")
+_IMAGE_B = types.Part(inline_data=_PNG, thought_signature=b"B")
+_IMAGE_C = types.Part(inline_data=_OTHER_PNG, thought_signature=b"C")
+
+
+async def _read_turn(reader: str, *parts: types.Part) -> ChatMessageAssistant:
+    """The model turn as the provider, an import or the bridge reads it."""
+    from inspect_ai.model import messages_from_google
+
+    turn = types.Content(role="model", parts=list(parts))
+    message: ChatMessage
+    if reader == "provider":
+        message = _gemini_output(*parts).message
+    elif reader == "import":
+        [message] = await messages_from_google([turn])
+    else:
+        wire = turn.model_dump(mode="json", exclude_none=True)
+        handed = frozenset({"read_file"})
+        message = messages_from_google_contents([wire], None, handed=lambda _: handed)[
+            -1
+        ]
+    assert isinstance(message, ChatMessageAssistant)
+    return message
+
+
+@pytest.mark.parametrize("clear", [False, True])
+@pytest.mark.parametrize("reader", ["provider", "import", "bridge", "reply"])
+@pytest.mark.parametrize(
+    "turn,edit,expected",
+    [
+        ([_IMAGE_A, _IMAGE_B], "remove first", [b"B"]),
+        ([_IMAGE_A, _IMAGE_B], "remove last", [b"A"]),
+        ([_IMAGE_C, _IMAGE_A], "copy last over first", [_PLACEHOLDER, b"A"]),
+        ([_IMAGE_A, _IMAGE_B], "remove first, separate", [_PLACEHOLDER]),
+        (
+            [_IMAGE_C, _IMAGE_A],
+            "copy last after, separate",
+            [b"C", *[_PLACEHOLDER] * 2],
+        ),
+    ],
+)
+async def test_identical_images_keep_their_own_signatures(
+    turn: list[types.Part], edit: str, expected: list[bytes], reader: str, clear: bool
+) -> None:
+    output = _gemini_output(*turn)
+    message = output.message if reader == "reply" else await _read_turn(reader, *turn)
+    assert isinstance(message.content, list)
+    first, last = (
+        i for i, c in enumerate(message.content) if isinstance(c, ContentImage)
+    )
+    copied = message.content[last]
+    assert isinstance(copied, ContentImage)
+    if edit.startswith("copy last after"):
+        message.content.append(ContentImage(image=copied.image))
+    if edit.endswith("separate"):
+        message.content.insert(last, ContentText(text="Added."))
+    if edit == "copy last over first":
+        message.content[first] = ContentImage(image=copied.image)
+    if edit.startswith("remove"):
+        del message.content[last if edit == "remove last" else first]
+    if clear:
+        message.content = without_reasoning(message.content)
+    if reader == "reply":
+        response = gemini_response_from_output(output, "model", from_gemini=True)
+        parts = await _echoed_to_gemini(response["candidates"][0]["content"])
+        # the client doesn't get an image without its signature
+        expected = [signature for signature in expected if signature != _PLACEHOLDER]
+    else:
+        parts = (await google_content(MagicMock(), message)).parts or []
+    assert [p.thought_signature for p in parts if p.inline_data] == expected
+
+
+@pytest.mark.parametrize("reader", ["provider", "import", "bridge", "reply"])
+async def test_a_caption_keeps_its_signature_if_a_filter_adds_an_image_before_it(
+    reader: str,
+) -> None:
+    turn = [_SIGNED_TEXT, _SIGNED_IMAGE, _call_with_id(signed=True)]
+    output = _gemini_output(*turn)
+    message = output.message if reader == "reply" else await _read_turn(reader, *turn)
+    assert isinstance(message.content, list)
+    index = next(i for i, c in enumerate(message.content) if isinstance(c, ContentText))
+    data = base64.b64encode(b"other").decode()
+    message.content.insert(index, ContentImage(image=f"data:image/png;base64,{data}"))
+    if reader == "reply":
+        response = gemini_response_from_output(output, "model", from_gemini=True)
+        assert await _echoed_to_gemini(response["candidates"][0]["content"]) == turn
+    else:
+        added = types.Part(inline_data=_OTHER_PNG, thought_signature=_PLACEHOLDER)
+        parts = (await google_content(MagicMock(), message)).parts
+        assert parts == [added, *turn]
 
 
 async def test_a_removed_texts_signature_does_not_sign_an_added_image() -> None:
