@@ -5713,7 +5713,7 @@ def _warn_refusal_without_fallback(
 
 # The HTTP status Anthropic sends with each error type on the Messages API. Batch
 # results classify some of these types differently (`_anthropic_batch.py`): a batch
-# result carries no HTTP response, so it borrows each SDK subclass's own status
+# result carries no HTTP response, so Inspect supplies the status
 # (a billing error becomes a 403 PermissionDeniedError there). These are the wire
 # statuses, and the sandbox proxy's inverse table must invert exactly this one.
 _ANTHROPIC_ERROR_TYPE_STATUS = {
