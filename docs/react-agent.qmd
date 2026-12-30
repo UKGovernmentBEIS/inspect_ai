@@ -197,7 +197,7 @@ As described above, the `react()` agent uses a special `submit()` tool internall
 
 1.  Some implementations of ReAct loops terminate the loop when the model stops calling tools. However, in some cases models will unintentionally stop calling tools (e.g. write a message saying they are going to call a tool and then not do it). The use of an explicit `submit()` tool call to signal completion works around this problem, as the model can be encouraged to keep calling tools rather than terminating.
 
-2.  An explicit `submit()` tool call to signal completion enables the implementation of multiple [attempts](#attempts), which is often a good way to model the underlying domain (e.g. a engineer can attempt to fix a bug multiple times with tests providing feedback on success or failure).
+2.  An explicit `submit()` tool call to signal completion enables the implementation of multiple [attempts](#attempts), which is often a good way to model the underlying domain (e.g. an engineer can attempt to fix a bug multiple times with tests providing feedback on success or failure).
 
 That said, the `submit()` tool might not be appropriate for every domain or agent. You can disable the use of the submit tool with:
 
