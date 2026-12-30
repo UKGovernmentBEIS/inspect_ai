@@ -2406,6 +2406,13 @@ async def test_a_users_turn_gets_no_reasoning_from_the_models_parts() -> None:
 _THOUGHT = types.Part(text="Drawing.", thought=True)
 _SIGNED_TEXT = types.Part(text="Here:", thought_signature=b"text")
 _DRAFT = types.Part(inline_data=_PNG, thought=True)
+_PLOT = types.Part(inline_data=_PNG)
+
+
+def _replayed(turn: list[types.Part]) -> list[types.Part]:
+    """The turn as Gemini gets it back, with the placeholder on each `_PLOT`."""
+    signed = types.Part(inline_data=_PNG, thought_signature=_PLACEHOLDER)
+    return [signed if part == _PLOT else part for part in turn]
 
 
 @pytest.mark.parametrize(
@@ -2566,17 +2573,27 @@ def test_an_image_that_may_be_a_draft_is_not_sent(signed: str) -> None:
     assert response["text"] == "Done"
 
 
+@pytest.mark.parametrize("bridged", [True, False])
 @pytest.mark.parametrize(
     "turn",
     [
-        [_CODE, _CODE_RESULT, types.Part(inline_data=_PNG), _SIGNED_TEXT],
-        [types.Part(text="Here:"), types.Part(inline_data=_PNG)],
+        [_CODE, _CODE_RESULT, _PLOT, _SIGNED_TEXT],
+        [_CODE, _CODE_RESULT, _SIGNED_TEXT, _PLOT],
+        [_SIGNED_TEXT, _PLOT],
     ],
-    ids=["plot from code", "text, image"],
+    ids=["plot from code", "plot from code last", "image"],
 )
-async def test_an_image_gemini_does_not_sign_is_sent(turn: list[types.Part]) -> None:
-    wire = gemini_response_from_output(_gemini_output(*turn), "model", from_gemini=True)
-    assert await _echoed_to_gemini(wire["candidates"][0]["content"]) == turn
+async def test_an_image_gemini_did_not_sign_has_the_placeholder(
+    turn: list[types.Part], bridged: bool
+) -> None:
+    """Gemini 3's image models reject the image without it, and others accept both."""
+    output = _gemini_output(*turn)
+    if bridged:
+        wire = gemini_response_from_output(output, "model", from_gemini=True)
+        replayed = await _echoed_to_gemini(wire["candidates"][0]["content"])
+    else:
+        replayed = (await google_content(MagicMock(), output.message)).parts or []
+    assert replayed == _replayed(turn)
 
 
 def test_a_call_keeps_its_tag_when_a_filter_removes_the_image() -> None:
@@ -2759,11 +2776,11 @@ async def test_gemini_takes_an_image_reply_a_filter_adds_text_to(
     [
         ([_SIGNED_IMAGE, types.Part(text="Hi")], None),
         ([_SIGNED_IMAGE, types.Part(text="Hi"), _SIGNED_IMAGE], _PLACEHOLDER),
-        ([types.Part(text="Hi"), types.Part(inline_data=_PNG)], None),
+        ([types.Part(text="Hi"), types.Part(inline_data=_PNG)], _PLACEHOLDER),
     ],
     ids=["after", "between", "before an unsigned image"],
 )
-async def test_only_text_before_a_signed_image_has_the_placeholder(
+async def test_only_text_before_an_image_that_needs_a_signature_has_the_placeholder(
     turn: list[types.Part], signature: bytes | None
 ) -> None:
     parts = (await google_content(MagicMock(), _gemini_output(*turn).message)).parts
@@ -2811,6 +2828,8 @@ async def test_a_signature_goes_with_the_image_a_request_filter_removes(
     replayed = await _with_old_reasoning_cleared(older, clear)
     if clear != "all":
         rest = [p.model_copy(update={"thought_signature": None}) for p in rest]
+    if any(p.inline_data for p in rest):
+        rest = [p.model_copy(update={"thought_signature": _PLACEHOLDER}) for p in rest]
     assert (await google_content(MagicMock(), replayed)).parts == rest
 
 
@@ -2818,10 +2837,10 @@ async def test_a_signature_goes_with_the_image_a_request_filter_removes(
     "rest",
     [
         [types.Part(text="Hi")],
-        [types.Part(inline_data=_PNG)],
+        [_CODE, _CODE_RESULT, _PLOT],
         [_CODE, _CODE_RESULT, _SIGNED_TEXT, _SIGNED_IMAGE],
     ],
-    ids=["text", "unsigned image", "code"],
+    ids=["text", "plot", "code"],
 )
 async def test_a_removed_images_signature_goes_on_no_other_part(
     rest: list[types.Part],
@@ -2838,7 +2857,7 @@ async def test_a_removed_images_signature_goes_on_no_other_part(
     [echoed] = messages_from_google_contents([wire["candidates"][0]["content"]], None)
     assert isinstance(echoed, ChatMessageAssistant)
     replayed = (await google_content(MagicMock(), echoed)).parts
-    assert replayed == rest
+    assert replayed == _replayed(rest)
 
 
 async def test_signed_audio_that_is_not_sent_signs_no_text() -> None:
@@ -2914,7 +2933,8 @@ async def test_a_call_beside_an_image_gets_its_signature_from_the_tag(
         content["parts"].reverse()
     *rest, last = await _echoed_to_gemini(content)
     assert last == call
-    assert rest == ([types.Part(inline_data=_PNG)] if keeps_image else [])
+    image = types.Part(inline_data=_PNG, thought_signature=_PLACEHOLDER)
+    assert rest == ([image] if keeps_image else [])
 
 
 @pytest.mark.parametrize("calls_first", [True, False])
@@ -3099,6 +3119,59 @@ async def test_an_image_a_filter_adds_to_a_history_has_the_placeholder_signature
     assert parts == [_SIGNED_TEXT, *images]
 
 
+@pytest.mark.parametrize("reader", ["import", "bridge"])
+@pytest.mark.parametrize("at_end", [True, False])
+@pytest.mark.parametrize(
+    "turn",
+    [
+        [_SIGNED_TEXT, _SIGNED_IMAGE],
+        [_SIGNED_TEXT],
+        [_call_with_id(signed=True)],
+        _GEMINI_SEARCH,
+    ],
+    ids=["text, image", "text", "call", "search"],
+)
+async def test_an_image_a_client_adds_to_its_history_has_the_placeholder_signature(
+    turn: list[types.Part], at_end: bool, reader: str
+) -> None:
+    """Gemini's image models reject an unsigned image in a model turn."""
+    history = turn
+    if reader == "bridge":
+        output = _gemini_output(*turn)
+        wire = gemini_response_from_output(output, "model", from_gemini=True)
+        content = types.Content.model_validate(wire["candidates"][0]["content"])
+        history = content.parts or []
+    new = types.Part(inline_data=_OTHER_PNG)
+    edited = [*history, new] if at_end else [new, *history]
+    message = await _read_turn(reader, *edited)
+    parts = (await google_content(MagicMock(), message)).parts or []
+    added = types.Part(inline_data=_OTHER_PNG, thought_signature=_PLACEHOLDER)
+    assert parts.count(added) == 1
+    assert [part for part in parts if part != added] == turn
+
+
+async def test_an_image_a_client_adds_before_a_caption_does_not_take_its_signature() -> (
+    None
+):
+    wire = gemini_response_from_output(
+        _gemini_output(_SIGNED_TEXT), "model", from_gemini=True
+    )
+    [tag, caption] = wire["candidates"][0]["content"]["parts"]
+    new = types.Part(inline_data=_OTHER_PNG).model_dump(mode="json", exclude_none=True)
+    echoed = await _echoed_to_gemini({"role": "model", "parts": [tag, new, caption]})
+    added = types.Part(inline_data=_OTHER_PNG, thought_signature=_PLACEHOLDER)
+    assert echoed == [added, _SIGNED_TEXT]
+
+
+@pytest.mark.parametrize("reader", ["import", "bridge"])
+async def test_an_identical_image_a_client_adds_takes_no_signature(reader: str) -> None:
+    message = await _read_turn(reader, _IMAGE_A, _IMAGE_B, types.Part(inline_data=_PNG))
+    assert isinstance(message.content, list)
+    del message.content[1]  # the first image, but not its signature
+    parts = (await google_content(MagicMock(), message)).parts or []
+    assert [p.thought_signature for p in parts] == [b"B", _PLACEHOLDER]
+
+
 @pytest.mark.parametrize("bridged", [True, False])
 async def test_an_image_a_filter_removes_the_signature_of_has_the_placeholder(
     bridged: bool,
@@ -3120,7 +3193,6 @@ async def test_an_image_a_filter_removes_the_signature_of_has_the_placeholder(
     assert [p.thought_signature for p in replayed] == [_PLACEHOLDER, _PLACEHOLDER]
 
 
-_PLOT = types.Part(inline_data=_PNG)
 _IMAGE_A = types.Part(inline_data=_PNG, thought_signature=b"A")
 _IMAGE_B = types.Part(inline_data=_PNG, thought_signature=b"B")
 _IMAGE_C = types.Part(inline_data=_OTHER_PNG, thought_signature=b"C")
@@ -3272,7 +3344,7 @@ async def test_a_caption_keeps_its_signature_if_a_filter_puts_an_image_by_it(
         turn = [part for part in turn if part is not _DRAFT]
     else:
         parts = (await google_content(MagicMock(), message)).parts or []
-    assert parts == turn
+    assert parts == _replayed(turn)
 
 
 @pytest.mark.parametrize("copied", [True, False])
@@ -3301,7 +3373,7 @@ async def test_an_image_that_replaces_an_unsigned_one_has_the_placeholder(
         replaced = []
     else:
         parts = (await google_content(MagicMock(), message)).parts or []
-    assert parts == [*turn[:2], *replaced, *turn[3:]]
+    assert parts == [*turn[:2], *replaced, *_replayed(turn[3:])]
 
 
 @pytest.mark.parametrize("order", ["same", "reversed", "swapped pairs"])
@@ -3407,7 +3479,7 @@ async def test_a_replaced_captions_signature_does_not_sign_geminis_next_part(
         signature = _PLACEHOLDER if before else b"text"
         added = [types.Part(inline_data=_OTHER_PNG, thought_signature=signature)]
         parts = (await google_content(MagicMock(), message)).parts or []
-    assert parts == [*before, *(added if replaced else []), *after]
+    assert parts == [*before, *(added if replaced else []), *_replayed(after)]
 
 
 @pytest.mark.parametrize(

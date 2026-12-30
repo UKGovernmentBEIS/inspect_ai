@@ -1139,6 +1139,8 @@ async def test_every_converter_reads_a_model_turn_alike(reader: str, turn: str) 
 
     replayed = (await google_content(MagicMock(), message)).parts or []
     signatures = [p.thought_signature for p in replayed if p.thought_signature]
+    if turn == "thought, unsigned image, signed text":
+        assert signatures.pop(0) == b"skip_thought_signature_validator"
     assert signatures == [_SIGNATURE]
 
 
@@ -1600,12 +1602,69 @@ def _result(id: str | None, n: int) -> Part:
             True,
         ),
         (
+            [
+                _code(None, 1),
+                _code("b", 2),
+                _result(None, 1),
+                _code("c", 3),
+                _result("b", 2),
+            ],
+            ["", "", ""],
+            True,
+        ),
+        (
+            [
+                _code(None, 1),
+                _code(None, 2),
+                _result(None, 2),
+                _code("c", 3),
+                _result("b", 1),
+            ],
+            ["", "", ""],
+            True,
+        ),
+        (
+            [
+                _code(None, 1),
+                _code("b", 2),
+                _result(None, 1),
+                _code(None, 3),
+                _result("c", 3),
+                _result(None, 2),
+            ],
+            ["", "", ""],
+            True,
+        ),
+        (
+            [_code("a", 1), _code(None, 2), _result(None, 2), _result("a", 1)],
+            ["", "2"],
+            True,
+        ),
+        (
+            [_code(None, 1), _code("b", 2), _result(None, 2), _result("a", 1)],
+            ["", "2"],
+            True,
+        ),
+        (
             [_code("a", 1), _result("a", 1), _code(None, 2), _result("a", 1)],
             ["1", ""],
             True,
         ),
+        ([_code(None, 1), _result("b", 2), _code("b", 2)], ["", ""], True),
+        (
+            [_code(None, 1), _result("b", 2), _result(None, 1), _code("b", 2)],
+            ["", ""],
+            True,
+        ),
+        (
+            [_code(None, 1), _result(None, 1), _result("b", 2), _code("b", 2)],
+            ["1", ""],
+            True,
+        ),
+        ([_code("a", 1), _result("b", 2)], [""], True),
         ([_code("a", 1), _result(None, 1), _code(None, 2)], ["1", ""], False),
         ([_result(None, 0), _code(None, 1), _result(None, 1)], ["1"], True),
+        ([_result("a", 0), _code("a", 1), _result(None, 1)], ["1"], True),
     ],
     ids=[
         "one",
@@ -1618,9 +1677,19 @@ def _result(id: str | None, n: int) -> Part:
         "parallel without ids",
         "parallel without ids, beside a call",
         "parallel without ids, another run before the last result",
+        "a later result names the run, in an unfinished turn",
+        "a later result names no run, in an unfinished turn",
+        "parallel, results out of order",
+        "a later result names another run",
+        "a later result names a run without an id",
         "result names another run",
+        "result names a later run",
+        "result names a later run, before another result",
+        "result names a later run, after another result",
+        "result with an unknown id",
         "result without an id",
         "after a stray result",
+        "after a stray result with its id",
     ],
 )
 @pytest.mark.parametrize("reader", ["provider", "convert", "bridge camelCase"])

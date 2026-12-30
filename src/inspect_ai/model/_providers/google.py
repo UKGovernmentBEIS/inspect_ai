@@ -125,6 +125,7 @@ from inspect_ai.model._google_parts import (
     is_gemini_thought,
     is_media_signature,
     is_signed_as_sent,
+    is_unsigned_final,
     mark_unsigned_finals,
     parts_to_inspect_content,
     place_signatures,
@@ -2509,13 +2510,17 @@ async def content(
                         continue
 
                     pending = working_reasoning_block if signatures_in_place else None
-                    if is_final_media(content) and (
-                        (pending is None or not is_media_signature(pending))
-                        if signed_media
-                        else (pending is None and isinstance(content, ContentImage))
+                    if is_unsigned_final(content) or (
+                        is_final_media(content)
+                        and (
+                            (pending is None or not is_media_signature(pending))
+                            if signed_media
+                            else (pending is None and isinstance(content, ContentImage))
+                        )
                     ):
-                        # a filter added it, replaced it or removed its signature,
-                        # and Gemini 3's image models reject it unsigned
+                        # Gemini 3's image models reject it unsigned. Gemini doesn't
+                        # sign plots, and a client or filter can add or replace an
+                        # image or remove its signature.
                         parts_to_append[0].thought_signature = _PLACEHOLDER_SIGNATURE
                         if signatures_in_place:
                             working_reasoning_block = None
@@ -2645,7 +2650,7 @@ def _sign_calls_beside_signed_image(parts: list[Part]) -> None:
 
     Gemini rejects such a group in its latest turn. A filter can add the call or
     remove its signature, and Gemini sometimes leaves one out beside an image. Calls
-    in a turn without a signed image are sent as they are.
+    in a turn without an image, or with only drafts, are sent as they are.
     """
     if not any(part.inline_data and part.thought_signature for part in parts):
         return

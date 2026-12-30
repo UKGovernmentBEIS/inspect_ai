@@ -278,7 +278,7 @@ def mark_unsigned_finals(turn: Sequence[Content]) -> None:
 
 
 def is_unsigned_final(content: Content) -> bool:
-    """Whether Gemini sent the image as final and unsigned (`mark_unsigned_finals`)."""
+    """Whether `mark_unsigned_finals` marked the image, and no edit replaced it."""
     return (
         isinstance(content.internal, dict)
         and _UNSIGNED_MEDIA_KEY in content.internal
@@ -336,7 +336,7 @@ def is_signed_as_sent(content: Content) -> bool:
     """Whether the content takes no signature from the reasoning before it.
 
     That is a server tool use, which is saved with its own signatures, or an image
-    that Gemini sent without one.
+    that had none when Inspect read the turn.
     """
     if isinstance(content, ContentToolUse):
         return isinstance(content.internal, dict) and "gemini_parts" in content.internal
@@ -344,9 +344,9 @@ def is_signed_as_sent(content: Content) -> bool:
 
 
 def is_final_media(content: Content) -> bool:
-    """Whether the content is media that Gemini requires a signature for.
+    """Whether the content is media that can have a signature before it.
 
-    That is media that isn't a draft, and that Gemini didn't send unsigned.
+    That is media that isn't a draft, and that `mark_unsigned_finals` didn't mark.
     """
     return (
         _media_uri(content) is not None
@@ -747,34 +747,52 @@ def server_tool_results(parts: Sequence[GooglePart]) -> dict[int, int]:
     calls that follow ("Function call is missing a thought_signature"). It
     accepts the code without its result, but can give an empty reply.
 
-    If the code or the result has no id, the result could be another code's. It
-    is kept only if it names no other code and no later result can be this
-    code's. Earlier code without a result doesn't matter: a client sends that
-    back when Inspect left the result out.
+    Code and a result with the same id go together. Any other result can be
+    another code's if the code or the result has no id. It is kept only if no
+    later one can be this code's. Earlier code without a result doesn't matter:
+    a client sends that back when Inspect left the result out.
     """
     results: dict[int, int] = {}
     # by id, the first response after the part at `i`
     responses: dict[str | None, int] = {}
-    code_ids = {p.id for p in parts if isinstance(p, ExecutableCodePart) and p.id}
-    # code execution results after `i` that no code after `i` accounts for
-    unclaimed = 0
+    code_ids: set[str | None] = set()
+    # the ids of code with a result after it that has the same id
+    paired: set[str | None] = set()
+    for part in parts:
+        if isinstance(part, ExecutableCodePart) and part.id:
+            code_ids.add(part.id)
+        elif isinstance(part, CodeExecutionResultPart) and part.id in code_ids:
+            paired.add(part.id)
+    # the results after `i`, with and without an id, that name no code and that no
+    # code after `i` accounts for
+    named = unnamed = 0
     for i in reversed(range(len(parts))):
         part = parts[i]
         if isinstance(part, ServerToolResponsePart):
             responses[part.id] = i
         elif isinstance(part, ServerToolCallPart) and part.id in responses:
             results[i] = responses[part.id]
-        elif isinstance(part, CodeExecutionResultPart):
-            unclaimed += 1
+        elif isinstance(part, CodeExecutionResultPart) and part.id not in code_ids:
+            if part.id:
+                named += 1
+            else:
+                unnamed += 1
         elif isinstance(part, ExecutableCodePart):
             result = parts[i + 1] if i + 1 < len(parts) else None
+            # a result with an id can only be from code with that id or without one
+            possible = unnamed if part.id else named + unnamed
             if isinstance(result, CodeExecutionResultPart) and (
                 result.id == part.id
-                if result.id and part.id
-                else unclaimed == 1 and result.id not in code_ids
+                if part.id in paired or (part.id and result.id)
+                else possible == 1 and result.id not in code_ids
             ):
                 results[i] = i + 1
-            unclaimed = max(unclaimed - 1, 0)
+            if part.id in paired:
+                continue
+            if named and not part.id:
+                named -= 1
+            elif unnamed:
+                unnamed -= 1
     return results
 
 
