@@ -6,7 +6,7 @@ from functools import partial
 from importlib.metadata import PackageNotFoundError, version
 from io import BytesIO
 from logging import getLogger
-from typing import Any, Literal, NamedTuple, Tuple, cast
+from typing import Any, BinaryIO, Literal, NamedTuple, Tuple, cast
 
 import anyio
 import fsspec  # type: ignore
@@ -21,6 +21,10 @@ from s3fs.core import _error_wrapper, version_id_kw  # type: ignore  # noqa: PLC
 from inspect_ai._eval.evalset import EvalSet
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.asyncfiles import _READ_FULLY_CHUNK_SIZE, AsyncFilesystem
+from inspect_ai._util.atomic_write import (
+    atomic_write_bytes_in_directory,
+    link_refused,
+)
 from inspect_ai._util.azure import is_azure_auth_error
 from inspect_ai._util.constants import PKG_NAME
 from inspect_ai._util.file import (
@@ -30,7 +34,9 @@ from inspect_ai._util.file import (
     http_redirects_refused,
     size_in_mb,
 )
+from inspect_ai._util.nofollow import is_link
 from inspect_ai._view.azure import normalize_azure_listing_name
+from inspect_ai._view.local_log_dir import LocalLogDir
 from inspect_ai.log._edit import LogUpdate, edit_eval_log
 from inspect_ai.log._file import (
     EvalLogInfo,
@@ -38,6 +44,7 @@ from inspect_ai.log._file import (
     is_log_file,
     list_eval_logs_async,
     log_file_info_async,
+    read_eval_log,
     read_eval_log_async,
     write_eval_log_async,
 )
@@ -45,6 +52,8 @@ from inspect_ai.log._log import EvalLog
 from inspect_ai.log._recorders.buffer.buffer import sample_buffer
 from inspect_ai.log._recorders.buffer.filestore import SampleBufferFilestore
 from inspect_ai.log._recorders.buffer.types import PendingSampleUrls, SegmentRef
+from inspect_ai.log._recorders.eval import _replace_eval_header_in_stream
+from inspect_ai.log._recorders.json import _json_log_bytes, _read_json_log_stream
 from inspect_ai.log._shard_listing import filter_merged_shards, merged_logs_to_check
 
 logger = getLogger(__name__)
@@ -319,10 +328,33 @@ class LogPayload(NamedTuple):
     etag: str | None
 
 
-async def get_log_file(file: str, header_only_param: str | None) -> LogPayload:
-    """Read a log file and return its JSON bytes plus the optional ETag."""
+async def get_log_file(
+    file: str, header_only_param: str | None, local: LocalLogDir | None = None
+) -> LogPayload:
+    """Read a log file and return its JSON bytes plus the optional ETag.
+
+    With ``local``, the file is opened relative to that directory without
+    following links, and parsed from the opened stream: a ``.eval`` header
+    read seeks to the zip central directory and header member, and a
+    ``.json`` header read stops at the samples array, as the path-based
+    reads do.
+    """
     # resolve header_only
     header_only_mb = int(header_only_param) if header_only_param is not None else None
+
+    if local is not None:
+        stream = local.open_read(file)
+        try:
+            header_only = _header_only_for_size(
+                os.fstat(stream.fileno()).st_size, header_only_mb
+            )
+            rooted_log = await anyio.to_thread.run_sync(
+                partial(_read_rooted_log, stream, file, header_only)
+            )
+        finally:
+            stream.close()
+        return LogPayload(contents=eval_log_json(rooted_log), etag=None)
+
     header_only = resolve_header_only(file, header_only_mb)
 
     log: EvalLog | None = None
@@ -341,6 +373,61 @@ async def get_log_file(file: str, header_only_param: str | None) -> LogPayload:
     return LogPayload(contents=eval_log_json(log), etag=log.etag)
 
 
+def _header_only_for_size(size: int, header_only_mb: int | None) -> bool:
+    if header_only_mb == 0:
+        return True
+    return header_only_mb is not None and size / (1024 * 1024) > header_only_mb
+
+
+def _log_format(file: str) -> Literal["eval", "json"]:
+    if file.endswith(".eval"):
+        return "eval"
+    if file.endswith(".json"):
+        return "json"
+    raise ValueError(f"No recorder for location: {file}")
+
+
+def _read_rooted_log(
+    stream: BinaryIO, file: str, header_only: bool, fallback: bool = True
+) -> EvalLog:
+    """Parse a log from an opened stream (blocking; run in a thread)."""
+    log: EvalLog | None = None
+    if header_only and fallback:
+        try:
+            log = read_eval_log(stream, header_only=True, format=_log_format(file))
+        except ValueError as ex:
+            logger.info(
+                f"Unable to read headers from log file {file}: {ex}. "
+                + "The file may include a NaN or Inf value. Falling back to reading entire file."
+            )
+            stream.seek(0)
+    if log is None:
+        log = read_eval_log(
+            stream, header_only=header_only and not fallback, format=_log_format(file)
+        )
+    log.location = file
+    return log
+
+
+async def get_log_headers(
+    files: list[str], local: LocalLogDir | None = None
+) -> list[EvalLog]:
+    """Read log headers, rooted in ``local`` when given."""
+
+    async def _read(file: str) -> EvalLog:
+        if local is None:
+            return await read_eval_log_async(file, header_only=True)
+        stream = local.open_read(file)
+        try:
+            return await anyio.to_thread.run_sync(
+                partial(_read_rooted_log, stream, file, True, False)
+            )
+        finally:
+            stream.close()
+
+    return await tg_collect([partial(_read, file) for file in files])
+
+
 class LogInProgressError(ValueError):
     """Raised when an edit is attempted on a log whose recorder is still running.
 
@@ -356,6 +443,7 @@ async def apply_log_edits(
     file: str,
     update: LogUpdate,
     if_match_etag: str | None = None,
+    local: LocalLogDir | None = None,
 ) -> LogPayload:
     """Apply tag/metadata edits to a log and persist them.
 
@@ -371,11 +459,18 @@ async def apply_log_edits(
         if_match_etag: When set on an S3 path, the write is conditional on
             the current S3 ETag matching this value. Raises
             `WriteConflictError` on mismatch. Ignored for non-S3 paths.
+        local: When set, edit the log in this directory without following
+            links below it.
 
     Raises:
         LogInProgressError: If the log's status is "started" (the recorder
             is still running). The caller should surface this as a 409.
     """
+    if local is not None:
+        # Local writes carry no ETag, so if_match_etag does not apply.
+        return await anyio.to_thread.run_sync(
+            partial(_apply_rooted_log_edits, local, file, update)
+        )
     log = await read_eval_log_async(file, header_only=True)
     # Refuse to write while the recorder is still appending — any header
     # we write would race the recorder's own header flush at end-of-eval.
@@ -391,7 +486,53 @@ async def apply_log_edits(
     return LogPayload(contents=eval_log_json(log), etag=write_result.etag)
 
 
-async def get_log_size(log_file: str) -> int:
+def _apply_rooted_log_edits(
+    local: LocalLogDir, file: str, update: LogUpdate
+) -> LogPayload:
+    """Edit a log in ``local`` without following links (blocking).
+
+    A ``.eval`` log is edited in the file as opened, as the path-based
+    header edit does. A ``.json`` log is read whole from the opened file
+    and replaced atomically in its opened parent directory, keeping its
+    samples, mode and durability. A link at the log's name is refused
+    with :class:`~inspect_ai._util.atomic_write.LinkRefusedError`.
+    """
+    with local.parent(file) as (parent, name):
+        if is_link(parent.lstat(name)):
+            raise link_refused(str(parent.path / name))
+        if name.endswith(".eval"):
+            with parent.open_file_update(name) as stream:
+                log = read_eval_log(stream, header_only=True, format="eval")
+                edited = _edit_finished_log(log, update)
+                _replace_eval_header_in_stream(stream, edited)
+            return LogPayload(contents=eval_log_json(edited), etag=None)
+        if name.endswith(".json"):
+            with parent.open_file(name) as stream:
+                log = _read_json_log_stream(stream)
+            edited = _edit_finished_log(log, update)
+            # Persist the recorder's on-disk serialization, not the API
+            # response form, so a rooted edit writes the same file a
+            # path-based edit does.
+            atomic_write_bytes_in_directory(
+                parent, name, _json_log_bytes(edited), fsync=True
+            )
+            header = edited.model_copy(update={"samples": None, "reductions": None})
+            return LogPayload(contents=eval_log_json(header), etag=None)
+    raise ValueError(f"No recorder for location: {file}")
+
+
+def _edit_finished_log(log: EvalLog, update: LogUpdate) -> EvalLog:
+    if log.status == "started":
+        raise LogInProgressError(
+            "Cannot edit a log while it is in progress. "
+            "Wait for the eval to finish (status != 'started'), then try again."
+        )
+    return edit_eval_log(log, update.edits, update.provenance)
+
+
+async def get_log_size(log_file: str, local: LocalLogDir | None = None) -> int:
+    if local is not None:
+        return local.stat(log_file).st_size
     size, _etag = await _stat_log(log_file)
     return size
 
@@ -504,6 +645,7 @@ async def build_pending_sample_urls(
 async def get_log_info(
     log_file: str,
     generate_direct_url: bool = False,
+    local: LocalLogDir | None = None,
 ) -> LogInfo:
     """Return file size, optional direct URL, and S3 ETag for the log file.
 
@@ -511,20 +653,40 @@ async def get_log_info(
         log_file: Path to the log file.
         generate_direct_url: If True and the file is on S3, include a
             presigned URL in the response.
+        local: When set, stat the log in this directory without following
+            links below it.
     """
+    if local is not None:
+        size = local.stat(log_file).st_size
+        direct_url = await get_direct_url(log_file) if generate_direct_url else None
+        return LogInfo(size=size, direct_url=direct_url)
     size, etag = await _stat_log(log_file)
     direct_url = await get_direct_url(log_file) if generate_direct_url else None
     return LogInfo(size=size, direct_url=direct_url, etag=etag)
 
 
-async def delete_log(log_file: str) -> None:
+async def delete_log(log_file: str, local: LocalLogDir | None = None) -> None:
+    if local is not None:
+        local.delete(log_file)
+        return
     fs = filesystem(log_file)
     fs.rm(log_file)
 
 
 async def get_log_bytes(
-    log_file: str, start: int | None = None, end: int | None = None
+    log_file: str,
+    start: int | None = None,
+    end: int | None = None,
+    local: LocalLogDir | None = None,
 ) -> bytes:
+    if local is not None:
+        stream = local.open_read(log_file)
+        try:
+            return await anyio.to_thread.run_sync(
+                partial(_read_stream_range, stream, start, end)
+            )
+        finally:
+            stream.close()
     # fetch bytes
     adjusted_end = end + 1 if end is not None else None
     fs = filesystem(log_file)
@@ -552,6 +714,7 @@ async def stream_log_bytes(
     end: int | None = None,
     log_file_size: int | None = None,
     stream_threshold_bytes: int = 50 * 1024 * 1024,
+    local: LocalLogDir | None = None,
 ) -> AsyncIterable[bytes] | BytesIO:
     """Download log bytes with optional streaming for large files.
 
@@ -565,9 +728,34 @@ async def stream_log_bytes(
         end: The end byte position to download to (exclusive).
         log_file_size: The size of the log file, if known.
         stream_threshold_bytes: The threshold size in bytes for streaming.
+        local: When set, open the log in this directory without following
+            links below it, before returning.
     """
     if (start is None) != (end is None):
         raise ValueError("start and end must be both specified or both None")
+
+    if local is not None:
+        # Open now, before the response starts, so a refused or missing
+        # file fails the request rather than truncating its body. The
+        # stream that is read is the file that was checked.
+        stream = local.open_read(log_file)
+        try:
+            if start is not None and end is not None:
+                request_size = end - start + 1
+            elif log_file_size is not None:
+                request_size = log_file_size
+            else:
+                request_size = os.fstat(stream.fileno()).st_size
+            if request_size <= stream_threshold_bytes:
+                data = await anyio.to_thread.run_sync(
+                    partial(_read_stream_range, stream, start, end)
+                )
+                stream.close()
+                return BytesIO(data)
+        except BaseException:
+            stream.close()
+            raise
+        return _RootedByteStream(stream, start, end)
 
     # fetch bytes
     fs = filesystem(log_file)
@@ -649,6 +837,49 @@ async def stream_log_bytes(
     return cast(
         StreamingBody, await _error_wrapper(_call_and_read, retries=connection.retries)
     )
+
+
+def _read_stream_range(stream: BinaryIO, start: int | None, end: int | None) -> bytes:
+    """Read ``start``..``end`` (inclusive) from ``stream``; open-ended to EOF."""
+    stream.seek(start or 0)
+    if end is None:
+        return stream.read()
+    return stream.read(max(end - (start or 0) + 1, 0))
+
+
+class _RootedByteStream:
+    """Chunked reads from an opened log file, for large range/download bodies.
+
+    ``release()`` closes the file; the streaming response calls it even
+    when iteration never starts, so the eagerly opened stream is not
+    stranded.
+    """
+
+    def __init__(self, stream: BinaryIO, start: int | None, end: int | None) -> None:
+        self._stream = stream
+        self._remaining = None if end is None else max(end - (start or 0) + 1, 0)
+        stream.seek(start or 0)
+
+    def __aiter__(self) -> "_RootedByteStream":
+        return self
+
+    async def __anext__(self) -> bytes:
+        if self._remaining is not None and self._remaining <= 0:
+            self.release()
+            raise StopAsyncIteration
+        size = _READ_FULLY_CHUNK_SIZE
+        if self._remaining is not None:
+            size = min(size, self._remaining)
+        chunk = await anyio.to_thread.run_sync(partial(self._stream.read, size))
+        if not chunk:
+            self.release()
+            raise StopAsyncIteration
+        if self._remaining is not None:
+            self._remaining -= len(chunk)
+        return chunk
+
+    def release(self) -> None:
+        self._stream.close()
 
 
 async def get_logs(

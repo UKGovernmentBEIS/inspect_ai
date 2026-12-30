@@ -31,6 +31,7 @@ from inspect_ai._display.core.active import display
 from inspect_ai._eval.evalset import EvalSet, read_eval_set_info
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.asyncfiles import AsyncFilesystem, bind_async_filesystem
+from inspect_ai._util.atomic_write import LinkRefusedError
 from inspect_ai._util.constants import DEFAULT_SERVER_HOST, DEFAULT_VIEW_PORT
 from inspect_ai._util.error import WriteConflictError
 from inspect_ai._util.file import (
@@ -39,9 +40,9 @@ from inspect_ai._util.file import (
     refuse_http_redirects,
 )
 from inspect_ai._util.local_server import get_machine_ip
+from inspect_ai._util.nofollow import UnsafePathError
 from inspect_ai.log import EvalLog
 from inspect_ai.log._edit import LogUpdate
-from inspect_ai.log._file import read_eval_log_headers_async
 from inspect_ai.log._recorders.buffer import sample_buffer
 from inspect_ai.log._recorders.buffer.types import (
     PendingSampleUrls,
@@ -65,6 +66,7 @@ from .common import (
     get_log_dir,
     get_log_file,
     get_log_files,
+    get_log_headers,
     get_log_info,
     get_log_size,
     get_logs,
@@ -73,6 +75,7 @@ from .common import (
     read_eval_set_info_async,
     stream_log_bytes,
 )
+from .local_log_dir import LocalLogDir, local_log_dir
 from .network import (
     BrowserOriginMiddleware,
     HostValidationMiddleware,
@@ -161,6 +164,7 @@ def view_server_app(
     allow_direct_urls: bool = True,
     show_shards: bool = False,
     trust_content: bool | None = None,
+    rooted_dir: LocalLogDir | None = None,
 ) -> "FastAPI":
     """Create the view server's JSON API.
 
@@ -178,6 +182,13 @@ def view_server_app(
         show_shards: List shard logs that a merged log already covers.
         trust_content: Reported in `/app-config`. False makes the viewer show
             every log's content as plain text; None defers to each log.
+        rooted_dir: When set, log reads, byte ranges, edits and deletes open
+            files relative to this local directory without following links
+            below it, instead of opening the requested path by name. The
+            standalone viewer sets it for a local log directory served
+            without authorization; embedded and remote use leave it unset.
+            Requests must name files in this directory, so it is not
+            combined with a mapping policy.
     """
     app = FastAPI()
     app.add_middleware(RefuseHttpRedirectsMiddleware)
@@ -193,6 +204,14 @@ def view_server_app(
     @app.exception_handler(HTTPRedirectError)
     async def _redirect_refused(_request: Request, exc: HTTPRedirectError) -> Response:
         return _redirect_refused_response(exc)
+
+    if rooted_dir is not None:
+        # Only rooted mode raises UnsafePathError for a refused log path;
+        # embedded and authorized viewers keep their existing handling.
+        @app.exception_handler(UnsafePathError)
+        async def _unsafe_path(_request: Request, exc: UnsafePathError) -> Response:
+            # The error names the server's path; the response does not.
+            return Response(status_code=HTTP_403_FORBIDDEN)
 
     async def _map_file(request: Request, file: str) -> str:
         if mapping_policy is not None:
@@ -255,7 +274,9 @@ def view_server_app(
     ) -> Response:
         file = normalize_uri(log)
         await _validate_read(request, file)
-        body, etag = await get_log_file(await _map_file(request, file), header_only)
+        body, etag = await get_log_file(
+            await _map_file(request, file), header_only, local=rooted_dir
+        )
         headers = {"ETag": etag} if etag is not None else {}
         return Response(content=body, media_type="application/json", headers=headers)
 
@@ -263,7 +284,7 @@ def view_server_app(
     async def api_log_size(request: Request, log: str) -> int:
         file = normalize_uri(log)
         await _validate_read(request, file)
-        return await get_log_size(await _map_file(request, file))
+        return await get_log_size(await _map_file(request, file), local=rooted_dir)
 
     @app.get("/log-info/{log:path}", response_model_exclude_none=True)
     async def api_log_info(request: Request, log: str) -> LogInfo:
@@ -272,6 +293,7 @@ def view_server_app(
         return await get_log_info(
             await _map_file(request, file),
             generate_direct_url=generate_direct_urls and allow_direct_urls,
+            local=rooted_dir,
         )
 
     @app.delete("/log-delete/{log:path}")
@@ -279,7 +301,7 @@ def view_server_app(
         _validate_mutating_request(request)
         file = normalize_uri(log)
         await _validate_delete(request, file)
-        await delete_log(await _map_file(request, file))
+        await delete_log(await _map_file(request, file), local=rooted_dir)
         return True
 
     @app.post("/log-edit/{log:path}", response_model=EvalLog)
@@ -290,7 +312,10 @@ def view_server_app(
         if_match = request.headers.get("If-Match")
         try:
             contents, new_etag = await apply_log_edits(
-                await _map_file(request, file), update, if_match_etag=if_match
+                await _map_file(request, file),
+                update,
+                if_match_etag=if_match,
+                local=rooted_dir,
             )
         except LogInProgressError as ex:
             # 409 Conflict — the recorder still owns the file. Distinct
@@ -300,6 +325,9 @@ def view_server_app(
             raise HTTPException(status_code=400, detail=str(ex))
         except WriteConflictError as ex:
             raise HTTPException(status_code=412, detail=str(ex))
+        except LinkRefusedError:
+            # the error names the server's path for the log; the detail does not
+            raise HTTPException(status_code=400, detail="This log is a symbolic link.")
         headers = {"ETag": new_etag} if new_etag is not None else {}
         return Response(
             content=contents, media_type="application/json", headers=headers
@@ -317,7 +345,7 @@ def view_server_app(
         mapped_file = await _map_file(request, file)
 
         # Get actual file size to clamp the requested range
-        file_size = await get_log_size(mapped_file)
+        file_size = await get_log_size(mapped_file, local=rooted_dir)
 
         if start >= file_size:
             return Response(
@@ -328,7 +356,7 @@ def view_server_app(
         actual_end = min(end, file_size - 1)
 
         response = await stream_log_bytes(
-            mapped_file, start, actual_end, log_file_size=file_size
+            mapped_file, start, actual_end, log_file_size=file_size, local=rooted_dir
         )
 
         if isinstance(response, BytesIO):
@@ -375,8 +403,10 @@ def view_server_app(
 
         # Acquire the body last: anything raising before the return strands
         # it, since only __call__ can release it.
-        file_size = await get_log_size(mapped_file)
-        stream = await stream_log_bytes(mapped_file, log_file_size=file_size)
+        file_size = await get_log_size(mapped_file, local=rooted_dir)
+        stream = await stream_log_bytes(
+            mapped_file, log_file_size=file_size, local=rooted_dir
+        )
 
         # No explicit Content-Length: the file may change between
         # get_log_size() and the read (in-progress evals are rewritten
@@ -483,6 +513,15 @@ def view_server_app(
         await _validate_list(request, eval_set_dir)
         await _validate_read_in_dir(request, eval_set_dir, "eval-set.json")
 
+        if rooted_dir is not None:
+            try:
+                with rooted_dir.open_read_in_dir(
+                    eval_set_dir, "eval-set.json"
+                ) as stream:
+                    return EvalSet.model_validate_json(stream.read())
+            except FileNotFoundError:
+                return None
+
         # return the eval set info for this directory (async fs, not to_thread —
         # see the fsspec/to_thread warning in AGENTS.md)
         mapped = await _map_file(request, eval_set_dir)
@@ -509,6 +548,18 @@ def view_server_app(
         # validate that the directory can be listed
         await _validate_list(request, flow_dir)
         await _validate_read_in_dir(request, flow_dir, "flow.yaml")
+
+        if rooted_dir is not None:
+            try:
+                with rooted_dir.open_read_in_dir(flow_dir, "flow.yaml") as stream:
+                    flow_content = stream.read()
+            except FileNotFoundError:
+                return Response(status_code=HTTP_404_NOT_FOUND)
+            return Response(
+                content=flow_content.decode("utf-8"),
+                status_code=200,
+                media_type="text/yaml",
+            )
 
         mapped_dir = await _map_file(request, flow_dir)
         sep = filesystem(mapped_dir).sep
@@ -544,7 +595,7 @@ def view_server_app(
 
         mapped_files = await tg_collect([partial(_validate_and_map, f) for f in files])
 
-        headers = await read_eval_log_headers_async(mapped_files)
+        headers = await get_log_headers(mapped_files, local=rooted_dir)
         return InspectJsonResponse(
             content=[
                 header.model_dump(mode="json", by_alias=True, exclude_none=True)
@@ -806,6 +857,16 @@ class OnlyDirAccessPolicy(AccessPolicy):
         super().__init__()
         self.dir = dir
         self._dir_uri = self._canonical_uri(dir)
+        self._dir_uris = {self._dir_uri}
+        try:
+            fs = filesystem(dir)
+            if fs.is_local():
+                # The directory may be named through a link; files named
+                # by its real path are in the same directory.
+                real_dir = os.path.realpath(fs.fs._strip_protocol(dir))
+                self._dir_uris.add(self._canonical_uri(real_dir))
+        except Exception:
+            pass
 
     def _canonical_uri(self, path: str) -> str:
         fs = filesystem(path)
@@ -829,7 +890,10 @@ class OnlyDirAccessPolicy(AccessPolicy):
         except Exception:
             # Access validation must fail closed for malformed filesystem URIs.
             return False
-        if not (file_uri == self._dir_uri or file_uri.startswith(f"{self._dir_uri}/")):
+        if not any(
+            file_uri == dir_uri or file_uri.startswith(f"{dir_uri}/")
+            for dir_uri in self._dir_uris
+        ):
             return False
 
         return self._resolves_within_dir(file)
@@ -908,6 +972,13 @@ def standalone_view_app(
         allow_direct_urls=allow_direct_urls,
         show_shards=show_shards,
         trust_content=trust_content,
+        # Without authorization the log directory is the boundary, so log
+        # files are opened relative to it without following links below
+        # it. With authorization, and for remote directories, requests
+        # keep opening paths by name.
+        rooted_dir=(
+            local_log_dir(log_dir) if network_policy.authorization is None else None
+        ),
     )
 
     @api.get("/dist")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 import sys
@@ -315,3 +316,111 @@ def test_junction_is_refused(junction: Path, outside: Path, tmp_path: Path) -> N
         with pytest.raises(UnsafePathError, match="link"):
             directory.open_file(f"{junction.name}/target")
     assert (outside / "target").read_bytes() == b"outside"
+
+
+def test_subdir_opens_nested_directory(handles: str, work: Path) -> None:
+    (work / "a" / "b").mkdir(parents=True)
+    (work / "a" / "b" / "name").write_bytes(b"content")
+    with Directory(work) as directory, directory.subdir("a/b") as sub:
+        assert sub.path == work / "a" / "b"
+        with sub.open_file("name") as f:
+            assert f.read() == b"content"
+        sub.sync()
+
+
+def test_subdir_empty_returns_same_directory(handles: str, work: Path) -> None:
+    (work / "name").write_bytes(b"content")
+    with Directory(work) as directory:
+        with directory.subdir("") as same:
+            assert same.path == directory.path
+            with same.open_file("name") as f:
+                assert f.read() == b"content"
+        # closing the empty-subdir handle does not close the original
+        with directory.open_file("name") as f:
+            assert f.read() == b"content"
+
+
+@posix_only
+def test_sync_tolerates_unsupported_directory_fsync(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unsupported(fd: int) -> None:
+        raise OSError(errno.EINVAL, "cannot fsync a directory here")
+
+    monkeypatch.setattr(os, "fsync", unsupported)
+    with Directory(work) as directory:
+        directory.sync()  # the rename already happened; not an error
+
+    def io_error(fd: int) -> None:
+        raise OSError(errno.EIO, "disk failure")
+
+    monkeypatch.setattr(os, "fsync", io_error)
+    with Directory(work) as directory, pytest.raises(OSError, match="disk failure"):
+        directory.sync()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+def test_open_file_update_refuses_fifo_without_blocking(
+    handles: str, work: Path
+) -> None:
+    os.mkfifo(work / "fifo")
+    with Directory(work) as directory:
+        with pytest.raises(UnsafePathError, match="not a regular file"):
+            directory.open_file_update("fifo")
+        with pytest.raises(UnsafePathError, match="not a regular file"):
+            directory.open_file("fifo")
+
+
+def test_subdir_refuses_links(handles: str, work: Path, outside: Path) -> None:
+    (work / "real").mkdir()
+    symlink(work / "linked", outside)
+    symlink(work / "real" / "linked", outside)
+    with Directory(work) as directory:
+        with pytest.raises(UnsafePathError, match="link"):
+            directory.subdir("linked")
+        with pytest.raises(UnsafePathError, match="link"):
+            directory.subdir("real/linked")
+        with pytest.raises(FileNotFoundError):
+            directory.subdir("missing")
+
+
+def test_open_file_update_writes_opened_file(handles: str, work: Path) -> None:
+    (work / "sub").mkdir()
+    target = work / "sub" / "name"
+    target.write_bytes(b"before")
+    with Directory(work) as directory, directory.open_file_update("sub/name") as f:
+        assert f.read() == b"before"
+        f.seek(0)
+        f.write(b"after!")
+    assert target.read_bytes() == b"after!"
+
+
+def test_open_file_update_refuses_links_and_missing(
+    handles: str, work: Path, outside: Path
+) -> None:
+    symlink(work / "name", outside / "target")
+    symlink(work / "linked", outside)
+    with Directory(work) as directory:
+        with pytest.raises(UnsafePathError, match="link"):
+            directory.open_file_update("name")
+        with pytest.raises(UnsafePathError, match="link"):
+            directory.open_file_update("linked/target")
+        with pytest.raises(FileNotFoundError):
+            directory.open_file_update("missing")
+    assert (outside / "target").read_bytes() == b"outside"
+
+
+def test_lstat_reports_link_and_refuses_linked_parent(
+    handles: str, work: Path, outside: Path
+) -> None:
+    (work / "sub").mkdir()
+    (work / "sub" / "name").write_bytes(b"content")
+    symlink(work / "sub" / "link", outside / "target")
+    symlink(work / "linked", outside)
+    with Directory(work) as directory:
+        assert stat.S_ISREG(directory.lstat("sub/name").st_mode)
+        assert is_link(directory.lstat("sub/link"))
+        with pytest.raises(UnsafePathError, match="link"):
+            directory.lstat("linked/target")
+        with pytest.raises(FileNotFoundError):
+            directory.lstat("sub/missing")

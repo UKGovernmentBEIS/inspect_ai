@@ -22,7 +22,7 @@ import sys
 from contextlib import suppress
 from pathlib import Path
 from types import TracebackType
-from typing import BinaryIO
+from typing import BinaryIO, cast
 
 _DIR_FD = os.name == "posix"
 """Use directory handles and ``O_NOFOLLOW`` (POSIX); otherwise ``lstat`` checks."""
@@ -141,8 +141,9 @@ class Directory:
     Opening refuses a link at the last component of the path; links above it
     are followed. The current directory (``.``) and a filesystem root have
     no last component and are opened as they are. Entry names are single
-    components; :meth:`open_file` also accepts a ``/``-separated relative path
-    and follows no link along it.
+    components; :meth:`open_file`, :meth:`open_file_update`, :meth:`subdir`
+    and :meth:`lstat` also accept a ``/``-separated relative path and follow
+    no link along it.
     """
 
     def __init__(self, path: str | Path) -> None:
@@ -199,8 +200,121 @@ class Directory:
         any component, or anything but a regular file at the end, raises
         :class:`UnsafePathError`. A missing file raises ``FileNotFoundError``.
         """
+        return self._open_file(rel, os.O_RDONLY | _BINARY, "rb")
+
+    def open_file_update(self, rel: str) -> BinaryIO:
+        """Open the existing regular file at ``rel`` for reading and writing.
+
+        Like :meth:`open_file`, but the returned stream is ``r+b``: writes go
+        to the file that was opened, at whatever offsets the caller seeks to.
+        Nothing is created or truncated.
+        """
+        return self._open_file(rel, os.O_RDWR | _BINARY, "r+b")
+
+    def subdir(self, rel: str) -> Directory:
+        """Open the subdirectory at ``rel`` without following any link.
+
+        ``rel`` is ``/``-separated and relative to this directory; each
+        component is opened in turn relative to the one before it. The
+        caller owns the returned directory and must close it; an empty
+        ``rel`` returns this directory under a handle of its own, so
+        closing it does not close this one. A link at any component, or
+        anything but a directory at the end, raises
+        :class:`UnsafePathError`.
+        """
+        if rel == "":
+            if self._fd is None:
+                self._check()
+                return Directory(self.path)
+            directory = object.__new__(Directory)
+            directory.path = self.path
+            directory._fd = os.dup(self._fd)
+            directory._stat = self._stat
+            return directory
+        parts = _parts(rel)
+        if self._fd is None:
+            self._check()
+            path = self.path
+            for part in parts:
+                path = path / part
+                st = os.lstat(path)
+                if is_link(st) or not stat.S_ISDIR(st.st_mode):
+                    raise _refused(path, "directory")
+            return Directory(path)
+        opened: list[int] = []
+        try:
+            current = self._fd
+            path = self.path
+            for part in parts:
+                path = path / part
+                try:
+                    current = open_dir(part, parent=current)
+                except OSError as ex:
+                    if ex.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise _refused(path, "directory") from ex
+                    raise
+                opened.append(current)
+        except BaseException:
+            for handle in opened:
+                os.close(handle)
+            raise
+        for handle in opened[:-1]:
+            os.close(handle)
+        directory = object.__new__(Directory)
+        directory.path = path
+        directory._fd = opened[-1]
+        directory._stat = os.fstat(opened[-1])
+        return directory
+
+    def lstat(self, rel: str) -> os.stat_result:
+        """Status of the entry at ``rel``, without following a link there.
+
+        Intermediate components are opened as in :meth:`subdir`, so a link
+        among them raises :class:`UnsafePathError`; a link at the last
+        component is reported as itself, for the caller to refuse or not.
+        """
         *dirs, name = _parts(rel)
-        flags = os.O_RDONLY | _BINARY
+        if dirs:
+            with self.subdir("/".join(dirs)) as parent:
+                return parent.lstat(name)
+        if self._fd is None:
+            self._check()
+            return os.lstat(self.path / name)
+        return os.stat(name, dir_fd=self._fd, follow_symlinks=False)
+
+    def sync(self) -> None:
+        """Flush this directory's entries to disk, where the platform allows.
+
+        A no-op without a directory handle (Windows), matching the parent
+        directory flush :func:`inspect_ai._util.atomic_write.atomic_write`
+        skips there.
+        """
+        if self._fd is None:
+            return
+        # The handle may be search-only (O_PATH/O_SEARCH), which cannot be
+        # fsync'd; "." relative to it names the same directory. Some
+        # filesystems cannot fsync a directory at all, and a search-only
+        # directory cannot be re-opened for reading; the rename this
+        # flushes has already happened, so those failures are not errors.
+        # A real I/O failure still propagates.
+        try:
+            fd = os.open(".", os.O_RDONLY, dir_fd=self._fd)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError as ex:
+            if ex.errno not in (
+                errno.EACCES,
+                errno.EINVAL,
+                errno.EISDIR,
+                errno.ENOTSUP,
+                errno.EOPNOTSUPP,
+            ):
+                raise
+
+    def _open_file(self, rel: str, flags: int, mode: str) -> BinaryIO:
+        *dirs, name = _parts(rel)
         if self._fd is None:
             self._check()
             path = self.path
@@ -217,7 +331,7 @@ class Directory:
             if not os.path.samestat(os.fstat(fd), st):
                 os.close(fd)
                 raise UnsafePathError(f"{path} was replaced while it was opened.")
-            return os.fdopen(fd, "rb")
+            return cast(BinaryIO, os.fdopen(fd, mode))
         opened: list[int] = []
         try:
             current = self._fd
@@ -233,6 +347,9 @@ class Directory:
                 opened.append(current)
             path = path / name
             try:
+                # O_NONBLOCK so a FIFO at the name cannot block the open
+                # before the regular-file check below refuses it; it has
+                # no effect on a regular file.
                 fd = os.open(
                     name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=current
                 )
@@ -246,7 +363,7 @@ class Directory:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             os.close(fd)
             raise _refused(path, "regular file")
-        return os.fdopen(fd, "rb")
+        return cast(BinaryIO, os.fdopen(fd, mode))
 
     def create_file(self, name: str, mode: int = 0o666) -> BinaryIO:
         """Create ``name`` for writing; fail if any entry, a link included, has that name."""
@@ -319,7 +436,7 @@ def _refused(path: Path, expected: str) -> UnsafePathError:
 
 
 def _check_name(name: str) -> None:
-    if name in ("", ".", "..") or "/" in name or os.sep in name:
+    if name in ("", ".", "..") or "/" in name or os.sep in name or "\x00" in name:
         raise ValueError(f"Invalid file name: {name!r}")
 
 

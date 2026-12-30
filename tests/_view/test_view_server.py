@@ -22,7 +22,7 @@ import httpx
 import pytest
 from starlette.requests import Request
 from starlette.testclient import TestClient
-from test_helpers.utils import skip_if_trio
+from test_helpers.utils import skip_if_trio, symlink_or_skip
 
 import inspect_ai._eval.evalset
 import inspect_ai._eval.task.resolved
@@ -602,6 +602,53 @@ def test_api_log_edit_invalid_tag_returns_400(view_client: ViewTestClient) -> No
         },
     )
     assert resp.status_code == 400
+
+
+def test_api_log_edit_of_a_linked_json_log_returns_400(
+    view_client: ViewTestClient,
+) -> None:
+    # A `.json` log is rewritten whole, which is refused at a symbolic link.
+    # An `.eval` log is edited in place, through the link.
+    edit = {
+        "edits": [{"type": "tags", "tags_add": ["qa_passed"], "tags_remove": []}],
+        "provenance": {"author": "alice"},
+    }
+    eval_name = "2025-01-01T00-00-00+00-00_task_taskid.eval"
+    json_name = "2025-01-01T00-00-00+00-00_task_taskid.json"
+    real_dir = view_client.log_dir / "real"
+    real_eval = Path(write_eval_log(real_dir, eval_name))
+    real_json = real_dir / json_name
+    inspect_ai.log.write_eval_log(
+        inspect_ai.log.read_eval_log(str(real_eval)), str(real_json)
+    )
+    original = real_json.read_bytes()
+    for name in (eval_name, json_name):
+        symlink_or_skip(view_client.log_dir / name, real_dir / name)
+
+    resp = view_client.frontend_request(
+        "POST", view_client.log_url("log-edit", json_name), json=edit
+    )
+
+    assert resp.status_code == 400
+    assert resp.json() == {"detail": "This log is a symbolic link."}
+    assert (view_client.log_dir / json_name).is_symlink()
+    assert real_json.read_bytes() == original
+
+    # the same edit of the regular file is saved
+    resp = view_client.frontend_request(
+        "POST", view_client.log_url("log-edit", f"real/{json_name}"), json=edit
+    )
+    resp.raise_for_status()
+    persisted = inspect_ai.log.read_eval_log(str(real_json), header_only=True)
+    assert persisted.tags == ["qa_passed"]
+
+    resp = view_client.frontend_request(
+        "POST", view_client.log_url("log-edit", eval_name), json=edit
+    )
+    resp.raise_for_status()
+    assert (view_client.log_dir / eval_name).is_symlink()
+    persisted = inspect_ai.log.read_eval_log(str(real_eval), header_only=True)
+    assert persisted.tags == ["qa_passed"]
 
 
 def test_api_log_edit_missing_provenance_returns_422(
@@ -2402,9 +2449,605 @@ def test_standalone_viewer_does_not_read_symlinked_flow_or_eval_set(
     assert "outside-secret" not in flow.text + sub_flow.text + eval_set.text
     assert real_flow.status_code == 200
     assert real_flow.text == "name: real"
-    assert inner_flow.status_code == 200
-    assert inner_flow.text == "name: real"
+    assert inner_flow.status_code == 403
+    assert "name: real" not in inner_flow.text
     assert no_eval_set.status_code == 200
+
+
+@contextlib.contextmanager
+def _standalone_client(
+    log_dir: Path, authorization: str | None = None
+) -> Generator[fastapi.testclient.TestClient, None, None]:
+    from inspect_ai._view.network import resolve_viewer_network_policy
+
+    app = fastapi_server.standalone_view_app(
+        log_dir=str(log_dir),
+        network_policy=resolve_viewer_network_policy(
+            bind_host="127.0.0.1", port=7575, authorization=authorization
+        ),
+    )
+    with fastapi.testclient.TestClient(app, base_url="http://127.0.0.1:7575") as client:
+        yield client
+
+
+def _standalone_log_url(endpoint: str, file: Path | str) -> str:
+    return f"/api/{endpoint}/" + urllib.parse.quote(str(file), safe="/:")
+
+
+_ROOTED_EDIT = {
+    "edits": [{"type": "tags", "tags_add": ["qa_passed"], "tags_remove": []}],
+    "provenance": {"author": "alice"},
+}
+
+
+def test_standalone_rooted_nested_log_operations(tmp_path: Path) -> None:
+    logs = tmp_path / "logs"
+    eval_file = Path(write_eval_log(logs / "sub", "run.eval"))
+    json_file = logs / "sub" / "run.json"
+    inspect_ai.log.write_eval_log(
+        inspect_ai.log.EvalLog(
+            status="success",
+            eval=inspect_ai.log.EvalSpec(
+                created="2025-01-01T00:00:00Z",
+                task="task",
+                task_id="task_id",
+                dataset=inspect_ai.log.EvalDataset(),
+                model="model",
+                config=inspect_ai.log.EvalConfig(),
+            ),
+            samples=[inspect_ai.log.EvalSample(id=1, epoch=1, input="x", target="y")],
+        ),
+        str(json_file),
+    )
+    json_file.chmod(0o640)
+    eval_bytes = eval_file.read_bytes()
+
+    with _standalone_client(logs) as client:
+        read = client.get(_standalone_log_url("logs", eval_file))
+        header = client.get(
+            _standalone_log_url("logs", eval_file),
+            params={"header-only": "0"},
+        )
+        headers = client.get("/api/log-headers", params={"file": str(eval_file)})
+        size = client.get(_standalone_log_url("log-size", eval_file))
+        info = client.get(_standalone_log_url("log-info", eval_file))
+        byte_range = client.get(
+            _standalone_log_url("log-bytes", eval_file),
+            params={"start": 2, "end": 5},
+        )
+        download = client.get(_standalone_log_url("log-download", eval_file))
+        eval_edit = client.post(
+            _standalone_log_url("log-edit", eval_file),
+            json=_ROOTED_EDIT,
+            headers=FRONTEND_REQUEST_HEADERS,
+        )
+        # the .eval edit persisted in the nested file, before it is deleted
+        assert inspect_ai.log.read_eval_log(str(eval_file), header_only=True).tags == [
+            "qa_passed"
+        ]
+        json_edit = client.post(
+            _standalone_log_url("log-edit", json_file),
+            json=_ROOTED_EDIT,
+            headers=FRONTEND_REQUEST_HEADERS,
+        )
+        delete = client.request(
+            "DELETE",
+            _standalone_log_url("log-delete", eval_file),
+            headers=FRONTEND_REQUEST_HEADERS,
+        )
+
+    for response in (
+        read,
+        header,
+        headers,
+        size,
+        info,
+        byte_range,
+        download,
+        eval_edit,
+        json_edit,
+        delete,
+    ):
+        assert response.status_code == 200, response.text
+    assert read.json()["eval"]["task"] == "task"
+    assert header.json().get("samples") is None
+    assert headers.json()[0]["eval"]["task"] == "task"
+    assert size.json() == len(eval_bytes)
+    assert info.json() == {"size": len(eval_bytes)}
+    assert byte_range.content == eval_bytes[2:6]
+    assert download.content == eval_bytes
+    assert eval_edit.json()["tags"] == ["qa_passed"]
+    assert json_edit.json()["tags"] == ["qa_passed"]
+    assert not eval_file.exists()
+    persisted = inspect_ai.log.read_eval_log(str(json_file))
+    assert persisted.tags == ["qa_passed"]
+    assert persisted.samples is not None and len(persisted.samples) == 1
+    if os.name != "nt":
+        assert json_file.stat().st_mode & 0o777 == 0o640
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+@pytest.mark.parametrize("inside", [True, False])
+def test_standalone_rooted_refuses_linked_logs(tmp_path: Path, inside: bool) -> None:
+    """Links below the log directory are refused, inside or outside it."""
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    target_dir = logs / "real" if inside else tmp_path / "outside"
+    target = Path(write_eval_log(target_dir, "run.eval"))
+    target_bytes = target.read_bytes()
+    file_link = logs / "link.eval"
+    file_link.symlink_to(target)
+    dir_link = logs / "linked"
+    dir_link.symlink_to(target_dir, target_is_directory=True)
+    through_dir = dir_link / "run.eval"
+
+    with _standalone_client(logs) as client:
+        for file in (file_link, through_dir):
+            assert client.get(_standalone_log_url("logs", file)).status_code == 403
+            assert client.get(_standalone_log_url("log-size", file)).status_code == 403
+            assert client.get(_standalone_log_url("log-info", file)).status_code == 403
+            assert (
+                client.get(
+                    _standalone_log_url("log-bytes", file),
+                    params={"start": 0, "end": 3},
+                ).status_code
+                == 403
+            )
+            assert (
+                client.get(_standalone_log_url("log-download", file)).status_code == 403
+            )
+            assert (
+                client.get("/api/log-headers", params={"file": str(file)}).status_code
+                == 403
+            )
+            assert (
+                client.request(
+                    "DELETE",
+                    _standalone_log_url("log-delete", file),
+                    headers=FRONTEND_REQUEST_HEADERS,
+                ).status_code
+                == 403
+            )
+        file_edit = client.post(
+            _standalone_log_url("log-edit", file_link),
+            json=_ROOTED_EDIT,
+            headers=FRONTEND_REQUEST_HEADERS,
+        )
+        dir_edit = client.post(
+            _standalone_log_url("log-edit", through_dir),
+            json=_ROOTED_EDIT,
+            headers=FRONTEND_REQUEST_HEADERS,
+        )
+
+    # A link at the log's own name keeps the established edit refusal when
+    # it stays inside; every other refusal is a plain 403 naming no path.
+    assert file_edit.status_code == (400 if inside else 403)
+    if inside:
+        assert file_edit.json() == {"detail": "This log is a symbolic link."}
+    assert dir_edit.status_code == 403
+    assert str(tmp_path) not in dir_edit.text
+    assert file_link.is_symlink() and dir_link.is_symlink()
+    assert target.read_bytes() == target_bytes
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_standalone_rooted_symlinked_log_dir(tmp_path: Path) -> None:
+    """The log directory itself may be a link; both names for it work."""
+    real = tmp_path / "real"
+    first = Path(write_eval_log(real / "sub", "first.eval"))
+    second = Path(write_eval_log(real / "sub", "second.eval"))
+    link = tmp_path / "logs"
+    link.symlink_to(real, target_is_directory=True)
+
+    with _standalone_client(link) as client:
+        via_link = client.get(_standalone_log_url("logs", link / "sub" / "first.eval"))
+        via_real = client.get(_standalone_log_url("logs", second))
+        edit = client.post(
+            _standalone_log_url("log-edit", link / "sub" / "first.eval"),
+            json=_ROOTED_EDIT,
+            headers=FRONTEND_REQUEST_HEADERS,
+        )
+        delete = client.request(
+            "DELETE",
+            _standalone_log_url("log-delete", second),
+            headers=FRONTEND_REQUEST_HEADERS,
+        )
+
+    assert via_link.status_code == 200
+    assert via_real.status_code == 200
+    assert edit.status_code == 200
+    assert delete.status_code == 200
+    assert inspect_ai.log.read_eval_log(str(first), header_only=True).tags == [
+        "qa_passed"
+    ]
+    assert not second.exists()
+
+
+def test_standalone_rooted_refuses_wrapped_local_paths(tmp_path: Path) -> None:
+    logs = tmp_path / "logs"
+    target = Path(write_eval_log(logs, "run.eval"))
+    target_bytes = target.read_bytes()
+    wrapped = f"simplecache::file://{target}"
+
+    with _standalone_client(logs) as client:
+        assert client.get(_standalone_log_url("logs", wrapped)).status_code == 403
+        assert (
+            client.get(
+                _standalone_log_url("log-bytes", wrapped),
+                params={"start": 0, "end": 3},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                _standalone_log_url("log-edit", wrapped),
+                json=_ROOTED_EDIT,
+                headers=FRONTEND_REQUEST_HEADERS,
+            ).status_code
+            == 403
+        )
+        assert (
+            client.request(
+                "DELETE",
+                _standalone_log_url("log-delete", wrapped),
+                headers=FRONTEND_REQUEST_HEADERS,
+            ).status_code
+            == 403
+        )
+    assert target.read_bytes() == target_bytes
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_standalone_authorized_viewer_keeps_path_based_access(
+    tmp_path: Path,
+) -> None:
+    """With authorization configured, linked logs keep working as before."""
+    logs = tmp_path / "logs"
+    target = Path(write_eval_log(logs / "real", "run.eval"))
+    link = logs / "link.eval"
+    link.symlink_to(target)
+    auth = {"authorization": "test-token"}
+
+    with _standalone_client(logs, authorization="test-token") as client:
+        read = client.get(_standalone_log_url("logs", link), headers=auth)
+        edit = client.post(
+            _standalone_log_url("log-edit", link),
+            json=_ROOTED_EDIT,
+            headers={**FRONTEND_REQUEST_HEADERS, **auth},
+        )
+
+    assert read.status_code == 200
+    assert edit.status_code == 200
+    assert inspect_ai.log.read_eval_log(str(target), header_only=True).tags == [
+        "qa_passed"
+    ]
+
+
+async def test_rooted_stream_opens_eagerly_and_streams_range(
+    tmp_path: Path,
+) -> None:
+    from inspect_ai._util.nofollow import UnsafePathError
+    from inspect_ai._view.local_log_dir import LocalLogDir
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "run.eval").write_bytes(b"0123456789")
+    symlink_or_skip(logs / "link.eval", logs / "run.eval")
+    local = LocalLogDir(str(logs))
+
+    stream = await stream_log_bytes(
+        str(logs / "run.eval"),
+        start=2,
+        end=7,
+        stream_threshold_bytes=2,
+        local=local,
+    )
+    assert not isinstance(stream, BytesIO)
+    chunks = [chunk async for chunk in stream]
+    assert b"".join(chunks) == b"234567"
+
+    with pytest.raises(UnsafePathError):
+        await stream_log_bytes(
+            str(logs / "link.eval"), stream_threshold_bytes=2, local=local
+        )
+
+
+def test_standalone_rooted_single_json_log_file(tmp_path: Path) -> None:
+    """A log directory naming one .json log serves that log, and only it."""
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    log_file = logs / "run.json"
+    inspect_ai.log.write_eval_log(
+        inspect_ai.log.read_eval_log(write_eval_log(logs, "seed.eval")),
+        str(log_file),
+    )
+    other = logs / "other.json"
+    other.write_bytes(log_file.read_bytes())
+    (logs / "flow.yaml").write_text("name: sibling")
+    (logs / "eval-set.json").write_text('{"eval_set_id": "x", "tasks": []}')
+
+    with _standalone_client(log_file) as client:
+        read = client.get(_standalone_log_url("logs", log_file))
+        other_read = client.get(_standalone_log_url("logs", other))
+        # only that file is in scope: sibling flow/manifest reads are refused
+        flow = client.get("/api/flow")
+        eval_set = client.get("/api/eval-set")
+        root_flow = client.get("/api/flow", params={"dir": "/"})
+
+    assert read.status_code == 200
+    assert other_read.status_code == 403
+    assert flow.status_code == 403
+    assert eval_set.status_code == 403
+    assert root_flow.status_code == 403
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_standalone_rooted_swap_after_validation_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A directory swapped for an outside link after validation is refused.
+
+    This is the #7747 race: the swap is armed inside the access policy
+    itself, so it lands after validation has approved the inside path and
+    before the operation opens anything. On the path-based code this read
+    returns the outside log and the delete removes it.
+    """
+    logs = tmp_path / "logs"
+    outside = tmp_path / "outside"
+    (logs / "sub").mkdir(parents=True)
+    outside.mkdir()
+
+    def write_json(path: Path, task: str) -> None:
+        inspect_ai.log.write_eval_log(
+            inspect_ai.log.EvalLog(
+                status="success",
+                eval=inspect_ai.log.EvalSpec(
+                    created="2025-01-01T00:00:00Z",
+                    task=task,
+                    task_id="task_id",
+                    dataset=inspect_ai.log.EvalDataset(),
+                    model="model",
+                    config=inspect_ai.log.EvalConfig(),
+                ),
+                samples=[
+                    inspect_ai.log.EvalSample(id=1, epoch=1, input="x", target="y")
+                ],
+            ),
+            str(path),
+        )
+
+    inside_file = logs / "sub" / "run.json"
+    outside_file = outside / "run.json"
+    write_json(inside_file, "inside")
+    write_json(outside_file, "outside")
+    outside_bytes = outside_file.read_bytes()
+
+    armed = {"swap": False}
+    original = fastapi_server.OnlyDirAccessPolicy._validate_log_dir
+
+    def validate_then_swap(self: fastapi_server.OnlyDirAccessPolicy, file: str) -> bool:
+        allowed = original(self, file)
+        if allowed and armed["swap"]:
+            armed["swap"] = False
+            (logs / "sub").rename(logs / "sub-real")
+            (logs / "sub").symlink_to(outside, target_is_directory=True)
+        return allowed
+
+    monkeypatch.setattr(
+        fastapi_server.OnlyDirAccessPolicy, "_validate_log_dir", validate_then_swap
+    )
+
+    def restore() -> None:
+        (logs / "sub").unlink()
+        (logs / "sub-real").rename(logs / "sub")
+
+    with _standalone_client(logs) as client:
+        armed["swap"] = True
+        read = client.get(_standalone_log_url("logs", inside_file))
+        restore()
+        armed["swap"] = True
+        delete = client.request(
+            "DELETE",
+            _standalone_log_url("log-delete", inside_file),
+            headers=FRONTEND_REQUEST_HEADERS,
+        )
+        restore()
+        armed["swap"] = True
+        edit = client.post(
+            _standalone_log_url("log-edit", inside_file),
+            json=_ROOTED_EDIT,
+            headers=FRONTEND_REQUEST_HEADERS,
+        )
+        restore()
+
+    assert read.status_code == 403
+    assert delete.status_code == 403
+    assert edit.status_code == 403
+    assert "outside" not in read.text
+    assert str(tmp_path) not in read.text + delete.text + edit.text
+    assert outside_file.read_bytes() == outside_bytes
+    assert inside_file.exists()
+
+
+def test_rooted_json_edit_matches_path_based_bytes(tmp_path: Path) -> None:
+    """A rooted .json edit persists the recorder's bytes, NaN included."""
+    from inspect_ai._view.common import apply_log_edits
+    from inspect_ai._view.local_log_dir import LocalLogDir
+    from inspect_ai.log._edit import LogUpdate
+
+    log = inspect_ai.log.EvalLog(
+        status="success",
+        eval=inspect_ai.log.EvalSpec(
+            created="2025-01-01T00:00:00Z",
+            task="task",
+            task_id="task_id",
+            dataset=inspect_ai.log.EvalDataset(),
+            model="model",
+            config=inspect_ai.log.EvalConfig(),
+            metadata={"nan": float("nan")},
+            task_args={"inf": float("inf")},
+        ),
+        samples=[
+            inspect_ai.log.EvalSample(
+                id=2,
+                epoch=1,
+                input="x2",
+                target="y",
+                scores={"s": Score(value=float("nan"))},
+            ),
+            inspect_ai.log.EvalSample(id=1, epoch=1, input="x1", target="y"),
+        ],
+        reductions=[
+            inspect_ai.log.EvalSampleReductions(
+                scorer="s",
+                samples=[
+                    inspect_ai.log.EvalSampleScore(
+                        value={"unscored": float("nan")}, sample_id=1
+                    )
+                ],
+            )
+        ],
+    )
+    path_dir = tmp_path / "path"
+    rooted_dir = tmp_path / "rooted"
+    path_dir.mkdir()
+    rooted_dir.mkdir()
+    path_file = path_dir / "run.json"
+    rooted_file = rooted_dir / "run.json"
+    inspect_ai.log.write_eval_log(log, str(path_file))
+    rooted_file.write_bytes(path_file.read_bytes())
+    assert b"NaN" in path_file.read_bytes()
+
+    edit = {
+        "edits": [{"type": "tags", "tags_add": ["qa_passed"], "tags_remove": []}],
+        "provenance": {"author": "alice", "timestamp": "2025-01-02T00:00:00Z"},
+    }
+    asyncio.run(apply_log_edits(str(path_file), LogUpdate.model_validate(edit)))
+    asyncio.run(
+        apply_log_edits(
+            str(rooted_file),
+            LogUpdate.model_validate(edit),
+            local=LocalLogDir(str(rooted_dir)),
+        )
+    )
+
+    assert rooted_file.read_bytes() == path_file.read_bytes()
+    assert b"NaN" in rooted_file.read_bytes()
+    assert b"Infinity" in rooted_file.read_bytes()
+
+
+def test_standalone_rooted_missing_log_is_404(tmp_path: Path) -> None:
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    missing_eval = logs / "missing.eval"
+    missing_json = logs / "missing.json"
+
+    with _standalone_client(logs) as client:
+        responses = [
+            client.get(_standalone_log_url("logs", missing_eval)),
+            client.get(_standalone_log_url("log-size", missing_eval)),
+            client.get(_standalone_log_url("log-info", missing_eval)),
+            client.get(
+                _standalone_log_url("log-bytes", missing_eval),
+                params={"start": 0, "end": 3},
+            ),
+            client.get(_standalone_log_url("log-download", missing_eval)),
+            client.get("/api/log-headers", params={"file": str(missing_eval)}),
+            client.request(
+                "DELETE",
+                _standalone_log_url("log-delete", missing_eval),
+                headers=FRONTEND_REQUEST_HEADERS,
+            ),
+            client.post(
+                _standalone_log_url("log-edit", missing_json),
+                json=_ROOTED_EDIT,
+                headers=FRONTEND_REQUEST_HEADERS,
+            ),
+        ]
+
+    for response in responses:
+        assert response.status_code == 404, response.text
+        assert str(tmp_path) not in response.text
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+def test_standalone_rooted_fifo_is_refused_without_blocking(tmp_path: Path) -> None:
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    eval_fifo = logs / "run.eval"
+    json_fifo = logs / "run.json"
+    os.mkfifo(eval_fifo)
+    os.mkfifo(json_fifo)
+
+    with _standalone_client(logs) as client:
+        responses = [
+            client.get(_standalone_log_url("logs", eval_fifo)),
+            client.get(_standalone_log_url("log-size", eval_fifo)),
+            client.request(
+                "DELETE",
+                _standalone_log_url("log-delete", eval_fifo),
+                headers=FRONTEND_REQUEST_HEADERS,
+            ),
+            client.post(
+                _standalone_log_url("log-edit", eval_fifo),
+                json=_ROOTED_EDIT,
+                headers=FRONTEND_REQUEST_HEADERS,
+            ),
+            client.post(
+                _standalone_log_url("log-edit", json_fifo),
+                json=_ROOTED_EDIT,
+                headers=FRONTEND_REQUEST_HEADERS,
+            ),
+        ]
+
+    for response in responses:
+        assert response.status_code == 403, response.text
+    assert eval_fifo.exists() and json_fifo.exists()
+
+
+def test_standalone_rooted_flow_and_eval_set_at_root(tmp_path: Path) -> None:
+    """Dir empty or "/" reads flow.yaml / eval-set.json at the log root."""
+    from inspect_ai._view.local_log_dir import LocalLogDir
+
+    logs = tmp_path / "logs"
+    (logs / "sub").mkdir(parents=True)
+    (logs / "flow.yaml").write_text("name: root")
+    (logs / "sub" / "flow.yaml").write_text("name: sub")
+    (logs / "eval-set.json").write_text('{"eval_set_id": "root-set", "tasks": []}')
+
+    with _standalone_client(logs) as client:
+        for params in ({}, {"dir": ""}, {"dir": "/"}):
+            flow = client.get("/api/flow", params=params)
+            assert flow.status_code == 200, flow.text
+            assert flow.text == "name: root"
+            eval_set = client.get("/api/eval-set", params=params)
+            assert eval_set.status_code == 200, eval_set.text
+            assert eval_set.json()["eval_set_id"] == "root-set"
+
+    # A rooted app with no default directory resolves the same way, and a
+    # relative dir is relative to the log directory.
+    app = fastapi_server.view_server_app(rooted_dir=LocalLogDir(str(logs)))
+    with fastapi.testclient.TestClient(app) as client:
+        for params in ({}, {"dir": ""}, {"dir": "/"}):
+            flow = client.get("/flow", params=params)
+            assert flow.status_code == 200, flow.text
+            assert flow.text == "name: root"
+            eval_set = client.get("/eval-set", params=params)
+            assert eval_set.status_code == 200, eval_set.text
+            assert eval_set.json()["eval_set_id"] == "root-set"
+        sub_flow = client.get("/flow", params={"dir": "sub"})
+        assert sub_flow.status_code == 200, sub_flow.text
+        assert sub_flow.text == "name: sub"
+
+
+def test_unsafe_path_handler_only_registered_when_rooted(tmp_path: Path) -> None:
+    from inspect_ai._util.nofollow import UnsafePathError
+    from inspect_ai._view.local_log_dir import LocalLogDir
+
+    embedded = fastapi_server.view_server_app()
+    rooted = fastapi_server.view_server_app(rooted_dir=LocalLogDir(str(tmp_path)))
+    assert UnsafePathError not in embedded.exception_handlers
+    assert UnsafePathError in rooted.exception_handlers
 
 
 def test_normalize_uri_preserves_windows_drive() -> None:
@@ -3269,7 +3912,7 @@ def test_api_log_download_content_length_matches_body_when_stat_is_stale(
     full_path = write_eval_log(view_client.log_dir, fname)
     actual_size = Path(full_path).stat().st_size
 
-    async def stale_get_log_size(log_file: str) -> int:
+    async def stale_get_log_size(log_file: str, local: object = None) -> int:
         return actual_size + 1000
 
     monkeypatch.setattr(fastapi_server, "get_log_size", stale_get_log_size)
@@ -3378,7 +4021,7 @@ def test_api_log_download_returns_full_body_when_stat_is_stale_low(
     full_path = write_eval_log(view_client.log_dir, fname)
     actual_size = Path(full_path).stat().st_size
 
-    async def stale_get_log_size(log_file: str) -> int:
+    async def stale_get_log_size(log_file: str, local: object = None) -> int:
         return actual_size // 2
 
     monkeypatch.setattr(fastapi_server, "get_log_size", stale_get_log_size)

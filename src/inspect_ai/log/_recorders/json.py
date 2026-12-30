@@ -351,6 +351,18 @@ class JSONRecorder(FileRecorder):
     async def read_log_bytes(
         cls, log_bytes: IO[bytes], header_only: bool = False
     ) -> EvalLog:
+        if header_only and log_bytes.seekable():
+            # Stream the header as read_log does, stopping at the samples
+            # array rather than reading the whole log into memory. The
+            # header is parsed in two passes and the NaN/Inf fallback
+            # re-reads from the start, so a non-seekable stream takes the
+            # full read below.
+            try:
+                return _read_header_streaming_from(log_bytes, location="")
+            except (ValueError, IncompleteJSONError, UnexpectedSymbol) as ex:
+                if not is_ijson_nan_inf_error(ex):
+                    raise
+                log_bytes.seek(0)
         log = _parse_json_log(from_json(log_bytes.read()), header_only)
         # a stream has no location; don't keep one parsed from its content
         log.location = ""
@@ -386,8 +398,6 @@ class JSONRecorder(FileRecorder):
         ``fsync=False`` for a skippable snapshot (see
         ``write_local_snapshot``).
         """
-        from inspect_ai.log._file import eval_log_json
-
         if header_only:
             # header_only contract: do not let sample-level state from the
             # in-memory log reach disk. JSON has no in-place header swap, so
@@ -397,21 +407,12 @@ class JSONRecorder(FileRecorder):
             # header-only.
             log = await cls._merge_disk_samples_for_header_only(location, log)
 
-        # sort samples before writing as they can come in out of order
-        if log.samples:
-            sort_samples(log.samples)
-            # samples are written as they are, so a resolved sample's literal
-            # reference text must become attachments
-            samples = [escape_literal_refs(sample) for sample in log.samples]
-            if any(a is not b for a, b in zip(samples, log.samples)):
-                log = log.model_copy(update={"samples": samples})
-
         fs = filesystem(location)
         # Standard write
         # get log as bytes (serialized on the event loop: the pydantic
         # log object may be mutated by concurrent coroutines, whereas
         # the resulting bytes are immutable and safe to hand to a thread)
-        log_bytes = eval_log_json(log)
+        log_bytes = _json_log_bytes(log)
 
         if fs.is_s3():
             bucket, key = _s3_bucket_and_key(location)
@@ -467,6 +468,40 @@ class JSONRecorder(FileRecorder):
             },
             deep=False,
         )
+
+
+def _read_json_log_stream(stream: IO[bytes]) -> EvalLog:
+    """A whole ``.json`` log parsed from ``stream`` as the recorder parses it.
+
+    Unlike :func:`inspect_ai.log.read_eval_log`, this adds nothing at read
+    time: no sample-event resolution and no ``dataset.sample_ids`` filled
+    in from the samples. An edit that rewrites the file must not persist
+    those additions; the path-based header edit likewise grafts samples
+    read by the recorder itself.
+    """
+    log = _parse_json_log(from_json(stream.read()), header_only=False)
+    # a stream has no location; don't keep one parsed from its content
+    log.location = ""
+    return log
+
+
+def _json_log_bytes(log: EvalLog) -> bytes:
+    """The on-disk ``.json`` form of ``log``, as the recorder writes it.
+
+    Samples are sorted (in place, as they can arrive out of order) and a
+    resolved sample's literal reference text becomes attachments, since
+    samples are written as they are. Callers that replace a ``.json`` log
+    without going through the recorder — the viewer's rooted edit — use
+    this so the file they persist is the recorder's format, byte for byte.
+    """
+    from inspect_ai.log._file import eval_log_json
+
+    if log.samples:
+        sort_samples(log.samples)
+        samples = [escape_literal_refs(sample) for sample in log.samples]
+        if any(a is not b for a, b in zip(samples, log.samples)):
+            log = log.model_copy(update={"samples": samples})
+    return eval_log_json(log)
 
 
 def _validate_version(ver: int) -> None:
@@ -569,67 +604,69 @@ def _decimals_to_float(value: Any) -> Any:
 
 def _read_header_streaming(log_file: str) -> EvalLog:
     with file(log_file, "rb") as f:
-        # Do low-level parsing to get the version number and also
-        # detect the presence of results or error sections
-        version, last_header_field = _scan_header_keys(f)
+        return _read_header_streaming_from(f, location=log_file)
 
-        if version is None:
-            raise ValueError("Unable to read version of log format.")
 
-        _validate_version(version)
-        version = LOG_SCHEMA_VERSION
+def _read_header_streaming_from(f: IO[bytes], location: str) -> EvalLog:
+    # Do low-level parsing to get the version number and also
+    # detect the presence of results or error sections
+    version, last_header_field = _scan_header_keys(f)
 
-        # Rewind the file to the beginning to re-parse the contents of fields
+    if version is None:
+        raise ValueError("Unable to read version of log format.")
+
+    _validate_version(version)
+    version = LOG_SCHEMA_VERSION
+
+    # Rewind the file to the beginning to re-parse the contents of fields
+    f.seek(0)
+    try:
+        values = _read_header_values(f, last_header_field, use_float=True)
+    except (ValueError, IncompleteJSONError) as ex:
+        # ijson's C backend rejects numbers beyond int64 or a double when
+        # use_float=True. Without it, integers of any size parse exactly
+        # and other numbers parse as Decimal.
+        if not (is_ijson_int_overflow_error(ex) or is_ijson_float_overflow_error(ex)):
+            raise
         f.seek(0)
-        try:
-            values = _read_header_values(f, last_header_field, use_float=True)
-        except (ValueError, IncompleteJSONError) as ex:
-            # ijson's C backend rejects numbers beyond int64 or a double when
-            # use_float=True. Without it, integers of any size parse exactly
-            # and other numbers parse as Decimal.
-            if not (
-                is_ijson_int_overflow_error(ex) or is_ijson_float_overflow_error(ex)
-            ):
-                raise
-            f.seek(0)
-            values = _decimals_to_float(
-                _read_header_values(f, last_header_field, use_float=False)
-            )
+        values = _decimals_to_float(
+            _read_header_values(f, last_header_field, use_float=False)
+        )
 
-        invalidated = False
-        status: EvalStatus | None = None
-        eval: EvalSpec | None = None
-        plan: EvalPlan | None = None
-        results: EvalResults | None = None
-        stats: EvalStats | None = None
-        error: EvalError | None = None
-        log_updates: list[LogUpdate] | None = None
-        config_updates: list[ConfigUpdate] | None = None
-        total_samples: int | None = None
-        for k, v in values.items():
-            if k == "status":
-                assert v in get_args(EvalStatus)
-                status = v
-            elif k == "invalidated":
-                invalidated = v
-            elif k == "eval":
-                eval = EvalSpec.model_validate(v, context=get_deserializing_context())
-            elif k == "plan":
-                plan = EvalPlan.model_validate(v, context=get_deserializing_context())
-            elif k == "results":
-                results = EvalResults.model_validate(v)
-            elif k == "stats":
-                stats = EvalStats.model_validate(v)
-            elif k == "error":
-                error = EvalError.model_validate(v)
-            elif k == "log_updates":
-                log_updates = [LogUpdate.model_validate(u) for u in v]
-            elif k == "config_updates":
-                config_updates = [ConfigUpdate.model_validate(u) for u in v]
-            elif k == "total_samples":
-                if v is not None:
-                    assert isinstance(v, int), "'total_samples' must be an int or null"
-                total_samples = v
+    invalidated = False
+    status: EvalStatus | None = None
+    eval: EvalSpec | None = None
+    plan: EvalPlan | None = None
+    results: EvalResults | None = None
+    stats: EvalStats | None = None
+    error: EvalError | None = None
+    log_updates: list[LogUpdate] | None = None
+    config_updates: list[ConfigUpdate] | None = None
+    total_samples: int | None = None
+    for k, v in values.items():
+        if k == "status":
+            assert v in get_args(EvalStatus)
+            status = v
+        elif k == "invalidated":
+            invalidated = v
+        elif k == "eval":
+            eval = EvalSpec.model_validate(v, context=get_deserializing_context())
+        elif k == "plan":
+            plan = EvalPlan.model_validate(v, context=get_deserializing_context())
+        elif k == "results":
+            results = EvalResults.model_validate(v)
+        elif k == "stats":
+            stats = EvalStats.model_validate(v)
+        elif k == "error":
+            error = EvalError.model_validate(v)
+        elif k == "log_updates":
+            log_updates = [LogUpdate.model_validate(u) for u in v]
+        elif k == "config_updates":
+            config_updates = [ConfigUpdate.model_validate(u) for u in v]
+        elif k == "total_samples":
+            if v is not None:
+                assert isinstance(v, int), "'total_samples' must be an int or null"
+            total_samples = v
 
     assert status, "Must encounter a 'status'"
     assert eval, "Must encounter a 'eval'"
@@ -648,5 +685,5 @@ def _read_header_streaming(log_file: str) -> EvalLog:
         version=version,
         error=error,
         total_samples=total_samples,
-        location=log_file,
+        location=location,
     )

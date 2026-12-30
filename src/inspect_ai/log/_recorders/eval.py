@@ -636,11 +636,27 @@ def _replace_eval_header_in_place(zip_path: str, log: EvalLog) -> None:
     large `.eval` just to change the header isn't worth it. Callers that
     need atomicity should rewrite the whole file.
     """
+    # O_CREAT keeps ZipFile's append-mode creation of a missing file.
+    # O_BINARY keeps the zip bytes untranslated on Windows, where os.open
+    # otherwise opens in text mode (CRLF / Ctrl-Z translation).
+    fd = os.open(zip_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o666)
+    with os.fdopen(fd, "r+b") as stream:
+        _replace_eval_header_in_stream(stream, log)
+
+
+def _replace_eval_header_in_stream(stream: BinaryIO, log: EvalLog) -> None:
+    """Replace `header.json` in the `.eval` zip open as ``stream``.
+
+    As :func:`_replace_eval_header_in_place`, but the caller opened the
+    file — for example relative to a directory, following no link — and
+    keeps owning the stream, which is flushed but not closed.
+    """
     eval_header = _eval_log_header(log)
-    with ZipFile(zip_path, "a", **zipfile_compress_kwargs) as zf:
+    with ZipFile(stream, "a", **zipfile_compress_kwargs) as zf:
         zf.filelist = [i for i in zf.filelist if i.filename != HEADER_JSON]
         zf.NameToInfo.pop(HEADER_JSON, None)
         zf.writestr(HEADER_JSON, to_json_safe(eval_header, indent=None))
+    stream.flush()
 
 
 def _rewrite_eval_zip_with_new_header(zip_bytes: bytes, log: EvalLog) -> bytes:
