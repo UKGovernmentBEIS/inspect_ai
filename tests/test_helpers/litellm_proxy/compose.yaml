@@ -9,6 +9,6 @@
 # publishes the same digests there as on ghcr.io.
 services:
   litellm:
-    image: litellm/litellm:v1.113.5@sha256:929120feb76d45552a9514f1b22a30a18d1ba1fbd0518a70dae63be5dc956759
+    image: litellm/litellm:v1.115.0@sha256:985c86adab944dc7d8dc88ff8a1b8d325c221b196c965ab1747f29eb5a33fc07
   postgres:
     image: postgres:19@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e
