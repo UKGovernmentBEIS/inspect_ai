@@ -506,7 +506,10 @@ class AsyncZipReader:
         )
 
     async def read_member_fully(
-        self, member: str | ZipEntry, max_size: int | None = None
+        self,
+        member: str | ZipEntry,
+        max_size: int | None = None,
+        chunk_size: int | None = None,
     ) -> bytes:
         """Read a member's decompressed content fully into memory.
 
@@ -520,6 +523,9 @@ class AsyncZipReader:
                 declares is checked before anything is read, and decompression
                 stops once the output passes the limit (the declared size is
                 not trusted).
+            chunk_size: With `max_size`, the most compressed data to request
+                at once (defaults to the reader's chunk size). A larger value
+                reads a large member in fewer requests.
 
         Returns:
             Decompressed member content as bytes
@@ -535,7 +541,9 @@ class AsyncZipReader:
         if max_size is not None:
             if entry.uncompressed_size > max_size:
                 raise DecompressedSizeError(max_size)
-            data = await self._read_member_bounded(entry, max_size)
+            data = await self._read_member_bounded(
+                entry, max_size, chunk_size or self._chunk_size
+            )
             if self._verify_crc:
                 _check_crc(self._filename, entry, zlib.crc32(data))
             return data
@@ -574,7 +582,9 @@ class AsyncZipReader:
             _check_crc(self._filename, entry, zlib.crc32(data))
         return data
 
-    async def _read_member_bounded(self, entry: ZipEntry, max_size: int) -> bytes:
+    async def _read_member_bounded(
+        self, entry: ZipEntry, max_size: int, chunk_size: int
+    ) -> bytes:
         """Read a member, holding no more than a chunk of its compressed data.
 
         The compressed size comes from the archive, so the data is read in
@@ -592,7 +602,7 @@ class AsyncZipReader:
         buf = await self._filesystem.read_file_bytes_fully(
             self._filename,
             read_start,
-            read_start + 30 + padding + min(remaining, self._chunk_size),
+            read_start + 30 + padding + min(remaining, chunk_size),
         )
         _, _, _, _, _, _, _, _, _, name_len, extra_len = struct.unpack_from(
             "<4sHHHHHIIIHH", buf
@@ -612,7 +622,7 @@ class AsyncZipReader:
             chunk = await self._filesystem.read_file_bytes_fully(
                 self._filename,
                 position,
-                position + min(remaining, self._chunk_size),
+                position + min(remaining, chunk_size),
             )
             if not chunk:
                 # the file ends before the member does

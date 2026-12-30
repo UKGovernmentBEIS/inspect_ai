@@ -978,12 +978,16 @@ def _read_all_summaries(zip: ZipFile) -> list[EvalSampleSummary]:
     """
     names = set(zip.namelist())
     if SUMMARIES_JSON in names:
-        with zip.open(SUMMARIES_JSON, "r") as f:
-            return _dedupe_summaries(_parse_summaries(json.load(f), SUMMARIES_JSON))
+        return _dedupe_summaries(
+            _parse_summaries(
+                _read_summary_member_json_sync(zip, SUMMARIES_JSON), SUMMARIES_JSON
+            )
+        )
     summaries: list[EvalSampleSummary] = []
     for name in _sorted_journal_entries(names, _journal_summary_path()):
-        with zip.open(name, "r") as f:
-            summaries.extend(_parse_summaries(json.load(f), name))
+        summaries.extend(
+            _parse_summaries(_read_summary_member_json_sync(zip, name), name)
+        )
     return _dedupe_summaries(summaries)
 
 
@@ -2069,7 +2073,7 @@ async def _read_log(
     eval_log = await _read_header_async(reader, entry_names, location)
 
     if REDUCTIONS_JSON in entry_names:
-        data = await _read_member_json(reader, REDUCTIONS_JSON)
+        data = await _read_summary_member_json(reader, REDUCTIONS_JSON)
         reductions = [
             EvalSampleReductions.model_validate(
                 reduction, context=get_deserializing_context()
@@ -2115,15 +2119,14 @@ def _read_log_from_bytes(
     with ZipFile(log, mode="r") as zip:
         eval_log = _read_header(zip, location)
         if REDUCTIONS_JSON in zip.namelist():
-            with zip.open(REDUCTIONS_JSON, "r") as f:
-                reductions = [
-                    EvalSampleReductions.model_validate(
-                        reduction, context=get_deserializing_context()
-                    )
-                    for reduction in json.load(f)
-                ]
-                if eval_log.results is not None:
-                    eval_log.reductions = reductions
+            reductions = [
+                EvalSampleReductions.model_validate(
+                    reduction, context=get_deserializing_context()
+                )
+                for reduction in _read_summary_member_json_sync(zip, REDUCTIONS_JSON)
+            ]
+            if eval_log.results is not None:
+                eval_log.reductions = reductions
 
         samples_list: list[EvalSample] | None = None
         if not header_only:
@@ -2154,6 +2157,30 @@ async def _read_member_json(reader: AsyncZipReader, member: str | ZipEntry) -> A
 MAX_HEADER_SIZE_ENV = "INSPECT_EVAL_LOG_MAX_HEADER_SIZE"
 DEFAULT_MAX_HEADER_SIZE = 256 * 1024 * 1024
 
+MAX_SUMMARY_SIZE_ENV = "INSPECT_EVAL_LOG_MAX_SUMMARY_SIZE"
+DEFAULT_MAX_SUMMARY_SIZE = 1024 * 1024 * 1024
+
+
+# Summary members of a large log run to tens of MiB compressed. Reading them
+# in the reader's 1 MiB chunks would turn one request to remote storage into
+# dozens, so they are requested in larger pieces. A piece is still bounded:
+# an archive that overstates a member's compressed size gets no more than
+# this per request, and reading stops where the file ends.
+_SUMMARY_READ_CHUNK_SIZE = 64 * 1024 * 1024
+
+
+def _max_member_size(env: str, default: int) -> int:
+    value = os.environ.get(env)
+    if value is None or not value.strip():
+        return default
+    try:
+        size = int(value)
+    except ValueError:
+        size = 0
+    if size <= 0:
+        raise ValueError(f"{env} must be a positive number of bytes (got '{value}').")
+    return size
+
 
 def _max_header_size() -> int:
     """Largest decompressed size (in bytes) accepted for a log header member.
@@ -2162,18 +2189,19 @@ def _max_header_size() -> int:
     log could expand to exhaust memory when it is opened or listed. Real
     headers are far smaller than the default (a few KiB to a few MiB).
     """
-    value = os.environ.get(MAX_HEADER_SIZE_ENV)
-    if value is None or not value.strip():
-        return DEFAULT_MAX_HEADER_SIZE
-    try:
-        size = int(value)
-    except ValueError:
-        size = 0
-    if size <= 0:
-        raise ValueError(
-            f"{MAX_HEADER_SIZE_ENV} must be a positive number of bytes (got '{value}')."
-        )
-    return size
+    return _max_member_size(MAX_HEADER_SIZE_ENV, DEFAULT_MAX_HEADER_SIZE)
+
+
+def _max_summary_size() -> int:
+    """Largest decompressed size (in bytes) accepted for a per-sample index member.
+
+    `reductions.json`, `summaries.json` and each journal summary member are
+    read whole into memory, and a header-only read includes the reductions, so
+    without a limit a small crafted log could expand to exhaust memory when it
+    is opened or listed. They hold a row per sample (and, for reductions, per
+    scorer), so the default is larger than the header limit.
+    """
+    return _max_member_size(MAX_SUMMARY_SIZE_ENV, DEFAULT_MAX_SUMMARY_SIZE)
 
 
 def _header_too_large_error(member: str, max_size: int) -> ValueError:
@@ -2181,6 +2209,15 @@ def _header_too_large_error(member: str, max_size: int) -> ValueError:
         f"'{member}' in this log is larger than the {max_size:,} byte limit for "
         f"log headers, so the log was not read. If you trust this log, raise "
         f"the limit with the {MAX_HEADER_SIZE_ENV} environment variable (in bytes)."
+    )
+
+
+def _summary_too_large_error(member: str, max_size: int) -> ValueError:
+    return ValueError(
+        f"'{member}' in this log is larger than the {max_size:,} byte limit for "
+        f"log summaries and reductions, so the log was not read. If you trust "
+        f"this log, raise the limit with the {MAX_SUMMARY_SIZE_ENV} environment "
+        f"variable (in bytes)."
     )
 
 
@@ -2201,6 +2238,30 @@ def _read_header_member_json_sync(zip: ZipFile, member: str) -> Any:
         return json.loads(read_zip_member_bounded(zip, member, max_size))
     except DecompressedSizeError:
         raise _header_too_large_error(member, max_size) from None
+
+
+async def _read_summary_member_json(
+    reader: AsyncZipReader, member: str | ZipEntry
+) -> Any:
+    """Read `reductions.json`, `summaries.json` or a journal summary member."""
+    max_size = _max_summary_size()
+    try:
+        return json.loads(
+            await reader.read_member_fully(
+                member, max_size, chunk_size=_SUMMARY_READ_CHUNK_SIZE
+            )
+        )
+    except DecompressedSizeError:
+        name = member.filename if isinstance(member, ZipEntry) else member
+        raise _summary_too_large_error(name, max_size) from None
+
+
+def _read_summary_member_json_sync(zip: ZipFile, member: str) -> Any:
+    max_size = _max_summary_size()
+    try:
+        return json.loads(read_zip_member_bounded(zip, member, max_size))
+    except DecompressedSizeError:
+        raise _summary_too_large_error(member, max_size) from None
 
 
 async def _read_header_async(
@@ -2289,7 +2350,9 @@ JournalSummaryReader = Callable[
 async def _read_journal_summaries(
     reader: AsyncZipReader, path: str
 ) -> list[EvalSampleSummary]:
-    return _parse_summaries(await _read_member_json(reader, path), path.split("/")[-1])
+    return _parse_summaries(
+        await _read_summary_member_json(reader, path), path.split("/")[-1]
+    )
 
 
 async def _read_all_summaries_async(
@@ -2311,7 +2374,7 @@ async def _read_all_summaries_async(
         # both a requeued sample's rows
         return _dedupe_summaries(
             _parse_summaries(
-                await _read_member_json(reader, SUMMARIES_JSON), SUMMARIES_JSON
+                await _read_summary_member_json(reader, SUMMARIES_JSON), SUMMARIES_JSON
             )
         ), count
     else:

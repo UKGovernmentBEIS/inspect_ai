@@ -26,6 +26,7 @@ from inspect_ai.log._recorders.eval import (
     LogStart,
     _read_config_updates_async,
     _read_header_member_json,
+    _read_summary_member_json,
 )
 from inspect_ai.log._resolve import rebind_sample_timelines, resolve_sample_events_data
 
@@ -163,7 +164,7 @@ async def _read_journal_summaries(
     """
     # If consolidated summaries exist (shouldn't for crashed logs, but handle it)
     if SUMMARIES_JSON in entry_names:
-        return _parse_summaries(await _read_member_json(reader, SUMMARIES_JSON))
+        return _parse_summaries(await _read_summary_member_json(reader, SUMMARIES_JSON))
 
     # Read intermediate summary files
     summary_prefix = _journal_summary_path()
@@ -180,7 +181,9 @@ async def _read_journal_summaries(
     summary_files.sort()
     summaries: list[EvalSampleSummary] = []
     for _, path in summary_files:
-        summaries.extend(_parse_summaries(await _read_member_json(reader, path)))
+        summaries.extend(
+            _parse_summaries(await _read_summary_member_json(reader, path))
+        )
     return summaries
 
 
