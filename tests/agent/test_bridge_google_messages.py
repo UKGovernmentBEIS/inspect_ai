@@ -2979,7 +2979,7 @@ for _part in _GEMINI_IMAGE_SEARCH:
     ],
     ids=["search", "image search", "code", "unsigned code", "plot", "draft"],
 )
-async def test_a_replaced_captions_signature_goes_on_no_other_part(
+async def test_a_replaced_captions_signature_does_not_sign_geminis_next_part(
     after: list[types.Part], reader: str, before: list[types.Part], replaced: bool
 ) -> None:
     turn = [*before, _SIGNED_TEXT, *after]
