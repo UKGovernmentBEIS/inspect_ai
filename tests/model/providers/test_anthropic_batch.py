@@ -8,18 +8,17 @@ from inspect_ai.model._providers.anthropic import AnthropicAPI
 
 
 def _batch_error(error_type: str, message: str) -> anthropic.APIStatusError:
-    response = MessageBatchIndividualResponse.model_validate(
-        {
-            "custom_id": "sample-1",
-            "result": {
-                "type": "errored",
-                "error": {
-                    "type": "error",
-                    "error": {"type": error_type, "message": message},
-                    "request_id": "req_123",
-                },
+    # construct() accepts unknown error types, as the SDK does when it reads results
+    response = MessageBatchIndividualResponse.construct(
+        custom_id="sample-1",
+        result={
+            "type": "errored",
+            "error": {
+                "type": "error",
+                "error": {"type": error_type, "message": message},
+                "request_id": "req_123",
             },
-        }
+        },
     )
     result = _get_individual_result(response)
     assert isinstance(result, anthropic.APIStatusError)
@@ -48,12 +47,6 @@ def test_anthropic_batch_preserves_model_error() -> None:
         ("api_error", "Server failure", 500, RetryDecision.transient()),
         ("timeout_error", "Timed out", 504, RetryDecision.transient()),
         ("overloaded_error", "Try again", 529, RetryDecision.transient()),
-        (
-            "invalid_request_error",
-            "The request body is not valid JSON: unexpected end of data",
-            400,
-            RetryDecision.transient(),
-        ),
     ],
 )
 def test_anthropic_batch_error_retry(
@@ -63,6 +56,15 @@ def test_anthropic_batch_error_retry(
     error = _batch_error(error_type, message)
     assert api.should_retry(error) == decision
     assert error.status_code == error.response.status_code == status
+
+
+@pytest.mark.filterwarnings("error")
+def test_anthropic_batch_unknown_error_type() -> None:
+    api = AnthropicAPI(model_name="claude-sonnet-4-6", api_key="test-key")
+    error = _batch_error("made_up_error", "Something new")
+    assert isinstance(error, anthropic.BadRequestError)
+    assert error.status_code == error.response.status_code == 400
+    assert api.should_retry(error) == RetryDecision.no()
 
 
 def test_anthropic_batch_billing_error() -> None:

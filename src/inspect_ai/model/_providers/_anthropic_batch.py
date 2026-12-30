@@ -127,9 +127,9 @@ def _get_individual_result(
     elif individual_response.result.type == "errored":
         error = individual_response.result.error
         error_class, status = _BATCH_ERRORS.get(
-            error.error.type, (anthropic.APIStatusError, 500)
+            error.error.type, (anthropic.BadRequestError, 400)
         )
-        body = error.to_dict(mode="json")
+        body = error.to_dict(mode="json", warnings=False)
         return error_class(
             message=error.error.message,
             response=httpx2.Response(
