@@ -1147,14 +1147,20 @@ def _extract_model_parts(
             *_model_content(model_parts[capsule_idx:]).content,
         ], []
 
-    # the embedded reasoning is the first signed call's
+    # the embedded reasoning is the first signed call's. An unsigned call gets it
+    # only from a client that drops signatures
+    calls_signed = any(
+        isinstance(part, FunctionCallPart) and part.thought_signature
+        for part in model_parts
+    )
     call_reasoning: ContentReasoning | None = None
     for part_idx, part in enumerate(model_parts):
         if not isinstance(part, FunctionCallPart):
             continue
         signature = part.thought_signature
         if call_reasoning is None:
-            call_reasoning = _first_call_reasoning(signature, embedded_capsule)
+            capsule = embedded_capsule if signature or not calls_signed else None
+            call_reasoning = _first_call_reasoning(signature, capsule)
             signature = call_reasoning.reasoning if call_reasoning else None
         name = part.name or ""
         # the id the bridge handed over, which the scaffold sends back;
@@ -1407,6 +1413,12 @@ def gemini_response_from_output(
             case _:
                 assert_never(c)
     append_calls(len(calls))
+
+    if not has_calls and any(
+        "inlineData" in p and "thoughtSignature" in p for p in parts
+    ):
+        # each part has its own signature, so this is of a text a filter removed
+        working_reasoning_block = None
 
     # Embed reasoning as a <think> tag text part so it survives the CLI's history
     # reconstruction (which strips API-level thoughtSignature but preserves text).

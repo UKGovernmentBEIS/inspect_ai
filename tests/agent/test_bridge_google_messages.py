@@ -838,7 +838,7 @@ def _openrouter_gemini_signature() -> str:
 
 @pytest.mark.parametrize(
     "echo_mode",
-    ["wire", "sdk", "without_thought_signature", "without_think_tag"],
+    ["wire", "sdk", "calls_first", "without_thought_signature", "without_think_tag"],
 )
 def test_google_bridge_encodes_and_round_trips_openrouter_dotted_signature(
     echo_mode: str,
@@ -878,6 +878,8 @@ def test_google_bridge_encodes_and_round_trips_openrouter_dotted_signature(
     wire_parts = response["candidates"][0]["content"]["parts"]
     if echo_mode == "wire":
         echoed_parts = wire_parts
+    elif echo_mode == "calls_first":
+        echoed_parts = wire_parts[::-1]
     elif echo_mode == "sdk":
         echoed_parts = parsed_response.candidates[0].content.model_dump(
             mode="json", exclude_none=True
@@ -1879,7 +1881,7 @@ async def test_calls_are_signed_only_beside_an_image_gemini_gets(edit: str) -> N
     assert signatures == ([None] if edit == "remove image" else [_PLACEHOLDER] * 2)
 
 
-@pytest.mark.parametrize("reader", ["provider", "import", "bridge", "reply"])
+@pytest.mark.parametrize("reader", ["provider", "import", "bridge", "reply", "client"])
 @pytest.mark.parametrize("clear", ["all", "none", "last", "edit"])
 @pytest.mark.parametrize(
     "turn",
@@ -1895,18 +1897,29 @@ async def test_calls_a_filter_adds_beside_a_signed_image_borrow_no_signature(
     clear: Literal["all", "none", "last", "edit"],
     reader: str,
 ) -> None:
-    """Gemini rejects its latest turn if neither call is signed."""
+    """Gemini rejects its latest turn if neither call is signed.
+
+    A response filter adds them to the `reply`, or the `client` to its history.
+    """
     output = _gemini_output(*turn)
-    message = output.message if reader == "reply" else await _read_turn(reader, *turn)
+    bridged = reader in ("reply", "client")
+    message = output.message if bridged else await _read_turn(reader, *turn)
     assert isinstance(message.content, list)
     message.content = [c for c in message.content if not isinstance(c, ContentText)]
-    message.tool_calls = [
-        ToolCall(id=id, function="check", arguments={}) for id in ("added", "also")
-    ]
-    if reader == "reply":
+    ids = ("added", "also")
+    if reader != "client":
+        message.tool_calls = [
+            ToolCall(id=id, function="check", arguments={}) for id in ids
+        ]
+    if bridged:
         wire = gemini_response_from_output(output, "model", from_gemini=True)
+        content = wire["candidates"][0]["content"]
+        if reader == "client":
+            content["parts"] += [
+                {"functionCall": {"id": id, "name": "check", "args": {}}} for id in ids
+            ]
         *_, echoed = messages_from_google_contents(
-            [wire["candidates"][0]["content"]],
+            [content],
             None,
             handed=lambda _: frozenset({"check"}),
         )
@@ -2883,12 +2896,37 @@ async def test_a_removed_images_signature_goes_on_no_draft() -> None:
     assert replayed == [_DRAFT, _SIGNED_IMAGE]
 
 
-async def test_the_bridges_tag_beside_a_signed_image_is_not_text() -> None:
+@pytest.mark.parametrize("calls_first", [True, False])
+@pytest.mark.parametrize("keeps_image", [True, False])
+async def test_a_call_beside_an_image_gets_its_signature_from_the_tag(
+    keeps_image: bool, calls_first: bool
+) -> None:
+    """Some clients drop signatures, or build the history from text and calls."""
+    call = _call_with_id(signed=True)
+    output = _gemini_output(_SIGNED_IMAGE, call)
+    wire = gemini_response_from_output(output, "model", from_gemini=True)
+    content = wire["candidates"][0]["content"]
+    for part in content["parts"]:
+        part.pop("thoughtSignature", None)
+    if not keeps_image:
+        content["parts"] = [p for p in content["parts"] if "inlineData" not in p]
+    if calls_first:
+        content["parts"].reverse()
+    *rest, last = await _echoed_to_gemini(content)
+    assert last == call
+    assert rest == ([types.Part(inline_data=_PNG)] if keeps_image else [])
+
+
+async def test_a_call_a_client_adds_does_not_take_another_calls_signature() -> None:
     turn = [_SIGNED_IMAGE, _call_with_id(signed=True)]
     wire = gemini_response_from_output(_gemini_output(*turn), "model", from_gemini=True)
     content = wire["candidates"][0]["content"]
-    assert content["parts"][1]["text"].startswith("<think")
     assert await _echoed_to_gemini(content) == turn
+    added = _read_part("b.txt")
+    content["parts"].insert(0, added.model_dump(mode="json", exclude_none=True))
+    first, *rest = await _echoed_to_gemini(content)
+    assert first.function_call and first.thought_signature == _PLACEHOLDER
+    assert rest == turn
 
 
 @pytest.mark.parametrize("key", ["parametersJsonSchema", "parameters_json_schema"])
