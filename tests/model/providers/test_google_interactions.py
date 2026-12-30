@@ -15,7 +15,7 @@ from google.genai.errors import ContinuationInterruptedError
 from test_helpers.utils import skip_if_no_google, skip_if_no_vertex, skip_if_trio
 
 from inspect_ai import Task, eval
-from inspect_ai._util.content import ContentReasoning
+from inspect_ai._util.content import ContentReasoning, ContentText
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.dataset import Sample
 from inspect_ai.model import (
@@ -538,6 +538,110 @@ async def test_interactions_gemini_unary(
     assert transport.bodies[0] is not None
     assert transport.bodies[0]["store"] is False
     assert transport.requests[0].headers.get("x-irid")
+
+
+def _stateless_hop(
+    text: str, input_tokens: int, *, token: str | None = None, tool_tokens: int = 0
+) -> httpx.Response:
+    """A `store=False` unary hop, which the API returns without an id."""
+    hop = _make_interaction(
+        text=text,
+        status="requires_continuation" if token else "completed",
+        usage={
+            "total_input_tokens": input_tokens,
+            "total_output_tokens": 10,
+            "total_tool_use_tokens": tool_tokens,
+            "total_tokens": input_tokens + 10 + tool_tokens,
+        },
+    )
+    del hop["id"]
+    if token:
+        hop["continuation_token"] = token
+    return _json_response(hop)
+
+
+@skip_if_trio
+async def test_stateless_unary_continuation_merges_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+    transport = _StubTransport(
+        [
+            _stateless_hop("8,9,1", 100, token="t1"),
+            _stateless_hop("0,11,1", 110, token="t2"),
+            _stateless_hop("2,13", 120),
+        ]
+    )
+    _patch_default_async_client(monkeypatch, transport)
+
+    async with get_model(
+        "google/gemini-4-hydrogen", interactions_api=True, memoize=False
+    ) as model:
+        out = await model.generate("Count from 8 to 13")
+
+    assert len(transport.requests) == 3
+    assert out.completion == "8,9,10,11,12,13"
+    assert [c.text for c in out.message.content if isinstance(c, ContentText)] == [
+        "8,9,10,11,12,13"
+    ]
+    assert out.input_context_tokens == 100
+    assert out.usage is not None
+    assert out.usage.input_tokens == 330
+    assert out.usage.output_tokens == 30
+
+
+@skip_if_trio
+async def test_single_hop_unary_keeps_text_blocks_separate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+    steps = [
+        {"type": "model_output", "content": [{"type": "text", "text": text}]}
+        for text in ("first", "second")
+    ]
+    transport = _StubTransport(
+        [_json_response(_make_interaction(interaction_id="", steps=steps))]
+    )
+    _patch_default_async_client(monkeypatch, transport)
+
+    async with get_model(
+        "google/gemini-4-hydrogen", interactions_api=True, memoize=False
+    ) as model:
+        out = await model.generate("Hi")
+
+    assert [c.text for c in out.message.content if isinstance(c, ContentText)] == [
+        "first",
+        "second",
+    ]
+
+
+@skip_if_trio
+async def test_stateless_unary_continuation_refusal_reports_first_hop_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tool-use tokens summed across hops are not counted as input context."""
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
+    transport = _StubTransport(
+        [
+            _stateless_hop("a", 100, token="t1", tool_tokens=5),
+            _stateless_hop("b", 110, token="t2", tool_tokens=5),
+            _json_response(
+                {"error": {"code": "safety", "message": "Blocked on hop 3"}}, 400
+            ),
+        ]
+    )
+    _patch_default_async_client(monkeypatch, transport)
+
+    async with get_model(
+        "google/gemini-4-hydrogen", interactions_api=True, memoize=False
+    ) as model:
+        out = await model.generate("Hi")
+
+    assert len(transport.requests) == 3
+    assert out.stop_reason == "content_filter"
+    assert out.input_context_tokens == 100
+    assert out.usage is not None
+    assert out.usage.output_tokens == 20
 
 
 @skip_if_trio

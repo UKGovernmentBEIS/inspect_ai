@@ -913,6 +913,7 @@ def _collect_error_billing(
     partial_interaction: dict[str, Any] | None,
     accumulator: InteractionsStreamAccumulator | None,
     is_continuation: bool = False,
+    is_multi_hop: bool = False,
 ) -> _ErrorBillingContext:
     """Gather billed usage, input context tokens, and delivery state for error mapping."""
     err_usage = extract_error_usage(root_body)
@@ -952,7 +953,9 @@ def _collect_error_billing(
             else None
         )
         cont_ids = partial_interaction.get("continuation_ids")
-        is_multi_hop = isinstance(cont_ids, list) and len(cont_ids) > 1
+        is_multi_hop = is_multi_hop or (
+            isinstance(cont_ids, list) and len(cont_ids) > 1
+        )
         has_init = (
             partial_usage is not None
             and partial_usage.get("initial_input_tokens") is not None
@@ -1517,9 +1520,11 @@ async def generate_interactions(
             seen_redirect_post = False
             seen_2xx_post = True
             answered_post = True
-            if current_receiving() is not None and not use_stream:
+            if use_stream:
+                return
+            unary_hop_count += 1
+            if current_receiving() is not None:
                 raw_usage = await _extract_json_response_usage(response)
-                unary_hop_count += 1
                 has_usage = raw_usage is not None and usage_reported(
                     interactions_usage_to_model_usage(raw_usage)
                 )
@@ -1683,6 +1688,7 @@ async def generate_interactions(
                     partial_interaction=partial,
                     accumulator=stream_accumulator,
                     is_continuation=unwrapped.is_continuation,
+                    is_multi_hop=unary_hop_count > 1,
                 )
                 partial_model = (
                     partial.get("model")
@@ -1767,6 +1773,9 @@ async def generate_interactions(
                 resp_hook_list.remove(_after_leg_hook)
 
         serialized_response = serialize_interactions_obj(raw_response)
+        # Stateless unary hops have no ids, so `continuation_ids` cannot show
+        # that the SDK merged several of them.
+        is_continued = stream_continued or unary_hop_count > 1
 
         try:
             failed_output = _check_failed_interaction(
@@ -1775,7 +1784,7 @@ async def generate_interactions(
                 first_hop_input_tokens=first_hop_input_tokens,
                 computer_use=has_computer_use,
                 tools=tools,
-                is_continued=stream_continued,
+                is_continued=is_continued,
                 delivered=stream_delivered,
                 normalized=True,
             )
@@ -1808,7 +1817,7 @@ async def generate_interactions(
             is_stored=was_stored,
             prior_messages=input,
             chain_scope=chain_scope,
-            is_continued=stream_continued,
+            is_continued=is_continued,
             _normalized=True,
         )
         return output, model_call
