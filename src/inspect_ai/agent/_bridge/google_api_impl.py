@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import replace
 from logging import getLogger
@@ -1310,14 +1310,20 @@ def gemini_response_from_output(
     Thoughts are left out. So is content with no Gemini form, with a warning.
     """
     parts: list[dict[str, Any]] = []
-    calls = list(output.message.tool_calls or [])
+    calls = output.message.tool_calls or []
     has_calls = bool(calls)
     working_reasoning_block = gemini_first_call_signature(output.message)
     # without a call, the reasoning goes before the content it came with
     reasoning_pos = 0
 
-    def append_calls(count: int) -> None:
-        for tc in calls[:count]:
+    calls_sent = 0
+    call_positions: dict[str | None, deque[int]] = defaultdict(deque)
+    for position, tc in enumerate(calls):
+        call_positions[tc.id].append(position)
+
+    def append_calls(end: int) -> None:
+        nonlocal calls_sent
+        for tc in calls[calls_sent:end]:
             if tc.function == "computer":
                 name, args = gemini_action_from_tool_call(tc)
             else:
@@ -1330,7 +1336,7 @@ def gemini_response_from_output(
             if anchor is not None and gemini_anchor_fits(anchor, tc):
                 part["thoughtSignature"] = _encode_thought_signature(anchor.reasoning)
             parts.append(part)
-        del calls[:count]
+        calls_sent = end
 
     contents: Sequence[Content] = (
         [ContentText(text=output.message.content)]
@@ -1369,16 +1375,14 @@ def gemini_response_from_output(
                     parts.append(text_part)
             case ContentReasoning():
                 call_id = gemini_anchor_call_id(c)
-                call_index = (
-                    next((i for i, tc in enumerate(calls) if tc.id == call_id), None)
-                    if call_id is not None
-                    else None
-                )
+                positions = call_positions[call_id]
+                while positions and positions[0] < calls_sent:
+                    positions.popleft()
                 following = contents[i + 1] if i + 1 < len(contents) else None
-                if call_index is not None:
+                if positions:
                     # the call goes where the model made it, after any that a
                     # filter put before it
-                    append_calls(call_index + 1)
+                    append_calls(positions[0] + 1)
                 elif not c.redacted or not c.reasoning or call_id is not None:
                     pass
                 elif is_media_signature(c) or (

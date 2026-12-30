@@ -2185,22 +2185,49 @@ async def test_audio_gemini_sent_unsigned_stays_unsigned() -> None:
     assert audio.thought_signature is None
 
 
-@pytest.mark.parametrize(
-    "signature,sent", [("c2ln", b"sig"), ("", b"skip_thought_signature_validator")]
-)
-async def test_an_image_from_an_old_log_keeps_its_signature(
-    signature: str, sent: bytes
-) -> None:
+async def test_an_image_from_an_old_log_keeps_its_signature() -> None:
     message = ChatMessageAssistant(
         content=[
-            ContentReasoning(reasoning=signature, redacted=True),
+            ContentReasoning(reasoning="c2ln", redacted=True),
             ContentImage(image="data:image/png;base64,AAAA"),
             ContentText(text="Drawn."),
         ]
     )
     [image, text] = (await google_content(MagicMock(), message)).parts or []
-    assert image.inline_data and image.thought_signature == sent
+    assert image.thought_signature == b"sig"
     assert text == types.Part(text="Drawn.")
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        ContentImage(image="data:image/png;base64,AAAA"),
+        ContentText(text="Hi"),
+        ContentText(text=""),
+    ],
+    ids=["image", "text", "empty text"],
+)
+async def test_a_signature_that_a_filter_empties_is_as_one_it_removes(
+    after: Content,
+) -> None:
+    emptied = ContentReasoning(reasoning="", redacted=True)
+    sent = [
+        (await google_content(MagicMock(), ChatMessageAssistant(content=turn))).parts
+        for turn in ([emptied, after], [after])
+    ]
+    assert sent[0] == sent[1]
+
+
+async def test_a_call_without_an_anchor_follows_a_later_one_with_an_anchor() -> None:
+    message = _gemini_output(_call_with_id(signed=True)).message
+    [anchored] = message.tool_calls or []
+    added = ToolCall(id="added", function="read_file", arguments={})
+    message.tool_calls = [added, anchored]
+    parts = (await google_content(MagicMock(), message)).parts or []
+    assert [p.function_call and p.function_call.id for p in parts] == [
+        "call-1",
+        "added",
+    ]
 
 
 async def test_a_turn_that_another_provider_does_not_get_counts_no_tokens(
@@ -2263,8 +2290,8 @@ async def test_media_only_gemini_takes_is_not_validated_for_others(
 
 @pytest.mark.parametrize("use", ["generate", "count_tokens"])
 @pytest.mark.parametrize("mime_type", ["image/png", "audio/wav", "application/pdf"])
-async def test_gemini_rejects_a_signed_file_reference_before_a_request(
-    mime_type: str, use: str
+async def test_a_signed_file_reference_for_gemini_raises_before_a_request(
+    mime_type: str, use: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from inspect_ai.model import get_model, messages_from_google
     from inspect_ai.util import UnresolvedMediaError
@@ -2275,6 +2302,11 @@ async def test_gemini_rejects_a_signed_file_reference_before_a_request(
         [types.Content(role="model", parts=[part, types.Part(text="Hi")])]
     )
     model = get_model(_GEMINI, api_key="unused", memoize=False)
+
+    async def request(*_: object, **__: object) -> None:
+        raise AssertionError("sent a request")
+
+    monkeypatch.setattr(model.api, use, request)
     with pytest.raises(UnresolvedMediaError, match="materialize_media"):
         if use == "generate":
             await model.generate(imported)
@@ -2970,8 +3002,11 @@ async def test_an_image_that_replaces_an_unsigned_one_has_the_placeholder(
     assert parts == [*turn[:2], *replaced, *turn[3:]]
 
 
+@pytest.mark.parametrize("order", ["same", "reversed", "swapped pairs"])
 @pytest.mark.parametrize("reader", ["replay", "reply"])
-async def test_placing_many_calls_beside_an_image_is_linear(reader: str) -> None:
+async def test_placing_many_calls_beside_an_image_is_linear(
+    reader: str, order: str
+) -> None:
     """The bridge places calls on the event loop all samples share."""
     reads = 0
 
@@ -2988,10 +3023,15 @@ async def test_placing_many_calls_beside_an_image_is_linear(reader: str) -> None
             assert call.function_call
             call.function_call.id = f"call-{i}"
         output = _gemini_output(_SIGNED_IMAGE, *calls)
-        output.message.tool_calls = [
+        tool_calls: list[ToolCall] = [
             CountedCall(id=call.id, function=call.function, arguments=call.arguments)
             for call in output.message.tool_calls or []
         ]
+        if order == "reversed":
+            tool_calls.reverse()
+        elif order == "swapped pairs":
+            tool_calls = [tool_calls[i ^ 1] for i in range(n)]
+        output.message.tool_calls = tool_calls
         reads = 0
         if reader == "reply":
             response = gemini_response_from_output(output, "model", from_gemini=True)
@@ -3068,7 +3108,14 @@ async def test_a_replaced_captions_signature_does_not_sign_geminis_next_part(
     assert parts == [*before, *(added if replaced else []), *after]
 
 
-@pytest.mark.parametrize("edit", [{"reasoning": ""}, {"redacted": False}])
+@pytest.mark.parametrize(
+    "edit",
+    [
+        {"reasoning": ""},
+        {"redacted": False},
+        {"internal": {"gemini_media_signature": ["not a hash"]}},
+    ],
+)
 async def test_an_image_whose_signature_a_filter_spoils_is_as_one_without(
     edit: dict[str, Any],
 ) -> None:

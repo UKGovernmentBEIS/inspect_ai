@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import ssl
+from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from copy import copy
@@ -2357,10 +2358,13 @@ async def content(
         if (derived := gemini_anchors_with_functions(message)) is not None:
             message = message.model_copy(update={"content": derived})
         content_parts: list[Part] = []
-        # the calls not sent yet. Calls can share an id: an anchor takes the next
-        # call under its id, and one naming an id several calls or anchors share
+        # by object, as calls can share an id: an anchor takes the next call
+        # under its id, and one naming an id several calls or anchors share
         # gives it no signature, as the signatures can't be told apart by call
-        tool_calls = list(message.tool_calls or [])
+        emitted_tool_calls: set[int] = set()
+        calls_by_id: dict[str, deque[ToolCall]] = defaultdict(deque)
+        for tool_call in message.tool_calls or []:
+            calls_by_id[tool_call.id].append(tool_call)
         shared_ids = gemini_shared_call_ids(message)
         sent_calls = gemini_computer_calls(message)
 
@@ -2437,23 +2441,17 @@ async def content(
                                 else None
                             )
                             if isinstance(function_call_id, str):
-                                call_index, tool_call = next(
-                                    (
-                                        (i, tool_call)
-                                        for i, tool_call in enumerate(tool_calls)
-                                        if tool_call.id == function_call_id
-                                    ),
-                                    (0, None),
-                                )
+                                calls = calls_by_id[function_call_id]
                                 # an anchor's signature and position are its
                                 # call's: with no call to its function under
                                 # its id, they go on no part, and no signature
                                 # before it is pending
-                                if tool_call is None or not gemini_anchor_fits(
-                                    content, tool_call
+                                if not calls or not gemini_anchor_fits(
+                                    content, calls[0]
                                 ):
                                     working_reasoning_block = None
                                     continue
+                                tool_call = calls.popleft()
                                 part = part_from_tool_call(tool_call)
                                 if content.reasoning and tool_call.id not in shared_ids:
                                     apply_reasoning_signature(part, content)
@@ -2465,7 +2463,7 @@ async def content(
                                 # "Tool type of function_call part does not
                                 # match with tool call context").
                                 content_parts.append(part)
-                                del tool_calls[call_index]
+                                emitted_tool_calls.add(id(tool_call))
                                 working_reasoning_block = None
                                 continue
                             # a filter can empty a signature, which leaves none
@@ -2547,7 +2545,7 @@ async def content(
             _sign_text_before_signed_image(content_parts)
 
         # Now handle tool calls
-        if tool_calls:
+        if message.tool_calls is not None:
             # New captures anchor every function_call by id in the content list,
             # so this loop is a fallback path for tool_calls that did NOT get
             # an anchor — typically legacy eval logs from before
@@ -2557,7 +2555,10 @@ async def content(
             # If a working_reasoning_block is in flight (visible thought-text
             # consolidation), its signature goes on the first call; the rest
             # stay unsigned, as Gemini sends parallel calls.
-            for tool_call in tool_calls:
+            for tool_call in message.tool_calls:
+                if id(tool_call) in emitted_tool_calls:
+                    continue
+
                 part = part_from_tool_call(tool_call)
 
                 # handle reasoning block if available
