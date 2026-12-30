@@ -2523,12 +2523,12 @@ async def test_cross_format_seed_reads_only_selected_bodies_in_batches(
     original_read = AsyncZipReader.read_member_fully
     original_log = recorder.log_sample
 
-    async def read_member(reader: AsyncZipReader, name: str) -> bytes:
+    async def read_member(reader: AsyncZipReader, name: str, *args: Any) -> bytes:
         nonlocal max_ahead
         if name.startswith("samples/"):
             read_ids.append(int(name.split("/")[1].split("_epoch_")[0]))
             max_ahead = max(max_ahead, len(read_ids) - logged)
-        return await original_read(reader, name)
+        return await original_read(reader, name, *args)
 
     async def log_sample(
         eval: EvalSpec, sample: EvalSample, *, write_through: bool = False

@@ -2247,9 +2247,7 @@ async def _read_summary_member_json(
     max_size = _max_summary_size()
     try:
         return json.loads(
-            await reader.read_member_fully(
-                member, max_size, chunk_size=_SUMMARY_READ_CHUNK_SIZE
-            )
+            await reader.read_member_fully(member, max_size, _SUMMARY_READ_CHUNK_SIZE)
         )
     except DecompressedSizeError:
         name = member.filename if isinstance(member, ZipEntry) else member
