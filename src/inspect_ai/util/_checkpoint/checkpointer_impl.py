@@ -305,7 +305,7 @@ class _EnteredCheckpointer:
         self._config = config
         self._sample_checkpoints_dir = hydration.sample_checkpoints_dir
         self._sample_staging_dir = hydration.sample_staging_dir
-        # Overlapping fires can reuse an ID or prune packs queued for upload.
+        # Prevent pruning packs queued for upload by another checkpoint.
         self._checkpoint_lock = (
             anyio.Lock()
             if self._sample_staging_dir is not None

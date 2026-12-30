@@ -130,6 +130,7 @@ async def _prune_uploaded_packs(staging: Directory, uploaded: set[str]) -> None:
             logger.debug(
                 "Keeping staged packs for %s: cannot classify indexes",
                 repo,
+                exc_info=True,
             )
             continue
 

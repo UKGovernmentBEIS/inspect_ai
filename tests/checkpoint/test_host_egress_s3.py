@@ -284,7 +284,7 @@ async def test_prune_only_confirmed_data(
     assert {p.name for p in host.glob("data/*/*")} == {key * 64 for key in "bcde"}
 
 
-async def test_prune_overlapping_checkpoints(tmp_path: Path, mock_s3: None) -> None:
+async def test_overlapping_remote_checkpoint_ids(tmp_path: Path, mock_s3: None) -> None:
     started = anyio.Event()
     release = anyio.Event()
     manual_done = anyio.Event()
