@@ -36,7 +36,6 @@ from inspect_ai._util.content import (
     Content,
     ContentAudio,
     ContentData,
-    ContentDocument,
     ContentImage,
     ContentReasoning,
     ContentText,
@@ -57,6 +56,7 @@ from inspect_ai.model._chat_message import (
     ChatMessageUser,
 )
 from inspect_ai.model._google_parts import (
+    is_gemini_thought,
     without_gemini_only_content,
     without_reasoning,
 )
@@ -2255,63 +2255,75 @@ async def test_an_imported_draft_image_goes_only_to_gemini() -> None:
     assert without_gemini_only_content(imported) == []
 
 
-@pytest.mark.parametrize("use", ["count_tokens", "compact"])
-async def test_media_only_gemini_takes_is_not_validated_for_others(
-    use: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("use", ["generate", "count_tokens", "compact"])
+@pytest.mark.parametrize("model_name", ["google/gemini-3-pro-image", "mockllm/model"])
+@pytest.mark.parametrize("role", ["model", "user"])
+@pytest.mark.parametrize("thought", [None, True])
+@pytest.mark.parametrize("mime_type", ["image/png", "audio/wav", "application/pdf"])
+async def test_an_imported_signed_file_reference_is_left_out(
+    mime_type: str,
+    thought: bool | None,
+    role: str,
+    model_name: str,
+    use: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Generation leaves out a signed file reference before it checks media."""
+    """Inspect can't send a reference, so keeping it would fail the next request."""
     from inspect_ai.model import get_model, messages_from_google
 
-    file = types.FileData(mime_type="image/png", file_uri="gs://bucket/a.png")
-    part = types.Part(file_data=file, thought_signature=b"image")
+    file = types.FileData(mime_type=mime_type, file_uri="gs://bucket/a")
+    part = types.Part(file_data=file, thought=thought, thought_signature=b"file")
     imported = await messages_from_google(
-        [types.Content(role="model", parts=[part, types.Part(text="Hi")])]
+        [types.Content(role=role, parts=[part, types.Part(text="Hi")])]
     )
-    model = get_model("anthropic/claude-opus-5-6", api_key="unused", memoize=False)
+    assert "Skipping a signed file_data reference" in caplog.text
+    [message] = imported
+    assert message.content == [ContentText(text="Hi")]
+
+    model = get_model(model_name, api_key="unused", memoize=False)
     received: list[list[ChatMessage]] = []
 
-    async def count_tokens(input: list[ChatMessage], *_: object) -> int:
-        received.append(input)
-        return 1
+    async def request(input: list[ChatMessage], *_: object, **__: object) -> Any:
+        received.append(list(input))
+        if use == "generate":
+            return ModelOutput.from_content("model", "ok")
+        return 1 if use == "count_tokens" else (input, None)
 
-    async def compact(input: list[ChatMessage], *_: object) -> Any:
-        received.append(input)
-        return input, None
-
-    monkeypatch.setattr(model.api, "count_tokens", count_tokens)
-    monkeypatch.setattr(model.api, "compact", compact)
-    if use == "count_tokens":
+    monkeypatch.setattr(model.api, use, request)
+    monkeypatch.setattr(model.api, "_native_compaction_available", lambda: True)
+    if use == "generate":
+        await model.generate(imported)
+    elif use == "count_tokens":
         await model.count_tokens(imported)
     else:
         await model.compact(imported, [])
-    [[message]] = received
-    assert message.text == "Hi"
+    assert [m.text for m in received[0]] == ["Hi"]
 
 
-@pytest.mark.parametrize("use", ["generate", "count_tokens"])
-@pytest.mark.parametrize("mime_type", ["image/png", "audio/wav", "application/pdf"])
-async def test_a_signed_file_reference_for_gemini_raises_before_a_request(
-    mime_type: str, use: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from inspect_ai.model import get_model, messages_from_google
-    from inspect_ai.util import UnresolvedMediaError
+async def test_a_users_turn_gets_no_reasoning_from_the_models_parts() -> None:
+    """A user can send Gemini's own parts back, such as an image to edit."""
+    from inspect_ai.model import messages_from_google
 
-    file = types.FileData(mime_type=mime_type, file_uri="gs://bucket/a")
-    part = types.Part(file_data=file, thought_signature=b"image")
-    imported = await messages_from_google(
-        [types.Content(role="model", parts=[part, types.Part(text="Hi")])]
+    parts = [
+        _THOUGHT,
+        _SIGNED_TEXT,
+        _SIGNED_IMAGE,
+        _DRAFT,
+        types.Part(text="Edit it"),
+    ]
+    [message] = await messages_from_google([types.Content(role="user", parts=parts)])
+    assert isinstance(message, ChatMessageUser)
+    assert not any(
+        is_gemini_thought(c) for c in message.content if not isinstance(c, str)
     )
-    model = get_model(_GEMINI, api_key="unused", memoize=False)
-
-    async def request(*_: object, **__: object) -> None:
-        raise AssertionError("sent a request")
-
-    monkeypatch.setattr(model.api, use, request)
-    with pytest.raises(UnresolvedMediaError, match="materialize_media"):
-        if use == "generate":
-            await model.generate(imported)
-        else:
-            await model.count_tokens(imported)
+    image = types.Part(inline_data=_PNG)
+    assert (await google_content(MagicMock(), message)).parts == [
+        types.Part(text="Here:"),
+        image,
+        image,
+        types.Part(text="Edit it"),
+    ]
 
 
 _THOUGHT = types.Part(text="Drawing.", thought=True)
@@ -2564,21 +2576,122 @@ async def test_a_removed_texts_signature_is_not_joined_to_another_text() -> None
     assert await _echoed_to_gemini(echoed) == [_SIGNED_IMAGE, _SIGNED_TEXT]
 
 
+@pytest.mark.parametrize("cached", [False, True])
+async def test_a_hook_can_add_a_gemini_turn_to_another_providers_request(
+    cached: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The provider and the cache get what they get if the caller adds the turn."""
+    from inspect_ai.hooks import _hooks
+    from inspect_ai.model import get_model, messages_from_google
+
+    monkeypatch.setenv("INSPECT_CACHE_DIR", str(tmp_path))
+    turn = types.Content(
+        role="model", parts=[_SIGNED_TEXT, _SIGNED_IMAGE, *_GEMINI_SEARCH]
+    )
+    imported = await messages_from_google([turn])
+    user = ChatMessageUser(content="Go.")
+
+    async def add_turn(*, input: list[ChatMessage], **_: object) -> None:
+        if len(input) == 1:
+            input[:0] = imported
+
+    received: list[list[ChatMessage]] = []
+
+    async def generate(input: list[ChatMessage], **_: object) -> ModelOutput:
+        received.append(list(input))
+        return ModelOutput.from_content("model", "ok")
+
+    model = get_model("mockllm/model", memoize=False)
+    monkeypatch.setattr(model.api, "generate", generate)
+    await model.generate([*imported, user], cache=cached)
+    monkeypatch.setattr(_hooks, "emit_before_model_generate", add_turn)
+    output = await model.generate([user], cache=cached)
+    if cached:
+        assert len(received) == 1 and output.completion == "ok"
+    else:
+        direct, hooked = received
+        assert [m.content for m in hooked] == [m.content for m in direct]
+        assert hooked[0].content == [ContentText(text="Here:")]
+
+
+@pytest.mark.parametrize("reader", ["import", "bridge"])
+async def test_an_unsigned_calls_place_is_not_the_last_reasoning(reader: str) -> None:
+    """`last` keeps the reasoning of the last turn that has some."""
+    from inspect_ai.model import GenerateConfig, get_model, messages_from_google
+
+    result = types.Part(
+        function_response=types.FunctionResponse(
+            name="read_file", response={"output": "ok"}
+        )
+    )
+    turns = [
+        types.Content(role="user", parts=[types.Part(text="Go.")]),
+        types.Content(role="model", parts=[_THOUGHT, _read_part("a.txt", signed=True)]),
+        types.Content(role="user", parts=[result]),
+        types.Content(role="model", parts=[*_GEMINI_SEARCH, _read_part("b.txt")]),
+        types.Content(role="user", parts=[result]),
+    ]
+    history = (
+        await messages_from_google(turns)
+        if reader == "import"
+        else messages_from_google_contents(
+            [turn.model_dump(mode="json", exclude_none=True) for turn in turns], None
+        )
+    )
+    model = get_model(_GEMINI, api_key="unused", memoize=False)
+    config = GenerateConfig(reasoning_history="last")
+    prepared = await model._prepare_input(history, [], None, config)
+    assert [m.content for m in prepared.input] == [m.content for m in history]
+
+
+async def test_an_unsigned_calls_place_goes_to_no_other_provider() -> None:
+    from inspect_ai.model import GenerateConfig, get_model
+
+    message = _gemini_output(_read_part()).message
+    assert [type(c) for c in message.content] == [ContentReasoning]
+    model = get_model("mockllm/model", memoize=False)
+    config = GenerateConfig(reasoning_history="last")
+    prepared = await model._prepare_input([message], [], None, config)
+    assert prepared.input[0].content == []
+
+
 @pytest.mark.parametrize("client", ["sdk", "cli"])
 @pytest.mark.parametrize("label_at", [0, 1], ids=["first", "before the image"])
+@pytest.mark.parametrize(
+    "before",
+    [[], [_call_with_id(signed=True)], _GEMINI_SEARCH, [_CODE, _CODE_RESULT]],
+    ids=["", "call", "search", "code"],
+)
 async def test_gemini_takes_an_image_reply_a_filter_adds_text_to(
-    label_at: int, client: str
+    before: list[types.Part], label_at: int, client: str
 ) -> None:
-    """Gemini rejects the turn if the image or the text before it is unsigned."""
-    output = _gemini_output(_SIGNED_IMAGE)
+    """Gemini rejects the turn if the image or the first text before it is unsigned."""
+    output = _gemini_output(*before, _SIGNED_IMAGE)
     assert isinstance(output.message.content, list)
+    label_at += len(output.message.content) - 2
     output.message.content.insert(label_at, ContentText(text=_LITERAL_TAG))
     wire = gemini_response_from_output(output, "model", from_gemini=True)
     content = wire["candidates"][0]["content"]
     if client == "cli":
         content = _gemini_cli_merged(content)
     label = types.Part(text=_LITERAL_TAG, thought_signature=_PLACEHOLDER)
-    assert await _echoed_to_gemini(content) == [label, _SIGNED_IMAGE]
+    assert await _echoed_to_gemini(content) == [*before, label, _SIGNED_IMAGE]
+
+
+@pytest.mark.parametrize(
+    "turn,signature",
+    [
+        ([_SIGNED_IMAGE, types.Part(text="Hi")], None),
+        ([_SIGNED_IMAGE, types.Part(text="Hi"), _SIGNED_IMAGE], _PLACEHOLDER),
+        ([types.Part(text="Hi"), types.Part(inline_data=_PNG)], None),
+    ],
+    ids=["after", "between", "before an unsigned image"],
+)
+async def test_only_text_before_a_signed_image_has_the_placeholder(
+    turn: list[types.Part], signature: bytes | None
+) -> None:
+    parts = (await google_content(MagicMock(), _gemini_output(*turn).message)).parts
+    assert [p.thought_signature for p in parts or [] if p.text] == [signature]
 
 
 def test_a_signed_image_is_not_sent_if_a_filter_removes_its_signature() -> None:
@@ -2692,9 +2805,8 @@ def test_the_replys_text_has_a_signed_caption_that_starts_with_a_tag() -> None:
 
 
 @pytest.mark.parametrize("clear", ["all", "none"])
-@pytest.mark.parametrize("media", ["audio", "file"])
-async def test_signed_media_keeps_its_signature_on_replay(
-    media: str, clear: Literal["all", "none"], monkeypatch: pytest.MonkeyPatch
+async def test_signed_audio_keeps_its_signature_on_replay(
+    clear: Literal["all", "none"], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from inspect_ai.model import GenerateConfig, get_model, messages_from_google
     from inspect_ai.model._providers import google
@@ -2704,27 +2816,15 @@ async def test_signed_media_keeps_its_signature_on_replay(
 
     monkeypatch.setattr(google, "file_for_content", uploaded)
     wav = types.Blob(mime_type="audio/wav", data=b"RIFF")
-    file = types.FileData(mime_type="image/png", file_uri="https://example.com/a.png")
-    part = (
-        types.Part(inline_data=wav, thought_signature=b"media")
-        if media == "audio"
-        else types.Part(file_data=file, thought_signature=b"media")
-    )
+    part = types.Part(inline_data=wav, thought_signature=b"media")
     turn = types.Content(role="model", parts=[_SIGNED_TEXT, part])
     messages = await messages_from_google([turn])
-    if media == "file":
-        # the provider can send only the file's data, which has another hash
-        assert isinstance(messages[0].content, list)
-        document = messages[0].content[-1]
-        assert isinstance(document, ContentDocument)
-        document.document = "data:image/png;base64,AAAA"
     model = get_model(_GEMINI, api_key="unused", memoize=False)
     config = GenerateConfig(reasoning_history=clear)
     prepared = await model._prepare_input(messages, [], None, config)
     [replayed] = [m for m in prepared.input if isinstance(m, ChatMessageAssistant)]
     parts = (await google_content(MagicMock(), replayed)).parts or []
-    signature = b"media" if media == "audio" else _PLACEHOLDER
-    assert [p.thought_signature for p in parts] == [b"text", signature]
+    assert [p.thought_signature for p in parts] == [b"text", b"media"]
 
 
 async def test_a_removed_images_signature_goes_on_no_draft() -> None:

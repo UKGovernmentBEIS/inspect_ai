@@ -233,7 +233,7 @@ def google_part(part: "Part | Mapping[str, Any]") -> GooglePart:
         )
     if (file := _object(part, "file_data")) is not None:
         return FileMediaPart(
-            thought_signature=content_signature,
+            thought_signature=signature,
             mime_type=_string(file, "mime_type") or "",
             uri=_string(file, "file_uri") or "",
         )
@@ -449,6 +449,15 @@ def is_reasoning(content: Content) -> bool:
     return isinstance(content, ContentReasoning) or is_gemini_thought(content)
 
 
+def is_call_position(content: Content) -> bool:
+    """Whether the content only marks where Gemini made an unsigned call."""
+    return (
+        isinstance(content, ContentReasoning)
+        and gemini_anchor_call_id(content) is not None
+        and not content.reasoning
+    )
+
+
 def without_reasoning(turn: Sequence[Content]) -> list[Content]:
     """The turn without its reasoning, except what Gemini needs back.
 
@@ -636,8 +645,8 @@ def parts_to_inspect_content(
 
     Args:
         parts: The turn's parts.
-        allow_file_data: Convert `file_data` references. Inspect can't replay
-            them, so they are otherwise skipped with a warning.
+        allow_file_data: Convert `file_data` references without a signature.
+            Inspect can't replay a reference, so others are skipped with a warning.
         computer_use: Read Gemini computer actions as calls to `computer`.
     """
     content: list[Content] = []
@@ -675,6 +684,8 @@ def parts_to_inspect_content(
             case InlineMediaPart() | FileMediaPart():
                 if isinstance(part, FileMediaPart) and not allow_file_data:
                     logger.warning("Skipping file_data content in a Gemini response.")
+                elif isinstance(part, FileMediaPart) and part.thought_signature:
+                    logger.warning("Skipping a signed file_data reference.")
                 elif (media := media_content(part)) is not None:
                     if part.thought_signature:
                         # Gemini rejects its image without it, so compaction keeps it

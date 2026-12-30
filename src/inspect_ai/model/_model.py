@@ -175,7 +175,12 @@ from ._generate_config import (
     refuse_batch_transient_retries,
     set_active_generate_config,
 )
-from ._google_parts import is_reasoning, without_gemini_only_content, without_reasoning
+from ._google_parts import (
+    is_call_position,
+    is_reasoning,
+    without_gemini_only_content,
+    without_reasoning,
+)
 from ._message_ids import content_hash, edited_message, with_edited_id
 from ._model_call import ModelCall, as_error_response
 from ._model_data.model_data import ModelCost, ModelInfo
@@ -2222,6 +2227,8 @@ class Model:
                 config=config,
                 cache=cache_mode,
             )
+            # in place, as a hook changes it
+            input[:] = self._replayable_input(input)
             _validate_model_input_media(input)
 
             event_tools = (
@@ -3656,10 +3663,11 @@ def resolve_reasoning_history(
                 message.content, list
             ):
                 # is there reasoning in this message?
-                has_reasoning = any(is_reasoning(c) for c in message.content)
+                reasoning = [c for c in message.content if is_reasoning(c)]
                 # remove it unless we are in "last" mode and haven't yet found last
-                if has_reasoning:
-                    if reasoning_history == "none" or found_last:
+                if reasoning:
+                    only_positions = all(is_call_position(c) for c in reasoning)
+                    if reasoning_history == "none" or found_last or only_positions:
                         filtered = (
                             without_reasoning(message.content)
                             if _is_google(model_api)
@@ -3671,7 +3679,7 @@ def resolve_reasoning_history(
                         )
                         if filtered != message.content:
                             message = edited_message(message, content=filtered)
-                    found_last = True
+                    found_last = found_last or not only_positions
 
             resolved_messages.append(message)
 

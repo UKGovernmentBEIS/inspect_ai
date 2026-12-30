@@ -2619,19 +2619,18 @@ _PLACEHOLDER_SIGNATURE = b"skip_thought_signature_validator"
 
 
 def _sign_text_before_signed_image(parts: list[Part]) -> None:
-    """Sign a turn's first text if it is unsigned and the turn has a signed image.
+    """Sign a turn's first text if it is unsigned and a signed image follows it.
 
-    Gemini signs both, and rejects the turn if the first text is unsigned, such as
-    one a filter added.
+    Gemini rejects the turn if that text is unsigned, such as one a filter added.
     """
-    first = next((part for part in parts if not part.thought), None)
+    answer = [part for part in parts if not part.thought]
+    first = next((i for i, part in enumerate(answer) if part.text is not None), None)
     if (
         first is not None
-        and first.text is not None
-        and not first.thought_signature
-        and any(part.inline_data and part.thought_signature for part in parts)
+        and not answer[first].thought_signature
+        and any(part.inline_data and part.thought_signature for part in answer[first:])
     ):
-        first.thought_signature = _PLACEHOLDER_SIGNATURE
+        answer[first].thought_signature = _PLACEHOLDER_SIGNATURE
 
 
 def function_response_body(message: ChatMessageTool) -> dict[str, object]:

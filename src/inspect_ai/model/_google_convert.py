@@ -1,6 +1,7 @@
 """Conversion functions for Google GenAI models."""
 
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Sequence, Union
 
 from pydantic_core import to_jsonable_python
@@ -160,8 +161,13 @@ async def chat_message_from_google_content(
                 # Add tool message
                 messages.append(await tool_message_from_parts([part]))
             else:
-                # Accumulate the content a user message can have
+                # Accumulate the content a user message can have. A part that the
+                # user sends back from the model can have a signature or be a thought
                 read = google_part(part)
+                if isinstance(read, TextPart) and read.thought:
+                    continue
+                if isinstance(read, TextPart | InlineMediaPart):
+                    read = replace(read, thought_signature=None, thought=False)
                 if isinstance(read, TextPart | InlineMediaPart | FileMediaPart):
                     pending_content.extend(
                         parts_to_inspect_content([read], allow_file_data=True).content
