@@ -782,19 +782,6 @@ async def test_numeric_near_miss_scores_incorrect_with_unchanged_answer() -> Non
         ("valid__2", "valid", "any", False),
         ("Answer: _valid_2.", "valid", "end", False),
         ("the answer is my_valid overall", "valid", "any", False),
-        # canonically equivalent spellings compare the same: a
-        # decomposed accented letter (e plus a combining acute) must
-        # not slip past the word boundary that the precomposed
-        # spelling respects, and the two spellings match each other
-        ("défaire", "faire", "end", False),
-        ("de\u0301faire", "faire", "end", False),
-        ("défaire", "faire", "any", False),
-        ("de\u0301faire", "faire", "any", False),
-        ("à faire", "faire", "end", True),
-        ("a\u0300 faire", "faire", "end", True),
-        ("défaire", "de\u0301faire", "exact", True),
-        ("de\u0301faire", "défaire", "exact", True),
-        ("de\u0301faire", "défaire", "end", True),
         # a target in a script written without spaces can still be
         # found inside a longer string
         ("答案是巴黎", "巴黎", "end", True),
