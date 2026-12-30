@@ -31,6 +31,7 @@ from ._metrics.grouped import grouped
 from ._metrics.krippendorff import krippendorff_alpha
 from ._metrics.mean import mean
 from ._metrics.perplexity import perplexity_per_seq, perplexity_per_token
+from ._metrics.rogan_gladen import rogan_gladen
 from ._metrics.std import bootstrap_stderr, ci, ci_wilson, std, stderr, var
 from ._model import model_graded_fact, model_graded_qa
 from ._multi import multi_scorer
@@ -111,6 +112,7 @@ __all__ = [
     "pass_k",
     "pattern",
     "perplexity",
+    "rogan_gladen",
     "perplexity_per_seq",
     "perplexity_per_token",
     "precomputed_scores",

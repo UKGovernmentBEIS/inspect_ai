@@ -39,6 +39,10 @@ Inspect includes some simple built in metrics for calculating accuracy, mean, et
 
     Mean of all scores.
 
+-   `rogan_gladen()`
+
+    Rogan-Gladen prevalence estimate for calibrated binary judge scores.
+
 -   `var()`
 
     Sample variance over all scores.

@@ -28,6 +28,7 @@ from inspect_ai.scorer import (
     mean_score,
     metric,
     mode_score,
+    rogan_gladen,
     scorer,
     std,
     value_to_float,
@@ -534,6 +535,30 @@ def test_stderr():
     metric = stderr()
     se = metric([SampleScore(score=Score(value=i)) for i in range(10)])
     assert round(se, 3) == 0.957
+
+
+def test_rogan_gladen_estimates_prevalence():
+    metric = rogan_gladen(sensitivity=0.9, specificity=0.85)
+    scores = [SampleScore(score=Score(value="C"))] * 7 + [
+        SampleScore(score=Score(value="I"))
+    ] * 3
+    assert metric(scores) == pytest.approx(0.55 / 0.75)
+    assert metric([]) == 0.0
+
+
+def test_rogan_gladen_clip_and_numeric_values():
+    metric = rogan_gladen(sensitivity=0.9, specificity=0.5)
+    assert metric([SampleScore(score=Score(value=0))] * 10) == 0.0
+    raw = rogan_gladen(sensitivity=0.9, specificity=0.5, clip=False)
+    assert raw([SampleScore(score=Score(value=0))] * 10) == pytest.approx(-1.25)
+
+
+def test_rogan_gladen_rejects_invalid_inputs():
+    with pytest.raises(ValueError, match=r"sensitivity \+ specificity"):
+        rogan_gladen(sensitivity=0.5, specificity=0.4)
+    metric = rogan_gladen(sensitivity=0.9, specificity=0.85)
+    with pytest.raises(ValueError, match="CORRECT/INCORRECT"):
+        metric([SampleScore(score=Score(value="P"))])
 
 
 def test_mean_numeric():
