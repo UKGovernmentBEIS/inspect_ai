@@ -549,3 +549,9 @@
     Saves model answers from Inspect logs before a model is retired, then replays them through a local server so the same evaluation can be rerun. Only exact repeat requests are answered.
   author: "[Stephen Westfall](https://github.com/swestfall)"
   categories: ["Analysis"]
+
+- name: "[Nodecode Model API](https://github.com/nodecode-ai/inspect-nodecode)"
+  description: |
+    Model API provider (`nodecode/<model>`) for Cyber v1, an uncensored DeepSeek V4.1 Flash for coding and authorized security testing, with a 1M-token context window, tool calling, reasoning and image input.
+  author: "[Nodecode](https://nodecode.ai)"
+  categories: ["Tooling"]
