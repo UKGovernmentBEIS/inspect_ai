@@ -1855,8 +1855,9 @@ def test_scanjob_config_filter_skips_unmatched_samples() -> None:
 
     Setup — 4 samples (ids 1..4), solver fails first attempt for 3, 4
     so they end up logged with `transcript.error` set. Pass the scanner
-    via `ScanJobConfig` with `filter=_NO_ERROR_FILTER`. Only the eval-successful samples (1, 2) should
-    be scanned — samples 3, 4 are skipped before the scanner runs.
+    via `ScanJobConfig` with `filter=_NO_ERROR_FILTER`. Only the
+    eval-successful samples (1, 2) should be scanned — samples 3, 4 are
+    skipped before the scanner runs.
     """
     from inspect_ai import ScannerConfig
 
