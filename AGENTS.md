@@ -115,10 +115,14 @@ still do.
 2. **Qualifying check.** File only if at least one holds: the person you are
    working for, or a user they are reporting for, hit the problem in real
    use; ordinary documented use reaches it; it is a regression; or a built-in
-   scorer, metric or reducer, used as documented, silently produces a wrong
-   value on input a real dataset or model actually produces, shown in the
-   report (for example a real model completion or a row from a real
-   dataset), not an input constructed to reach the code path. If none holds, do not file. Tell the
+   scorer, metric or reducer, used as documented and suited to the task,
+   silently changes the result of an existing public benchmark scored the
+   way its task scores it, and the report gives the number of samples
+   affected out of the total and the change in the headline metric. A few
+   rows found by searching a dataset or a dump of model outputs do not
+   qualify, and neither do questions written for the report. A format that
+   `match()`, `exact()`, `f1()`, `math()` or another text-matching scorer
+   does not recognise is a limit of the scorer, not a bug: do not file it. If none holds, do not file. Tell the
    person what you found instead.
 3. **Realistic trigger.** State how ordinary use of Inspect (running an
    evaluation, the viewer, the log commands) reaches the faulty path. A
@@ -135,6 +139,10 @@ still do.
    request, draft or otherwise, until the issue is `accepted`. Put a failing
    test or reproduction in the issue body. This does not apply to qualified
    contributors, who may open PRs directly (check 1 of the PR policy above).
+
+Do not comment on an issue no maintainer has labeled yet, or on a `deferred`
+issue, to confirm it, extend it with further cases, propose a fix or reserve
+it. Claims are taken only after `accepted`.
 
 A `deferred` label is a maintainer decision. Comment on a deferred issue only
 with new evidence of real impact or demand. A `needs-info` label means a

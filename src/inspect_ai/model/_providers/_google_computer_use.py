@@ -1,3 +1,5 @@
+from collections.abc import Sequence
+
 from google.genai.types import (
     ComputerUse,
     Environment,
@@ -10,7 +12,11 @@ from shortuuid import uuid
 
 from inspect_ai._util.content import ContentImage
 from inspect_ai._util.images import inline_media_data
-from inspect_ai.model._chat_message import ChatMessageTool
+from inspect_ai.model._chat_message import (
+    ChatMessage,
+    ChatMessageAssistant,
+    ChatMessageTool,
+)
 from inspect_ai.tool._tool_call import ToolCall
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.tool._tools._computer._computer import is_computer_tool_info
@@ -19,7 +25,7 @@ from ._google_computer_use_name import (
     gemini_computer_action_name,
     gemini_computer_action_names,
 )
-from ._google_reasoning import GeminiComputerCall
+from ._google_reasoning import GeminiComputerCall, gemini_computer_actions
 
 # Default display dimensions matching MAX_SCALING_TARGETS["FWXGA"] in _x11_client.py.
 # These should stay in sync with the dimensions used by the container.
@@ -219,6 +225,44 @@ def gemini_replay_args(
         if _parse_gemini_action(action_name, args) == tool_call.arguments:
             return args
     return gemini_action_from_tool_call(tool_call)[1]
+
+
+def computer_result_actions(messages: Sequence[ChatMessage]) -> list[str | None]:
+    """For each message, the action of the computer call it is the result of.
+
+    A result's response is named as its call replays
+    (`gemini_replay_action_name`): a call of the latest earlier message with
+    calls under its id. Calls sharing the id pair with its results by
+    occurrence: the nth result answers the nth computer call. A result past
+    the last of several such calls can't be told apart and gets None, as
+    do other messages.
+    """
+    actions: dict[str, list[str]] = {}
+    answered: dict[str, int] = {}
+    results: list[str | None] = []
+    for message in messages:
+        if isinstance(message, ChatMessageAssistant):
+            sent = gemini_computer_actions(message)
+            calls = message.tool_calls or []
+            for call in calls:
+                actions[call.id] = []
+                answered[call.id] = 0
+            for call in calls:
+                if call.function == "computer":
+                    actions[call.id].append(
+                        gemini_replay_action_name(call, sent.get(call.id))
+                    )
+        action: str | None = None
+        if isinstance(message, ChatMessageTool) and message.function == "computer":
+            call_id = message.tool_call_id or ""
+            called = actions.get(call_id, [])
+            if len(called) == 1:
+                action = called[0]
+            elif answered.get(call_id, 0) < len(called):
+                action = called[answered[call_id]]
+                answered[call_id] += 1
+        results.append(action)
+    return results
 
 
 def _parse_gemini_action(name: str, args: dict[str, object]) -> dict[str, object]:

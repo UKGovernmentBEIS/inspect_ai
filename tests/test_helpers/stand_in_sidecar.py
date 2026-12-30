@@ -686,6 +686,65 @@ def _gemini(turn: Turn, stream: bool, asked: dict[str, Any]) -> httpx2.Response:
     )
 
 
+def _gemini_interactions(
+    turn: Turn, stream: bool, asked: dict[str, Any]
+) -> httpx2.Response:
+    if turn.status != 200:
+        code = "invalid_request" if 400 <= turn.status < 500 else "internal_error"
+        return _error(turn, {"error": {"code": code, "message": "Refused."}})
+    steps: list[dict[str, Any]] = (
+        [{"type": "model_output", "content": [{"type": "text", "text": turn.text}]}]
+        if turn.text
+        else []
+    )
+    steps += [
+        {"type": "function_call", "id": id, "name": name, "arguments": arguments}
+        for id, name, arguments in turn.calls
+    ]
+    continuing = turn.stop_reason == "CONTINUATION"
+    status = (
+        "requires_continuation"
+        if continuing
+        else ("requires_action" if turn.calls else "completed")
+    )
+    interaction_id = "int_2" if asked.get("continuation_token") else "int_1"
+    model = str(asked.get("model") or "gemini-2.5-flash")
+    reply: dict[str, Any] = {
+        "id": interaction_id,
+        "model": model,
+        "status": status,
+        "steps": steps,
+        "usage": {
+            "total_input_tokens": 5,
+            "total_output_tokens": 2,
+            "total_tokens": 7,
+        },
+    }
+    if continuing:
+        reply["continuation_token"] = "continue"
+    if not stream:
+        return httpx2.Response(200, json=reply)
+    return _sse(
+        [
+            (
+                "interaction.created",
+                {
+                    "event_type": "interaction.created",
+                    "interaction": {
+                        "id": interaction_id,
+                        "model": model,
+                        "status": "in_progress",
+                    },
+                },
+            ),
+            (
+                "interaction.completed",
+                {"event_type": "interaction.completed", "interaction": reply},
+            ),
+        ]
+    )
+
+
 _MODEL_ROUTES = {
     "/v1/messages": _anthropic,
     "/v1/responses": _responses,
@@ -694,7 +753,8 @@ _MODEL_ROUTES = {
 
 GEMINI = ":generateContent"
 GEMINI_STREAM = ":streamGenerateContent"
-"""The ends of the paths of Gemini's methods, on the Gemini API and on Vertex AI, whose paths hold the model's name."""
+GEMINI_INTERACTIONS = "/interactions"
+"""The ends of the paths of Gemini's methods, on the Gemini API and on Vertex AI, whose paths hold the model's name or API version."""
 
 
 def model_route(
@@ -703,6 +763,8 @@ def model_route(
     """The handler of a model call to the path, or None for a path that isn't one."""
     if path.endswith((GEMINI, GEMINI_STREAM)):
         return _gemini
+    if path.endswith(GEMINI_INTERACTIONS):
+        return _gemini_interactions
     return _MODEL_ROUTES.get(path)
 
 
