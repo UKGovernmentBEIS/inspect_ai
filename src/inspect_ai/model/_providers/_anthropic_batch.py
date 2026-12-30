@@ -1,5 +1,6 @@
 from typing import Any, TypeAlias, cast
 
+import anthropic
 import httpx2
 from anthropic import (
     APIConnectionError,
@@ -8,20 +9,7 @@ from anthropic import (
     AsyncAnthropicBedrock,
     AsyncAnthropicVertex,
 )
-from anthropic.types import (
-    APIErrorObject,
-    AuthenticationError,
-    BillingError,
-    GatewayTimeoutError,
-    InvalidRequestError,
-    Message,
-    NotFoundError,
-    OverloadedError,
-    RateLimitError,
-)
-from anthropic.types import (
-    PermissionError as AnthropicPermissionError,
-)
+from anthropic.types import Message
 from anthropic.types.message_create_params import MessageCreateParamsNonStreaming
 from anthropic.types.messages import MessageBatchIndividualResponse
 from anthropic.types.messages.batch_create_params import (
@@ -116,50 +104,45 @@ class AnthropicBatcher(Batcher[Message, CompletedBatchInfo]):
         }
 
 
+# The SDK takes each exception's status from its response. Batch items have
+# no HTTP status, so supply it alongside the corresponding exception class.
+_BATCH_ERRORS: dict[str, tuple[type[anthropic.APIStatusError], int]] = {
+    "invalid_request_error": (anthropic.BadRequestError, 400),
+    "authentication_error": (anthropic.AuthenticationError, 401),
+    "billing_error": (anthropic.PermissionDeniedError, 403),
+    "permission_error": (anthropic.PermissionDeniedError, 403),
+    "not_found_error": (anthropic.NotFoundError, 404),
+    "rate_limit_error": (anthropic.RateLimitError, 429),
+    "timeout_error": (anthropic.InternalServerError, 504),
+    "api_error": (anthropic.APIStatusError, 500),
+    "overloaded_error": (anthropic.InternalServerError, 529),
+}
+
+
 def _get_individual_result(
     individual_response: MessageBatchIndividualResponse,
 ) -> Message | Exception:
-    import anthropic
-
     if individual_response.result.type == "succeeded":
         return individual_response.result.message
     elif individual_response.result.type == "errored":
-        # See anthropic._client.AsyncAnthropic._make_status_error
-        message = individual_response.result.error.error.message
-        error_class: type[anthropic.APIStatusError]
-        match individual_response.result.error.error:
-            case InvalidRequestError():
-                error_class = anthropic.BadRequestError
-            case AuthenticationError():
-                error_class = anthropic.AuthenticationError
-            case BillingError():
-                error_class = anthropic.PermissionDeniedError
-            case AnthropicPermissionError():
-                error_class = anthropic.PermissionDeniedError
-            case NotFoundError():
-                error_class = anthropic.NotFoundError
-            case RateLimitError():
-                error_class = anthropic.RateLimitError
-            case GatewayTimeoutError():
-                error_class = anthropic.InternalServerError
-            case APIErrorObject():
-                error_class = anthropic.APIStatusError
-            case OverloadedError():
-                error_class = anthropic.InternalServerError
-        response = error_class(
-            message=message,
+        error = individual_response.result.error
+        error_class, status = _BATCH_ERRORS.get(
+            error.error.type, (anthropic.BadRequestError, 400)
+        )
+        body = error.to_dict(mode="json", warnings=False)
+        return error_class(
+            message=error.error.message,
             response=httpx2.Response(
-                status_code=500,
-                text=message,
+                status_code=status,
+                json=body,
+                headers={"request-id": error.request_id} if error.request_id else None,
                 request=httpx2.Request(
                     method="POST",
                     url="https://api.anthropic.com/v1/messages/batches",
                 ),
             ),
-            body=None,
+            body=body,
         )
-        response.response.status_code = response.status_code
-        return response
     elif individual_response.result.type == "canceled":
         return APIConnectionError(
             request=httpx2.Request(

@@ -299,6 +299,30 @@ def test_agent_handoff_remove_tools_input_filter():
     check_agent_handoff_input_filter(remove_tools, 0)
 
 
+def test_agent_handoff_empty_input_filter():
+    async def empty_filter(messages: list[ChatMessage]) -> list[ChatMessage]:
+        return []
+
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=[
+            ModelOutput.for_tool_call("mockllm/model", "transfer_to_tool_checker", {}),
+            ModelOutput.from_content("mockllm/model", "Done."),
+        ],
+    )
+    log = eval(
+        Task(dataset=[Sample(input="Count the tool messages.")]),
+        solver=[
+            use_tools(handoff(tool_checker(), input_filter=empty_filter)),
+            generate(),
+        ],
+        model=model,
+    )[0]
+    assert log.status == "success", log.error
+    assert log.samples
+    assert any(m.text == "[tool_checker] 0" for m in log.samples[0].messages)
+
+
 @agent
 def oracle() -> Agent:
     async def execute(state: AgentState) -> AgentState:

@@ -137,6 +137,19 @@ def gemini_supports_minimal_thinking(family: str) -> bool:
     return low <= version < high
 
 
+def gemini_supports_minimal_thinking_interactions(family: str) -> bool:
+    """Whether the model accepts thinking_level='minimal' on the Interactions API.
+
+    Extends `gemini_supports_minimal_thinking` with Gemini 2.5 Flash / Flash-Lite,
+    inspecting only the final path segment so Vertex project IDs cannot match.
+    """
+    if gemini_supports_minimal_thinking(family):
+        return True
+    return (
+        gemini_version(family) == (2, 5) and "flash" in _model_segment(family).lower()
+    )
+
+
 def _is_gemini_helium(family: str) -> bool:
     name = _model_segment(family).lower()
     return "gemini-helium" in name or "gemini-4-helium" in name

@@ -1379,8 +1379,10 @@ async def agent_handoff(
 
     # if our ChatMessageTool boundary was removed (e.g. due to using the `remove_tools`
     # or `content_only` filter) then add a ChatMessageUser boundary.
-    if not is_transferred_to_tool_response(agent_conversation[-1]):
-        agent_conversation.append(ChatMessageUser(content=tool_result))
+    if not agent_conversation or not is_transferred_to_tool_response(
+        agent_conversation[-1]
+    ):
+        agent_conversation = [*agent_conversation, ChatMessageUser(content=tool_result)]
 
     def is_agent_conversation_boundary(message: ChatMessage) -> bool:
         if is_transferred_to_tool_response(message):
