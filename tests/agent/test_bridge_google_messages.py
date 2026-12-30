@@ -1619,9 +1619,10 @@ async def test_another_provider_gets_only_a_gemini_turns_text_and_calls(
 
 
 @pytest.mark.parametrize("use", ["filter", "summary", "native", "count"])
+@pytest.mark.parametrize("ending", [[types.Part(text="Done.")], []], ids=["text", ""])
 @pytest.mark.parametrize("turn", _BRIDGED_TURNS)
 async def test_claude_takes_a_gemini_chat_the_bridge_reads(
-    turn: str, use: str, monkeypatch: pytest.MonkeyPatch
+    turn: str, ending: list[types.Part], use: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A filter, compaction or a token count can send a Google request to Claude."""
     from inspect_ai.agent import AgentState
@@ -1633,7 +1634,7 @@ async def test_claude_takes_a_gemini_chat_the_bridge_reads(
         get_model,
     )
 
-    parts = [*_BRIDGED_TURNS[turn], types.Part(text="Done.")]
+    parts = [*_BRIDGED_TURNS[turn], *ending]
     received: dict[str, list[list[ChatMessage]]] = {"gemini": [], "claude": []}
 
     def patched(name: str) -> Model:
@@ -1692,7 +1693,9 @@ async def test_claude_takes_a_gemini_chat_the_bridge_reads(
     ]
     text = "".join(p.text or "" for p in parts if not p.thought)
     calls = [p.function_call.id for p in parts if p.function_call]
-    assert turns
+    assert all(received["claude"])
+    # a turn with nothing that Claude can take is left out
+    assert bool(turns) == bool(text or calls)
     for message in turns:
         assert message.text.replace("\n", "") == text
         assert [call.id for call in message.tool_calls or []] == calls
@@ -1911,18 +1914,19 @@ async def test_claude_and_gemini_take_an_imported_gemini_turn(turn: str) -> None
     parts = _BRIDGED_TURNS[turn]
     imported = await messages_from_google([types.Content(role="model", parts=parts)])
 
-    [for_claude] = without_gemini_only_content(imported)
-    assert isinstance(for_claude, ChatMessageAssistant)
-    assert for_claude.text == "\n".join(
-        p.text for p in parts if p.text and not p.thought
-    )
-    assert [call.id for call in for_claude.tool_calls or []] == [
-        p.function_call.id for p in parts if p.function_call
-    ]
-    for content in for_claude.content:
-        assert isinstance(content, ContentText) or (
-            isinstance(content, ContentReasoning) and not content.redacted
-        )
+    text = "\n".join(p.text for p in parts if p.text and not p.thought)
+    calls = [p.function_call.id for p in parts if p.function_call]
+    for_claude = without_gemini_only_content(imported)
+    # a turn with nothing that Claude can take is left out
+    assert len(for_claude) == bool(text or calls)
+    for message in for_claude:
+        assert isinstance(message, ChatMessageAssistant)
+        assert message.text == text
+        assert [call.id for call in message.tool_calls or []] == calls
+        for content in message.content:
+            assert isinstance(content, ContentText) or (
+                isinstance(content, ContentReasoning) and not content.redacted
+            )
 
     [for_gemini] = imported
     assert isinstance(for_gemini, ChatMessageAssistant)
@@ -1944,7 +1948,7 @@ async def test_an_image_without_a_signature_goes_to_other_providers_if_imported(
     wire = turn.model_dump(mode="json", exclude_none=True)
     [read] = messages_from_google_contents([wire], None)
     assert isinstance(read.content, list) and len(read.content) == 1
-    assert without_gemini_only_content([read])[0].content == ""
+    assert without_gemini_only_content([read]) == []
 
 
 async def test_an_images_signature_stays_off_a_call_that_a_filter_adds() -> None:
@@ -2186,10 +2190,28 @@ async def test_an_image_from_an_old_log_keeps_its_signature() -> None:
         content=[
             ContentReasoning(reasoning="c2ln", redacted=True),
             ContentImage(image="data:image/png;base64,AAAA"),
+            ContentText(text="Drawn."),
         ]
     )
-    [image] = (await google_content(MagicMock(), message)).parts or []
+    [image, text] = (await google_content(MagicMock(), message)).parts or []
     assert image.thought_signature == b"sig"
+    assert text == types.Part(text="Drawn.")
+
+
+async def test_a_turn_that_another_provider_does_not_get_counts_no_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compaction can count one turn, and Claude rejects an empty request."""
+    from inspect_ai.model import get_model, messages_from_google
+
+    model = get_model("anthropic/claude-opus-5-6", api_key="unused", memoize=False)
+
+    async def count_tokens(input: list[ChatMessage], *_: object) -> int:
+        raise AssertionError("sent an empty request")
+
+    monkeypatch.setattr(model.api, "count_tokens", count_tokens)
+    turn = types.Content(role="model", parts=[_SIGNED_IMAGE])
+    assert await model.count_tokens(await messages_from_google([turn])) == 0
 
 
 async def test_an_imported_draft_image_goes_only_to_gemini() -> None:
@@ -2198,7 +2220,7 @@ async def test_an_imported_draft_image_goes_only_to_gemini() -> None:
     draft = types.Part(inline_data=_PNG, thought=True)
     turn = types.Content(role="model", parts=[draft, _SIGNED_IMAGE])
     imported = await messages_from_google([turn])
-    assert without_gemini_only_content(imported)[0].content == ""
+    assert without_gemini_only_content(imported) == []
 
 
 @pytest.mark.parametrize("use", ["count_tokens", "compact"])
@@ -2763,6 +2785,7 @@ async def test_an_image_a_filter_removes_the_signature_of_has_the_placeholder(
     assert [p.thought_signature for p in replayed] == [_PLACEHOLDER, _PLACEHOLDER]
 
 
+_PLOT = types.Part(inline_data=_PNG)
 _IMAGE_A = types.Part(inline_data=_PNG, thought_signature=b"A")
 _IMAGE_B = types.Part(inline_data=_PNG, thought_signature=b"B")
 _IMAGE_C = types.Part(inline_data=_OTHER_PNG, thought_signature=b"C")
@@ -2858,6 +2881,80 @@ async def test_a_caption_keeps_its_signature_if_a_filter_adds_an_image_before_it
         added = types.Part(inline_data=_OTHER_PNG, thought_signature=_PLACEHOLDER)
         parts = (await google_content(MagicMock(), message)).parts
         assert parts == [*[added] * count, *turn]
+
+
+@pytest.mark.parametrize("reader", ["provider", "import", "bridge", "reply"])
+@pytest.mark.parametrize(
+    "turn",
+    [
+        [_CODE, _CODE_RESULT, _PLOT, _SIGNED_TEXT, _SIGNED_IMAGE],
+        [_CODE, _CODE_RESULT, _PLOT, _SIGNED_TEXT],
+        [_DRAFT, _SIGNED_TEXT, _SIGNED_IMAGE],
+        [_SIGNED_IMAGE, _SIGNED_TEXT],
+    ],
+    ids=["plot", "plot, no signed image", "draft", "signed"],
+)
+async def test_a_caption_keeps_its_signature_if_a_filter_puts_an_image_by_it(
+    turn: list[types.Part], reader: str
+) -> None:
+    """The first image goes between the caption and its signature."""
+    output = _gemini_output(*turn)
+    message = output.message if reader == "reply" else await _read_turn(reader, *turn)
+    assert isinstance(message.content, list)
+    image = next(c for c in message.content if isinstance(c, ContentImage))
+    message.content = [c for c in message.content if c is not image]
+    index = next(i for i, c in enumerate(message.content) if isinstance(c, ContentText))
+    message.content.insert(index, image)
+    if reader == "reply":
+        response = gemini_response_from_output(output, "model", from_gemini=True)
+        parts = await _echoed_to_gemini(response["candidates"][0]["content"])
+        # the client doesn't get a draft
+        turn = [part for part in turn if part is not _DRAFT]
+    else:
+        parts = (await google_content(MagicMock(), message)).parts or []
+    assert parts == turn
+
+
+@pytest.mark.parametrize("copied", [True, False])
+@pytest.mark.parametrize("reader", ["provider", "import", "bridge", "reply"])
+async def test_an_image_that_replaces_an_unsigned_one_has_the_placeholder(
+    reader: str, copied: bool
+) -> None:
+    turn = [_CODE, _CODE_RESULT, _PLOT, _PLOT, types.Part(text="Done.")]
+    output = _gemini_output(*turn)
+    message = output.message if reader == "reply" else await _read_turn(reader, *turn)
+    assert isinstance(message.content, list)
+    index = next(
+        i for i, c in enumerate(message.content) if isinstance(c, ContentImage)
+    )
+    other = f"data:image/png;base64,{base64.b64encode(b'other').decode()}"
+    message.content[index] = (
+        message.content[index].model_copy(update={"image": other})
+        if copied
+        else ContentImage(image=other)
+    )
+    replaced = [types.Part(inline_data=_OTHER_PNG, thought_signature=_PLACEHOLDER)]
+    if reader == "reply":
+        response = gemini_response_from_output(output, "model", from_gemini=True)
+        parts = await _echoed_to_gemini(response["candidates"][0]["content"])
+        # the client gets only what Gemini sent
+        replaced = []
+    else:
+        parts = (await google_content(MagicMock(), message)).parts or []
+    assert parts == [*turn[:2], *replaced, *turn[3:]]
+
+
+@pytest.mark.parametrize(
+    "before",
+    [[_THOUGHT, _DRAFT], [_call_with_id(signed=True), _SIGNED_IMAGE]],
+    ids=["thought", "call"],
+)
+async def test_only_a_texts_signature_moves_past_an_image(
+    before: list[types.Part],
+) -> None:
+    turn = [*before, types.Part(text="Hi")]
+    message = _gemini_output(*turn).message
+    assert (await google_content(MagicMock(), message)).parts == turn
 
 
 async def test_a_replaced_captions_signature_does_not_sign_code() -> None:

@@ -53,7 +53,7 @@ from inspect_ai.model._google_parts import (
     mark_turn_gemini_only,
     media_content,
     parts_to_inspect_content,
-    place_media_signatures,
+    place_signatures,
     server_tool_parts,
     server_tool_results,
     signature_text,
@@ -1338,7 +1338,7 @@ def gemini_response_from_output(
         else output.message.content
     )
     signed_in_place = any(map(is_media_signature, contents))
-    contents = _images_to_send(place_media_signatures(contents), from_gemini)
+    contents = _images_to_send(place_signatures(contents), from_gemini)
     # the signatures of the calls beside a signed image
     anchors: dict[str, ContentReasoning] = {}
     if any(map(is_media_signature, contents)):

@@ -244,6 +244,7 @@ def google_part(part: "Part | Mapping[str, Any]") -> GooglePart:
 
 _THOUGHT_KEY = "gemini_thought"
 _MEDIA_SIGNATURE_KEY = "gemini_media_signature"
+_UNSIGNED_MEDIA_KEY = "gemini_unsigned_media"
 
 
 def is_gemini_thought(content: Content) -> bool:
@@ -260,6 +261,7 @@ def is_gemini_thought(content: Content) -> bool:
 def mark_unsigned_finals(turn: Sequence[Content]) -> None:
     """Mark the images of a Gemini turn that are not drafts and have no signature.
 
+    The mark is the image's hash, so an image that replaces it has no mark.
     Without the mark, an image has a signature before it, is a draft, or is in a
     reply that an older version cached, which doesn't say which images are drafts.
     """
@@ -270,7 +272,7 @@ def mark_unsigned_finals(turn: Sequence[Content]) -> None:
             and not signed
             and not is_gemini_thought(content)
         ):
-            content.internal = {_THOUGHT_KEY: False}
+            content.internal = {_UNSIGNED_MEDIA_KEY: _media_hash(content)}
         signed = is_media_signature(content)
 
 
@@ -278,7 +280,8 @@ def is_unsigned_final(content: Content) -> bool:
     """Whether Gemini sent the image as final and unsigned (`mark_unsigned_finals`)."""
     return (
         isinstance(content.internal, dict)
-        and content.internal.get(_THOUGHT_KEY) is False
+        and _UNSIGNED_MEDIA_KEY in content.internal
+        and content.internal[_UNSIGNED_MEDIA_KEY] == _media_hash(content)
     )
 
 
@@ -340,19 +343,25 @@ def is_final_media(content: Content) -> bool:
     )
 
 
-def place_media_signatures(turn: Sequence[Content]) -> list[Content]:
-    """The turn with each media signature directly before the media it signs.
+def place_signatures(turn: Sequence[Content]) -> list[Content]:
+    """The turn with each signature directly before the media or text it signs.
 
-    A filter can add, move, replace or remove media. A signature whose media is gone
-    is removed, as it is for no other part. As many identical images as signatures
-    keep their order. If an edit changed how many there are, each keeps only a
-    signature directly before it.
+    A filter can add, move, replace or remove media. A media signature whose media is
+    gone is removed, as it is for no other part. As many identical images as
+    signatures keep their order. If an edit changed how many there are, each keeps
+    only a signature directly before it.
+
+    A text's signature moves past media that a filter put before the text. It stays
+    before media that has no mark in a turn without media signatures, as an older
+    version logged a signed image so.
     """
     signatures = {i: c for i, c in enumerate(turn) if is_media_signature(c)}
-    if not signatures:
-        return list(turn)
     signed = {i: _signed_hash(signature) for i, signature in signatures.items()}
-    media = {i: _media_hash(c) for i, c in enumerate(turn) if is_final_media(c)}
+    media = {
+        i: _media_hash(c)
+        for i, c in enumerate(turn)
+        if signatures and is_final_media(c)
+    }
     signature_of: dict[int, int] = {}
     for media_hash in set(media.values()):
         same = [i for i in media if media[i] == media_hash]
@@ -367,6 +376,25 @@ def place_media_signatures(turn: Sequence[Content]) -> list[Content]:
             placed.append(turn[signature_of[i]])
         if i not in signatures:
             placed.append(content)
+
+    def passes(content: Content) -> bool:
+        return is_media_signature(content) or (
+            _media_uri(content) is not None
+            and (bool(signatures) or not is_final_media(content))
+        )
+
+    for i, content in enumerate(placed):
+        if (
+            isinstance(content, ContentReasoning)
+            and content.redacted
+            and not is_media_signature(content)
+            and gemini_anchor_call_id(content) is None
+        ):
+            end = i + 1
+            while end < len(placed) and passes(placed[end]):
+                end += 1
+            if end < len(placed) and isinstance(placed[end], ContentText):
+                placed[i:end] = [*placed[i + 1 : end], content]
     return placed
 
 
@@ -436,7 +464,8 @@ def without_gemini_only_content(messages: list[ChatMessage]) -> list[ChatMessage
     """The messages without the content that `mark_gemini_only` marked.
 
     Other providers reject much of it, such as signatures and server tool calls.
-    They get the thought that a signature has as its summary.
+    They get the thought that a signature has as its summary, and no turn that
+    has nothing left.
     """
     kept: list[ChatMessage] = []
     for message in messages:
@@ -450,6 +479,8 @@ def without_gemini_only_content(messages: list[ChatMessage]) -> list[ChatMessage
                 elif isinstance(c, ContentReasoning) and c.summary:
                     content.append(ContentReasoning(reasoning=c.summary))
             if any(is_gemini_only(c) for c in message.content):
+                if not content and not message.tool_calls:
+                    continue
                 message = edited_message(message, content=content or "")
         kept.append(message)
     return kept
@@ -629,7 +660,7 @@ def parts_to_inspect_content(
                     if part.thought_signature:
                         # Gemini rejects its image without it, so compaction keeps it
                         signed = sign(part.thought_signature)
-                        # names what it signs, for `place_media_signatures`
+                        # names what it signs, for `place_signatures`
                         signed.internal = {_MEDIA_SIGNATURE_KEY: _media_hash(media)}
                     if isinstance(part, InlineMediaPart) and part.thought:
                         media.internal = {_THOUGHT_KEY: True}

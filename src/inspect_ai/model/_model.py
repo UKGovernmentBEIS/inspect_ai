@@ -1703,6 +1703,8 @@ class Model:
         """
         if not isinstance(input, str):
             input = self._replayable_input(input)
+            if not input:
+                return 0
             _validate_model_input_media(input)
 
         config = self._resolve_config(config)
