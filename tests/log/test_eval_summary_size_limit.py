@@ -7,6 +7,8 @@ listed.
 """
 
 import os
+import struct
+import zlib
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
@@ -14,6 +16,7 @@ import pytest
 
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
+from inspect_ai._util.compression import DecompressedSizeError
 from inspect_ai.log import (
     EvalConfig,
     EvalDataset,
@@ -204,3 +207,110 @@ async def test_summary_member_of_a_few_mib_is_read_in_one_request(
         fs.read_sizes.clear()
         assert len((await _read_summary_member_json(reader, entry))[0]) == 4 * MIB
         assert len(fs.read_sizes) == 1
+
+
+def _understate_size(path: Path, member: str, prefix: bytes) -> None:
+    """Rewrite `member`'s declared size and CRC to those of a prefix of it."""
+    raw = bytearray(path.read_bytes())
+    with ZipFile(path) as zip:
+        info = zip.getinfo(member)
+    declared = struct.pack("<LLL", zlib.crc32(prefix), info.compress_size, len(prefix))
+    # local file header: crc, compressed size, size are at offset 14
+    raw[info.header_offset + 14 : info.header_offset + 26] = declared
+    # central directory header: the same three fields are at offset 16
+    central = raw.rindex(b"PK\x01\x02", 0, raw.rindex(member.encode()))
+    raw[central + 16 : central + 28] = declared
+    path.write_bytes(bytes(raw))
+
+
+def _write_understated_log(path: Path, member: str) -> Path:
+    """A log whose `member` declares 2 bytes and expands to 8 MiB."""
+    prefix = b"[]"
+    with ZipFile(path, "w", compression=ZIP_DEFLATED, compresslevel=9) as zip:
+        zip.writestr("_journal/start.json", _START_JSON)
+        zip.writestr(member, prefix + b" " * (8 * MIB))
+    _understate_size(path, member, prefix)
+    with ZipFile(path) as zip:
+        assert zip.getinfo(member).file_size == len(prefix)
+    return path
+
+
+@pytest.mark.parametrize("source", ["path", "stream"])
+@pytest.mark.parametrize("header_only", [True, False])
+def test_reductions_that_understate_their_size_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str, header_only: bool
+) -> None:
+    monkeypatch.setenv(MAX_SUMMARY_SIZE_ENV, str(MIB))
+    log_file = _write_understated_log(tmp_path / "bomb.eval", "reductions.json")
+
+    with pytest.raises(ValueError, match=MAX_SUMMARY_SIZE_ENV):
+        _read(log_file, source, header_only)
+
+
+@pytest.mark.parametrize("member", _SUMMARY_MEMBERS)
+def test_summaries_that_understate_their_size_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, member: str
+) -> None:
+    monkeypatch.setenv(MAX_SUMMARY_SIZE_ENV, str(MIB))
+    log_file = _write_understated_log(tmp_path / "bomb.eval", member)
+
+    with pytest.raises(ValueError, match=MAX_SUMMARY_SIZE_ENV):
+        read_eval_log_sample_summaries(str(log_file))
+    with ZipFile(log_file) as zip:
+        with pytest.raises(ValueError, match=MAX_SUMMARY_SIZE_ENV):
+            _read_all_summaries(zip)
+
+
+@pytest.mark.parametrize("member", _SUMMARY_MEMBERS)
+async def test_summaries_that_understate_their_size_are_refused_by_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, member: str
+) -> None:
+    monkeypatch.setenv(MAX_SUMMARY_SIZE_ENV, str(MIB))
+    log_file = _write_understated_log(tmp_path / "bomb.eval", member)
+
+    async with AsyncFilesystem() as fs:
+        reader = AsyncZipReader(fs, str(log_file))
+        names = {e.filename for e in (await reader.entries()).entries}
+        with pytest.raises(ValueError, match=MAX_SUMMARY_SIZE_ENV):
+            await read_recovery_summaries(reader, names)
+
+
+@pytest.mark.parametrize("member", ["reductions.json", *_SUMMARY_MEMBERS])
+def test_limit_is_inclusive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, member: str
+) -> None:
+    log_file = _write_log(tmp_path / "edge.eval", member, 1)
+    size = MIB + 2
+
+    def read() -> None:
+        if member == "reductions.json":
+            read_eval_log(str(log_file), header_only=True)
+        else:
+            read_eval_log_sample_summaries(str(log_file))
+
+    monkeypatch.setenv(MAX_SUMMARY_SIZE_ENV, str(size))
+    read()
+    monkeypatch.setenv(MAX_SUMMARY_SIZE_ENV, str(size - 1))
+    with pytest.raises(ValueError, match=MAX_SUMMARY_SIZE_ENV):
+        read()
+
+
+@pytest.mark.parametrize("compression", [ZIP_STORED, ZIP_DEFLATED])
+async def test_member_read_in_several_requests_is_bounded(
+    tmp_path: Path, compression: int
+) -> None:
+    data = b'["' + os.urandom(MIB).hex().encode() + b'"]'
+    path = tmp_path / "members.zip"
+    with ZipFile(path, "w", compression=compression) as zip:
+        zip.writestr("summaries.json", data)
+
+    fs = _RecordingFilesystem()
+    async with fs:
+        reader = AsyncZipReader(fs, str(path))
+        entry = await reader.get_member_entry("summaries.json")
+        fs.read_sizes.clear()
+        chunk = 64 * 1024
+        assert await reader.read_member_fully(entry, len(data), chunk) == data
+        assert len(fs.read_sizes) > 8
+        with pytest.raises(DecompressedSizeError):
+            await reader.read_member_fully(entry, len(data) - 1, chunk)
