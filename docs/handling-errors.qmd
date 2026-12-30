@@ -23,7 +23,7 @@ Runtime errors result in a log with status `"error"` that contains all samples c
 
 ## Failure Threshold
 
-In some cases you might wish to tolerate some number of errors without failing the evaluation. This might be during development when errors are more commonplace, or could be to deal with a particularly unreliable API used in the evaluation. Add the `fail_on_error` option to your `Task` definition to establish this threshold. For example, here we indicate that we'll tolerate errors in up to 10% of the total sample count before failing:
+In some cases you might wish to tolerate some number of errors without failing the evaluation. This might be during development when errors are more commonplace, or could be to deal with a particularly unreliable API used in the evaluation. Add the `fail_on_error` option to your `Task` definition to establish this threshold. For example, here we indicate that the evaluation fails when at least 10% of samples have errors:
 
 ``` python
 @task
@@ -43,14 +43,14 @@ def intercode_ctf():
 
 Failed samples are *not scored* and a warning indicating that some samples failed is both printed in the terminal and shown in Inspect View when this occurs.
 
-You can specify `fail_on_error` as a boolean (turning the behaviour on and off entirely), as a number between 0 and 1 (indicating a proportion of failures to tolerate), or a number greater than 1 to (indicating a count of failures to tolerate):
+You can specify `fail_on_error` as a boolean (turning the behaviour on and off entirely), as a fraction between 0 and 1, or as a count of 1 or more. The evaluation fails when the proportion or count of samples with errors reaches the threshold:
 
 | Value                 | Behaviour                                           |
 |---------------------------|---------------------------------------------|
 | `fail_on_error=True`  | Fail eval immediately on sample errors (default).   |
 | `fail_on_error=False` | Never fail eval on sample errors.                   |
-| `fail_on_error=0.1`   | Fail if more than 10% of total samples have errors. |
-| `fail_on_error=5`     | Fail eval if more than 5 samples have errors.       |
+| `fail_on_error=0.1`   | Fail if at least 10% of samples have errors.        |
+| `fail_on_error=5`     | Fail if 5 or more samples have errors.              |
 
 : {tbl-colwidths=\[40,60\]}
 
@@ -116,7 +116,7 @@ When enabled:
 
 - `score_on_error` only fires after retries (if any) are exhausted, so it composes with `retry_on_error` — intermediate failed retries are not scored, only the final attempt is.
 
-- Errors are still counted toward the `fail_on_error` threshold for marking the eval log status. So `--score-on-error --fail-on-error=0.1` will score every errored sample but mark the log as `"error"` if more than 10% of samples errored. `--score-on-error --no-fail-on-error` always finalises as `"success"`.
+- Errors are still counted toward the `fail_on_error` threshold for marking the eval log status. So `--score-on-error --fail-on-error=0.1` will score every errored sample but mark the log as `"error"` if at least 10% of samples errored. `--score-on-error --no-fail-on-error` always finalises as `"success"`.
 
 - When used inside `eval_set()`, errored-but-scored samples are still re-run on task-level retries (the previously-successful samples are reused as usual).
 
