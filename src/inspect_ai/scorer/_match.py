@@ -21,10 +21,7 @@ def match(
           equal to the target (module whitespace, etc.). For "begin",
           "end" and "any", a text match may not split a word or a
           number: "invalid" does not match a target of "valid", and
-          "160%" does not match "60%", while a standalone label wrapped
-          in one or two underscores as emphasis, "_valid_" or
-          "__valid__", still matches "valid" (an underscore inside a
-          word, as in "my_valid" or "valid_2", does not). A digit next
+          "160%" does not match "60%". A digit next
           to a letter does not split a word or a number, so "60kg"
           still matches "60". The word boundary applies only between
           cased letters (scripts with an upper and lower case
