@@ -141,6 +141,7 @@ class EEEOptions(BaseModel):
 class EEEFiles(NamedTuple):
     aggregate: str
     instances: str | None
+    traces: str | None = None  # always None: EEE 0.3.0 has no traces file
 
 
 def write_eee(

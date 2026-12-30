@@ -1617,6 +1617,14 @@ class AnthropicAPI(ModelAPI):
             tail_content = _content_list(tail_model_output.message.content)
             tail_model_output.message.content = head_content + tail_content
 
+            # client tool call positions on the tail were recorded against
+            # tail_content alone; shift them past the prepended head_content
+            if head_content and tail_model_output.message.tool_calls:
+                positions = assistant_internal().client_tool_call_positions
+                for tool_call in tail_model_output.message.tool_calls:
+                    if tool_call.id in positions:
+                        positions[tool_call.id] += len(head_content)
+
             # server tool spans were recorded under the head and tail message
             # ids -- the merged content above lives on the tail message so
             # re-key the head message's spans under the tail message id
@@ -5705,7 +5713,7 @@ def _warn_refusal_without_fallback(
 
 # The HTTP status Anthropic sends with each error type on the Messages API. Batch
 # results classify some of these types differently (`_anthropic_batch.py`): a batch
-# result carries no HTTP response, so it borrows each SDK subclass's own status
+# result carries no HTTP response, so Inspect supplies the status
 # (a billing error becomes a 403 PermissionDeniedError there). These are the wire
 # statuses, and the sandbox proxy's inverse table must invert exactly this one.
 _ANTHROPIC_ERROR_TYPE_STATUS = {

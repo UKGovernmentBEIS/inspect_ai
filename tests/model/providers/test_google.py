@@ -2,7 +2,7 @@ import asyncio
 import base64
 import hashlib
 import json
-import time
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, NamedTuple
@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import anyio
+import httpx
 import pytest
 from google.genai import Client
 from google.genai.errors import APIError, ClientError, ServerError
@@ -4205,6 +4206,43 @@ def test_should_retry_aiohttp_transport_errors(exception_factory):
     assert decision.kind == "transient"
 
 
+@pytest.mark.parametrize(
+    "exception_factory",
+    [
+        lambda: httpx.ConnectError("connect failed"),
+        lambda: httpx.RemoteProtocolError("peer closed connection"),
+        lambda: httpx.ReadTimeout("timed out"),
+    ],
+)
+def test_httpx_transport_errors_are_retried_only_through_a_sentinel_sidecar(
+    exception_factory,
+):
+    # a call through a sidecar is sent with httpx in place of aiohttp, and
+    # retries the same errors; a call under trio, sent with httpx too, keeps
+    # what it did before
+    from inspect_ai._sentinel._sidecar._received import receiving_call
+    from inspect_ai.model._model import RetryDecision
+
+    api = GoogleGenAIAPI(
+        model_name="gemini-2.0-flash", base_url=None, api_key="test-key"
+    )
+
+    direct = api.should_retry(exception_factory())
+    with receiving_call():
+        through_sidecar = api.should_retry(exception_factory())
+
+    assert isinstance(direct, RetryDecision) and not direct.retry
+    assert isinstance(through_sidecar, RetryDecision)
+    assert through_sidecar.retry
+    assert through_sidecar.kind == "transient"
+
+    # a request httpx can't send, as with a header value that ends in a
+    # newline, fails the same way on a retry
+    with receiving_call():
+        unsendable = api.should_retry(httpx.LocalProtocolError("Illegal header value"))
+    assert isinstance(unsendable, RetryDecision) and not unsendable.retry
+
+
 def test_should_retry_unrelated_error_not_retried():
     from inspect_ai.model._model import RetryDecision
 
@@ -4540,19 +4578,38 @@ async def test_google_oauth_concurrent_refresh_single_flight() -> None:
 @pytest.mark.anyio
 async def test_google_oauth_refresh_cancellable() -> None:
     """A cancelled waiter must not be shielded until the refresh thread finishes."""
+    started = threading.Event()
+    release = threading.Event()
 
-    class _SlowCreds(_FakeCreds):
+    class _BlockedCreds(_FakeCreds):
         def refresh(self, request: Any) -> None:
-            time.sleep(2)
+            started.set()
+            # The timeout only bounds how long a shielding regression hangs.
+            release.wait(timeout=60)
             super().refresh(request)
 
-    creds = _SlowCreds(valid=False)
+    creds = _BlockedCreds(valid=False)
     api = _adc_api(creds)
-    start = time.monotonic()
-    with pytest.raises(TimeoutError):
-        with anyio.fail_after(0.1):
-            await api._ensure_oauth_token()
-    assert time.monotonic() - start < 1.0
+    returned = False
+
+    async def ensure_token() -> None:
+        nonlocal returned
+        await api._ensure_oauth_token()
+        returned = True
+
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(ensure_token)
+            assert await anyio.to_thread.run_sync(
+                started.wait, 60, abandon_on_cancel=True
+            ), "refresh did not start"
+            tg.cancel_scope.cancel()
+        # The refresh cannot finish until `release` is set, so a waiter that
+        # got here was not shielded until the refresh thread finished.
+        assert not returned
+        assert creds.refresh_calls == 0
+    finally:
+        release.set()
 
 
 @pytest.mark.anyio
@@ -5419,6 +5476,11 @@ async def test_google_generate_forwards_extra_body_and_preserves_headers(
 ) -> None:
     """`GenerateConfig.extra_body` reaches direct, streamed, and Vertex requests."""
     import httpx
+
+    from inspect_ai._util._async import current_async_backend
+
+    if model_name.startswith("vertex/") and current_async_backend() == "trio":
+        pytest.skip("Google Vertex AI is not supported with the trio async backend.")
 
     captured: list[tuple[dict[str, str], dict[str, Any]]] = []
 

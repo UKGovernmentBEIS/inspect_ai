@@ -101,6 +101,7 @@ from inspect_ai.log._file import (
     ReadEvalLogsProgress,
     list_eval_logs,
     read_eval_log_headers,
+    write_log_dir_file,
     write_log_dir_manifest,
     write_log_listing,
 )
@@ -596,7 +597,7 @@ def eval_set(
         sentinel: Monitors and protocols that watch the agent's steps (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
             A protocol, a list or mapping of monitors and protocols with at least one protocol, a config file path or registered protocol name, or a parsed configuration. Monitors alone are an error: wrap them in `observe_only()` to record without acting.
             Overrides the task's sentinel. Defaults to no sentinel.
-        sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, which then judges the agent's model calls. Off unless set: `off` (the default) never looks, `auto` uses a sidecar it finds, and `required` fails a task unless one is found. Only an Anthropic, OpenAI or OpenAI-compatible model whose base URL was set is probed. Experimental: not yet a stable API; may change without notice.
+        sentinel_proxy: Whether to look for a sentinel sidecar behind each model's proxy, which then judges the agent's model calls. Off unless set: `off` (the default) never looks, `auto` uses a sidecar it finds, and `required` fails a task unless one is found. Only an Anthropic, OpenAI, OpenAI-compatible or Google model whose base URL was set is probed. Experimental: not yet a stable API; may change without notice.
         tamper_evident_store: URL of the tamper-evident store (`s3://bucket/prefix`, or `http(s)://host:port/store` with a token in `INSPECT_TAMPER_EVIDENT_TOKEN`). Each sample writes its events there as it runs. Unset (the default) turns tamper-evident logs off. Experimental: not yet a stable API; may change without notice.
         sentinel_endpoints: Named HTTP endpoints the sentinel's monitors may call with `context.host.fetch()` (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
             A YAML or JSON file's path, or a mapping of names to a URL, an `inspect_sentinel.SentinelEndpoint` or a dictionary of an endpoint's fields. Merged over the task's endpoints by name. Write a credential as `${NAME}`, which is read from the environment. Defaults to no endpoints.
@@ -1668,8 +1669,7 @@ def eval_set_id_for_log_dir(log_dir: str, eval_set_id: str | None = None) -> str
 
     if not eval_set_id:
         eval_set_id = uuid()
-    with file(eval_set_id_file, "w") as f:
-        f.write(eval_set_id)
+    write_log_dir_file(eval_set_id_file, eval_set_id.encode())
     return eval_set_id
 
 
@@ -2884,9 +2884,7 @@ def write_eval_set_info(
 
     # form target path and write
     manifest = f"{log_dir}{fs.sep}eval-set.json"
-    eval_set_json = to_json_safe(eval_set_info)
-    with file(manifest, mode="wb", fs_options=fs_options) as f:
-        f.write(eval_set_json)
+    write_log_dir_file(manifest, to_json_safe(eval_set_info), fs_options)
 
 
 def read_eval_set_info(log_dir: str, fs_options: dict[str, Any] = {}) -> EvalSet | None:

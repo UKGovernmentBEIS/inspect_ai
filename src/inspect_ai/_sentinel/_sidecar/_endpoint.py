@@ -303,6 +303,8 @@ def _chained(error: BaseException) -> BaseException | None:
 class _Client(NamedTuple):
     sdk: Any
     base_url: str
+    principal: object = None
+    """What tells the model's credentials apart from another model's with the same base URL and API key, as a Google model's way of authenticating does; None for a provider whose API key does."""
 
 
 class NoSidecar(NamedTuple):
@@ -316,7 +318,7 @@ class NoSidecar(NamedTuple):
 async def proxy_client(api: "ModelAPI") -> _Client | None:
     """The SDK client of a model whose calls a sidecar can read, when its base URL was set.
 
-    Anthropic, OpenAI and OpenAI-compatible providers (such as Together, vLLM, Ollama and `openai-api/<service>/<model>`) are probed. Only a base URL someone set can point at a proxy, so a provider's own default address is never probed.
+    Anthropic, OpenAI, OpenAI-compatible (such as Together, vLLM, Ollama and `openai-api/<service>/<model>`) and Google providers, on the Gemini API and on Vertex AI, are probed. Only a base URL someone set can point at a proxy, so a provider's own default address is never probed.
     """
     from inspect_ai.model._providers.util import model_base_url
 
@@ -335,6 +337,13 @@ async def proxy_client(api: "ModelAPI") -> _Client | None:
         if isinstance(api, OpenAIAPI) and not (api.is_azure() or api.is_bedrock()):
             if model_base_url(api.base_url, "OPENAI_BASE_URL") is not None:
                 return _Client(api.client, str(api.client.base_url))
+    elif module == "inspect_ai.model._providers.google":
+        from inspect_ai.model._providers.google import GoogleGenAIAPI
+
+        if isinstance(api, GoogleGenAIAPI):
+            google = api.proxy_endpoint()
+            if google is not None:
+                return _Client(google, google.base_url, google.principal)
     else:
         # the provider knows whether its base URL was set or is the service's
         # own; the openai SDK may be absent for other providers

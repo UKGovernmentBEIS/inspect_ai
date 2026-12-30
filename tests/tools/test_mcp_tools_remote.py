@@ -4,19 +4,22 @@ import subprocess
 import sys
 import zipfile
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from logging import DEBUG, WARNING, LogRecord, getLogger
 from pathlib import Path
 from typing import Any
 
 import httpx2
 import pytest
+from openai.types.responses.tool import Mcp as ResponsesMcpTool
+from pydantic import BaseModel
 from pydantic_core import to_jsonable_python
 from test_helpers.utils import (
     skip_if_no_anthropic,
     skip_if_no_anthropic_package,
     skip_if_no_google,
     skip_if_no_openai,
+    skip_if_trio,
 )
 
 from inspect_ai import Task, eval
@@ -30,6 +33,7 @@ from inspect_ai.approval import ApprovalPolicy, approval, auto_approver
 from inspect_ai.dataset import Sample
 from inspect_ai.event import LoggerEvent, ModelEvent, StateEvent
 from inspect_ai.log import read_eval_log
+from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import (
     ChatMessage,
     ChatMessageUser,
@@ -54,6 +58,7 @@ from inspect_ai.tool._mcp._remote import (
     _anthropic_request_options_redactor,
     redact_anthropic_mcp_servers,
     redact_grok_mcp_tools,
+    redact_interactions_mcp_tools,
     redact_responses_mcp_tools,
 )
 from inspect_ai.tool._tool_info import REDACTED
@@ -74,9 +79,112 @@ def test_anthropic_remote_mcp() -> None:
 
 
 @skip_if_no_google
+@pytest.mark.flaky  # deepwiki sometimes causes this to fail with rate limit errors
 def test_google_remote_mcp() -> None:
+    check_remote_mcp(
+        "google/gemini-3.1-flash-lite",
+        model_args={"interactions_api": True},
+    )
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [{}, {"interactions_api": False}, {"interactions_store": True}],
+    ids=["unset", "false", "auto-store"],
+)
+def test_google_remote_mcp_disabled_without_interactions(
+    monkeypatch: pytest.MonkeyPatch,
+    extra_args: dict[str, Any],
+) -> None:
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+    monkeypatch.delenv("GOOGLE_USE_ADC", raising=False)
     with pytest.raises(RuntimeError, match="Remote MCP"):
-        check_remote_mcp("google/gemini-3.1-flash-lite", debug_errors=True)
+        check_remote_mcp(
+            "google/gemini-3.1-flash-lite",
+            debug_errors=True,
+            model_args={**extra_args, "api_key": "test-key"},
+        )
+
+
+@pytest.mark.parametrize("tools", ["*", "bash"], ids=["all-tools", "other-tools"])
+@skip_if_trio
+async def test_google_remote_mcp_refused_under_approval_policy(
+    monkeypatch: pytest.MonkeyPatch, tools: str
+) -> None:
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+    monkeypatch.delenv("GOOGLE_USE_ADC", raising=False)
+    async with get_model(
+        "google/gemini-4-hydrogen",
+        api_key="test",
+        interactions_api=True,
+        memoize=False,
+    ) as model:
+        with approval([ApprovalPolicy(auto_approver(), tools)]):
+            with pytest.raises(RuntimeError, match="Remote MCP server 'deepwiki'"):
+                await model.generate("Search the MCP spec.", tools=[deepwiki_server()])
+
+
+def test_redact_interactions_mcp_tools_nested_and_copy_on_write() -> None:
+    plain: dict[str, Any] = {
+        "tools": [{"type": "google_search"}],
+        "webhook_config": {"uris": ["https://hooks.example.com/callback"]},
+    }
+    assert redact_interactions_mcp_tools(plain) is plain
+
+    nested: dict[str, Any] = {
+        "error": {
+            "details": [
+                {
+                    "type": "mcp_server",
+                    "name": "srv",
+                    "url": "https://user:pass@mcp.example.com/mcp?token=query-secret&v=1",
+                    "headers": {"Authorization": "Bearer secret-tok"},
+                }
+            ]
+        },
+        "webhook_config": {
+            "uris": [
+                "https://hookuser:hookpass@hooks.example.com/cb",
+                "https://hooks.example.com/cb?sig=hook-sig&env=prod",
+            ]
+        },
+    }
+    redacted = redact_interactions_mcp_tools(nested)
+    assert redacted is not nested
+    dumped = json.dumps(redacted)
+    assert "secret-tok" not in dumped
+    assert "user:pass" not in dumped
+    assert "query-secret" not in dumped
+    assert "hookuser:hookpass" not in dumped
+    assert "hook-sig" not in dumped
+    assert "v=1" in dumped
+    assert "env=prod" in dumped
+    assert redacted["error"]["details"][0]["headers"]["Authorization"] == REDACTED
+    # Original payload is never mutated in place.
+    assert (
+        nested["error"]["details"][0]["headers"]["Authorization"] == "Bearer secret-tok"
+    )
+
+    # Tuple containers (e.g. passed via Python extra_body) are also redacted.
+    plain_tuple: dict[str, Any] = {
+        "webhook_config": {"uris": ("https://hooks.example.com/callback",)},
+    }
+    assert redact_interactions_mcp_tools(plain_tuple) is plain_tuple
+    secret_tuple: dict[str, Any] = {
+        "tools": (
+            {
+                "type": "mcp_server",
+                "name": "srv",
+                "url": "https://mcp.example.com/mcp?api_key=tuple-key",
+            },
+        ),
+        "webhook_config": {"uris": ("https://hooks.example.com/cb?sig=tuple-sig",)},
+    }
+    redacted_tuple = redact_interactions_mcp_tools(secret_tuple)
+    assert isinstance(redacted_tuple["tools"], tuple)
+    assert isinstance(redacted_tuple["webhook_config"]["uris"], tuple)
+    assert "tuple-key" not in json.dumps(redacted_tuple)
+    assert "tuple-sig" not in json.dumps(redacted_tuple)
 
 
 # doesn't appear to be enabled server-side right now
@@ -86,7 +194,11 @@ def test_google_remote_mcp() -> None:
 #     check_remote_mcp("grok/grok-4-1-fast")
 
 
-def check_remote_mcp(model: str, debug_errors: bool = False) -> None:
+def check_remote_mcp(
+    model: str,
+    debug_errors: bool = False,
+    model_args: dict[str, Any] | None = None,
+) -> None:
     deepwiki = mcp_server_http(
         name="deepwiki", url="https://mcp.deepwiki.com/mcp", execution="remote"
     )
@@ -100,7 +212,9 @@ def check_remote_mcp(model: str, debug_errors: bool = False) -> None:
         solver=[use_tools(deepwiki), generate()],
     )
 
-    log = eval(task, model=model, debug_errors=debug_errors)[0]
+    log = eval(
+        task, model=model, model_args=model_args or {}, debug_errors=debug_errors
+    )[0]
     assert log.status == "success"
     assert log.samples
     content = log.samples[0].output.message.content
@@ -237,6 +351,138 @@ async def test_remote_mcp_sent_unchanged_without_approval_policy(
         [server] = request["mcp_servers"]
         assert server["name"] == "deepwiki"
         assert server["url"] == "https://mcp.deepwiki.com/mcp"
+
+
+class _ToolModel(BaseModel):
+    """A user's own Pydantic model of a tool, which the OpenAI SDK serializes."""
+
+    type: str
+    server_label: str
+    server_url: str
+    headers: dict[str, str]
+
+
+def raw_mcp_tools(form: str) -> Any:
+    """A remote MCP server with a credential, in a form the OpenAI SDK sends."""
+    fields: dict[str, Any] = {
+        "type": "mcp",
+        "server_label": "deepwiki",
+        "server_url": "https://mcp.deepwiki.com/mcp",
+        "headers": {"Authorization": f"Bearer {MCP_TOKEN}"},
+    }
+    match form:
+        case "list":
+            return [fields]
+        case "tuple":
+            return (fields,)
+        case "sdk-object":
+            return [ResponsesMcpTool(**fields)]
+        case "pydantic-object":
+            return [_ToolModel(**fields)]
+        case _:
+            raise ValueError(form)
+
+
+def responses_model(model_name: str, requests: list[dict[str, Any]]) -> Model:
+    """A Responses API model of `model_name` that records each request body."""
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(json.loads(request.content))
+        return httpx2.Response(200, json=OPENAI_RESPONSE, request=request)
+
+    return get_model(
+        model_name,
+        api_key="test",
+        base_url="http://test/v1",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+        responses_api=True,
+        memoize=False,
+    )
+
+
+RESPONSES_ADAPTERS = ["openai/gpt-5", "openai-api/example/gpt-5"]
+
+
+@pytest.mark.parametrize("model_name", RESPONSES_ADAPTERS)
+@pytest.mark.parametrize("policy", [True, False], ids=["approval", "no-approval"])
+@pytest.mark.parametrize("form", ["list", "tuple", "sdk-object", "pydantic-object"])
+async def test_raw_remote_mcp_in_extra_body_refused(
+    model_name: str, policy: bool, form: str
+) -> None:
+    """A remote MCP server in `extra_body` would skip the approval and redaction."""
+    requests: list[dict[str, Any]] = []
+    init_transcript(Transcript())
+    async with responses_model(model_name, requests) as model:
+        # no approval context at all when there is no policy: approval([])
+        # still installs an approver
+        with (
+            approval([ApprovalPolicy(auto_approver(), "*")])
+            if policy
+            else nullcontext()
+        ):
+            with pytest.raises(
+                ValueError, match=r"blocks remote MCP servers in extra_body"
+            ) as ex:
+                await model.generate(
+                    "Search the MCP spec.",
+                    config=GenerateConfig(
+                        extra_body={"custom_field": 1, "tools": raw_mcp_tools(form)}
+                    ),
+                )
+
+    # (OpenAI also sends a reasoning probe, without extra_body)
+    assert mcp_requests(requests) == []
+    assert_no_credentials(json.dumps(requests))
+    assert_no_credentials(str(ex.value))
+    for event in transcript().events:
+        if isinstance(event, ModelEvent) and event.call is not None:
+            assert_no_credentials(event.call.model_dump_json())
+
+
+class _WebSearchTool(BaseModel):
+    type: str
+    search_context_size: str | None = None
+
+
+@pytest.mark.parametrize("model_name", RESPONSES_ADAPTERS)
+async def test_other_extra_body_tools_sent_on_responses(model_name: str) -> None:
+    """Other tools and fields are sent, and logged, in the JSON form the SDK sends."""
+    requests: list[dict[str, Any]] = []
+    init_transcript(Transcript())
+    async with responses_model(model_name, requests) as model:
+        await model.generate(
+            "Search the MCP spec.",
+            config=GenerateConfig(
+                extra_body={
+                    "custom_field": 1,
+                    "tools": (
+                        {"type": "web_search"},
+                        _WebSearchTool(type="web_search"),
+                    ),
+                }
+            ),
+        )
+
+    sent = [{"type": "web_search"}, {"type": "web_search"}]
+    request = requests[-1]
+    assert request["tools"] == sent
+    assert request["custom_field"] == 1
+    event = [e for e in transcript().events if isinstance(e, ModelEvent)][-1]
+    assert event.call is not None
+    call_request: dict[str, Any] = event.call.request
+    assert call_request["extra_body"]["tools"] == sent
+
+
+async def test_extra_body_that_is_not_json_refused() -> None:
+    requests: list[dict[str, Any]] = []
+    async with responses_model("openai/gpt-5", requests) as model:
+        with pytest.raises(ValueError, match="can't be serialized to JSON"):
+            await model.generate(
+                "hi",
+                config=GenerateConfig(extra_body={"tools": {"mcp"}}),
+            )
+
+    assert all("tools" not in r for r in requests)
 
 
 def test_remote_mcp_refused_under_react_approval_policy() -> None:
