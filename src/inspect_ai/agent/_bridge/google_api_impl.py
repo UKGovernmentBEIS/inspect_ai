@@ -65,6 +65,7 @@ from inspect_ai.model._providers._google_computer_use import (
     gemini_action_from_tool_call,
 )
 from inspect_ai.model._providers._google_reasoning import (
+    GEMINI_FUNCTION_CALL_ID_KEY,
     gemini_anchor_call_id,
     gemini_anchor_fits,
     gemini_shared_call_ids,
@@ -1083,6 +1084,14 @@ def _model_content(parts: list[GooglePart]) -> InspectParts:
     return converted
 
 
+def _is_call_signature(capsule: ReasoningCapsule) -> bool:
+    """Whether a tag is the only kind the bridge writes beside a signed image."""
+    return (
+        isinstance(capsule.internal, dict)
+        and GEMINI_FUNCTION_CALL_ID_KEY in capsule.internal
+    )
+
+
 def _extract_model_parts(
     parts: list[dict[str, Any]],
     handed: Callable[[str], AbstractSet[str] | None] | None = None,
@@ -1107,10 +1116,10 @@ def _extract_model_parts(
             part = NoContentPart()
         # the bridge signs no text that has its tag
         if isinstance(part, TextPart) and not part.thought and not signed:
-            text, capsule = parse_content_with_reasoning(part.text)
-            if capsule is not None and signed_image and not capsule.redacted:
-                pass  # the bridge's tag beside a signed image is a signature
-            elif capsule is not None:
+            text, capsule = parse_content_with_reasoning(
+                part.text, _is_call_signature if signed_image else None
+            )
+            if capsule is not None:
                 if embedded_capsule is None and (
                     for_google or not is_gemini_only(capsule)
                 ):

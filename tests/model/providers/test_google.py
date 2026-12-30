@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, NamedTuple
@@ -5262,9 +5263,11 @@ async def test_google_vertex_message_document_is_inline() -> None:
 async def test_an_imported_turn_is_sent_on_vertex(
     parts: list[Part], operation: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The SDK has no Files API there, and refuses `part_metadata` and `tool_name`."""
-    if parts == _NAMED_SEARCH and "tool_name" not in GeminiToolCall.model_fields:
-        pytest.skip("this google-genai can't send a search to Vertex AI")
+    """The SDK has no Files API there, and refuses `part_metadata` and `tool_name`.
+
+    Before 3.7, it refuses searches too.
+    """
+    refused = parts == _NAMED_SEARCH and "tool_name" not in GeminiToolCall.model_fields
     monkeypatch.setenv("VERTEX_API_KEY", "test-key")
     caption = Part(text="Here:", thought_signature=b"text")
     turn = Content(role="model", parts=[caption, *parts])
@@ -5297,10 +5300,18 @@ async def test_an_imported_turn_is_sent_on_vertex(
                 update={"httpx_async_client": client}
             ),
         ):
-            if operation == "generate":
-                await api.generate(messages, [], "none", GenerateConfig())
-            else:
-                assert await api.count_tokens(messages) == 7
+            with (
+                pytest.raises(ValueError, match="tool_call parameter")
+                if refused
+                else nullcontext()
+            ):
+                if operation == "generate":
+                    await api.generate(messages, [], "none", GenerateConfig())
+                else:
+                    assert await api.count_tokens(messages) == 7
+    if refused:
+        assert requests == []
+        return
     [request] = requests
     sent = [Part.model_validate(part) for part in request["contents"][0]["parts"]]
     rejected: Any = {"part_metadata": True, "tool_call": {"tool_name"}}

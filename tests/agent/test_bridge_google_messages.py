@@ -2652,6 +2652,36 @@ async def test_a_think_tag_in_signed_text_is_text(
         assert echoed.content == [ContentText(text=prefix + _LITERAL_TAG)]
 
 
+@pytest.mark.parametrize("client", ["sdk", "cli"])
+@pytest.mark.parametrize("call", [None, "signed", "unsigned"])
+@pytest.mark.parametrize("caption_at", ["first", "after image", "last"])
+@pytest.mark.parametrize("attributes", ["", ' redacted="true"'])
+async def test_a_think_tag_in_text_beside_a_signed_image_is_text(
+    attributes: str, caption_at: str, call: str | None, client: str
+) -> None:
+    """A response filter can add an unsigned caption that has a literal tag."""
+    caption = types.Part(text=f"A <think{attributes}>example</think>.")
+    calls = [_call_with_id(signed=call == "signed")] if call else []
+    output = _gemini_output(_SIGNED_IMAGE, *calls)
+    assert isinstance(output.message.content, list)
+    [image] = [
+        i for i, c in enumerate(output.message.content) if isinstance(c, ContentImage)
+    ]
+    at = {"first": 0, "after image": image + 1, "last": len(output.message.content)}
+    output.message.content.insert(at[caption_at], ContentText(text=caption.text or ""))
+    wire = gemini_response_from_output(output, "model", from_gemini=True)
+    content = wire["candidates"][0]["content"]
+    if client == "cli":
+        content = _gemini_cli_merged(content)
+    replayed = await _echoed_to_gemini(content)
+    assert [part.text for part in replayed if part.text] == [caption.text]
+    others = [part for part in replayed if not part.text]
+    if call == "unsigned":
+        assert others[0] == _SIGNED_IMAGE and others[1].function_call
+    else:
+        assert others == [_SIGNED_IMAGE, *calls]
+
+
 async def test_a_removed_texts_signature_is_not_joined_to_another_text() -> None:
     """A response filter can remove a text and leave its signature."""
     end = types.Part(text="End.", thought_signature=b"end")
