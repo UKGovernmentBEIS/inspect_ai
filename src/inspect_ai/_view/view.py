@@ -32,6 +32,7 @@ def view(
     trusted_origins: tuple[str, ...] = (),
     trusted_hosts: tuple[str, ...] = (),
     unsafe_allow_unauthenticated: bool = False,
+    restrict_to_log_dir: bool | None = None,
     show_shards: bool = False,
     trust_content: bool | None = None,
 ) -> None:
@@ -53,6 +54,11 @@ def view(
             clients.
         unsafe_allow_unauthenticated: Allow a non-loopback bind without request
             authorization.
+        restrict_to_log_dir: Serve only paths inside `log_dir`. This always
+            applies without `authorization` and when `host` is not a loopback
+            address. With `authorization` on a loopback host (how the VS Code
+            extension runs the viewer) it applies only when `True`; `False`
+            is accepted only there.
         show_shards: List shard logs (under `<name>.shards/`) that their merged
             log already covers. By default these are hidden.
         trust_content: `False` shows the content of every log as plain text,
@@ -74,6 +80,7 @@ def view(
         trusted_origins=trusted_origins,
         authorization=authorization,
         unsafe_allow_unauthenticated=unsafe_allow_unauthenticated,
+        restrict_to_log_dir=restrict_to_log_dir,
     )
 
     # acquire the requested port

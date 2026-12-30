@@ -38,6 +38,7 @@ def _policy(
     trusted_origins: tuple[str, ...] = (),
     authorization: str | None = None,
     unsafe_allow_unauthenticated: bool = False,
+    restrict_to_log_dir: bool | None = None,
 ) -> ViewerNetworkPolicy:
     return resolve_viewer_network_policy(
         bind_host=bind_host,
@@ -46,6 +47,7 @@ def _policy(
         trusted_origins=trusted_origins,
         authorization=authorization,
         unsafe_allow_unauthenticated=unsafe_allow_unauthenticated,
+        restrict_to_log_dir=restrict_to_log_dir,
     )
 
 
@@ -730,3 +732,204 @@ def test_existing_view_positional_parameter_order_is_preserved() -> None:
         "fs_options",
         "generate_direct_urls",
     ]
+
+
+_PROXY_ORIGIN = "https://inspect.example"
+
+
+@pytest.mark.parametrize(
+    ("bind_host", "authorization", "unsafe", "requested", "restricted"),
+    [
+        # loopback, no authorization: always restricted
+        ("127.0.0.1", None, False, None, True),
+        ("127.0.0.1", None, False, True, True),
+        # loopback with authorization (the VS Code extension): unrestricted
+        # unless the restriction is asked for
+        ("127.0.0.1", "secret", False, None, False),
+        ("localhost", "secret", False, None, False),
+        ("::1", "secret", False, None, False),
+        ("127.0.0.1", "secret", False, False, False),
+        ("127.0.0.1", "secret", False, True, True),
+        # beyond loopback: always restricted
+        ("192.0.2.10", "secret", False, None, True),
+        ("192.0.2.10", "secret", False, True, True),
+        ("0.0.0.0", "secret", False, None, True),
+        ("0.0.0.0", "secret", False, True, True),
+        ("192.0.2.10", None, True, None, True),
+        ("0.0.0.0", None, True, None, True),
+    ],
+)
+def test_log_dir_restriction_resolution(
+    bind_host: str,
+    authorization: str | None,
+    unsafe: bool,
+    requested: bool | None,
+    restricted: bool,
+) -> None:
+    policy = _policy(
+        bind_host=bind_host,
+        trusted_origins=(_PROXY_ORIGIN,),
+        authorization=authorization,
+        unsafe_allow_unauthenticated=unsafe,
+        restrict_to_log_dir=requested,
+    )
+    assert policy.restrict_to_log_dir is restricted
+
+
+@pytest.mark.parametrize(
+    ("bind_host", "authorization", "unsafe"),
+    [
+        ("127.0.0.1", None, False),
+        ("192.0.2.10", "secret", False),
+        ("0.0.0.0", "secret", False),
+        ("192.0.2.10", None, True),
+    ],
+)
+def test_log_dir_restriction_can_only_be_lifted_on_authorized_loopback(
+    bind_host: str, authorization: str | None, unsafe: bool
+) -> None:
+    with pytest.raises(ViewerNetworkPolicyError, match="log directory"):
+        _policy(
+            bind_host=bind_host,
+            trusted_origins=(_PROXY_ORIGIN,),
+            authorization=authorization,
+            unsafe_allow_unauthenticated=unsafe,
+            restrict_to_log_dir=False,
+        )
+
+
+def test_policy_built_directly_is_restricted_to_its_log_dir() -> None:
+    policy = ViewerNetworkPolicy(
+        bind_host="127.0.0.1",
+        port=7575,
+        trusted_hosts=frozenset(),
+        trusted_origins=frozenset(),
+        authorization="secret",
+    )
+    assert policy.restrict_to_log_dir is True
+
+
+def _outside_requests(
+    client: TestClient, outside_dir: Path, headers: dict[str, str]
+) -> dict[str, int]:
+    """Status of each kind of request for a path outside the log directory."""
+    outside_file = outside_dir / "outside.eval"
+    mutating = {
+        **headers,
+        VIEW_REQUEST_HEADER: VIEW_REQUEST_HEADER_VALUE,
+        "Sec-Fetch-Dest": "empty",
+    }
+    return {
+        "log": client.get(f"/api/logs/{outside_file}", headers=headers).status_code,
+        "log-size": client.get(
+            f"/api/log-size/{outside_file}", headers=headers
+        ).status_code,
+        "log-download": client.get(
+            f"/api/log-download/{outside_file}", headers=headers
+        ).status_code,
+        "log-bytes": client.get(
+            f"/api/log-bytes/{outside_file}",
+            params={"start": 0, "end": 3},
+            headers=headers,
+        ).status_code,
+        "log-files": client.get(
+            "/api/log-files", params={"log_dir": str(outside_dir)}, headers=headers
+        ).status_code,
+        "logs": client.get(
+            "/api/logs", params={"log_dir": str(outside_dir)}, headers=headers
+        ).status_code,
+        "log-dir": client.get(
+            "/api/log-dir", params={"log_dir": str(outside_dir)}, headers=headers
+        ).status_code,
+        "log-edit": client.post(
+            f"/api/log-edit/{outside_file}",
+            json={"edits": [], "provenance": {"author": "tester"}},
+            headers=mutating,
+        ).status_code,
+        "log-delete": client.delete(
+            f"/api/log-delete/{outside_file}", headers=mutating
+        ).status_code,
+        "remote-download": client.get(
+            "/api/log-download/https://example.invalid/outside.eval", headers=headers
+        ).status_code,
+        "remote-list": client.get(
+            "/api/log-files",
+            params={"log_dir": "s3://example-bucket/logs"},
+            headers=headers,
+        ).status_code,
+    }
+
+
+def _outside_dir(tmp_path: Path) -> Path:
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    (outside_dir / "outside.eval").write_bytes(b"outside")
+    return outside_dir
+
+
+def test_authorized_requests_beyond_loopback_are_restricted_to_the_log_dir(
+    tmp_path: Path,
+) -> None:
+    policy = _policy(
+        bind_host="0.0.0.0",
+        trusted_origins=(_PROXY_ORIGIN,),
+        authorization="secret",
+    )
+    app, log_dir = _app(tmp_path, policy)
+    (log_dir / "inside.eval").write_bytes(b"inside")
+    outside_dir = _outside_dir(tmp_path)
+    headers = {"Authorization": "secret"}
+
+    with TestClient(app, base_url=_PROXY_ORIGIN) as client:
+        statuses = _outside_requests(client, outside_dir, headers)
+        inside = client.get(
+            f"/api/log-download/{log_dir / 'inside.eval'}", headers=headers
+        )
+        listing = client.get("/api/log-files", headers=headers)
+
+    assert statuses == dict.fromkeys(statuses, 403)
+    assert (outside_dir / "outside.eval").read_bytes() == b"outside"
+    assert inside.status_code == 200
+    assert inside.content == b"inside"
+    assert listing.status_code == 200
+
+
+def test_authorized_loopback_requests_reach_other_directories_by_default(
+    tmp_path: Path,
+) -> None:
+    """The VS Code extension opens logs wherever the user asks."""
+    app, _ = _app(tmp_path, _policy(authorization="secret"))
+    outside_dir = _outside_dir(tmp_path)
+    headers = {"Authorization": "secret"}
+
+    with TestClient(app, base_url="http://localhost:7575") as client:
+        download = client.get(
+            f"/api/log-download/{outside_dir / 'outside.eval'}", headers=headers
+        )
+        listing = client.get(
+            "/api/log-files", params={"log_dir": str(outside_dir)}, headers=headers
+        )
+
+    assert download.status_code == 200
+    assert download.content == b"outside"
+    assert listing.status_code == 200
+
+
+def test_authorized_loopback_requests_are_restricted_when_asked(
+    tmp_path: Path,
+) -> None:
+    policy = _policy(authorization="secret", restrict_to_log_dir=True)
+    app, log_dir = _app(tmp_path, policy)
+    (log_dir / "inside.eval").write_bytes(b"inside")
+    outside_dir = _outside_dir(tmp_path)
+    headers = {"Authorization": "secret"}
+
+    with TestClient(app, base_url="http://localhost:7575") as client:
+        statuses = _outside_requests(client, outside_dir, headers)
+        inside = client.get(
+            f"/api/log-download/{log_dir / 'inside.eval'}", headers=headers
+        )
+
+    assert statuses == dict.fromkeys(statuses, 403)
+    assert (outside_dir / "outside.eval").read_bytes() == b"outside"
+    assert inside.status_code == 200

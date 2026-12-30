@@ -179,3 +179,53 @@ def test_view_trust_content_rejects_invalid_environment(
     )
     assert result.exit_code == 2
     assert "view" not in captured_trust
+
+
+@pytest.mark.parametrize(
+    "args, env, expected",
+    [
+        ([], None, None),
+        (["--restrict-log-dir"], None, True),
+        (["--no-restrict-log-dir"], None, False),
+        ([], "true", True),
+        ([], "false", False),
+        (["--restrict-log-dir"], "false", True),
+    ],
+)
+@pytest.mark.parametrize("command", [[], ["start"]])
+def test_view_restrict_log_dir(
+    captured_trust: dict[str, dict[str, Any]],
+    monkeypatch: Any,
+    command: list[str],
+    args: list[str],
+    env: str | None,
+    expected: bool | None,
+) -> None:
+    monkeypatch.delenv("INSPECT_VIEW_RESTRICT_LOG_DIR", raising=False)
+    result = CliRunner().invoke(
+        view_cli.view_command,
+        command + args,
+        env={"INSPECT_VIEW_RESTRICT_LOG_DIR": env} if env is not None else {},
+    )
+    assert result.exit_code == 0, result.output
+    assert captured_trust["view"]["restrict_to_log_dir"] is expected
+
+
+@pytest.mark.parametrize(
+    "args, expected",
+    [
+        (["--restrict-log-dir", "start"], True),
+        # The subcommand's own value wins over one given before it.
+        (["--restrict-log-dir", "start", "--no-restrict-log-dir"], False),
+    ],
+)
+def test_view_restrict_log_dir_before_start(
+    captured_trust: dict[str, dict[str, Any]],
+    monkeypatch: Any,
+    args: list[str],
+    expected: bool,
+) -> None:
+    monkeypatch.delenv("INSPECT_VIEW_RESTRICT_LOG_DIR", raising=False)
+    result = CliRunner().invoke(view_cli.view_command, args)
+    assert result.exit_code == 0, result.output
+    assert captured_trust["view"]["restrict_to_log_dir"] is expected

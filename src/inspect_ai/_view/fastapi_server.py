@@ -901,9 +901,7 @@ def standalone_view_app(
     api = view_server_app(
         mapping_policy=None,
         access_policy=(
-            OnlyDirAccessPolicy(log_dir)
-            if network_policy.authorization is None
-            else None
+            OnlyDirAccessPolicy(log_dir) if network_policy.restrict_to_log_dir else None
         ),
         default_dir=log_dir,
         recursive=recursive,
@@ -959,6 +957,7 @@ def view_server(
     trusted_origins: tuple[str, ...] = (),
     trusted_hosts: tuple[str, ...] = (),
     unsafe_allow_unauthenticated: bool = False,
+    restrict_to_log_dir: bool | None = None,
     network_policy: ViewerNetworkPolicy | None = None,
     show_shards: bool = False,
     trust_content: bool | None = None,
@@ -970,6 +969,7 @@ def view_server(
         trusted_origins=trusted_origins,
         authorization=authorization,
         unsafe_allow_unauthenticated=unsafe_allow_unauthenticated,
+        restrict_to_log_dir=restrict_to_log_dir,
     )
 
     # get filesystem and resolve log_dir to full path
