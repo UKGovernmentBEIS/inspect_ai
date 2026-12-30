@@ -746,22 +746,35 @@ def server_tool_results(parts: Sequence[GooglePart]) -> dict[int, int]:
     sends each result next to its code, and Gemini then rejects the unsigned
     calls that follow ("Function call is missing a thought_signature"). It
     accepts the code without its result, but can give an empty reply.
+
+    If the code or the result has no id, the result could be another code's. It
+    is kept only if it names no other code and no later result can be this
+    code's. Earlier code without a result doesn't matter: a client sends that
+    back when Inspect left the result out.
     """
     results: dict[int, int] = {}
     # by id, the first response after the part at `i`
     responses: dict[str | None, int] = {}
+    code_ids = {p.id for p in parts if isinstance(p, ExecutableCodePart) and p.id}
+    # code execution results after `i` that no code after `i` accounts for
+    unclaimed = 0
     for i in reversed(range(len(parts))):
         part = parts[i]
         if isinstance(part, ServerToolResponsePart):
             responses[part.id] = i
         elif isinstance(part, ServerToolCallPart) and part.id in responses:
             results[i] = responses[part.id]
-        elif isinstance(part, ExecutableCodePart) and i + 1 < len(parts):
-            result = parts[i + 1]
+        elif isinstance(part, CodeExecutionResultPart):
+            unclaimed += 1
+        elif isinstance(part, ExecutableCodePart):
+            result = parts[i + 1] if i + 1 < len(parts) else None
             if isinstance(result, CodeExecutionResultPart) and (
-                result.id == part.id or not (result.id and part.id)
+                result.id == part.id
+                if result.id and part.id
+                else unclaimed == 1 and result.id not in code_ids
             ):
                 results[i] = i + 1
+            unclaimed = max(unclaimed - 1, 0)
     return results
 
 

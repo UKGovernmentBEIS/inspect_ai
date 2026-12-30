@@ -40,6 +40,7 @@ from inspect_ai._util.content import (
 )
 from inspect_ai.agent._bridge._errors import BridgePolicyError
 from inspect_ai.agent._bridge.google_api_impl import (
+    gemini_response_from_output,
     messages_from_google_contents,
 )
 from inspect_ai.agent._bridge.util import _check_provider_owned_content
@@ -1550,25 +1551,104 @@ def _result(id: str | None, n: int) -> Part:
         ([_code("a", 1), _result("a", 1)], ["1"], False),
         ([_code(None, 1), _result(None, 1), _code(None, 2)], ["1", ""], False),
         (
+            [_code(None, 1), _result(None, 1), _code(None, 2), _result(None, 2)],
+            ["1", "2"],
+            False,
+        ),
+        (
             [_code("a", 1), _code("b", 2), _result("a", 1), _result("b", 2)],
             ["", ""],
             True,
         ),
         ([_code("a", 1), Part(function_call=_CALL), _result("a", 1)], [""], True),
+        (
+            [_code("a", 1), _code(None, 2), _result("a", 1), _result(None, 2)],
+            ["", ""],
+            True,
+        ),
+        (
+            [_code(None, 1), _code("b", 2), _result(None, 1), _result("b", 2)],
+            ["", ""],
+            True,
+        ),
+        (
+            [_code(None, 1), _code(None, 2), _result(None, 1), _result(None, 2)],
+            ["", ""],
+            True,
+        ),
+        (
+            [
+                _code(None, 1),
+                Part(function_call=_CALL),
+                _code(None, 2),
+                _result(None, 1),
+                _result(None, 2),
+            ],
+            ["", ""],
+            True,
+        ),
+        (
+            [
+                _code(None, 1),
+                _code(None, 2),
+                _result(None, 1),
+                _code("c", 3),
+                _result(None, 2),
+                _result("c", 3),
+            ],
+            ["", "", ""],
+            True,
+        ),
+        (
+            [_code("a", 1), _result("a", 1), _code(None, 2), _result("a", 1)],
+            ["1", ""],
+            True,
+        ),
+        ([_code("a", 1), _result(None, 1), _code(None, 2)], ["1", ""], False),
+        ([_result(None, 0), _code(None, 1), _result(None, 1)], ["1"], True),
     ],
-    ids=["one", "without ids", "parallel", "beside a call"],
+    ids=[
+        "one",
+        "without ids",
+        "one after another without ids",
+        "parallel",
+        "beside a call",
+        "parallel, second without an id",
+        "parallel, first without an id",
+        "parallel without ids",
+        "parallel without ids, beside a call",
+        "parallel without ids, another run before the last result",
+        "result names another run",
+        "result without an id",
+        "after a stray result",
+    ],
 )
+@pytest.mark.parametrize("reader", ["provider", "convert", "bridge camelCase"])
 async def test_a_code_result_is_kept_only_directly_after_its_code(
+    reader: str,
     parts: list[Part],
     results: list[str],
     warns: bool,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    message = await _read_model_turn("provider", parts)
+    message = await _read_model_turn(reader, parts)
     assert [c.result for c in message.content if isinstance(c, ContentToolUse)] == (
         results
     )
     assert ("Skipping a Gemini server tool result" in caplog.text) == warns
+
+
+async def test_a_code_result_stays_when_an_earlier_one_was_left_out() -> None:
+    """The bridge's client gets the parallel runs without their results."""
+    parallel = [_code(None, 1), _code(None, 2), _result(None, 1), _result(None, 2)]
+    later = [_code(None, 3), _result(None, 3)]
+    message = await _read_model_turn("provider", [*parallel, *later])
+    output = ModelOutput(choices=[ChatCompletionChoice(message=message)])
+    wire = gemini_response_from_output(output, "model")["candidates"][0]["content"]
+    echoed = messages_from_google_contents([wire], None)[-1]
+    for read in (message, echoed):
+        uses = [c for c in read.content if isinstance(c, ContentToolUse)]
+        assert [use.result for use in uses] == ["", "", "3"]
 
 
 async def test_a_search_has_the_first_response_after_it_with_its_id() -> None:
