@@ -1,9 +1,12 @@
 """Lightweight checkpointer test doubles."""
 
 import contextlib
+import os
 from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 from typing import Any, Literal, TypeVar
 
+import pytest
 from pydantic import BaseModel, TypeAdapter
 from pydantic_core import to_jsonable_python
 
@@ -85,3 +88,16 @@ class RecordingCheckpointer:
             f"expected {type(initial_value).__name__}"
         )
         return restored
+
+
+def foreign_owner(monkeypatch: pytest.MonkeyPatch, module: Any, target: Path) -> None:
+    """Make ``module.check_adoptable_dir`` see ``target``, and only it, as another user's."""
+    real = module.check_adoptable_dir
+
+    def check_adoptable_dir(path: str) -> None:
+        with pytest.MonkeyPatch.context() as patch:
+            if Path(path) == target:
+                patch.setattr(os, "geteuid", lambda: target.stat().st_uid + 1)
+            real(path)
+
+    monkeypatch.setattr(module, "check_adoptable_dir", check_adoptable_dir)

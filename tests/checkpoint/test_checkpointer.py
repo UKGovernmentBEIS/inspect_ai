@@ -1681,9 +1681,10 @@ def _patch_sample_active(value: object) -> Iterator[None]:
 
 @contextmanager
 def _patch_cache_dir(tmp_path: Path) -> Iterator[None]:
-    def fake_cache_dir(subdir: str | None) -> Path:
+    def fake_cache_dir(subdir: str | None, create: bool = True) -> Path:
         d = tmp_path / "cache" / (subdir or "")
-        d.mkdir(parents=True, exist_ok=True)
+        if create:
+            d.mkdir(parents=True, exist_ok=True)
         return d
 
     with patch(
@@ -2876,9 +2877,10 @@ async def test_checkpointer_setup_close_unsubscribes_and_closes_store(
 def _patch_staging_cache_dir(tmp_path: Path) -> Iterator[None]:
     """Redirect the staging dir's cache root to a tmp directory."""
 
-    def fake_cache_dir(subdir: str | None) -> Path:
+    def fake_cache_dir(subdir: str | None, create: bool = True) -> Path:
         d = tmp_path / "cache" / (subdir or "")
-        d.mkdir(parents=True, exist_ok=True)
+        if create:
+            d.mkdir(parents=True, exist_ok=True)
         return d
 
     with patch(

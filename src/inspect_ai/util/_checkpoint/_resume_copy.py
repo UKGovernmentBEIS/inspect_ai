@@ -39,11 +39,14 @@ checkpoint in this attempt or it runs fresh.
 
 from __future__ import annotations
 
+import os
+import stat
 from functools import partial
 from logging import getLogger
 from typing import Callable, Iterable
 
 import anyio
+import anyio.to_thread
 
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.asyncfiles import (
@@ -52,9 +55,16 @@ from inspect_ai._util.asyncfiles import (
     s3_bucket_and_key,
 )
 from inspect_ai._util.file import dirname, filesystem, local_path
+from inspect_ai._util.nofollow import Directory, UnsafePathError, is_link, iter_files
 from inspect_ai._util.trace import trace_action
 
-from ._async_fs import async_mkdir
+from ._async_fs import (
+    async_mkdir,
+    check_adoptable_dir,
+    check_checkpoint_tree,
+    is_local_path,
+    strip_trailing_separator,
+)
 from ._layout._paths import contained_component, contained_relative
 
 logger = getLogger(__name__)
@@ -88,11 +98,14 @@ async def copy_resume_payloads(
     repeats only when the prior attempt wrote no log, and retries never
     source such an attempt.
 
-    A ``file://`` side is resolved to its plain path before any name is
-    joined onto it: the local copy sink resolves ``file://`` URIs with
-    ``local_path``, which percent-decodes, so a validated segment such
-    as ``%2e%2e`` joined onto a URI would reach the OS as ``..``. The
-    string containment validated must be the string the OS receives.
+    An existing local destination eval dir or sample dir is used only if
+    it is a directory owned by the current user, not a link (see
+    ``check_adoptable_dir``); anything else raises ``UnsafePathError``.
+    Sample dirs are copied concurrently, so when one fails (a link, or a
+    name that fails containment) others may already have been copied into
+    the destination; the attempt then fails before its log is written.
+
+    A local URI is resolved with ``local_path`` first, as before.
     """
     source_eval_dir = local_path(source_eval_dir)
     destination_eval_dir = local_path(destination_eval_dir)
@@ -103,6 +116,7 @@ async def copy_resume_payloads(
         "Checkpoint Resume Copy",
         f"eval {source_eval_dir} -> {destination_eval_dir}",
     ):
+        await anyio.to_thread.run_sync(check_adoptable_dir, destination_eval_dir)
         await async_mkdir(destination_eval_dir)
         sample_dirs = await _dir_names(source_eval_dir)
         if sample_dirs:
@@ -128,6 +142,7 @@ async def _copy_sample_dir(
     source_dir: str, destination_dir: str, limiter: anyio.CapacityLimiter
 ) -> None:
     async with limiter:
+        await anyio.to_thread.run_sync(check_adoptable_dir, destination_dir)
         await copy_payload_files(source_dir, destination_dir)
 
 
@@ -147,22 +162,51 @@ async def _dir_names(base: str) -> list[str]:
     local dir named with a backslash to the part after it, both passing
     containment and then copying nothing. ``iter_dirs`` yields exactly one
     trailing slash.
+
+    A local ``base`` is listed without following links: a link at ``base``
+    or among its entries raises ``UnsafePathError``. Other non-directory
+    entries are ignored and never opened; special files are refused only
+    inside the copied sample dirs (see ``copy_payload_files``).
     """
+    if is_local_path(base):
+        uris = await anyio.to_thread.run_sync(_local_dir_names, base)
+    else:
+        uris = await _remote_dir_names(base)
     names: list[str] = []
+    for uri in uris:
+        name = uri.removesuffix("/").rsplit("/", 1)[-1]
+        try:
+            contained_component(name)
+        except ValueError as exc:
+            raise ValueError(
+                f"resume copy: sample dir name {name!r} under {base} "
+                f"cannot be copied: {exc}. Remove that directory from the "
+                "source checkpoints dir to retry."
+            ) from exc
+        names.append(name)
+    return names
+
+
+async def _remote_dir_names(base: str) -> list[str]:
     try:
-        async for uri in get_async_filesystem().iter_dirs(base):
-            name = uri.removesuffix("/").rsplit("/", 1)[-1]
-            try:
-                contained_component(name)
-            except ValueError as exc:
-                raise ValueError(
-                    f"resume copy: sample dir name {name!r} under {base} "
-                    f"cannot be copied: {exc}. Remove that directory from the "
-                    "source checkpoints dir to retry."
-                ) from exc
-            names.append(name)
+        return [uri async for uri in get_async_filesystem().iter_dirs(base)]
     except FileNotFoundError:
-        pass
+        return []
+
+
+def _local_dir_names(base: str) -> list[str]:
+    try:
+        Directory(base).close()
+    except FileNotFoundError:
+        return []
+    names: list[str] = []
+    with os.scandir(base) as entries:
+        for entry in entries:
+            st = entry.stat(follow_symlinks=False)
+            if is_link(st):
+                raise UnsafePathError(f"Refusing to use {entry.path}: it is a link.")
+            if stat.S_ISDIR(st.st_mode):
+                names.append(entry.name)
     return names
 
 
@@ -177,11 +221,15 @@ async def copy_payload_files(source_dir: str, destination_dir: str) -> list[str]
     its local staging dir. A missing or empty source copies nothing.
 
     Returns the list of paths written, relative to ``destination_dir``.
-    ``file://`` URIs are resolved to plain paths first, for the reason
-    given on ``copy_resume_payloads``.
+
+    A local side is checked for links first: a link in the local source
+    (``context/`` aside) or anywhere in a local destination raises
+    ``UnsafePathError`` (see ``check_checkpoint_tree``). A local URI is
+    resolved with ``local_path`` first, as before.
     """
     source_dir = local_path(source_dir)
     destination_dir = local_path(destination_dir)
+    await anyio.to_thread.run_sync(check_checkpoint_tree, destination_dir)
     rels = await _list_payload(source_dir)
     await _copy_payload_data(source_dir, destination_dir, rels)
     return rels
@@ -193,19 +241,44 @@ async def _list_payload(source_dir: str) -> list[str]:
     Exclusion runs before containment: an excluded dir's entries are never
     joined onto the destination, so an odd key beneath ``context/`` must not
     fail the retry over a path the copy would not have touched.
+
+    A local source is listed without following links (see
+    ``_list_local_files``).
     """
-    async_fs = get_async_filesystem()
-    try:
-        uris = [uri async for uri in async_fs.iter_files(source_dir, recursive=True)]
-    except FileNotFoundError:
-        uris = []
-    rels = [
-        rel
-        for rel in _relativize(source_dir, uris)
-        if rel.split("/", 1)[0] not in _EXCLUDED_TOP_LEVEL
-    ]
+    if is_local_path(source_dir):
+        rels = await anyio.to_thread.run_sync(_list_local_files, source_dir)
+    else:
+        async_fs = get_async_filesystem()
+        try:
+            uris = [
+                uri async for uri in async_fs.iter_files(source_dir, recursive=True)
+            ]
+        except FileNotFoundError:
+            uris = []
+        rels = [
+            rel
+            for rel in _relativize(source_dir, uris)
+            if rel.split("/", 1)[0] not in _EXCLUDED_TOP_LEVEL
+        ]
     _check_contained(source_dir, rels)
     return rels
+
+
+def _list_local_files(root: str) -> list[str]:
+    """Regular files under ``root``, relative to it, minus the excluded top-level dirs.
+
+    A link at ``root``, at the eval dir above it or below it, or an entry
+    that is neither a regular file nor a directory, raises
+    ``UnsafePathError``; the excluded dirs are not walked. A missing
+    ``root`` has no files.
+    """
+    root = strip_trailing_separator(root)
+    for directory in (os.path.dirname(root) or ".", root):
+        try:
+            Directory(directory).close()
+        except FileNotFoundError:
+            return []
+    return list(iter_files(root, skip=lambda rel: rel in _EXCLUDED_TOP_LEVEL))
 
 
 def _normalize_s3_uri(uri: str) -> str:

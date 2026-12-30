@@ -23,6 +23,7 @@ def eval_checkpoints_dir_from_config(
     log_location: str,
     task: CheckpointConfig | None,
     eval_: CheckpointConfig | None,
+    base_dir: str | None = None,
 ) -> str | None:
     """Resolve the eval checkpoints dir from task + eval config layers.
 
@@ -30,7 +31,8 @@ def eval_checkpoints_dir_from_config(
     (``checkpoint=False``), or if neither layer supplies a config.
     Otherwise computes the dir, honoring an explicit
     ``checkpoints_location`` override (eval layer wins over task;
-    sample layer cannot set this field).
+    sample layer cannot set this field). A relative local location is
+    resolved against ``base_dir`` (see ``eval_checkpoints_dir``).
     """
     if checkpoint_vetoed(task, eval_):
         return None
@@ -40,4 +42,4 @@ def eval_checkpoints_dir_from_config(
     for layer in (task, eval_):
         if layer is not None and layer.checkpoints_location is not None:
             override = layer.checkpoints_location
-    return eval_checkpoints_dir(log_location, override)
+    return eval_checkpoints_dir(log_location, override, base_dir)

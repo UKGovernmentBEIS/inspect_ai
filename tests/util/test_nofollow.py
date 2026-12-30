@@ -19,6 +19,7 @@ from inspect_ai._util.nofollow import (
     ensure_dir,
     is_link,
     is_temp_name,
+    iter_files,
 )
 
 posix_only = pytest.mark.skipif(os.name != "posix", reason="POSIX modes and owners")
@@ -279,6 +280,66 @@ def test_ensure_dir_refuses_link(
     assert not (tmp_path / "missing").exists()
 
 
+def test_drive_qualified_names_refused_on_windows(
+    handles: str, monkeypatch: pytest.MonkeyPatch, work: Path
+) -> None:
+    monkeypatch.setattr(nofollow, "_WINDOWS_NAMES", True)
+    with Directory(work) as directory:
+        for name in ("C:x", "name:stream", "a\\b"):
+            with pytest.raises(ValueError, match="Invalid file name"):
+                directory.create_file(name)
+            with pytest.raises(ValueError, match="Invalid file name"):
+                directory.write_file(name, b"")
+            with pytest.raises(ValueError, match="Invalid file name"):
+                directory.open_file(f"sub/{name}")
+            with pytest.raises(ValueError, match="Invalid file name"):
+                directory.replace(name, "ok")
+            with pytest.raises(ValueError, match="Invalid file name"):
+                directory.replace("ok", name)
+            with pytest.raises(ValueError, match="Invalid file name"):
+                directory.unlink(name)
+    assert os.listdir(work) == []
+
+
+@posix_only
+def test_colon_names_allowed_on_posix(handles: str, work: Path) -> None:
+    """The Windows name rule does not apply on POSIX, where ``:`` is an ordinary character."""
+    with Directory(work) as directory:
+        directory.write_file("name:stream", b"x")
+        directory.write_file("C:x", b"y")
+        with directory.open_file("name:stream") as f:
+            assert f.read() == b"x"
+        directory.unlink("C:x")
+    assert os.listdir(work) == ["name:stream"]
+
+
+def test_iter_files_lists_regular_files_and_skips(work: Path, outside: Path) -> None:
+    (work / "a" / "b").mkdir(parents=True)
+    (work / "a" / "b" / "f").write_bytes(b"")
+    (work / "top").write_bytes(b"")
+    (work / "skipped").mkdir()
+    symlink(work / "skipped" / "link", outside)
+    assert sorted(iter_files(work, skip=lambda rel: rel == "skipped")) == [
+        "a/b/f",
+        "top",
+    ]
+
+
+@pytest.mark.parametrize("rel", ["link", "a/b/link"])
+def test_iter_files_refuses_link(work: Path, outside: Path, rel: str) -> None:
+    (work / "a" / "b").mkdir(parents=True)
+    symlink(work / rel, outside)
+    with pytest.raises(UnsafePathError, match="it is a link"):
+        list(iter_files(work))
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+def test_iter_files_refuses_special_file(work: Path) -> None:
+    os.mkfifo(work / "fifo")
+    with pytest.raises(UnsafePathError, match="not a regular file or directory"):
+        list(iter_files(work))
+
+
 def test_is_link_detects_reparse_points() -> None:
     """Junctions pass ``islink()``; the reparse-point attribute identifies them."""
 
@@ -314,4 +375,6 @@ def test_junction_is_refused(junction: Path, outside: Path, tmp_path: Path) -> N
     with Directory(tmp_path) as directory:
         with pytest.raises(UnsafePathError, match="link"):
             directory.open_file(f"{junction.name}/target")
+    with pytest.raises(UnsafePathError, match="it is a link"):
+        list(iter_files(tmp_path))
     assert (outside / "target").read_bytes() == b"outside"

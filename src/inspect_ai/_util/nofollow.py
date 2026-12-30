@@ -19,6 +19,7 @@ import os
 import secrets
 import stat
 import sys
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from pathlib import Path
 from types import TracebackType
@@ -28,6 +29,9 @@ _DIR_FD = os.name == "posix"
 """Use directory handles and ``O_NOFOLLOW`` (POSIX); otherwise ``lstat`` checks."""
 
 _BINARY = getattr(os, "O_BINARY", 0)
+
+_WINDOWS_NAMES = os.name == "nt"
+"""Refuse names Windows would not keep inside their directory (see ``leaves_dir_on_windows``)."""
 
 TEMP_PREFIX = ".inspect-"
 TEMP_SUFFIX = ".tmp"
@@ -133,6 +137,42 @@ def ensure_dir(path: str | Path, *, private: bool = False) -> None:
                 f"Refusing to use {path}: its mode is "
                 f"{stat.S_IMODE(st.st_mode):04o}, expected 0700."
             )
+
+
+def iter_files(
+    root: str | Path, *, skip: Callable[[str], bool] | None = None
+) -> Iterator[str]:
+    """Yield the regular files under ``root``, as ``/``-separated relative paths.
+
+    Entries are classified without following links. A link (a Windows
+    junction included), or an entry that is neither a regular file nor a
+    directory, raises :class:`UnsafePathError`. On Windows any reparse point
+    counts as a link, including cloud-file placeholders and deduplicated
+    files. An entry whose relative path ``skip`` accepts is neither yielded
+    nor descended into. ``root`` itself is listed as given: the caller
+    checks it.
+    """
+    pending: list[tuple[str, str]] = [(str(root), "")]
+    while pending:
+        directory, prefix = pending.pop()
+        with os.scandir(directory) as scan:
+            entries = list(scan)
+        for entry in entries:
+            rel = f"{prefix}{entry.name}"
+            if skip is not None and skip(rel):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            if is_link(st):
+                raise UnsafePathError(f"Refusing to use {entry.path}: it is a link.")
+            if stat.S_ISDIR(st.st_mode):
+                pending.append((entry.path, f"{rel}/"))
+            elif stat.S_ISREG(st.st_mode):
+                yield rel
+            else:
+                raise UnsafePathError(
+                    f"Refusing to use {entry.path}: it is not a regular file "
+                    "or directory."
+                )
 
 
 class Directory:
@@ -318,8 +358,23 @@ def _refused(path: Path, expected: str) -> UnsafePathError:
     return UnsafePathError(f"Refusing to use {path}: it is {what}.")
 
 
+def leaves_dir_on_windows(name: str) -> bool:
+    """Whether, on Windows, joining ``name`` to a directory can leave it.
+
+    A ``:`` makes a drive-qualified name (``C:x``), which a join resolves
+    against that drive instead of the directory, or names an alternate data
+    stream of another file. A backslash is a separator. Always false elsewhere.
+    """
+    return _WINDOWS_NAMES and (":" in name or "\\" in name)
+
+
 def _check_name(name: str) -> None:
-    if name in ("", ".", "..") or "/" in name or os.sep in name:
+    if (
+        name in ("", ".", "..")
+        or "/" in name
+        or os.sep in name
+        or leaves_dir_on_windows(name)
+    ):
         raise ValueError(f"Invalid file name: {name!r}")
 
 

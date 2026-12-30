@@ -93,9 +93,6 @@ from inspect_ai.scorer._scorer import as_scorer_spec
 from inspect_ai.solver._solver import Solver, SolverSpec
 from inspect_ai.util._anyio import inner_exception
 from inspect_ai.util._checkpoint import CheckpointConfig
-from inspect_ai.util._checkpoint._layout import (
-    eval_checkpoints_dir_from_config,
-)
 from inspect_ai.util._checkpoint.config import merge_checkpoint_configs
 from inspect_ai.util._display import display_type
 from inspect_ai.util._sandbox.environment import (
@@ -1234,11 +1231,7 @@ async def dispatch_tasks(
                                     result,
                                     failed_log_info,
                                     options.task.dataset,
-                                    eval_checkpoints_dir_from_config(
-                                        failed_location,
-                                        options.checkpoint,
-                                        options.eval_checkpoint,
-                                    ),
+                                    failed_location,
                                 )
                             else:
                                 log.info(

@@ -37,13 +37,16 @@ content-addressed and checkpoint files overwrite cleanly).
 
 from __future__ import annotations
 
-import os
-import stat
 from logging import getLogger
 from pathlib import Path
 
 from inspect_ai._util.asyncfiles import get_async_filesystem
-from inspect_ai._util.nofollow import Directory, UnsafePathError, is_link, is_temp_name
+from inspect_ai._util.nofollow import (
+    Directory,
+    UnsafePathError,
+    is_temp_name,
+    iter_files,
+)
 from inspect_ai._util.trace import trace_action
 
 from ._async_fs import async_mkdir
@@ -141,30 +144,15 @@ def _scan_new_files(staging: Path, shipped: set[str]) -> list[str]:
     Entries are classified without following links; a link or any other
     non-regular, non-directory entry raises ``UnsafePathError``.
     """
-    new: list[str] = []
-    pending: list[tuple[str, str]] = [(str(staging), "")]
-    while pending:
-        directory, prefix = pending.pop()
-        with os.scandir(directory) as scan:
-            entries = list(scan)
-        for entry in entries:
-            if not prefix and (
-                entry.name in _EXCLUDED_TOP_LEVEL or is_temp_name(entry.name)
-            ):
-                continue
-            rel = f"{prefix}{entry.name}"
-            st = entry.stat(follow_symlinks=False)
-            if is_link(st):
-                raise UnsafePathError(f"Refusing to ship {entry.path}: it is a link.")
-            if stat.S_ISDIR(st.st_mode):
-                pending.append((entry.path, f"{rel}/"))
-            elif not stat.S_ISREG(st.st_mode):
-                raise UnsafePathError(
-                    f"Refusing to ship {entry.path}: it is not a regular file."
-                )
-            elif rel not in shipped:
-                new.append(rel)
-    return new
+    return [
+        rel
+        for rel in iter_files(staging, skip=_excluded_from_egress)
+        if rel not in shipped
+    ]
+
+
+def _excluded_from_egress(rel: str) -> bool:
+    return "/" not in rel and (rel in _EXCLUDED_TOP_LEVEL or is_temp_name(rel))
 
 
 def _committed_checkpoint_or_other(staging: Directory, rel: str) -> bool:
