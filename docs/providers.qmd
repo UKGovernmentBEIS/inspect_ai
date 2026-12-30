@@ -160,6 +160,20 @@ inspect eval math.py --model openai/azure/gpt-6-luna
 
 Note that if the `AZUREAI_OPENAI_API_VERSION` is not specified, Inspect will generally default to the latest deployed version, which as of this writing is `2025-03-01-preview`. When using managed identity for authentication, install the `azure-identity` package and leave `AZUREAI_OPENAI_API_KEY` undefined.
 
+To authenticate with your own Azure AD (Microsoft Entra ID) token, pass it as the `azure_ad_token` model arg. For tokens that expire during an eval, pass a function that returns a current token as `azure_ad_token_provider` instead (it is called for each request). For example:
+
+``` python
+model = get_model(
+    "openai/azure/gpt-6-luna",
+    azure_ad_token_provider=get_token,
+    default_headers={"x-project-id": "your-project-id"},
+)
+```
+
+A token passed this way is used even if an API key environment variable is defined. Pass only one of `api_key`, `azure_ad_token`, and `azure_ad_token_provider`.
+
+Eval logs don't record the token or the function. To [retry an eval](eval-logs.qmd#retrying-and-scoring-a-log) that used `azure_ad_token`, pass it again in the `model_args` of `eval_retry()` or with `-M azure_ad_token=...`. An eval that used `azure_ad_token_provider` can't be retried from its log: run it again, or use an [eval set](eval-sets.qmd), which resumes with the function you pass.
+
 ### OpenAI on AWS Bedrock {#openai-on-aws-bedrock}
 
 The `openai` provider supports OpenAI models served through [Amazon Bedrock](https://aws.amazon.com/bedrock/). Use the normal `openai` provider with the `bedrock` qualifier, and use a standard OpenAI model identifier (Inspect automatically adds prefixes and suffixes required by Bedrock). For example:
@@ -1141,6 +1155,8 @@ Or to bypass templates:
 inspect eval gsm8k.py --model hf/Qwen/Qwen3-1.7B-Base -M use_chat_template=false
 ```
 
+To use prefilled chat templates, please note that a `transformers` version of at least 4.46.0 is required.
+
 ### Hidden States
 
 If you wish to access hidden states (activations) from generation, use the `hidden_states` model arg. For example:
@@ -1944,7 +1960,7 @@ When the upstream model is a Meta Muse model (recognized by LiteLLM's `meta` pro
 
 ### Reasoning Effort {#litellm-proxy-reasoning-effort}
 
-Google models get the same `reasoning_effort` mapping as the [Google](#google-gemini) provider, except that Gemini models get no level above `high`, which is the highest LiteLLM accepts for them: Gemini 3 and later (and names matching no known Gemini model, such as predeployment codenames) take `minimal` through `high`, with `xhigh` and `max` lowered to `high` and `minimal` raised to `low` where the model does not support it.
+Google models get the same `reasoning_effort` mapping as the [Google](#google-gemini) provider: Gemini 3 and later (and names matching no known Gemini model, such as predeployment codenames) take `minimal` through `high`, and models that take `xhigh` (Gemini 4 Hydrogen, Gemini 4 Neon, Gemini Helium, and other Gemini 4 and later names and codenames) also get `xhigh` for `xhigh` and `max`. `xhigh` and `max` are lowered to `high`, with a warning, where the model does not take `xhigh`, and `minimal` is raised to `low` where the model does not support it. An older LiteLLM proxy, or a model that rejects `xhigh`, gets the next lower effort on retry (see below).
 
 When the proxy or upstream model rejects the requested `reasoning_effort`, Inspect retries with the nearest effort the model accepts (or with no effort, if the model takes none), warns once, and uses that effort for later requests. Reasoning returned by the upstream model (including Claude thinking blocks and Gemini thought signatures) is sent back on the next turn.
 
