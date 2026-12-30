@@ -2621,7 +2621,8 @@ _PLACEHOLDER_SIGNATURE = b"skip_thought_signature_validator"
 def _sign_text_before_signed_image(parts: list[Part]) -> None:
     """Sign a turn's first text if it is unsigned and a signed image follows it.
 
-    Gemini rejects the turn if that text is unsigned, such as one a filter added.
+    Gemini rejects the turn if that text is unsigned, such as one a filter added,
+    unless a signed image also comes before it.
     """
     answer = [part for part in parts if not part.thought]
     first = next((i for i, part in enumerate(answer) if part.text is not None), None)

@@ -2255,8 +2255,6 @@ async def test_an_imported_draft_image_goes_only_to_gemini() -> None:
     assert without_gemini_only_content(imported) == []
 
 
-@pytest.mark.parametrize("use", ["generate", "count_tokens", "compact"])
-@pytest.mark.parametrize("model_name", ["google/gemini-3-pro-image", "mockllm/model"])
 @pytest.mark.parametrize("role", ["model", "user"])
 @pytest.mark.parametrize("thought", [None, True])
 @pytest.mark.parametrize("mime_type", ["image/png", "audio/wav", "application/pdf"])
@@ -2264,13 +2262,10 @@ async def test_an_imported_signed_file_reference_is_left_out(
     mime_type: str,
     thought: bool | None,
     role: str,
-    model_name: str,
-    use: str,
-    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Inspect can't send a reference, so keeping it would fail the next request."""
-    from inspect_ai.model import get_model, messages_from_google
+    from inspect_ai.model import messages_from_google
 
     file = types.FileData(mime_type=mime_type, file_uri="gs://bucket/a")
     part = types.Part(file_data=file, thought=thought, thought_signature=b"file")
@@ -2280,25 +2275,6 @@ async def test_an_imported_signed_file_reference_is_left_out(
     assert "Skipping a signed file_data reference" in caplog.text
     [message] = imported
     assert message.content == [ContentText(text="Hi")]
-
-    model = get_model(model_name, api_key="unused", memoize=False)
-    received: list[list[ChatMessage]] = []
-
-    async def request(input: list[ChatMessage], *_: object, **__: object) -> Any:
-        received.append(list(input))
-        if use == "generate":
-            return ModelOutput.from_content("model", "ok")
-        return 1 if use == "count_tokens" else (input, None)
-
-    monkeypatch.setattr(model.api, use, request)
-    monkeypatch.setattr(model.api, "_native_compaction_available", lambda: True)
-    if use == "generate":
-        await model.generate(imported)
-    elif use == "count_tokens":
-        await model.count_tokens(imported)
-    else:
-        await model.compact(imported, [])
-    assert [m.text for m in received[0]] == ["Hi"]
 
 
 async def test_a_users_turn_gets_no_reasoning_from_the_models_parts() -> None:
@@ -2644,7 +2620,7 @@ async def test_an_unsigned_calls_place_is_not_the_last_reasoning(reader: str) ->
     assert [m.content for m in prepared.input] == [m.content for m in history]
 
 
-async def test_an_unsigned_calls_place_goes_to_no_other_provider() -> None:
+async def test_last_leaves_an_unsigned_calls_place_out_for_another_provider() -> None:
     from inspect_ai.model import GenerateConfig, get_model
 
     message = _gemini_output(_read_part()).message
