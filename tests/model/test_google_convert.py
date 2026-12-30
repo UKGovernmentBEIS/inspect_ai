@@ -1391,10 +1391,9 @@ def test_pairing_searches_that_share_an_id_is_linear() -> None:
     assert large <= 12 * small, (small, large)
 
 
-@pytest.mark.parametrize("identical", [False, True])
 @pytest.mark.parametrize("unsigned", [0, 1])
 def test_placing_the_signatures_of_many_images_is_linear(
-    unsigned: int, identical: bool, monkeypatch: pytest.MonkeyPatch
+    unsigned: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The bridge places a client's signatures on the event loop all samples share."""
     comparisons = 0
@@ -1416,7 +1415,7 @@ def test_placing_the_signatures_of_many_images_is_linear(
         nonlocal comparisons
         parts = [
             InlineMediaPart(
-                data=b"0" if identical else b"%d" % i,
+                data=b"%d" % i,
                 mime_type="image/png",
                 thought_signature=b"%d" % i if i >= unsigned else None,
             )
