@@ -2572,8 +2572,7 @@ async def content(
 
                 content_parts.append(part)
 
-        if signed_media:
-            _sign_calls_beside_signed_media(content_parts)
+        _sign_calls_beside_signed_image(content_parts)
         return Content(role="model", parts=content_parts)
 
     elif isinstance(message, ChatMessageTool):
@@ -2641,16 +2640,20 @@ def _sign_text_before_signed_image(parts: list[Part]) -> None:
         answer[first].thought_signature = _PLACEHOLDER_SIGNATURE
 
 
-def _sign_calls_beside_signed_media(parts: list[Part]) -> None:
-    """Sign the first of each group of neighboring calls if none of them is signed.
+def _sign_calls_beside_signed_image(parts: list[Part]) -> None:
+    """Sign each group of neighboring calls that has no signature.
 
-    In a turn with a signed image, Gemini rejects such a group. A filter can add the
+    Gemini rejects such a group in a turn with a signed image. A filter can add the
     call or remove its signature, and Gemini sometimes leaves a signature out.
     """
-    for is_call, group in groupby(parts, lambda part: part.function_call is not None):
+    if not any(part.inline_data and part.thought_signature for part in parts):
+        return
+    # a signed search signs the function calls made in parallel with it
+    for _, group in groupby(parts, lambda p: bool(p.function_call or p.tool_call)):
         calls = list(group)
-        if is_call and not any(call.thought_signature for call in calls):
-            calls[0].thought_signature = _PLACEHOLDER_SIGNATURE
+        first = next((call for call in calls if call.function_call), None)
+        if first is not None and not any(call.thought_signature for call in calls):
+            first.thought_signature = _PLACEHOLDER_SIGNATURE
 
 
 def function_response_body(message: ChatMessageTool) -> dict[str, object]:

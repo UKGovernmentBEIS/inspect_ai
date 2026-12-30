@@ -1859,6 +1859,26 @@ async def test_each_group_of_calls_beside_a_signed_image_has_a_signature(
     ] == signatures
 
 
+async def test_a_call_parallel_to_a_signed_search_needs_no_signature() -> None:
+    call, result = _GEMINI_SEARCH
+    turn = [call, _call_with_id(), result, _SIGNED_IMAGE]
+    assert call.thought_signature
+    message = _gemini_output(*turn).message
+    assert (await google_content(MagicMock(), message)).parts == turn
+
+
+@pytest.mark.parametrize("edit", ["remove image", "remove signature"])
+async def test_calls_are_signed_only_beside_an_image_gemini_gets(edit: str) -> None:
+    message = _gemini_output(_SIGNED_IMAGE, _call_with_id()).message
+    assert isinstance(message.content, list)
+    removed = ContentImage if edit == "remove image" else ContentReasoning
+    kept = [c for c in message.content if not isinstance(c, removed)]
+    message.content = kept
+    parts = (await google_content(MagicMock(), message)).parts or []
+    signatures = [p.thought_signature for p in parts]
+    assert signatures == ([None] if edit == "remove image" else [_PLACEHOLDER] * 2)
+
+
 @pytest.mark.parametrize("reader", ["provider", "import", "bridge", "reply"])
 @pytest.mark.parametrize("clear", ["all", "none", "last", "edit"])
 @pytest.mark.parametrize(
