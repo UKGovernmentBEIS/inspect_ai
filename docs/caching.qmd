@@ -40,11 +40,11 @@ Or alternatively from Python when calling `eval()`:
 eval("arc.py", cache=True)
 ```
 
-You can also use caching with lower-level `generate()` calls (e.g. a model instance you have obtained with `get_model()`. For example:
+You can also use caching with lower-level `generate()` calls (e.g. a model instance you have obtained with `get_model()`). For example:
 
 ``` python
 model = get_model("anthropic/claude-sonnet-5-5")
-output = model.generate(
+output = await model.generate(
   input, config=GenerateConfig(cache = True)
 )
 ```

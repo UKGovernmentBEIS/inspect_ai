@@ -1075,6 +1075,21 @@ def _is_exact_number(expression: Any, sympy: Any) -> bool:
     )
 
 
+def _evaluate_percentage(value: Any, sympy: Any) -> Any:
+    r"""Evaluate a percentage, such as "5.6%" or "5.6%*2", to a plain number.
+
+    A percentage holds an unevaluated 1/100, which `sympy.N` can't convert. Only
+    products of numbers are evaluated: a trailing percent sign applies to
+    everything before it, so r"10\%+5.6\%" would become (10% + 5.6) / 100.
+    """
+    if value.has(sympy.UnevaluatedExpr) and all(
+        isinstance(node, (sympy.Mul, sympy.Number, sympy.UnevaluatedExpr))
+        for node in sympy.preorder_traversal(value)
+    ):
+        return value.doit()
+    return value
+
+
 def _numeric_equivalent(left: Any, right: Any, sympy: Any) -> bool:
     if not (
         _is_numeric_expression(left, sympy) and _is_numeric_expression(right, sympy)
@@ -1171,6 +1186,21 @@ def _expression_equivalent(left: _ParsedValue, right: _ParsedValue, sympy: Any) 
         equals = left_expression.equals(right_expression)
         if equals is True:
             return True
+        # The percent signs didn't cancel out, so compare "5.6%" as 0.056. If one
+        # side still holds a percentage, `equals` is unreliable: keep both as is.
+        if left_expression.is_number and right_expression.is_number:
+            left_value = _evaluate_percentage(left_expression, sympy)
+            right_value = _evaluate_percentage(right_expression, sympy)
+            if (left_value, right_value) != (
+                left_expression,
+                right_expression,
+            ) and not (
+                left_value.has(sympy.UnevaluatedExpr)
+                or right_value.has(sympy.UnevaluatedExpr)
+            ):
+                left_expression, right_expression = left_value, right_value
+                if left_expression.equals(right_expression) is True:
+                    return True
     except Exception:
         pass
 
@@ -1297,11 +1327,23 @@ def _status_metadata(status: str) -> dict[str, str]:
 
 @scorer(metrics=[accuracy(), stderr()])
 def math(*, timeout: float = _DEFAULT_TIMEOUT_SECONDS) -> Scorer:
-    """Create a mathematical expression scorer.
+    r"""Create a mathematical expression scorer.
 
     Extracts a bounded final answer from model output, parses it without
     evaluating Python, and compares it to each target under bounded symbolic
     work. Raises a scoring error if none of the reference answers can be parsed.
+
+    When the primary extracted answer is prose that does not match a target,
+    scoring falls back to other expression-valued candidates from the completion,
+    including the last non-empty line and the last number anywhere in the text.
+    A prose answer can therefore score `CORRECT` when the target appears later
+    in the output, with `Score.answer` recording the matched candidate. For
+    strict evals, recommend boxing the final answer as a number or parseable
+    expression in `\boxed{...}`. A bare final line alone can be ambiguous:
+    earlier inline math, such as `$42$` in the reasoning, can take precedence
+    over a bare final line. An answer in words, such as
+    `\boxed{no solution exists}`, can still fall back to a number mentioned
+    elsewhere.
 
     Args:
         timeout: Active-work budget in seconds for each parsing phase (target

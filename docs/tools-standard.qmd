@@ -211,6 +211,8 @@ The `bash_session()` tool provides a bash shell that retains its state across ca
 
 Note that a separate bash process is created within the sandbox for each instance of the bash session tool. See the `bash_session()` reference docs for details on customizing this behavior.
 
+The tool sends keystrokes rather than whole commands, so [tool approval](approval.qmd) rules that match command text are not reliable for it. One command can be split across several calls, each of which is approved separately. A custom approver can read the earlier inputs from its `history` parameter.
+
 ### Configuration
 
 Bash sessions require the use of a [Sandbox Environment](sandboxing.qmd) for the execution of untrusted code. Like `bash()`, the session runs as the sandbox's default user unless a `user` is specified.
@@ -247,7 +249,7 @@ The `text_editor()` tool enables viewing, creating and editing text files. The t
 
 ### Configuration
 
-The text editor tools requires the use of a [Sandbox Environment](sandboxing.qmd). Like `bash()`, it runs as the sandbox's default user unless a `user` is specified. Viewing a directory runs the sandbox's `find`, which must be installed in `/usr/sbin`, `/usr/bin`, `/sbin` or `/bin`.
+The text editor tool requires the use of a [Sandbox Environment](sandboxing.qmd). Like `bash()`, it runs as the sandbox's default user unless a `user` is specified. Viewing a directory runs the sandbox's `find`, which must be installed in `/usr/sbin`, `/usr/bin`, `/sbin` or `/bin`.
 
 ### Task Setup
 
@@ -558,7 +560,7 @@ def intercode_ctf():
     )
 ```
 
-Note that use of the `skill()` tool requires a that a [sandbox](sandboxing.qmd) be defined for the task so there is a filesystem to publish the skills within.
+Note that use of the `skill()` tool requires that a [sandbox](sandboxing.qmd) be defined for the task so there is a filesystem to publish the skills within.
 
 ## Todo Write {#sec-todo-write}
 

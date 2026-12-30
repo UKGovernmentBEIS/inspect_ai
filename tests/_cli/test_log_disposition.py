@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 from click.testing import CliRunner
+from test_helpers.utils import symlink_or_skip
 
 import inspect_ai._cli.log as cli_log
 import inspect_ai.log as log_module
@@ -128,6 +129,22 @@ def test_log_exclude_command_write_conflict(
     assert result.exit_code == 1
     assert "the log changed since it was read" in result.output
     assert "excluded" not in result.output
+
+
+def test_log_exclude_command_reports_a_linked_log(tmp_path: Path) -> None:
+    log_file = Path(_eval_log(tmp_path / "real").location)
+    original = log_file.read_bytes()
+    link = tmp_path / "latest.eval"
+    symlink_or_skip(link, log_file)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        log_command, ["exclude", str(link), "--sample", "a", "--reason", "r"]
+    )
+
+    assert result.exit_code == 1
+    assert result.output.splitlines() == [f"Error: {link} is a symbolic link."]
+    assert link.is_symlink() and log_file.read_bytes() == original
 
 
 def test_log_zero_command(tmp_path: Path) -> None:

@@ -293,18 +293,19 @@ async def test_real_client_records_the_headers_of_a_response_cut_short(
 
 @skip_if_trio
 @OPERATIONS
-async def test_real_client_records_the_headers_of_a_redirect_it_could_not_follow(
+async def test_real_client_records_the_headers_of_a_redirect(
     endpoint_server: str, stream: bool, operation: str
 ) -> None:
+    # aiobotocore < 3.11 follows the redirect and fails to connect; 3.11+
+    # hands the 307 back to botocore, which raises a ClientError
     api = _real_api("redirecting-endpoint", endpoint_server, stream)
     headers = ResponseHeaders()
 
-    with track_response_headers(headers), pytest.raises(Exception) as raised:
+    with track_response_headers(headers), pytest.raises(Exception):
         await api.generate(
             [ChatMessageUser(content="hello")], [], "auto", GenerateConfig()
         )
 
-    assert not isinstance(raised.value, ClientError)
     assert headers.latest is not None
     assert headers.latest["x-served-by"] == operation
 
