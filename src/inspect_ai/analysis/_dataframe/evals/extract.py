@@ -22,26 +22,24 @@ def eval_log_scores_dict(
     log: EvalLog,
 ) -> list[dict[str, dict[str, int | float]]] | None:
     if log.results is not None:
-        # Only disambiguate by reducer when the base score column would collide
-        # (e.g. epochs_reducer=["mean","max"] with the same metric key).
-        # Mixed reduced/unreduced views often have different metric keys, so keep
-        # the existing `score_<name>_<metric>` column names for those cases.
-        column_counts: dict[tuple[str, str], int] = {}
+        # Disambiguate per metric key, since scorers and score views can share
+        # a score name while producing different metrics.
+        column_counts: dict[tuple[str, str], dict[str, int]] = {}
         for score in log.results.scores:
-            for metric_key in score.metrics.keys():
-                column_key = (score.name, metric_key)
-                column_counts[column_key] = column_counts.get(column_key, 0) + 1
+            for metric_key in score.metrics:
+                scorer_counts = column_counts.setdefault((score.name, metric_key), {})
+                scorer_counts[score.scorer] = scorer_counts.get(score.scorer, 0) + 1
 
         metrics: list[dict[str, dict[str, int | float]]] = []
         for score in log.results.scores:
             score_metrics: dict[str, dict[str, int | float]] = {}
             for metric_key, metric in score.metrics.items():
-                score_key = (
-                    f"{score.name}_{score.reducer}"
-                    if column_counts[(score.name, metric_key)] > 1
-                    and score.reducer is not None
-                    else score.name
-                )
+                scorer_counts = column_counts[(score.name, metric_key)]
+                score_key = score.name
+                if len(scorer_counts) > 1:
+                    score_key = f"{score.scorer}_{score_key}"
+                if score.reducer is not None and scorer_counts[score.scorer] > 1:
+                    score_key = f"{score_key}_{score.reducer}"
                 score_metrics.setdefault(score_key, {})[metric_key] = metric.value
             metrics.append(score_metrics)
         return metrics

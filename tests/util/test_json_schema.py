@@ -3,6 +3,7 @@
 import json
 from datetime import date
 from enum import Enum
+from typing import Any
 
 import pytest
 from pydantic import BaseModel, Field, ValidationError
@@ -661,3 +662,198 @@ def test_json_schema_dump_anyof_exclude():
     assert "minimum" not in result["anyOf"][1]
     assert result["anyOf"][0]["type"] == "string"
     assert result["anyOf"][1]["type"] == "integer"
+
+
+# keywords JSONSchema has no field for, nested at each schema position it models
+_UNMODELLED_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "$defs": {"Url": {"type": "string"}},
+    "properties": {
+        "sources": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"oneOf": [{"$ref": "#/$defs/Url"}]},
+        },
+        "mode": {"anyOf": [{"const": "fast"}, {"type": "null"}]},
+    },
+    "required": ["sources"],
+    "additionalProperties": {"type": "string", "maxProperties": 2},
+}
+
+
+def test_json_schema_dump_include_extra_round_trips_unmodelled_keywords():
+    """Keywords JSONSchema has no field for survive validation and dump."""
+    params = ToolParams.model_validate(_UNMODELLED_SCHEMA)
+    assert json_schema_dump(params, include_extra=True) == _UNMODELLED_SCHEMA
+
+
+def test_json_schema_dump_leaves_out_unmodelled_keywords_by_default():
+    """Without include_extra only the modelled keywords are dumped."""
+    params = ToolParams.model_validate(_UNMODELLED_SCHEMA)
+    assert json_schema_dump(params) == {
+        "type": "object",
+        "properties": {
+            "sources": {"type": "array", "items": {}},
+            "mode": {"anyOf": [{}, {"type": "null"}]},
+        },
+        "required": ["sources"],
+        "additionalProperties": {"type": "string"},
+    }
+    tool = ToolInfo(name="t", description="d", parameters=params)
+    assert json_schema_dump(tool)["parameters"] == json_schema_dump(params)
+
+
+def test_json_schema_dump_include_extra_keeps_edits_to_modelled_keywords():
+    """An edit to a modelled keyword is dumped with the unmodelled ones."""
+    params = ToolParams.model_validate(_UNMODELLED_SCHEMA)
+    params.properties["sources"].description = "where to look"
+    dumped = json_schema_dump(params, include_extra=True)
+    assert dumped["properties"]["sources"] == {
+        "type": "array",
+        "description": "where to look",
+        "minItems": 1,
+        "items": {"oneOf": [{"$ref": "#/$defs/Url"}]},
+    }
+
+
+def test_validate_tool_input_checks_only_modelled_keywords():
+    """Tool input validation ignores kept keywords, so a dangling `$ref` can't raise."""
+    from inspect_ai.model._call_tools import validate_tool_input
+
+    params = ToolParams.model_validate(
+        {
+            "type": "object",
+            "properties": {
+                "sources": {"type": "array", "minItems": 1},
+                "target": {"$ref": "#/$defs/missing"},
+            },
+            "required": ["sources"],
+        }
+    )
+    assert validate_tool_input({"sources": [], "target": 1}, params) is None
+    assert validate_tool_input({"sources": "x"}, params) is not None
+
+
+def test_json_schema_dump_include_extra_keeps_null_values():
+    """A null in a kept keyword is a value and is dumped, unlike an unset field."""
+    schema = {
+        "type": "object",
+        "properties": {
+            "a": {"const": None},
+            "b": {"oneOf": [{"const": None}, {"type": "string"}]},
+        },
+        "required": ["a"],
+    }
+    params = ToolParams.model_validate(schema)
+    dumped = json_schema_dump(params, include_extra=True)
+    assert dumped["properties"] == schema["properties"]
+
+
+def test_generated_schema_keeps_only_modelled_keywords():
+    """Schemas Inspect generates from pydantic models carry no extra fields.
+
+    Pydantic adds `title`, `const`, `minItems`, `oneOf` and a `discriminator`
+    whose mapping points into `$defs`, which have already been inlined.
+    """
+    from typing import Literal, Union
+
+    class Cat(BaseModel):
+        kind: Literal["cat"] = "cat"
+
+    class Dog(BaseModel):
+        kind: Literal["dog"] = "dog"
+
+    class Args(BaseModel):
+        pet: Union[Cat, Dog] = Field(discriminator="kind")
+        tags: list[str] = Field(min_length=1)
+
+    schema = json_schema(Args)
+    assert json_schema_dump(schema, include_extra=True) == json_schema_dump(schema)
+    assert json_schema_dump(schema) == {
+        "type": "object",
+        "properties": {
+            "pet": {},
+            "tags": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["pet", "tags"],
+        "additionalProperties": False,
+    }
+
+
+def test_json_schema_to_base_model_ignores_extra_fields():
+    """Extra fields such as `title` don't change the generated model."""
+    item = {"type": "object", "properties": {"n": {"type": "integer"}}}
+    plain = JSONSchema.model_validate({"type": "object", "properties": {"item": item}})
+    titled = JSONSchema.model_validate(
+        {"type": "object", "properties": {"item": {**item, "title": "X"}}}
+    )
+    assert (
+        json_schema_to_base_model(titled).model_json_schema()
+        == json_schema_to_base_model(plain).model_json_schema()
+    )
+
+
+def test_log_schema_omits_additional_properties_for_extra_fields():
+    """Allowing extra fields doesn't add `additionalProperties` to the log schema."""
+    schema = JSONSchema.model_json_schema()["$defs"]["JSONSchema"]
+    params = ToolParams.model_json_schema()
+    assert "additionalProperties" not in schema
+    assert "additionalProperties" not in params
+    # the field of that name is still described
+    assert "additionalProperties" in schema["properties"]
+    assert params["properties"]["additionalProperties"]["default"] is False
+
+
+def test_exclude_none_dump_keeps_null_extra_fields():
+    """`exclude_none`, as the log writers use it, keeps a keyword set to null.
+
+    A null modelled field (`default`) is still left out as unset, and
+    `exclude` and `include` still apply to the extra fields.
+    """
+    from inspect_ai._util.json import to_json_safe
+
+    schema: dict[str, Any] = {
+        "type": "object",
+        "$comment": None,
+        "properties": {"a": {"const": None, "default": None, "title": "A"}},
+    }
+    params = ToolParams.model_validate(schema)
+    dumped = params.model_dump(mode="json", exclude_none=True)
+    assert dumped["$comment"] is None
+    assert dumped["properties"]["a"] == {"const": None, "title": "A"}
+    assert json.loads(to_json_safe(params)) == dumped
+    assert (
+        ToolParams.model_validate_json(params.model_dump_json(exclude_none=True))
+        == params
+    )
+
+    tool = ToolInfo(name="t", description="d", parameters=params)
+    excluded = tool.model_dump(
+        exclude_none=True,
+        exclude={"parameters": {"$comment": True, "properties": {"a": {"const"}}}},
+    )
+    assert "$comment" not in excluded["parameters"]
+    assert excluded["parameters"]["properties"]["a"] == {"title": "A"}
+    included = tool.model_dump(
+        exclude_none=True, include={"parameters": {"properties": {"a": {"title"}}}}
+    )
+    assert included == {"parameters": {"properties": {"a": {"title": "A"}}}}
+
+    # providers other than Anthropic still get only the modelled keywords
+    assert json_schema_dump(params)["properties"]["a"] == {}
+
+
+def test_log_schema_describes_serialized_schema_models_by_their_fields():
+    """The null-keeping serializer doesn't change the generated log schema.
+
+    A return annotation on it would make pydantic describe the dump as that
+    type (e.g. `Any`), which would erase both models from the log schema.
+    """
+    from inspect_ai.event._model import ModelEvent
+
+    for model in (ToolInfo, ModelEvent):
+        validation = model.model_json_schema(mode="validation")["$defs"]
+        serialization = model.model_json_schema(mode="serialization")["$defs"]
+        for name in ("JSONSchema", "ToolParams"):
+            assert "properties" in serialization[name]
+            assert serialization[name] == validation[name]

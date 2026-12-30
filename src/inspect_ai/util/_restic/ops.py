@@ -210,12 +210,12 @@ async def restore_repo(
 def _prepare_target(target: str) -> Path:
     """``target`` as an absolute path, created if absent.
 
-    Checked with ``lstat`` before anything resolves the path: the
-    ``mkdir(exist_ok=True)`` that creates the context dir on the caller's
-    side (``ensure_context_dir``) accepts a symlink to an existing
-    directory, and resolving one would redirect both the restore and the
-    pre-restore emptying at wherever it points on the host. A symlink or a
-    non-directory at ``target`` is refused.
+    Checked with ``lstat`` before anything resolves the path: a symlink
+    can appear after the caller created the context dir
+    (``ensure_context_dir`` refuses one only when it runs), and resolving
+    one would redirect both the restore and the pre-restore emptying at
+    wherever it points on the host. A symlink or a non-directory at
+    ``target`` is refused.
     """
     path = Path(os.path.abspath(target))
     try:

@@ -19,9 +19,10 @@ from inspect_ai._cli.eval import (
 )
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.approval._policy import ApprovalPolicyConfig
+from inspect_ai.dataset import Sample
 from inspect_ai.log import EvalLog
 from inspect_ai.log._file import list_eval_logs, read_eval_log
-from inspect_ai.model import CachePolicy, get_model
+from inspect_ai.model import CachePolicy, GenerateConfig, get_model
 from inspect_ai.solver import (
     Solver,
     SolverSpec,
@@ -374,6 +375,8 @@ def test_eval_generate_config_cli():
                 config_path("generate_config.yaml"),
                 "--temperature",
                 "0.9",
+                "--max-transient-retries",
+                "2",
                 "--log-dir",
                 log_dir,
                 "--model",
@@ -384,9 +387,109 @@ def test_eval_generate_config_cli():
         log = read_eval_log(list_eval_logs(log_dir)[0])
         # temperature should be overridden by explicit CLI option
         assert log.plan.config.temperature == 0.9
+        assert log.plan.config.max_transient_retries == 2
         # these should come from the config file
         assert log.plan.config.max_tokens == 512
         assert log.plan.config.seed == 42
+
+
+@pytest.mark.parametrize("batch_on", ["eval", "model"])
+def test_eval_with_transient_retry_limit_and_batch_fails_at_first_request(
+    tmp_path: Path, batch_on: str
+) -> None:
+    """The eval starts and writes a log; its sample fails at the first request."""
+    model = get_model(
+        "mockllm/model",
+        config=GenerateConfig(batch=True if batch_on == "model" else None),
+        memoize=False,
+    )
+    [log] = eval(
+        Task(dataset=[Sample(input="hi")]),
+        model=model,
+        max_transient_retries=0,
+        batch=True if batch_on == "eval" else None,
+        log_dir=tmp_path.as_posix(),
+    )
+    assert log.status == "error"
+    assert log.error is not None
+    assert "doesn't apply to batch mode" in log.error.message
+    assert len(list_eval_logs(tmp_path.as_posix())) == 1
+
+
+def test_eval_generate_config_file_transient_retry_limit(tmp_path: Path) -> None:
+    config = tmp_path / "generate.yaml"
+    config.write_text("max_transient_retries: 0\n")
+    result = run_eval_cli(
+        [
+            "tests/test_eval_config.py@eval_config_task",
+            "--model",
+            "mockllm/model",
+            "--generate-config",
+            config.as_posix(),
+            "--log-dir",
+            tmp_path.as_posix(),
+        ]
+    )
+    assert_cli_success(result)
+    log = read_eval_log(list_eval_logs(tmp_path.as_posix())[0])
+    assert log.plan.config.max_transient_retries == 0
+
+
+def test_eval_transient_retry_flag_overrides_config_file(tmp_path: Path) -> None:
+    config = tmp_path / "generate.yaml"
+    config.write_text("max_transient_retries: 3\n")
+    result = run_eval_cli(
+        [
+            "tests/test_eval_config.py@eval_config_task",
+            "--model",
+            "mockllm/model",
+            "--generate-config",
+            config.as_posix(),
+            "--max-transient-retries",
+            "0",
+            "--log-dir",
+            tmp_path.as_posix(),
+        ]
+    )
+    assert_cli_success(result)
+    log = read_eval_log(list_eval_logs(tmp_path.as_posix())[0])
+    assert log.plan.config.max_transient_retries == 0
+
+
+@pytest.mark.parametrize("source", ["flag", "env"])
+def test_eval_retry_cli_overrides_logged_transient_retry_limit(
+    tmp_path: Path, source: str
+) -> None:
+    log_dir = tmp_path.as_posix()
+    assert_cli_success(
+        run_eval_cli(
+            [
+                "tests/test_eval_config.py@eval_config_task",
+                "--model",
+                "mockllm/model",
+                "--max-transient-retries",
+                "1",
+                "--log-dir",
+                log_dir,
+            ]
+        )
+    )
+    [logged] = list_eval_logs(log_dir)
+    if source == "flag":
+        retried = run_eval_retry_cli(
+            [logged.name, "--max-transient-retries", "0", "--log-dir", log_dir]
+        )
+    else:
+        retried = run_eval_retry_cli(
+            [logged.name, "--log-dir", log_dir],
+            env={"INSPECT_EVAL_MAX_TRANSIENT_RETRIES": "0"},
+        )
+    assert_cli_success(retried)
+    limits = {
+        read_eval_log(log).plan.config.max_transient_retries
+        for log in list_eval_logs(log_dir)
+    }
+    assert limits == {0, 1}
 
 
 MODEL_SPECS = [

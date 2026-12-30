@@ -434,7 +434,9 @@ EvalColumn("task_arg_*", path="eval.task_args")
 EvalColumn("score_*_*", path=eval_log_scores_dict)
 ```
 
-Note that scores are a two-level dictionary of `score_<scorer>_<metric>` and are extracted using a custom function. If you want to handle scores a different way you can build your own set of eval columns with a custom scores handler. For example, here we take a subset of eval columns along with our own custom handler (`custom_scores_fn`) for scores:
+The score extractor expands a two-level dictionary into `score_<name>_<metric>` columns. When multiple scorers report the same score name and metric key, those columns use `score_<scorer>_<name>_<metric>`, with any reducer suffix applied to the name as usual.
+
+If you want to handle scores a different way you can build your own set of eval columns with a custom scores handler. For example, here we take a subset of eval columns along with our own custom handler (`custom_scores_fn`) for scores:
 
 ``` python
 evals_df(

@@ -183,7 +183,16 @@ ERGO = BedrockFamily(
 LLAMA_3 = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=4096)
 # the 8B and 70B Llama 3 models can output no more than 2,048 tokens
 LLAMA_3_8B_70B = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=2048)
+# Bedrock accepts 8,192 for Llama 3.1 8B and 70B and Llama 3.3 70B
+LLAMA_3_1_AND_3_3 = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
+# Mistral Large 2402 and 2407 can output no more than 8,192 tokens. Other
+# Mistral Large names keep that limit: one may name a 2024 model, or Mistral
+# Large 3 registered under a name its own rule doesn't match.
 MISTRAL_LARGE = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=8192)
+# Mistral Large 3 accepts 262,144. Requests are not streamed by default, so
+# an uncapped answer can pass the read timeout and be sent again. AWS's model
+# card lists 32K.
+MISTRAL_LARGE_3 = BedrockFamily(_NO_EFFORT_SETTING, max_tokens=32_768)
 # AWS documents a default of 512 tokens for Llama 4, Mistral 7B and Mixtral,
 # and of 16 for Writer Palmyra X4 and X5. None could be tested, so each is
 # sent the most it can output.
@@ -209,6 +218,8 @@ _CLAUDE_WITHOUT_PROMPT_CACHE = (
 )
 _NOVA_1 = re.compile(r"(?:^|[./])amazon\.nova-(?:micro|lite|pro|premier)-v1(?::|$)")
 _LLAMA_3_8B_70B = ("llama3-70", "llama3-8", "llama-3-70", "llama-3-8")
+_LLAMA_3_1_AND_3_3 = re.compile(r"llama-?3[-.](?:1-(?:8|70)b|3-70b)")
+_MISTRAL_LARGE_3 = re.compile(r"mistral-large-(?:3|2512)")
 
 
 def bedrock_family(name: str) -> BedrockFamily:
@@ -231,10 +242,14 @@ def bedrock_family(name: str) -> BedrockFamily:
         return NOVA_2 if "nova-2-" in name else NOVA
     if any(model in name for model in _LLAMA_3_8B_70B):
         return LLAMA_3_8B_70B
+    if _LLAMA_3_1_AND_3_3.search(name):
+        return LLAMA_3_1_AND_3_3
     if "llama3" in name or "llama-3" in name:
         return LLAMA_3
     if "llama4" in name or "llama-4" in name:
         return LLAMA_4
+    if _MISTRAL_LARGE_3.search(name):
+        return MISTRAL_LARGE_3
     if "mistral-large" in name:
         return MISTRAL_LARGE
     if "mistral-7b" in name:

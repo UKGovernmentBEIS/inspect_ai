@@ -567,13 +567,17 @@ def _response_body(output: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _reasoning_and_lookup(n: int) -> list[dict[str, Any]]:
+def _reasoning_and_lookup(
+    n: int, encrypted_content: str | None = None
+) -> list[dict[str, Any]]:
     return [
         {
             "type": "reasoning",
             "id": f"rs_{n}",
             "summary": [],
-            "encrypted_content": f"ENCRYPTED-{n}",
+            "encrypted_content": encrypted_content
+            if encrypted_content is not None
+            else f"ENCRYPTED-{n}",
         },
         {
             "type": "function_call",
@@ -630,6 +634,8 @@ def _openai_with_local_counting(
     status_code: int,
     turns: list[Literal["lookup", "overflow", "final"]],
     agent_requests: list[dict[str, Any]],
+    *,
+    encrypted_content: str | None = None,
 ) -> Model:
     """OpenAI Responses model whose token-count endpoint is unavailable.
 
@@ -662,7 +668,9 @@ def _openai_with_local_counting(
         if turn == "overflow":
             return _error_response(request, "context_length_exceeded")
         output = (
-            _reasoning_and_lookup(len(agent_requests))
+            _reasoning_and_lookup(
+                len(agent_requests), encrypted_content=encrypted_content
+            )
             if turn == "lookup"
             else _final_output(body)
         )
@@ -688,10 +696,10 @@ def test_overflow_recovery_with_local_counting_resends_at_most_once(
     """Forced compaction that cannot shrink the input is retried only once.
 
     Without the native token-count endpoint, OpenAI counts with a local
-    tokenizer that skips encrypted reasoning, so an input that overflowed can
-    count well under the threshold. The edit keeps the only reasoning and tool
-    use, so the retry sends the same input and overflows again. The agent then
-    ends instead of compacting and resending it indefinitely.
+    tokenizer plus a byte-based estimate for encrypted reasoning, which can
+    still fall well under the threshold. The edit keeps the only reasoning and
+    tool use, so the retry sends the same input and overflows again. The agent
+    then ends instead of compacting and resending it indefinitely.
     """
     agent_requests: list[dict[str, Any]] = []
     model = _openai_with_local_counting(
@@ -730,9 +738,9 @@ def test_overflow_recovery_with_local_counting_removes_reasoning(
 ) -> None:
     """Forced compaction that removes encrypted reasoning recovers.
 
-    The local tokenizer skips the reasoning, so the count does not fall (the
-    edit leaves it unchanged, the summary raises it), but the retry no longer
-    sends that reasoning.
+    With the short fixture blob, the local estimate stays well under the
+    threshold (the edit trims only a few tokens, the summary raises the count),
+    but the retry no longer sends that reasoning.
     """
     agent_requests: list[dict[str, Any]] = []
     model = _openai_with_local_counting(
@@ -750,6 +758,39 @@ def test_overflow_recovery_with_local_counting_removes_reasoning(
     assert len(agent_requests) == 4
     assert "ENCRYPTED-1" in json.dumps(agent_requests[2]["input"])
     assert "ENCRYPTED-1" not in json.dumps(agent_requests[3]["input"])
+    assert "done" in (log.samples[0].output.completion or "")
+
+
+def test_threshold_compaction_with_local_counting_counts_encrypted_reasoning() -> None:
+    """Fallback token counting triggers threshold compaction on large reasoning blobs."""
+    agent_requests: list[dict[str, Any]] = []
+    model = _openai_with_local_counting(
+        404,
+        ["lookup", "final"],
+        agent_requests,
+        encrypted_content="E" * 50_000,
+    )
+
+    task = Task(
+        dataset=[Sample(input="Solve this using the tool.", target="done")],
+        solver=react(
+            tools=[lookup()],
+            compaction=CompactionSummary(threshold=5_000, memory=False),
+        ),
+    )
+
+    log = eval(task, model=model)[0]
+    assert log.status == "success", log.error
+    assert log.samples
+    assert len(agent_requests) == 2
+    compaction_events = [
+        e for e in log.samples[0].events if isinstance(e, CompactionEvent)
+    ]
+    assert len(compaction_events) == 1
+    assert (compaction_events[0].metadata or {}).get("trigger") == "threshold"
+    assert compaction_events[0].tokens_before is not None
+    assert compaction_events[0].tokens_before >= 10_000
+    assert "E" * 100 not in json.dumps(agent_requests[1]["input"])
     assert "done" in (log.samples[0].output.completion or "")
 
 

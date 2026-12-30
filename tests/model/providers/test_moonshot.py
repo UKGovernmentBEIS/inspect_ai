@@ -1,3 +1,7 @@
+from typing import Literal
+from uuid import uuid4
+
+import anyio
 import pytest
 from test_helpers.utils import skip_if_no_moonshot
 
@@ -68,28 +72,29 @@ def test_moonshot_kimi_k3_no_warning_when_params_unset(
     assert not any("fixed sampling" in m for m in _warn_once_messages)
 
 
+@pytest.mark.parametrize("model", ["kimi-k3", "kimi-k3.1-pro", "kimi-k3.2-flash"])
 @pytest.mark.parametrize(
     "effort,expected",
     [
         ("none", "low"),
         ("minimal", "low"),
         ("low", "low"),
-        ("medium", "high"),
+        ("medium", "medium"),
         ("high", "high"),
-        ("xhigh", "max"),
+        ("xhigh", "xhigh"),
         ("max", "max"),
     ],
 )
 def test_moonshot_kimi_k3_maps_reasoning_effort(
-    mock_moonshot_env, _warn_once_messages, effort, expected
+    mock_moonshot_env, _warn_once_messages, model, effort, expected
 ):
-    """K3 accepts low/high/max — supported values pass through, others map silently.
+    """K3 models get low through max unchanged; `none` and `minimal` map silently.
 
-    `none` maps to `low` because omitting the field would select K3's default, `max`.
+    `none` maps to `low` because omitting the field would select the default, `max`.
     """
     from inspect_ai.model._providers.moonshot import MoonshotAPI
 
-    api = MoonshotAPI(model_name="kimi-k3")
+    api = MoonshotAPI(model_name=model)
     params = api.completion_params(
         config=GenerateConfig(reasoning_effort=effort), tools=False
     )
@@ -179,11 +184,13 @@ def test_moonshot_kimi_k2_6_coerces_any_tool_choice(
     assert not _warn_once_messages
 
 
-@pytest.mark.parametrize("model", ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"])
-def test_moonshot_kimi_k3_1_pro_uses_k3_handling(
+@pytest.mark.parametrize(
+    "model", ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3.2-flash"]
+)
+def test_moonshot_later_k3_models_use_k3_handling(
     mock_moonshot_env, _warn_once_messages, model
 ):
-    """K3.1 Pro shares K3's constraints: fixed sampling, 'required' allowed, named tool_choice not."""
+    """Later K3 models share K3's constraints: fixed sampling, 'required' allowed, named tool_choice not."""
     from inspect_ai.model._providers.moonshot import MoonshotAPI
     from inspect_ai.tool import ToolFunction
 
@@ -378,6 +385,73 @@ async def test_moonshot_fills_empty_assistant_content(mock_moonshot_env):
     assert messages[2]["content"] == "Hello!"
 
 
+def _tool_call_completion(arguments: str):
+    from openai.types.chat import ChatCompletion
+
+    return ChatCompletion.model_validate(
+        {
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "kimi-k3",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "camera_0",
+                                "type": "function",
+                                "function": {"name": "camera", "arguments": arguments},
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+    )
+
+
+def test_moonshot_reads_doubled_empty_tool_arguments(mock_moonshot_env) -> None:
+    """Moonshot returns `{}{}` for a call to a tool with no parameters."""
+    from inspect_ai.model._providers.moonshot import MoonshotAPI
+    from inspect_ai.tool import ToolInfo
+
+    api = MoonshotAPI(model_name="kimi-k3")
+    tools = [ToolInfo(name="camera", description="Take a picture.")]
+    completion = _tool_call_completion("{}{}")
+
+    choices = api.chat_choices_from_completion(completion, tools)
+
+    tool_calls = choices[0].message.tool_calls
+    assert tool_calls is not None
+    assert tool_calls[0].function == "camera"
+    assert tool_calls[0].arguments == {}
+    assert tool_calls[0].parse_error is None
+    # the completion recorded in the log keeps what the API returned
+    assert completion.choices[0].message.tool_calls[0].function.arguments == "{}{}"
+
+
+@pytest.mark.parametrize("arguments", ['{"a": 1}{"a": 2}', '{}{"a": 1}', "{}{}{}"])
+def test_moonshot_other_malformed_tool_arguments_still_fail(
+    mock_moonshot_env, arguments: str
+) -> None:
+    from inspect_ai.model._providers.moonshot import MoonshotAPI
+    from inspect_ai.tool import ToolInfo
+
+    api = MoonshotAPI(model_name="kimi-k3")
+    tools = [ToolInfo(name="camera", description="Take a picture.")]
+
+    choices = api.chat_choices_from_completion(_tool_call_completion(arguments), tools)
+
+    tool_calls = choices[0].message.tool_calls
+    assert tool_calls is not None
+    assert tool_calls[0].parse_error is not None
+
+
 @skip_if_no_moonshot
 async def test_moonshot_compatible() -> None:
     # K3 thinking is always on, so the token budget must cover reasoning
@@ -437,6 +511,34 @@ async def test_moonshot_kimi_k3_reasoning_content() -> None:
     content = res.choices[0].message.content
     assert isinstance(content, list)
     assert any(isinstance(c, ContentReasoning) for c in content)
+
+
+@skip_if_no_moonshot
+@pytest.mark.parametrize(
+    "model", ["kimi-k3", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed"]
+)
+@pytest.mark.parametrize("effort,alias", [("high", "medium"), ("max", "xhigh")])
+async def test_moonshot_kimi_k3_effort_aliases(
+    model: str, effort: Literal["high", "max"], alias: Literal["medium", "xhigh"]
+) -> None:
+    """The API runs `medium` as `high` and `xhigh` as `max` on these models.
+
+    It returns 200 for any effort string, so success alone proves nothing.
+    Changing the effort invalidates the prompt cache, so a cache hit shows that
+    both requests ran at the same level.
+    """
+    lines = "\n".join(f"Item {i}: value {i * 37 % 101}" for i in range(260))
+    prompt = f"Session {uuid4()}.\n{lines}\nReply with the word OK."
+    async with get_model(f"moonshot/{model}") as model_api:
+        await model_api.generate(
+            prompt, config=GenerateConfig(reasoning_effort=effort, max_tokens=600)
+        )
+        await anyio.sleep(4)  # let the server finish writing the cache
+        res = await model_api.generate(
+            prompt, config=GenerateConfig(reasoning_effort=alias, max_tokens=600)
+        )
+    assert res.usage is not None
+    assert res.usage.input_tokens_cache_read
 
 
 @skip_if_no_moonshot

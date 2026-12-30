@@ -38,7 +38,7 @@ body:
     id: impact
     attributes:
       label: What was the impact?
-      description: For example a failed run, a wrong score, lost results, or nothing yet.
+      description: For example a failed run, a wrong score, lost results, or nothing yet. For a wrong score from a built-in scorer, name the benchmark and give the samples affected out of the total and the change in the headline metric.
     validations:
       required: true
   - type: dropdown

@@ -12,7 +12,13 @@ from typing_extensions import Unpack
 from inspect_ai._cli.common import CommonOptions, common_options, process_common_options
 from inspect_ai._cli.log_merge_shards import merge_shards_command
 from inspect_ai._cli.log_tamper_check import tamper_check_command
-from inspect_ai._cli.util import int_or_bool_flag_callback
+from inspect_ai._cli.log_tamper_store import tamper_store_command
+from inspect_ai._cli.util import (
+    check_no_eee_options,
+    eee_options,
+    eee_options_from_cli,
+    int_or_bool_flag_callback,
+)
 from inspect_ai._util.constants import PKG_PATH
 from inspect_ai.log import (
     EvalLog,
@@ -176,9 +182,9 @@ def dump_command(
 @click.argument("path")
 @click.option(
     "--to",
-    type=click.Choice(["eval", "json"], case_sensitive=False),
+    type=click.Choice(["eval", "json", "eee", "atif"], case_sensitive=False),
     required=True,
-    help="Target format to convert to.",
+    help="Target format to convert to: 'eval' or 'json' (Inspect logs), 'eee' (Every Eval Ever) or 'atif' (Agent Trajectory Interchange Format).",
 )
 @click.option(
     "--output-dir",
@@ -210,18 +216,37 @@ def dump_command(
     callback=int_or_bool_flag_callback(True, false_value=False, is_one_true=False),
     help="Stream the samples through the conversion process instead of reading the entire log into memory. Useful for large logs. Set to an integer to limit the number of concurrent samples being converted.",
 )
+@eee_options
 def convert_command(
     path: str,
-    to: Literal["eval", "json"],
+    to: Literal["eval", "json", "eee", "atif"],
     output_dir: str,
     overwrite: bool,
     resolve_attachments: bool | Literal["full", "core"],
+    eee_organization: str | None,
+    eee_relationship: str | None,
+    eee_model_developer: str | None,
+    eee_no_instances: bool,
     stream: int | bool = False,
 ) -> None:
     """Convert between log file formats."""
+    if to != "eee":
+        check_no_eee_options(
+            eee_organization,
+            eee_relationship,
+            eee_model_developer,
+            eee_no_instances,
+        )
     convert_eval_logs(
         path,
-        to,
+        eee_options_from_cli(
+            eee_organization,
+            eee_relationship,
+            eee_model_developer,
+            eee_no_instances,
+        )
+        if to == "eee"
+        else to,
         output_dir,
         overwrite,
         resolve_attachments=resolve_attachments,
@@ -680,6 +705,7 @@ def _run_disposition(
 ) -> None:
     """Apply a disposition to LOG_FILE, write it back and print the result."""
     from inspect_ai._cli.util import default_provenance_author
+    from inspect_ai._util.atomic_write import LinkRefusedError
     from inspect_ai._util.error import WriteConflictError
     from inspect_ai.log import write_eval_log
     from inspect_ai.log._disposition import _select_samples
@@ -697,7 +723,7 @@ def _run_disposition(
         apply(log, selectors, provenance)
         count = len(_select_samples(log, selectors))
         write_eval_log(log, log_file, if_match_etag=log.etag)
-    except (ValueError, LookupError, WriteConflictError) as ex:
+    except (ValueError, LookupError, WriteConflictError, LinkRefusedError) as ex:
         raise click.ClickException(str(ex)) from ex
 
     print(f"{verb} {count} sample{'s' if count != 1 else ''}")
@@ -708,6 +734,7 @@ def _run_disposition(
 
 log_command.add_command(merge_shards_command)
 log_command.add_command(tamper_check_command)
+log_command.add_command(tamper_store_command)
 
 
 _TS_MONO_APP = PKG_PATH / "_view" / "ts-mono" / "apps" / "inspect"

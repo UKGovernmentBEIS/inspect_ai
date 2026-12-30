@@ -1,0 +1,60 @@
+{
+  "wire": "google-genai",
+  "case": "mid_stream_error",
+  "mode": "streamed",
+  "source": {
+    "kind": "documented",
+    "date": "2026-12-19",
+    "url": "https://ai.google.dev/api/generate-content#method:-models.streamgeneratecontent",
+    "evidence": "source.url documents the SSE streamGenerateContent endpoint. Event 1 is verbatim from the recorded ok.recorded.streamed.json fixture (partial text before failure). Event 2 is the 503 UNAVAILABLE google.rpc.Status error object verbatim from transient.unavailable.both.json (https://github.com/googleapis/python-genai/issues/1993), which google-genai's SSE parser raises as ServerError(503) mid-stream."
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "events": [
+      {
+        "data": {
+          "candidates": [
+            {
+              "content": {
+                "parts": [
+                  {
+                    "text": "Hello! How can I help you today?"
+                  }
+                ],
+                "role": "model"
+              },
+              "index": 0
+            }
+          ],
+          "usageMetadata": {
+            "promptTokenCount": 7,
+            "candidatesTokenCount": 9,
+            "totalTokenCount": 297,
+            "promptTokensDetails": [
+              {
+                "modality": "TEXT",
+                "tokenCount": 7
+              }
+            ],
+            "thoughtsTokenCount": 281,
+            "serviceTier": "standard"
+          },
+          "modelVersion": "gemini-3.8-flash",
+          "responseId": "TyYTa4OkCqni5NoPiY-xgA8"
+        }
+      },
+      {
+        "data": {
+          "error": {
+            "code": 503,
+            "message": "The model is overloaded. Please try again later.",
+            "status": "UNAVAILABLE"
+          }
+        }
+      }
+    ]
+  }
+}

@@ -3,7 +3,7 @@ import re
 from logging import getLogger
 from typing import Any
 
-from openai._types import NOT_GIVEN
+from openai._types import NOT_GIVEN  # noqa: PLC2701  # dec-17-2026 baseline
 from typing_extensions import override
 
 from inspect_ai._util.logger import warn_once
@@ -63,7 +63,7 @@ META_CHAT_UNSUPPORTED_PARAMS = ("stop", "logit_bias", "n")
 def supports_max_reasoning_effort(model: str) -> bool:
     """Whether Meta accepts `reasoning_effort="max"` for `model`.
 
-    Meta documents `max` for `muse-wonder-1.0`, `muse-ember-1.0` and
+    Meta documents `max` for `muse-wonder-1.0`, every Muse Ember version and
     standard-tier `muse-spark-1.3`: not the `-contributor` tier and not older
     Muse Spark versions (https://dev.meta.ai/docs/reasoning,
     https://dev.meta.ai/docs/choose-a-model). Later standard-tier versions are

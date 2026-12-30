@@ -47,10 +47,10 @@ from tenacity.wait import WaitBaseT
 from inspect_ai._sentinel._context import is_agent_generate
 from inspect_ai._sentinel._sidecar._act import (
     act_on_judgment,
+    continued_reply_changed,
     end_if_terminated,
     refusal_after_error,
     refused_output,
-    refused_usage,
 )
 from inspect_ai._sentinel._sidecar._judging import (
     count_judging_as_waiting,
@@ -58,6 +58,7 @@ from inspect_ai._sentinel._sidecar._judging import (
 )
 from inspect_ai._sentinel._sidecar._lookup import (
     SAMPLE_FAILURES,
+    UnfinishedCallError,
     request_result,
     unjudged_reply,
 )
@@ -93,9 +94,11 @@ from inspect_ai._util.platform import platform_init
 from inspect_ai._util.redact import is_redacted_url, redacted_names
 from inspect_ai._util.registry import (
     RegistryInfo,
+    is_registry_object,
     registry_find,
     registry_info,
     registry_unqualified_name,
+    set_registry_info,
 )
 from inspect_ai._util.retry import report_http_retry
 from inspect_ai._util.rich import format_traceback
@@ -169,6 +172,7 @@ from ._display import (
 from ._generate_config import (
     GenerateConfig,
     active_generate_config,
+    refuse_batch_transient_retries,
     set_active_generate_config,
 )
 from ._message_ids import content_hash, edited_message, with_edited_id
@@ -333,6 +337,10 @@ class RetryDecision:
     def __bool__(self) -> bool:
         return self.retry
 
+    def _report(self, model: str | None) -> None:
+        if self.retry:
+            report_http_retry(kind=self.kind, retry_after=self.retry_after, model=model)
+
     @classmethod
     def no(cls) -> "RetryDecision":
         """Don't retry."""
@@ -420,6 +428,27 @@ class _ModelClientRequests:
                 self._available = self._drained = None
 
 
+_constructing_modelapi: ContextVar[tuple[type["ModelAPI"], RegistryInfo] | None] = (
+    ContextVar("_constructing_modelapi", default=None)
+)
+
+
+@contextlib.contextmanager
+def constructing_modelapi(
+    model_type: type["ModelAPI"], info: RegistryInfo
+) -> Iterator[None]:
+    """Let `ModelAPI.__init__` tag a `model_type` instance with its registry info.
+
+    `@modelapi` tags the instance once it is constructed, but a provider can
+    call `model_family()`, which needs the provider's name, before then.
+    """
+    token = _constructing_modelapi.set((model_type, info))
+    try:
+        yield
+    finally:
+        _constructing_modelapi.reset(token)
+
+
 class ModelAPI(abc.ABC):
     """Model API provider.
 
@@ -460,6 +489,11 @@ class ModelAPI(abc.ABC):
               may contain keys for this provider (used for override)
            config (GenerateConfig): Model configuration.
         """
+        constructing = _constructing_modelapi.get()
+        if constructing is not None and isinstance(self, constructing[0]):
+            # only this instance: `__init__` may construct others
+            _constructing_modelapi.set(None)
+            set_registry_info(self, constructing[1])
         self.model_name = model_name
         self.base_url = base_url
         self.api_key = api_key
@@ -564,12 +598,22 @@ class ModelAPI(abc.ABC):
         """Model name used only for capability and request-shape detection.
 
         Returns :attr:`ModelInfo.family` if one has been registered for this
-        model via :func:`set_model_info` under the configured or canonical
-        model name, otherwise falls back to the model name sent to the provider
-        service. The returned name must not be used as the wire model
-        identifier.
+        model via :func:`set_model_info` under the full `provider/model` name,
+        the configured name or the canonical name, otherwise falls back to the
+        model name sent to the provider service. The returned name must not be
+        used as the wire model identifier.
         """
-        from inspect_ai.model._model_info import _get_model_info_direct
+        from inspect_ai.model._model_info import (
+            _get_custom_model_info,
+            _get_model_info_direct,
+        )
+
+        # not `qualified_model_name`, which is unset while `__init__` runs
+        if is_registry_object(self, "modelapi"):
+            full_name = f"{registry_unqualified_name(self)}/{self.model_name}"
+            info = _get_custom_model_info(full_name)
+            if info is not None and info.family:
+                return info.family
 
         for name in (self.model_name, self.canonical_name()):
             info = _get_model_info_direct(name)
@@ -1070,6 +1114,18 @@ class _RetryCredentialRefresh:
     def should_retry(self, ex: BaseException) -> bool:
         return not self.failed(ex) and self._model.should_retry(ex)
 
+    def is_rate_limit(self, ex: BaseException) -> bool:
+        # The public should_retry() returns only a bool, so ask the model's own
+        # classifier which kind of retry it was.
+        try:
+            decision = self._model._retry_decision(ex)
+        except Exception as classify_error:
+            raise RuntimeError(
+                "max_transient_retries needs the model API's should_retry() to "
+                "classify each retried error, but it raised an error."
+            ) from classify_error
+        return decision.kind == "rate_limit"
+
     async def refresh(self) -> None:
         error, self._retry_error = self._retry_error, None
         requests = self._model.api._client_requests
@@ -1251,6 +1307,7 @@ class Model:
         # resolve config
         config = self._resolve_config(config)
         self._refuse_redacted_credentials(config)
+        refuse_batch_transient_retries(config)
 
         # resolve cache (prefer arg, fall back to config)
         if isinstance(cache, NotGiven):
@@ -1347,6 +1404,7 @@ class Model:
                         prepared.input,
                         config.timeout,
                         connection,
+                        _bridged(),
                     )
                     if through_sidecar is not None
                     else contextlib.nullcontext()
@@ -1386,49 +1444,64 @@ class Model:
                         # an error Inspect stopped retrying may still have been
                         # a refusal for a sidecar's decision
                         from inspect_ai._sentinel._sidecar._events import (
-                            record_refusal_reports,
+                            count_billed_usage_then_record,
                         )
 
+                        sidecar = (
+                            through_sidecar.sidecar
+                            if through_sidecar is not None
+                            else None
+                        )
                         try:
                             recovered = await refusal_after_error(
                                 receiving, str(self), ex, _bridged()
                             )
-                        except SAMPLE_FAILURES:
-                            # the sample fails on a call the sidecar couldn't
-                            # judge, and the log says which stages it didn't
-                            if (
-                                through_sidecar is not None
-                                and receiving.stopped_by is None
-                            ):
-                                record_refusal_reports(
-                                    receiving, through_sidecar.sidecar, generate_id
+                        except Exception as failed:
+                            if isinstance(failed, UnfinishedCallError):
+                                # a call Inspect can't finish still has what
+                                # the sidecar decided of the request it failed
+                                # at recorded: a refusal of a continued reply,
+                                # or what a person approved of a later request
+                                record = receiving.judgment is not None
+                            elif isinstance(failed, SAMPLE_FAILURES):
+                                # the sample fails on a call the sidecar
+                                # couldn't judge, and the log says which
+                                # stages it didn't
+                                record = receiving.stopped_by is None
+                            else:
+                                # any other error: a refusal's decisions
+                                # are recorded
+                                decided = receiving.judgment
+                                record = (
+                                    decided is not None and decided.outcome == "reject"
                                 )
+                            # the call fails, but the requests of it that the
+                            # provider answered, and one it refused, were
+                            # billed, and count
+                            count_billed_usage_then_record(
+                                self,
+                                receiving,
+                                sidecar,
+                                generate_id,
+                                record=record,
+                                record_past_limit=record,
+                            )
                             raise
-                        # the reply the sidecar refused was billed: its usage
-                        # counts, as a model call's does in process
-
-                        billed = refused_usage(receiving)
-                        if billed is not None:
-                            try:
-                                record_and_check_model_usage(
-                                    self, billed, role=self.role
-                                )
-                            except LimitExceededError:
-                                # the usage that ends the sample on a limit is
-                                # counted, and what the sidecar decided of the
-                                # call is recorded before it ends
-                                if through_sidecar is not None:
-                                    record_refusal_reports(
-                                        receiving, through_sidecar.sidecar, generate_id
-                                    )
-                                raise
+                        # The reply the sidecar refused was billed: its usage
+                        # counts, as a model call's does in process. A refusal
+                        # that stands as the error, as a bridged agent's does,
+                        # still has its decisions recorded. One the agent is
+                        # handed has them recorded as its turn is acted on,
+                        # which a limit its usage crosses comes before.
+                        count_billed_usage_then_record(
+                            self,
+                            receiving,
+                            sidecar,
+                            generate_id,
+                            record=recovered is None,
+                            record_past_limit=True,
+                        )
                         if recovered is None:
-                            # a refusal that stands as the error, as a bridged
-                            # agent's does, still has its decisions recorded
-                            if through_sidecar is not None:
-                                record_refusal_reports(
-                                    receiving, through_sidecar.sidecar, generate_id
-                                )
                             raise
                         output, event = recovered, None
 
@@ -1500,6 +1573,18 @@ class Model:
                 and receiving is not None
                 and receiving.looked is not None
             ):
+                if continued_reply_changed(receiving, judgment, _bridged()):
+                    from inspect_ai._sentinel._sidecar._review import (
+                        CONTINUED_REPLY_CHANGED,
+                    )
+
+                    record_sidecar_reports(
+                        receiving,
+                        receiving.looked,
+                        through_sidecar.sidecar,
+                        generate_id,
+                    )
+                    raise UnfinishedCallError(CONTINUED_REPLY_CHANGED)
                 output = act_on_judgment(judgment, output, _bridged())
                 if event is not None:
                     from inspect_ai.log._transcript import transcript
@@ -1518,10 +1603,13 @@ class Model:
             if receiving is not None and through_sidecar is not None:
                 from inspect_ai._sentinel._sidecar._events import (
                     record_cancelled_call,
+                    record_earlier_requests,
                 )
                 from inspect_ai._sentinel._sidecar._review import log_reviews
 
                 record_cancelled_call(receiving, through_sidecar.sidecar, generate_id)
+                # of a call that ended before its reports were written
+                record_earlier_requests(receiving, through_sidecar.sidecar, generate_id)
                 log_reviews(receiving)
             if attempts is not None:
                 judged_for = count_judging_as_waiting(
@@ -1645,6 +1733,8 @@ class Model:
                 qualified_model_name=self.api.qualified_model_name,
                 attempts=attempts,
                 record_attempt_wait=retry_refresh.record_retry_wait,
+                max_transient_retries=self.config.max_transient_retries,
+                is_rate_limit=retry_refresh.is_rate_limit,
             )
         )
         async def _count_tokens_retried(
@@ -1780,6 +1870,7 @@ class Model:
         _validate_model_input_media(input)
         config = self._resolve_config(None)
         self._refuse_redacted_credentials(config)
+        refuse_batch_transient_retries(config)
 
         if not self.api._native_compaction_available():
             # raises the provider's NotImplementedError
@@ -1817,6 +1908,7 @@ class Model:
                     usage=usage,
                     call_duration=elapsed,
                     retries=event.retries or 0,
+                    event_id=event.uuid,
                 )
                 await send_telemetry_legacy(
                     "model_usage",
@@ -1848,6 +1940,8 @@ class Model:
                     qualified_model_name=self.api.qualified_model_name,
                     attempts=attempts,
                     record_attempt_wait=retry_refresh.record_retry_wait,
+                    max_transient_retries=self.config.max_transient_retries,
+                    is_rate_limit=retry_refresh.is_rate_limit,
                 )
             )
             async def _compact(
@@ -2091,6 +2185,8 @@ class Model:
                 qualified_model_name=self.api.qualified_model_name,
                 attempts=attempts,
                 record_attempt_wait=retry_refresh.record_retry_wait,
+                max_transient_retries=config.max_transient_retries,
+                is_rate_limit=retry_refresh.is_rate_limit,
             )
         )
         async def generate() -> tuple[ModelOutput, BaseModel]:
@@ -2282,7 +2378,7 @@ class Model:
                         if attempt_timeout is not None
                         else contextlib.nullcontext()
                     )
-                    with timeout_cm, idle_cm, sending(timeout_cm):
+                    with timeout_cm, idle_cm, sending(timeout_cm, idle_scope):
                         sent = await self.api.generate(
                             input=input,
                             tools=call_tools,
@@ -2555,6 +2651,7 @@ class Model:
                     usage=output.usage,
                     call_duration=output.time,
                     retries=event.retries or 0,
+                    event_id=event.uuid,
                 )
                 await send_telemetry_legacy(
                     "model_usage",
@@ -2606,20 +2703,22 @@ class Model:
         return model_output, event
 
     def should_retry(self, ex: BaseException) -> bool:
+        """Report a retryable failure and return whether to retry it."""
+        decision = self._retry_decision(ex)
+        decision._report(self.api.qualified_model_name)
+        return decision.retry
+
+    def _retry_decision(self, ex: BaseException) -> RetryDecision:
+        """Classify a failure: whether to retry it, and as a rate limit or transient error."""
         # a call a cost limit cannot meter: refused before dispatch, or a
         # reply without usage
         if isinstance(ex, UnmeteredCallError):
-            return False
-        # `str(self)` requires registry info, which a hand-constructed
-        # ModelAPI (built outside get_model()) doesn't have — use the
-        # stamped qualified name, None when absent (retries then simply
-        # go unattributed in the throughput registry)
-        model = self.api.qualified_model_name
+            return RetryDecision.no()
         # a call through a sentinel sidecar that was stopped, as when the
         # sidecar can't take its sample's registration, fails on the error
         # that stopped it, which a retry would meet again
         if call_stopped():
-            return False
+            return RetryDecision.no()
         if isinstance(ex, Exception):
             # attempt/stream-idle timeouts are always retried (we rely on
             # `timeout` and/or `max_retries` for termination). Classified as
@@ -2628,15 +2727,13 @@ class Model:
             # controller doesn't scale down for what's essentially infra
             # noise (a stalled connection included).
             if isinstance(ex, (AttemptTimeoutError, StreamIdleTimeoutError)):
-                report_http_retry(model=model)
-                return True
+                return RetryDecision.transient()
 
             # a 200 stream that ended with zero chunks (see NoStreamDataError)
             # is retried for any provider: there is no error payload to
             # classify from, and a retry against a healthy server succeeds
             if isinstance(ex, NoStreamDataError):
-                report_http_retry(model=model)
-                return True
+                return RetryDecision.transient()
 
             # anyio asyncio-backend race: SocketStream.aclose() calls
             # transport.abort() after connection_lost already ran (nulling
@@ -2652,30 +2749,22 @@ class Model:
                 "'NoneType' object has no attribute 'call_soon'" in str(ex)
                 or (ex.name == "call_soon" and ex.obj is None)
             ):
-                report_http_retry(model=model)
-                return True
+                return RetryDecision.transient()
 
             # check standard should_retry() method — may return bool or RetryDecision
             decision = self.api.should_retry(ex)
             if isinstance(decision, RetryDecision):
                 if decision.retry:
-                    report_http_retry(
-                        kind=decision.kind,
-                        retry_after=decision.retry_after,
-                        model=model,
-                    )
-                    return True
+                    return decision
             elif decision:
                 # legacy bool-True path: provider didn't classify, treat as transient
-                report_http_retry(model=model)
-                return True
+                return RetryDecision.transient()
 
             from inspect_ai.hooks._hooks import has_api_key_override
 
             if has_api_key_override():
                 if self.api.is_auth_failure(ex):
-                    report_http_retry(model=model)
-                    return True
+                    return RetryDecision.transient()
 
             # see if the API implements legacy is_rate_limit() method
             is_rate_limit = getattr(self.api, "is_rate_limit", None)
@@ -2687,11 +2776,10 @@ class Model:
                 )
                 if cast(bool, is_rate_limit(ex)):
                     # legacy method's name says it all — treat as rate-limit
-                    report_http_retry(kind="rate_limit", model=model)
-                    return True
+                    return RetryDecision.rate_limit()
 
         # no retry
-        return False
+        return RetryDecision.no()
 
     async def before_retry(self, ex: BaseException) -> None:
         if isinstance(ex, Exception) and self.api.is_auth_failure(ex):
@@ -2808,6 +2896,7 @@ class Model:
                 max_connections=active_config.max_connections,
                 adaptive_connections=active_config.adaptive_connections,
                 max_retries=active_config.max_retries,
+                max_transient_retries=active_config.max_transient_retries,
                 timeout=active_config.timeout,
                 cache=active_config.cache,
             )
@@ -2819,7 +2908,14 @@ class Model:
             base_config = base_config.merge(inherited)
 
         # merge passed config
-        return base_config.merge(config or GenerateConfig())
+        resolved = base_config.merge(config or GenerateConfig())
+
+        # without a sentinel sidecar's header reused from an agent call's
+        # recorded config, before any provider sees it; an agent call through
+        # a sidecar gets its own afterwards (`SidecarCall.config`)
+        from inspect_ai._sentinel._sidecar._call import without_reused_context
+
+        return without_reused_context(resolved)
 
     def _refuse_redacted_credentials(
         self, config: GenerateConfig, hint: str = ""
@@ -3660,6 +3756,8 @@ def tool_result_media_as_user_message(
                 tool_call_ids.append(message.tool_call_id)
             if message.id:
                 source_ids.append(message.id)
+        elif isinstance(message, ChatMessageTool):
+            chat_messages.append(message)
         else:
             if pending_content:
                 chat_messages.append(

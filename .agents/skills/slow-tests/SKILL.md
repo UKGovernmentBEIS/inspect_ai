@@ -1,19 +1,19 @@
 ---
 name: slow-tests
-description: Run the gated test classes that plain `pytest` skips (slow Docker/sandbox tests, live model-provider API tests, flaky tests, trio variants). Use when asked to run slow, live, api, or trio tests, when debugging one, or when a change touches model providers, sandbox or tool code, agents, or async plumbing and needs its gated coverage run.
+description: Run the opt-in test classes that plain `pytest` skips (slow Docker/sandbox tests, live model-provider API tests, flaky tests, trio variants). Use when asked to run slow, live, api, or trio tests, when debugging one, or when a change touches model providers, sandbox or tool code, agents, or async plumbing and needs its opt-in coverage run.
 ---
 
-# Running the gated tests
+# Running the opt-in tests
 
 Plain `pytest` (and `make test`) runs the fast suite only. Four classes of
-test are gated behind flags defined in `tests/conftest.py`. A gated test
+test are opt-in, behind flags defined in `tests/conftest.py`. An opt-in test
 that is not enabled shows as skipped, and the run still exits green. Enable
 the class, then read the skip summary at the end of the run (`-ra` is in
 `addopts`) to confirm the tests you meant to run actually ran.
 
 PR CI runs almost none of these. A scheduled job in `meridianlabs-ai/actions`
-runs `pytest --runslow --runapi` against `main` every couple of hours, so a
-gated test that a change breaks fails there, after merge.
+runs `pytest --runslow --runapi` against `main` every couple of hours, so an
+opt-in test that a change breaks fails there, after merge.
 
 | Class | Flag | How a test joins it | What it needs | Does PR CI run it? |
 |---|---|---|---|---|
@@ -26,8 +26,8 @@ Flags combine, except `--runtrio`, which must be its own run.
 
 ## Which tests to run for which change
 
-Run the gated tests that cover the code you changed, scoped to the test
-directories that exercise it. The whole gated suite is large and spends
+Run the opt-in tests that cover the code you changed, scoped to the test
+directories that exercise it. The whole opt-in suite is large and spends
 provider credit; leave that to the scheduled job.
 
 | You changed | Run |

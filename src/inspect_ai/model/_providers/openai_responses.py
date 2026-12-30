@@ -1,6 +1,7 @@
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from logging import getLogger
 from typing import Any
 
@@ -14,7 +15,7 @@ from openai import (
     BadRequestError,
     NotGiven,
 )
-from openai._types import NOT_GIVEN
+from openai._types import NOT_GIVEN  # noqa: PLC2701  # dec-17-2026 baseline
 from openai.types.responses import (
     Response,
     ResponseCompletedEvent,
@@ -33,6 +34,7 @@ from openai.types.responses import (
     ResponseTextDeltaEvent,
     ToolParam,
 )
+from pydantic import BaseModel
 from tenacity import (
     retry,
     retry_if_exception_type,
@@ -58,7 +60,6 @@ from .._model_output import ModelOutput, ModelUsage
 from .._openai import (
     OpenAIResponseError,
     apply_initial_system_checkpoint,
-    count_cache_breakpoints,
     openai_handle_bad_request,
     openai_handle_stream_error,
     openai_media_filter,
@@ -69,12 +70,13 @@ from .._openai_models import cap_reasoning_effort
 from .._openai_responses import (
     RESPONSES_VERBATIM,
     ResponsesModelInfo,
-    message_bypasses_content_conversion,
+    has_bypassed_cache_breakpoint,
     model_usage_from_response_usage,
     openai_responses_chat_choices,
     openai_responses_inputs,
     openai_responses_tool_choice,
     openai_responses_tools,
+    reasoning_effort_to_send,
     reasons_at_effort,
     responses_extra_body_fields,
     should_swap_todo_write,
@@ -210,19 +212,17 @@ async def generate_responses(
 
         # explicit cache breakpoints (ContentText.cache_breakpoint): any
         # ineligible condition falls back to normal implicit caching for the
-        # whole request. Also reject a mark on a message replayed natively
-        # (compaction/agent_message) — resolve_explicit_prompt_cache only sees
-        # roles, not this bypass. supports_explicit_prompt_cache gates callers
-        # other than the direct OpenAI provider (e.g. OpenRouter), whose
-        # endpoints' support for these fields is unverified.
+        # whole request. Also reject a mark on a message that bypasses content
+        # conversion; resolve_explicit_prompt_cache only inspects roles and
+        # tool errors. supports_explicit_prompt_cache gates callers other than
+        # the direct OpenAI provider (e.g. OpenRouter), whose endpoints'
+        # support for these fields is unverified.
         explicit_cache = (
             supports_explicit_prompt_cache
-            and resolve_explicit_prompt_cache(input, model_name, config.cache_prompt)
-            and not any(
-                message_bypasses_content_conversion(m)
-                and count_cache_breakpoints([m]) > 0
-                for m in input
+            and resolve_explicit_prompt_cache(
+                input, model_name, config.cache_prompt, responses_api=True
             )
+            and not has_bypassed_cache_breakpoint(input)
         )
         if explicit_cache:
             # retain a checkpoint at the end of the initial system/developer
@@ -604,6 +604,55 @@ def _raw_extra_body(
     return {k: v for k, v in extra_body.items() if k not in read and k not in built}
 
 
+def responses_config_extra_body(config: GenerateConfig) -> dict[str, Any] | None:
+    """`config.extra_body` for a Responses request, in the JSON form it is sent in.
+
+    The fields are serialized as the OpenAI SDK serializes `extra_body`
+    (Pydantic models by alias without unset fields, datetimes in ISO format), so
+    that the tools checked here are the tools sent, and the logged model call
+    records them as sent.
+
+    A remote MCP server in `extra_body["tools"]` would bypass the approval
+    policy check and the redaction of its headers from the logged model call,
+    which Inspect applies only to servers passed as tools.
+
+    Raises:
+        ValueError: If `extra_body` can't be serialized to JSON, or
+            `extra_body["tools"]` has a remote MCP server.
+    """
+    if not config.extra_body:
+        return config.extra_body
+    try:
+        extra_body: dict[str, Any] = json.loads(
+            json.dumps(config.extra_body, default=_sdk_json_default, allow_nan=False)
+        )
+    except (TypeError, ValueError) as ex:
+        raise ValueError(f"extra_body can't be serialized to JSON: {ex}") from ex
+    tools = extra_body.get("tools")
+    if isinstance(tools, list) and any(
+        isinstance(tool, dict) and tool.get("type") == "mcp" for tool in tools
+    ):
+        raise ValueError(
+            "Inspect blocks remote MCP servers in extra_body['tools'] because they "
+            "bypass approval policies and auth header redaction in logs. Pass the "
+            "server as a tool using mcp_server_http() instead. By default, Inspect "
+            "calls the MCP server itself, so any approval policy applies to those "
+            "calls. To have the model provider call the server instead, set "
+            'execution="remote". This works only if the provider\'s API can call '
+            "MCP servers itself and no approval policy is active."
+        )
+    return extra_body
+
+
+def _sdk_json_default(value: Any) -> Any:
+    """JSON for the non-JSON values the OpenAI SDK serializes in a request body."""
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, BaseModel):
+        return value.model_dump(exclude_unset=True, mode="json", by_alias=True)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
 def completion_params_responses(
     model_name: str,
     *,
@@ -712,9 +761,13 @@ def completion_params_responses(
 
     reasoning: dict[str, Any] = {}
     if config.reasoning_effort is not None:
-        reasoning["effort"] = cap_reasoning_effort(
-            config.reasoning_effort, model_info.top_reasoning_effort()
+        effort = reasoning_effort_to_send(
+            model_info, model_name, config.reasoning_effort
         )
+        if effort is not None:
+            reasoning["effort"] = cap_reasoning_effort(
+                effort, model_info.top_reasoning_effort()
+            )
     if config.reasoning_mode is not None:
         # passed through for all models: the API accepts "pro" wherever it can
         # be honored (gpt-5.6+ and legacy -pro models) and rejects it with a

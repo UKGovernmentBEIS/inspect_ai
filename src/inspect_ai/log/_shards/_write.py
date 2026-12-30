@@ -158,7 +158,13 @@ def check_score_names(task: "Task", header: EvalLog, source: str) -> None:
 
 def _task_score_names(task: "Task") -> list[str]:
     """The score name a run of `task` gives each of its scorers, in order."""
+    from inspect_ai._eval.task.task import task_score_names
     from inspect_ai.scorer._scorer import unique_scorer_name
+
+    # a dict of scorers names its scores; otherwise names are generated
+    named = task_score_names(task)
+    if named is not None:
+        return named
 
     score_names: list[str] = []
     for scorer in task.scorer or []:

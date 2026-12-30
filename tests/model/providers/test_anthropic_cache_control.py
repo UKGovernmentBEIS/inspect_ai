@@ -35,6 +35,7 @@ from inspect_ai.model._chat_message import (
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model_output import ModelOutput, ModelUsage
 from inspect_ai.model._providers.anthropic import (
+    DEFER_LOADING_TOOL_OPTION,
     AnthropicAPI,
     add_cache_control,
     cache_control_param,
@@ -2006,3 +2007,51 @@ async def test_count_tokens_strips_marks_regardless_of_cache_prompt(
         GenerateConfig(cache_prompt=False),
     )
     assert tagged(request["messages"]) == []
+
+
+def _tool(name: str, *, deferred: bool = False) -> ToolInfo:
+    return ToolInfo(
+        name=name,
+        description="a tool",
+        options={DEFER_LOADING_TOOL_OPTION: True} if deferred else None,
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_tools_breakpoint_skips_deferred_tools(
+    monkeypatch: pytest.MonkeyPatch, explicit: bool
+) -> None:
+    """The API rejects `cache_control` on a tool with `defer_loading`.
+
+    Claude Code lists deferred tools last, so the automatic tools breakpoint
+    goes on the last tool loaded up front, on both the automatic path and the
+    explicit-breakpoint path.
+    """
+    request = await _generate_request(
+        _auto_api(),
+        _rubric_then_items(breakpoint=explicit),
+        GenerateConfig(),
+        monkeypatch,
+        tools=[_tool("search"), _tool("a", deferred=True), _tool("b", deferred=True)],
+    )
+    tools = request["tools"]
+    assert [t.get("defer_loading") for t in tools] == [None, True, True]
+    assert [t.get("cache_control") for t in tools] == [CACHE, None, None]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("explicit", [False, True])
+async def test_tools_breakpoint_omitted_when_every_tool_is_deferred(
+    monkeypatch: pytest.MonkeyPatch, explicit: bool
+) -> None:
+    request = await _generate_request(
+        _auto_api(),
+        _rubric_then_items(breakpoint=explicit),
+        GenerateConfig(),
+        monkeypatch,
+        tools=[_tool("a", deferred=True)],
+    )
+    [tool] = request["tools"]
+    assert tool["defer_loading"] is True
+    assert "cache_control" not in tool

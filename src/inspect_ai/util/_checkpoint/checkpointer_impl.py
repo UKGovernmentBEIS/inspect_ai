@@ -40,6 +40,7 @@ from inspect_ai._util.trace import trace_action
 from inspect_ai.event._checkpoint import CheckpointEvent
 from inspect_ai.event._event import Event
 from inspect_ai.event._info import InfoEvent
+from inspect_ai.log._condense import AttachmentKeyConflictError
 from inspect_ai.log._transcript import transcript
 from inspect_ai.log._transcript_store import TranscriptEventStore
 from inspect_ai.model._assistant_internal import (
@@ -62,6 +63,7 @@ from inspect_ai.util._span import SpanRotationScope
 from inspect_ai.util._store import Store, store_jsonable
 
 from ._host_egress import host_egress
+from ._layout.eval_checkpoints_dir import eval_checkpoints_dir
 from ._layout.host_context import (
     AGENT_STATE,
     ASSISTANT_INTERNAL,
@@ -76,6 +78,7 @@ from ._layout.sample_checkpoints_dir import (
     write_checkpoint_file,
 )
 from ._layout.schemas import Checkpoint, SnapshotDetails
+from ._layout.staging_dir import clear_sample_staging_dir
 from ._repo_ops import checkpoint_tag
 from ._snapshot import SandboxSnapshotSession
 from ._triggers import CheckpointTriggerKind, create_trigger
@@ -245,6 +248,31 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
             self._cached.close()
             self._cached = None
 
+    async def cleanup_staging(self) -> None:
+        """Remove the sample staging dir at teardown.
+
+        Runs whether or not the setup entered: hydrate can create staging
+        and then fail before entry completes. The path is keyed by the
+        resolved destination, so another eval's staging is never at it.
+        Local destinations create no staging dir, so the clear is a no-op.
+        """
+        try:
+            await clear_sample_staging_dir(
+                eval_checkpoints_dir(
+                    self._log_location, self._config.checkpoints_location
+                ),
+                self._sample_id,
+                self._epoch,
+            )
+        except Exception:
+            logger.warning(
+                "checkpoint: failed to remove sample staging dir for "
+                "sample %s epoch %s",
+                self._sample_id,
+                self._epoch,
+                exc_info=True,
+            )
+
 
 class CheckpointFailureLimitExceeded(RuntimeError):
     """Raised when a sample exceeds ``max_consecutive_failures``.
@@ -326,6 +354,9 @@ class _EnteredCheckpointer:
             Path(self._transcript_store_dir) / CHECKPOINT_TRANSCRIPT_STORE
         )
         self._transcript_subscription: Callable[[], None] | None = None
+        # the transcript logs and drops a subscriber's error, so the next
+        # checkpoint raises it
+        self._transcript_store_error: AttachmentKeyConflictError | None = None
         self._closed = False
         self._transcript_seeded = False
         self._ensure_transcript_subscription()
@@ -623,7 +654,13 @@ class _EnteredCheckpointer:
         ``self._transcript_store`` via seeding and subscription. This method
         composes the checkpoint-owned Store / tracked agent state files with
         transcript-owned event files.
+
+        Raises:
+            AttachmentKeyConflictError: An event's attachment key is already
+                stored with different content.
         """
+        if self._transcript_store_error is not None:
+            raise self._transcript_store_error
         agent_state = (
             {key: cb() for key, cb in self._on_checkpoint_callbacks.items()}
             if self._on_checkpoint_callbacks
@@ -710,16 +747,34 @@ class _EnteredCheckpointer:
     def _track_transcript_event(
         self, event: Event, call_attachments: Mapping[str, str]
     ) -> None:
-        self._transcript_store.merge_event(
-            event, self._attachment_lookup(call_attachments)
-        )
+        try:
+            self._transcript_store.merge_event(
+                event, self._attachment_lookup(call_attachments)
+            )
+        except AttachmentKeyConflictError as ex:
+            self._transcript_store_error = self._transcript_store_error or ex
+            raise
 
     def _attachment_lookup(
         self, attachments: Mapping[str, str]
     ) -> Callable[[str], str | None]:
-        return lambda ref: (
-            self._transcript_store.attachment(ref) or attachments.get(ref)
-        )
+        """Content of an attachment, from the transcript store or `attachments`.
+
+        Raises:
+            AttachmentKeyConflictError: The two hold the key with different
+                content.
+        """
+
+        def lookup(ref: str) -> str | None:
+            stored = self._transcript_store.attachment(ref)
+            incoming = attachments.get(ref)
+            if stored is not None and incoming is not None and stored != incoming:
+                raise AttachmentKeyConflictError(
+                    f"Attachment key {ref} is already stored with different content."
+                )
+            return stored if stored is not None else incoming
+
+        return lookup
 
     async def _backup_host(self, checkpoint_id: int) -> SnapshotDetails:
         summary = await run_backup(

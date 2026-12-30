@@ -662,10 +662,16 @@ def test_claude_read_timeout(
     [
         ("meta.llama3-1-405b-instruct-v1:0", 4096),
         ("us.meta.llama3-2-90b-instruct-v1:0", 4096),
+        # Bedrock accepts 8,192 for these three
+        ("meta.llama3-1-8b-instruct-v1:0", 8192),
+        ("meta.llama3-1-70b-instruct-v1:0", 8192),
+        ("us.meta.llama3-3-70b-instruct-v1:0", 8192),
         # the 8B and 70B Llama 3 models can output no more than 2,048 tokens
         ("meta.llama3-70b-instruct-v1:0", 2048),
         ("meta.llama3-8b-instruct-v1:0", 2048),
+        ("mistral.mistral-large-2402-v1:0", 8192),
         ("mistral.mistral-large-2407-v1:0", 8192),
+        ("mistral.mistral-large-3-675b-instruct", 32_768),
         ("amazon.nova-lite-v1:0", 10_000),
         ("us.amazon.nova-2-lite-v1:0", 32_000),
         # a Nova name that doesn't say which model it is may be a first Nova

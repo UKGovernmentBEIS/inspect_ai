@@ -11,7 +11,7 @@ from docstring_parser import Docstring, parse
 from pydantic import BaseModel, Field, field_serializer
 
 from inspect_ai._util.redact import REDACTED as REDACTED
-from inspect_ai.util._json import JSONType, json_schema
+from inspect_ai.util._json import JSONType, json_schema, json_schema_dump
 
 from ._tool_description import tool_description
 from ._tool_params import ToolParam, ToolParams
@@ -32,9 +32,14 @@ class ToolInfo(BaseModel):
     ```python
     ChatCompletionToolParam(
         type="function",
-        function=tool.model_dump(mode="json", exclude_none=True),
+        function=tool.model_dump(
+            mode="json", exclude_none=True, exclude={"options"}
+        ),
     )
     ```
+
+    Leave out `options`, as shown: they tell the provider how to send the
+    tool and are not part of the function definition.
 
     In some cases the field names don't match up exactly. In that case
     call `model_dump()` on the `parameters` field. For example, in the
@@ -50,6 +55,11 @@ class ToolInfo(BaseModel):
 
     Dump in JSON mode, as shown, so parameter defaults such as an `Enum`
     member are converted to JSON values.
+
+    A schema declared as a dict (e.g. by an MCP server or an agent bridge
+    client) keeps keywords that `JSONSchema` has no field for, such as `oneOf`
+    or `$ref`, as extra fields, and `model_dump()` includes them. The built-in
+    providers send them only to APIs that accept full JSON Schema (Anthropic).
     """
 
     name: str
@@ -73,6 +83,20 @@ class ToolInfo(BaseModel):
 
 MCP_SERVER_TOOL_PREFIX = "mcp_server_"
 """Name prefix of the `ToolInfo` that carries a remote MCP server's config."""
+
+
+def tool_function_dump(
+    tool: ToolInfo, exclude: set[str] | None = None
+) -> dict[str, Any]:
+    """A tool as a function definition: its name, description and parameters.
+
+    `options` tell the provider how to send the tool (for example Anthropic's
+    `defer_loading`, or web search settings), so they are left out of what the
+    model or API receives. *exclude* is passed to `json_schema_dump`.
+    """
+    function = json_schema_dump(tool, exclude=exclude)
+    function.pop("options", None)
+    return function
 
 
 def redact_mcp_server_options(

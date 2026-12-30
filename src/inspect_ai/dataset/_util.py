@@ -215,16 +215,24 @@ def read_messages(messages: list[dict[str, Any]]) -> list[ChatMessage]:
         if content is None:
             raise ValueError("content not specified for chat input in dataset")
 
+        metadata = message.get("metadata")
         match role:
             case "system":
-                chat_messages.append(ChatMessageSystem(content=content, source="input"))
+                chat_messages.append(
+                    ChatMessageSystem(
+                        content=content, source="input", metadata=metadata
+                    )
+                )
             case "user":
-                chat_messages.append(ChatMessageUser(content=content, source="input"))
+                chat_messages.append(
+                    ChatMessageUser(content=content, source="input", metadata=metadata)
+                )
             case "assistant":
                 chat_messages.append(
                     ChatMessageAssistant(
                         content=content,
                         source="input",
+                        metadata=metadata,
                         tool_calls=message.get("tool_calls", None),
                     )
                 )
@@ -233,6 +241,7 @@ def read_messages(messages: list[dict[str, Any]]) -> list[ChatMessage]:
                     ChatMessageTool(
                         content=content,
                         source="input",
+                        metadata=metadata,
                         tool_call_id=message.get("tool_call_id", None),
                         function=message.get("function", None),
                         error=message.get("error", None),
