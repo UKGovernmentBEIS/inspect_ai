@@ -1843,7 +1843,7 @@ async def test_reasoning_history_removes_a_readable_thought_that_anchors_a_call(
 async def test_each_group_of_calls_beside_a_signed_image_has_a_signature(
     turn: str, signatures: list[bytes | None]
 ) -> None:
-    """Gemini rejects the turn if one has none."""
+    """Gemini rejects its latest turn if one has none."""
     parts = [
         _SIGNED_IMAGE
         if kind == "image"
@@ -1895,7 +1895,7 @@ async def test_calls_a_filter_adds_beside_a_signed_image_borrow_no_signature(
     clear: Literal["all", "none", "last", "edit"],
     reader: str,
 ) -> None:
-    """Gemini rejects the turn if neither call is signed."""
+    """Gemini rejects its latest turn if neither call is signed."""
     output = _gemini_output(*turn)
     message = output.message if reader == "reply" else await _read_turn(reader, *turn)
     assert isinstance(message.content, list)

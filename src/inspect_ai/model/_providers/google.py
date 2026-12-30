@@ -2643,8 +2643,9 @@ def _sign_text_before_signed_image(parts: list[Part]) -> None:
 def _sign_calls_beside_signed_image(parts: list[Part]) -> None:
     """Sign each group of neighboring calls that has no signature.
 
-    Gemini rejects such a group in a turn with a signed image. A filter can add the
-    call or remove its signature, and Gemini sometimes leaves a signature out.
+    Gemini rejects such a group in its latest turn. A filter can add the call or
+    remove its signature, and Gemini sometimes leaves one out beside an image. Calls
+    in a turn without a signed image are sent as they are.
     """
     if not any(part.inline_data and part.thought_signature for part in parts):
         return
