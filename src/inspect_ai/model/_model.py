@@ -1702,9 +1702,10 @@ class Model:
                (e.g., reasoning parameters that affect token allocation).
         """
         if not isinstance(input, str):
-            input = self._replayable_input(input)
-            if not input:
+            replayable = self._replayable_input(input)
+            if input and not replayable:
                 return 0
+            input = replayable
             _validate_model_input_media(input)
 
         config = self._resolve_config(config)

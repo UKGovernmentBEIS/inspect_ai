@@ -1648,8 +1648,8 @@ async def test_claude_takes_a_gemini_chat_the_bridge_reads(
         async def count_tokens(input: list[ChatMessage], *_: object) -> int:
             if use == "count":
                 received[name].append(list(input))
-            # a summary replaces the model turns
-            return 1000 if any(m.role == "assistant" for m in input) else 1
+            # the second prompt starts compaction, which leaves out a prompt
+            return 300 * sum(m.text == "Go." for m in input)
 
         async def compact(input: list[ChatMessage], *_: object) -> Any:
             received[name].append(list(input))
@@ -1693,7 +1693,7 @@ async def test_claude_takes_a_gemini_chat_the_bridge_reads(
     ]
     text = "".join(p.text or "" for p in parts if not p.thought)
     calls = [p.function_call.id for p in parts if p.function_call]
-    assert all(received["claude"])
+    assert received["claude"] and all(received["claude"])
     # a turn with nothing that Claude can take is left out
     assert bool(turns) == bool(text or calls)
     for message in turns:
