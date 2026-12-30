@@ -1320,7 +1320,7 @@ def gemini_response_from_output(
     has_calls = bool(calls)
     working_reasoning_block = gemini_first_call_signature(output.message)
     # without a call, the reasoning goes before the content it came with
-    reasoning_pos = 0
+    reasoning_pos: int | None = 0
 
     calls_sent = 0
     call_positions: dict[str | None, deque[int]] = defaultdict(deque)
@@ -1349,11 +1349,12 @@ def gemini_response_from_output(
         if isinstance(output.message.content, str)
         else output.message.content
     )
-    signed_in_place = any(map(is_media_signature, contents))
     contents = _images_to_send(place_signatures(contents), from_gemini)
+    # Without its image, Gemini rejects a signed caption that follows a call
+    signed_in_place = any(map(is_media_signature, contents))
     # the signatures of the calls beside a signed image
     anchors: dict[str, ContentReasoning] = {}
-    if any(map(is_media_signature, contents)):
+    if signed_in_place:
         shared_ids = gemini_shared_call_ids(output.message)
         for c in contents:
             if isinstance(c, ContentReasoning) and c.reasoning:
@@ -1414,9 +1415,7 @@ def gemini_response_from_output(
                 assert_never(c)
     append_calls(len(calls))
 
-    if not has_calls and any(
-        "inlineData" in p and "thoughtSignature" in p for p in parts
-    ):
+    if not has_calls and signed_in_place:
         # each part has its own signature, so this is of a text a filter removed
         working_reasoning_block = None
 
@@ -1438,10 +1437,20 @@ def gemini_response_from_output(
             parts[first_call]["thoughtSignature"] = _encode_thought_signature(
                 working_reasoning_block.reasoning
             )
-            reasoning_pos = first_call
-        # Gemini CLI would join the tag to a signed text. A client that keeps the
-        # text's signature keeps the call's too.
-        if not any("text" in p and "thoughtSignature" in p for p in parts):
+            # Gemini CLI would join the tag to a signed text next to it
+            places = (*range(first_call, len(parts) + 1), *range(first_call))
+            reasoning_pos = next(
+                (
+                    place
+                    for place in places
+                    if not any(
+                        "text" in p and "thoughtSignature" in p
+                        for p in parts[max(place - 1, 0) : place + 1]
+                    )
+                ),
+                None,
+            )
+        if reasoning_pos is not None:
             parts.insert(reasoning_pos, {"text": think_tag})
 
     if not parts:

@@ -2591,21 +2591,21 @@ def test_a_call_keeps_its_tag_when_a_filter_removes_the_image() -> None:
     assert tag["text"].startswith("<think") and "functionCall" in call
 
 
-@pytest.mark.parametrize("image_removed", [False, True])
-async def test_gemini_cli_joins_no_tag_to_a_signed_text(image_removed: bool) -> None:
-    """Gemini CLI joins neighboring texts, and a response filter can remove an image."""
+async def test_gemini_cli_joins_no_tag_to_a_signed_text_beside_every_part() -> None:
+    call = _call_with_id(signed=True)
+    turn = [_SIGNED_TEXT, _SIGNED_IMAGE, _SIGNED_TEXT, call, _SIGNED_TEXT]
+    wire = gemini_response_from_output(_gemini_output(*turn), "model", from_gemini=True)
+    echoed = _gemini_cli_merged(wire["candidates"][0]["content"])
+    assert await _echoed_to_gemini(echoed) == turn
+
+
+async def test_gemini_cli_joins_no_tag_to_a_signed_text() -> None:
     call = _call_with_id(signed=True)
     output = _gemini_output(_SIGNED_IMAGE, _SIGNED_TEXT, types.Part(text=" Hi"), call)
-    if image_removed:
-        assert isinstance(output.message.content, list)
-        output.message.content = [
-            c for c in output.message.content if not isinstance(c, ContentImage)
-        ]
     wire = gemini_response_from_output(output, "model", from_gemini=True)
     echoed = _gemini_cli_merged(wire["candidates"][0]["content"])
     joined = types.Part(text="Here: Hi", thought_signature=b"text")
-    image = [] if image_removed else [_SIGNED_IMAGE]
-    assert await _echoed_to_gemini(echoed) == [*image, joined, call]
+    assert await _echoed_to_gemini(echoed) == [_SIGNED_IMAGE, joined, call]
 
 
 _OTHER_PNG = types.Blob(mime_type="image/png", data=b"other")
@@ -2915,6 +2915,97 @@ async def test_a_call_beside_an_image_gets_its_signature_from_the_tag(
     *rest, last = await _echoed_to_gemini(content)
     assert last == call
     assert rest == ([types.Part(inline_data=_PNG)] if keeps_image else [])
+
+
+@pytest.mark.parametrize("calls_first", [True, False])
+@pytest.mark.parametrize(
+    "order",
+    [
+        [_SIGNED_TEXT, _SIGNED_IMAGE, _call_with_id(signed=True)],
+        [_SIGNED_IMAGE, _SIGNED_TEXT, _call_with_id(signed=True)],
+        [_SIGNED_TEXT, _call_with_id(signed=True), _SIGNED_IMAGE],
+        [_SIGNED_TEXT, _call_with_id(signed=True), _SIGNED_TEXT, _SIGNED_IMAGE],
+        [_SIGNED_IMAGE, _SIGNED_TEXT, _call_with_id(signed=True), _SIGNED_TEXT],
+    ],
+    ids=[
+        "text, image, call",
+        "image, text, call",
+        "text, call, image",
+        "text, call, text, image",
+        "image, text, call, text",
+    ],
+)
+async def test_a_turn_rebuilt_from_text_and_calls_has_a_signed_call(
+    order: list[types.Part], calls_first: bool
+) -> None:
+    """The SDK's `response.text` and `response.function_calls` have no signatures."""
+    output = _gemini_output(*order)
+    wire = gemini_response_from_output(output, "model", from_gemini=True)
+    # Gemini CLI gets the turn back whole
+    content = wire["candidates"][0]["content"]
+    assert await _echoed_to_gemini(_gemini_cli_merged(content)) == order
+
+    del wire["text"]  # not in the SDK's model
+    response = types.GenerateContentResponse.model_validate(wire)
+    parts = [
+        types.Part(text=response.text),
+        *(types.Part(function_call=call) for call in response.function_calls or []),
+    ]
+    rebuilt = types.Content(role="model", parts=parts[::-1] if calls_first else parts)
+    text, call = await _echoed_to_gemini(
+        rebuilt.model_dump(mode="json", exclude_none=True)
+    )
+    assert text.text == "Here:" * order.count(_SIGNED_TEXT)
+    assert call == _call_with_id(signed=True)
+
+
+@pytest.mark.parametrize("client", ["sdk", "cli"])
+@pytest.mark.parametrize(
+    "order", ["call, image, text, call", "call, call, text, image"]
+)
+async def test_a_turn_whose_image_a_filter_removes_ends_in_its_calls(
+    order: str, client: str
+) -> None:
+    """Gemini rejects calls that a caption separates, and a signed caption after them."""
+    first = _call_with_id(signed=True)
+    second = types.Part(
+        function_call=types.FunctionCall(id="call-2", name="draw", args={}),
+        thought_signature=b"call 2",
+    )
+    calls = iter([first, second])
+    parts = {"image": _SIGNED_IMAGE, "text": _SIGNED_TEXT}
+    output = _gemini_output(
+        *(next(calls) if p == "call" else parts[p] for p in order.split(", "))
+    )
+    assert isinstance(output.message.content, list)
+    output.message.content = [
+        c for c in output.message.content if not isinstance(c, ContentImage)
+    ]
+    wire = gemini_response_from_output(output, "model", from_gemini=True)
+    content = wire["candidates"][0]["content"]
+    if client == "cli":
+        content = _gemini_cli_merged(content)
+    assert await _echoed_to_gemini(content) == [
+        types.Part(text="Here:"),
+        first,
+        types.Part(function_call=second.function_call),
+    ]
+
+
+async def test_a_removed_texts_signature_stays_off_a_text_beside_signed_audio() -> None:
+    audio = types.Part(
+        inline_data=types.Blob(mime_type="audio/wav", data=b"RIFF"),
+        thought_signature=b"audio",
+    )
+    removed = types.Part(text="Bye", thought_signature=b"bye")
+    output = _gemini_output(audio, _SIGNED_TEXT, removed)
+    assert isinstance(output.message.content, list)
+    output.message.content = [
+        c for c in output.message.content if getattr(c, "text", None) != "Bye"
+    ]
+    wire = gemini_response_from_output(output, "model", from_gemini=True)
+    content = _gemini_cli_merged(wire["candidates"][0]["content"])
+    assert await _echoed_to_gemini(content) == [_SIGNED_TEXT]
 
 
 async def test_a_call_a_client_adds_does_not_take_another_calls_signature() -> None:
