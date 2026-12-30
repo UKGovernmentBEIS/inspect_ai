@@ -39,6 +39,10 @@ Inspect includes some simple built in metrics for calculating accuracy, mean, et
 
     Mean of all scores.
 
+-   `median()`
+
+    Median of all scores.
+
 -   `var()`
 
     Sample variance over all scores.

@@ -26,6 +26,7 @@ from inspect_ai.scorer import (
     max_score,
     mean,
     mean_score,
+    median,
     metric,
     mode_score,
     scorer,
@@ -540,6 +541,27 @@ def test_mean_numeric():
     metric = mean()
     result = metric([SampleScore(score=Score(value=i)) for i in range(10)])
     assert result == 4.5
+
+
+def test_median_numeric():
+    metric = median()
+    assert metric([SampleScore(score=Score(value=i)) for i in range(10)]) == 4.5
+    assert metric([SampleScore(score=Score(value=v)) for v in [1, 2, 100]]) == 2.0
+    assert metric([]) == 0.0
+
+
+def test_median_label_vocabulary():
+    metric = median()
+    assert (
+        metric(
+            [
+                SampleScore(score=Score(value="C")),
+                SampleScore(score=Score(value="I")),
+                SampleScore(score=Score(value="C")),
+            ]
+        )
+        == 1.0
+    )
 
 
 def test_mean_label_vocabulary():

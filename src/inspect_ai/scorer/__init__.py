@@ -30,6 +30,7 @@ from ._metrics.categorical import categorical, frequency
 from ._metrics.grouped import grouped
 from ._metrics.krippendorff import krippendorff_alpha
 from ._metrics.mean import mean
+from ._metrics.median import median
 from ._metrics.perplexity import perplexity_per_seq, perplexity_per_token
 from ._metrics.std import bootstrap_stderr, ci, ci_wilson, std, stderr, var
 from ._model import model_graded_fact, model_graded_qa
@@ -100,6 +101,7 @@ __all__ = [
     "max_score",
     "mean",
     "mean_score",
+    "median",
     "median_score",
     "metric",
     "min_score",
