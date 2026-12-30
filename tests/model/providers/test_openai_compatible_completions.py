@@ -75,6 +75,62 @@ def test_service_env_var_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
     assert model.api.service_model_name() == "some-model"
 
 
+@pytest.mark.parametrize(
+    "provider,prompt",
+    [
+        ("openai-api-completions/mysvc/some-model", "hello"),
+        ("vllm-completions/some-model", [1, 2]),
+    ],
+)
+async def test_logit_bias(
+    monkeypatch: pytest.MonkeyPatch, provider: str, prompt: str | list[int]
+) -> None:
+    import json
+
+    import httpx2
+    from openai import DefaultAsyncHttpxClient
+
+    from inspect_ai.model._providers.openai_compatible import OpenAICompatibleAPI
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/v1/models":
+            return httpx2.Response(200, json={"data": []})
+        assert request.url.path == "/v1/completions"
+        body = json.loads(request.content)
+        assert body["prompt"] == prompt
+        assert body["logit_bias"] == {"42": -100, "43": 2.5}
+        return httpx2.Response(
+            200,
+            json={
+                "id": "cmpl-response",
+                "object": "text_completion",
+                "created": 0,
+                "model": "some-model",
+                "choices": [{"index": 0, "text": "hi", "finish_reason": "stop"}],
+            },
+        )
+
+    monkeypatch.setattr(
+        OpenAICompatibleAPI,
+        "_create_http_client",
+        lambda self: DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
+    )
+    model = get_model(
+        provider, api_key="test-key", base_url="http://test/v1", memoize=False
+    )
+    await model.generate(
+        input=[
+            ChatMessageUser(
+                content="hello",
+                metadata={"prompt_token_ids": prompt}
+                if isinstance(prompt, list)
+                else None,
+            )
+        ],
+        config=GenerateConfig(logit_bias={42: -100, 43: 2.5}, max_retries=0),
+    )
+
+
 async def test_request_and_response_ids_recorded() -> None:
     import httpx2
     from openai import DefaultAsyncHttpxClient
