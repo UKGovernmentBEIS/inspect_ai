@@ -492,8 +492,6 @@ def test_explicit_google_result_ids_pair_with_linear_queue_work(reverse: bool) -
     Counts every comparison of a pending call id, including those made in C by
     the queue's containers, which a line tracer does not see.
     """
-    from unittest.mock import patch
-
     from inspect_ai.agent._bridge import google_api_impl
 
     comparisons = 0
@@ -2277,12 +2275,8 @@ async def test_a_calls_signature_stays_off_another_if_a_filter_removes_the_image
 async def test_audio_gemini_sent_unsigned_stays_unsigned() -> None:
     wav = types.Part(inline_data=types.Blob(mime_type="audio/wav", data=b"RIFF"))
     message = _gemini_output(wav).message
-    client = MagicMock()
-    with patch(
-        "inspect_ai.model._providers.google.file_for_content",
-        return_value=types.File(uri="https://example.com/a", mime_type="audio/wav"),
-    ):
-        [audio] = (await google_content(client, message)).parts or []
+    client = MagicMock(vertexai=True)
+    [audio] = (await google_content(client, message)).parts or []
     assert audio.thought_signature is None
 
 
@@ -2884,9 +2878,10 @@ def test_the_replys_text_has_a_signed_caption_that_starts_with_a_tag() -> None:
     assert wire["text"] == caption.text
 
 
+@pytest.mark.parametrize("vertexai", [True, False])
 @pytest.mark.parametrize("clear", ["all", "none"])
 async def test_signed_audio_keeps_its_signature_on_replay(
-    clear: Literal["all", "none"], monkeypatch: pytest.MonkeyPatch
+    clear: Literal["all", "none"], vertexai: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from inspect_ai.model import GenerateConfig, get_model, messages_from_google
     from inspect_ai.model._providers import google
@@ -2894,7 +2889,7 @@ async def test_signed_audio_keeps_its_signature_on_replay(
     async def uploaded(*_: object) -> types.File:
         return types.File(uri="https://example.com/a.wav", mime_type="audio/wav")
 
-    monkeypatch.setattr(google, "file_for_content", uploaded)
+    monkeypatch.setattr(google, "_upload_file", uploaded)
     wav = types.Blob(mime_type="audio/wav", data=b"RIFF")
     part = types.Part(inline_data=wav, thought_signature=b"media")
     turn = types.Content(role="model", parts=[_SIGNED_TEXT, part])
@@ -2903,8 +2898,10 @@ async def test_signed_audio_keeps_its_signature_on_replay(
     config = GenerateConfig(reasoning_history=clear)
     prepared = await model._prepare_input(messages, [], None, config)
     [replayed] = [m for m in prepared.input if isinstance(m, ChatMessageAssistant)]
-    parts = (await google_content(MagicMock(), replayed)).parts or []
+    client = MagicMock(vertexai=vertexai)
+    parts = (await google_content(client, replayed)).parts or []
     assert [p.thought_signature for p in parts] == [b"text", b"media"]
+    assert bool(parts[1].inline_data) == vertexai
 
 
 async def test_a_removed_images_signature_goes_on_no_draft() -> None:

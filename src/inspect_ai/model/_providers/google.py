@@ -2484,6 +2484,11 @@ async def content(
                     # server side tool use
                     if isinstance(content, ContentToolUse):
                         parts_to_append = parts_from_server_tool_use(content)
+                        if client.vertexai:
+                            parts_to_append = [
+                                _without_developer_api_fields(part)
+                                for part in parts_to_append
+                            ]
 
                     # an empty text that carries a signature (as Gemini sends
                     # one) is replayed as it came, not as placeholder text
@@ -2699,13 +2704,14 @@ async def chat_content_to_part(
     if isinstance(content, ContentImage):
         content_bytes, mime_type = inline_media_data(content.image, "image")
         return Part.from_bytes(mime_type=mime_type, data=content_bytes)
-    elif isinstance(content, ContentDocument):
-        media = _content_media_data(content)
-        if client.vertexai or _document_fits_inline(media.content_bytes):
-            return Part.from_bytes(mime_type=media.mime_type, data=media.content_bytes)
-        file = await _upload_file(client, media.content_bytes, media.mime_type)
-    else:
-        file = await file_for_content(client, content)
+    media = _content_media_data(content)
+    # Vertex AI has no Files API
+    if client.vertexai or (
+        isinstance(content, ContentDocument)
+        and _document_fits_inline(media.content_bytes)
+    ):
+        return Part.from_bytes(mime_type=media.mime_type, data=media.content_bytes)
+    file = await _upload_file(client, media.content_bytes, media.mime_type)
     if file.uri is None:
         raise RuntimeError(f"Failed to get URI for file: {file.display_name}")
     return Part.from_uri(file_uri=file.uri, mime_type=file.mime_type)
@@ -3095,6 +3101,16 @@ def parts_from_server_tool_use(tool: ContentToolUse) -> list[Part]:
     return code_execution_parts
 
 
+def _without_developer_api_fields(part: Part) -> Part:
+    """The part without the fields that google-genai refuses to send to Vertex AI."""
+    return Part.model_validate(
+        part.model_dump(
+            exclude={"part_metadata": True, "tool_call": {"tool_name"}},
+            exclude_none=True,
+        )
+    )
+
+
 def finish_reason_to_stop_reason(finish_reason: FinishReason) -> StopReason:
     match finish_reason:
         case FinishReason.STOP:
@@ -3260,9 +3276,8 @@ def _files_cache_key(client: Client, content_bytes: bytes, mime_type: str) -> st
 def _document_fits_inline(content_bytes: bytes) -> bool:
     """Whether a document's base64-encoded bytes are within the inline threshold.
 
-    Documents that fit are sent inline: Vertex AI has no Files API, and a
-    generateContent proxy need not expose one either. Larger documents are
-    uploaded through the Files API, which only the Gemini Developer API has.
+    Documents that fit are sent inline, as a generateContent proxy need not
+    expose the Files API. Larger ones are uploaded through it.
     """
     encoded_bytes = 4 * ((len(content_bytes) + 2) // 3)
     return encoded_bytes <= _MAX_INLINE_DOCUMENT_BYTES
@@ -3303,13 +3318,6 @@ def _content_media_data(
         ),
     )
     return _MediaData(content_bytes, mime_type)
-
-
-async def file_for_content(
-    client: Client, content: ContentAudio | ContentVideo | ContentDocument
-) -> File:
-    media = _content_media_data(content)
-    return await _upload_file(client, media.content_bytes, media.mime_type)
 
 
 async def _upload_file(client: Client, content_bytes: bytes, mime_type: str) -> File:
