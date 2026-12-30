@@ -27,6 +27,7 @@ from unittest.mock import patch
 import anyio
 import pytest
 from test_helpers.buffer import simulate_crashed_buffer_db
+from test_helpers.limits import priced_models
 from test_helpers.utils import (
     changing_named_scorer_failing_once_task,
     failing_solver,
@@ -2200,6 +2201,34 @@ def test_task_identifier_with_token_limit_type():
     assert identifier(formula) == identifier(
         TokenLimit(tokens=1000, type="input + output")
     )
+
+
+def test_task_identifier_with_cost_limit(tmp_path: Path) -> None:
+    model = get_model("mockllm/model")
+    task = task_with(hello_world(), cost_limit=1)
+    resolved = resolve_tasks([task], {}, model, None, None, None)[0]
+
+    def identifier(cost_limit: float | None) -> str:
+        return task_identifier(
+            resolved,
+            EvalSetArgsInTaskIdentifier(config=GenerateConfig(), cost_limit=cost_limit),
+        )
+
+    # EvalConfig records a float even when the task or eval_set supplied an int.
+    assert identifier(None) == identifier(1) == identifier(1.0)
+    assert identifier(1) != identifier(1.25)
+
+    with priced_models({"model": 1.0}):
+        success, logs = eval_set(
+            hello_world(),
+            model=model,
+            log_dir=str(tmp_path),
+            cost_limit=1,
+            display="none",
+        )
+    assert success
+    saved = read_eval_log(logs[0].location)
+    assert task_identifier(saved, None) == identifier(1)
 
 
 def test_task_max_samples_not_in_task_identifier(tmp_path: Path) -> None:

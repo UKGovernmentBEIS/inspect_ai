@@ -37,6 +37,9 @@ _EXPECTED_TASK_IDENTIFIERS: dict[int, str] = {
     # passed as a task or solver argument in their redacted form (the fixture
     # passes one, so its hash is not comparable with 5's).
     6: "tests/test_task_identifier_version.py@version_test_task#3399a575ab4dd588c0f97497323e4dc311096f4bf66bff51b7d1959ea546fed2/mockllm/model/d483f9479695fa68ca7dec4fd29dcdb4488a8e503cf371baf26899a7c8128c34",
+    # 7 hashes integer cost limits as floats, as recorded in logs. The fixture
+    # now passes 1 instead of 1.5 to exercise this change.
+    7: "tests/test_task_identifier_version.py@version_test_task#3399a575ab4dd588c0f97497323e4dc311096f4bf66bff51b7d1959ea546fed2/mockllm/model/d35ae89a220c1cf81488de6dc7a84ea47d95f056c0d860d7ac0e814be4562e29",
 }
 
 
@@ -154,7 +157,7 @@ def test_task_identifier_version_stability():
     )
 
     identifier = _task_identifier(
-        credentials=True, url_credentials=True, mcp_credentials=True
+        credentials=True, url_credentials=True, mcp_credentials=True, cost_limit=1
     )
     assert identifier == _EXPECTED_TASK_IDENTIFIERS[TASK_IDENTIFIER_VERSION], (
         f"Task identifier for version {TASK_IDENTIFIER_VERSION} has changed! "
@@ -185,11 +188,19 @@ def test_task_identifier_without_mcp_credentials_is_unchanged_by_version_6():
     assert identifier == _EXPECTED_TASK_IDENTIFIERS[5]
 
 
+def test_task_identifier_with_float_cost_limit_is_unchanged_by_version_7():
+    identifier = _task_identifier(
+        credentials=True, url_credentials=True, mcp_credentials=True, cost_limit=1.5
+    )
+    assert identifier == _EXPECTED_TASK_IDENTIFIERS[6]
+
+
 def _task_identifier(
     credentials: bool,
     url_credentials: bool,
     mcp_credentials: bool,
     mcp_region: str | None = None,
+    cost_limit: float = 1.5,
 ) -> str:
     return task_identifier(
         _create_resolved_task_with_all_fields(
@@ -202,7 +213,7 @@ def _task_identifier(
             turn_limit=75,
             time_limit=300,
             working_limit=200,
-            cost_limit=1.5,
+            cost_limit=cost_limit,
         ),
     )
 

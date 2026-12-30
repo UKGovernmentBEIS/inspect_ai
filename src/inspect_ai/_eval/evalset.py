@@ -2545,7 +2545,7 @@ def resolve_solver(
 # set) does not warrant a bump — prove it by exercising the new field in
 # tests/test_task_identifier_version.py against the current version's pinned
 # hash.
-TASK_IDENTIFIER_VERSION = 6
+TASK_IDENTIFIER_VERSION = 7
 
 
 def task_identifier(
@@ -2596,6 +2596,11 @@ def task_identifier(
         time_limit: int | None
         working_limit: int | None
         cost_limit: float | None
+
+        def __post_init__(self) -> None:
+            # Match EvalConfig's float encoding even for an integer cost limit.
+            if self.cost_limit is not None:
+                self.cost_limit = float(self.cost_limit)
 
     def token_limit_hash_value(
         tokens: int | None, type: str | None
