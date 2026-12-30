@@ -79,6 +79,10 @@ In Python, pass `arguments` to `ApprovalPolicy`:
 ApprovalPolicy(human_approver(), "computer", arguments={"action": "key"})
 ```
 
+::: {.callout-warning}
+Rules that match command text (an argument glob, or an allow list like the one in [Custom Approvers](#custom-approvers)) are not reliable for the [`bash_session()`](tools-standard.qmd#sec-bash-session) tool. It sends keystrokes to a shell and each call is approved separately, so one command can be split across several calls. For example, `cu` followed by `rl example.com` runs `curl example.com`, but neither call contains `curl`. A custom approver can read the earlier inputs from its `history` parameter.
+:::
+
 ::: {.callout-note}
 Earlier versions matched arguments within `tools`, as in `computer(action='key'`. This legacy form still works for one argument with a single-quoted value, with these limitations:
 

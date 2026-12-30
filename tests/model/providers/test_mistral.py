@@ -1104,6 +1104,82 @@ async def test_mistral_chat_output_records_response_id() -> None:
 
 
 @skip_if_no_mistral_package
+@pytest.mark.parametrize("cached_tokens", [None, 0, 900])
+async def test_mistral_chat_usage_reports_cached_tokens(
+    cached_tokens: int | None,
+) -> None:
+    """Cached prompt tokens move out of the full-rate input count.
+
+    `prompt_tokens` includes them, so a cache hit reports the remainder
+    as `input_tokens` and the cached share as `input_tokens_cache_read`;
+    without cache details the usage is unchanged. The usage payload is
+    built with `model_validate` so the test does not depend on the SDK
+    declaring the details type: newer SDKs coerce it to a typed object,
+    older ones leave a plain dict, and both shapes are read.
+    """
+    from unittest import mock
+    from unittest.mock import AsyncMock
+
+    from mistralai.client.models import (
+        AssistantMessage,
+        ChatCompletionChoice,
+        ChatCompletionResponse,
+        UsageInfo,
+    )
+
+    from inspect_ai.model._providers.mistral import MistralAPI
+
+    api = MistralAPI(
+        model_name="mistral/mistral-small-latest",
+        api_key="test-key",
+        conversation_api=False,
+    )
+    client = _mock_mistral_client()
+    client.chat.complete_async = AsyncMock(
+        return_value=ChatCompletionResponse(
+            id="mistral-response",
+            object="chat.completion",
+            model="mistral-small-latest",
+            created=0,
+            usage=UsageInfo.model_validate(
+                {
+                    "prompt_tokens": 1000,
+                    "completion_tokens": 10,
+                    "total_tokens": 1010,
+                    "prompt_tokens_details": (
+                        {"cached_tokens": cached_tokens}
+                        if cached_tokens is not None
+                        else None
+                    ),
+                }
+            ),
+            choices=[
+                ChatCompletionChoice(
+                    index=0,
+                    message=AssistantMessage(content="hi"),
+                    finish_reason="stop",
+                )
+            ],
+        )
+    )
+
+    with mock.patch("inspect_ai.model._providers.mistral.Mistral", return_value=client):
+        output, _ = await api.generate(
+            input=[ChatMessageUser(content="hi")],
+            tools=[],
+            tool_choice="none",
+            config=GenerateConfig(),
+        )
+
+    assert isinstance(output, ModelOutput)
+    assert output.usage is not None
+    assert output.usage.input_tokens == 1000 - (cached_tokens or 0)
+    assert output.usage.input_tokens_cache_read == cached_tokens
+    assert output.usage.output_tokens == 10
+    assert output.usage.total_tokens == 1010
+
+
+@skip_if_no_mistral_package
 async def test_mistral_conversation_output_records_conversation_id() -> None:
     from unittest import mock
     from unittest.mock import AsyncMock
@@ -1138,6 +1214,95 @@ async def test_mistral_conversation_output_records_conversation_id() -> None:
 
     assert isinstance(output, ModelOutput)
     assert output.response_id == "conv_response"
+
+
+@skip_if_no_mistral_package
+@pytest.mark.parametrize(
+    "outputs,stop_reason",
+    [
+        pytest.param(["call"], "tool_calls", id="function call"),
+        pytest.param(
+            ["call_object_arguments"],
+            "tool_calls",
+            id="function call with object arguments",
+        ),
+        pytest.param(["call", "call"], "tool_calls", id="several function calls"),
+        pytest.param(["text", "call"], "tool_calls", id="text then function call"),
+        pytest.param(["call", "text"], "tool_calls", id="function call then text"),
+        pytest.param(
+            ["web_search", "call"], "tool_calls", id="web search then function call"
+        ),
+        pytest.param(
+            ["call", "code_interpreter"],
+            "tool_calls",
+            id="function call then code execution",
+        ),
+        pytest.param(["text"], "stop", id="text"),
+        pytest.param(["web_search"], "stop", id="web search"),
+        pytest.param(["code_interpreter"], "stop", id="code execution"),
+        pytest.param(["web_search", "text"], "stop", id="web search then text"),
+        pytest.param([], "stop", id="no outputs"),
+    ],
+)
+async def test_mistral_conversation_stop_reason(
+    outputs: list[str], stop_reason: str
+) -> None:
+    """The turn stops for tool calls exactly when the caller has a function to run.
+
+    Tools that Mistral runs itself (web search, code execution) and any text in
+    the same reply make no difference.
+    """
+    from unittest.mock import AsyncMock, patch
+
+    from mistralai.client.models import (
+        ConversationResponse,
+        ConversationUsageInfo,
+        FunctionCallEntry,
+        MessageOutputEntry,
+        ToolExecutionEntry,
+    )
+
+    from inspect_ai.model._providers.mistral import MistralAPI
+
+    def _entry(
+        kind: str, index: int
+    ) -> FunctionCallEntry | MessageOutputEntry | ToolExecutionEntry:
+        if kind in ("call", "call_object_arguments"):
+            return FunctionCallEntry(
+                tool_call_id=f"call_{index}",
+                name="get_time",
+                arguments="{}" if kind == "call" else {},
+            )
+        elif kind == "text":
+            return MessageOutputEntry(content="It is noon.")
+        else:
+            return ToolExecutionEntry(name=kind, arguments="{}")
+
+    api = MistralAPI(model_name="mistral-small-latest", api_key="test-key")
+    client = _mock_mistral_client()
+    client.beta.conversations.start_async = AsyncMock(
+        return_value=ConversationResponse(
+            conversation_id="conv_time",
+            outputs=[_entry(kind, index) for index, kind in enumerate(outputs)],
+            usage=ConversationUsageInfo(
+                prompt_tokens=1, completion_tokens=1, total_tokens=2
+            ),
+        )
+    )
+
+    with patch("inspect_ai.model._providers.mistral.Mistral", return_value=client):
+        output, _ = await api.generate(
+            input=[ChatMessageUser(content="What time is it?")],
+            tools=[ToolInfo(name="get_time", description="Get the current time")],
+            tool_choice="auto",
+            config=GenerateConfig(),
+        )
+
+    assert isinstance(output, ModelOutput)
+    assert len(output.message.tool_calls or []) == sum(
+        kind.startswith("call") for kind in outputs
+    )
+    assert output.stop_reason == stop_reason
 
 
 @skip_if_no_mistral_package

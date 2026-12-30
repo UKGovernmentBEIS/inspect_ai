@@ -1233,13 +1233,14 @@ def _streamed_error_on_last_chunk(response: dict[str, Any]) -> httpx2.Response:
 
 def _streaming_model(
     handler: Callable[[httpx2.Request], Coroutine[None, None, httpx2.Response]],
+    stream: bool = True,
 ) -> Model:
     return get_model(
         "openrouter/openai/gpt-4o",
         api_key="test",
         base_url="http://test/v1",
         http_client=DefaultAsyncHttpxClient(transport=httpx2.MockTransport(handler)),
-        stream=True,
+        stream=stream,
         memoize=False,
     )
 
@@ -1435,3 +1436,90 @@ async def test_gemini_block_usage(tokens: int | None) -> None:
     assert output._rejection is (tokens is None)
     if tokens is not None:
         assert output.usage is not None and output.usage.input_tokens == tokens
+
+
+# -- Reported cost ---------------------------------------------------------------
+
+
+def _usage_with(**fields: Any) -> dict[str, Any]:
+    return {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12} | fields
+
+
+def _completion_with_usage(usage: dict[str, Any]) -> dict[str, Any]:
+    return _completion("ok") | {"usage": usage}
+
+
+def _mock_model(response: dict[str, Any]) -> Model:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, json=response)
+
+    return _streaming_model(handler, stream=False)
+
+
+async def test_generate_records_reported_cost_without_server_tools() -> None:
+    model = _mock_model(_completion_with_usage(_usage_with(cost=0.00042)))
+
+    output = await model.generate("hello")
+
+    assert output.metadata is not None
+    assert output.metadata["openrouter_cost"] == 0.00042
+    assert "num_search_queries" not in output.metadata
+
+
+async def test_generate_streamed_records_reported_cost() -> None:
+    response = _completion("ok")
+    usage_chunk = _chunk(response, {}) | {
+        "choices": [],
+        "usage": _usage_with(cost=0.00042),
+    }
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        choice = response["choices"][0]
+        return _sse(
+            [
+                _chunk(
+                    response,
+                    {k: v for k, v in choice.items() if k != "message"}
+                    | {"delta": choice["message"]},
+                ),
+                usage_chunk,
+            ]
+        )
+
+    output = await _streaming_model(handler).generate("hello")
+
+    assert output.metadata is not None
+    assert output.metadata["openrouter_cost"] == 0.00042
+
+
+async def test_gemini_block_records_reported_cost() -> None:
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        body = {
+            "error": {"code": 400, "message": _GEMINI_BLOCK},
+            "usage": _usage_with(cost=0.0001),
+        }
+        return httpx2.Response(200, json=body)
+
+    async with _gemini_model(handler) as model:
+        output = await model.generate("hello", config=GenerateConfig(max_retries=1))
+
+    assert output.metadata is not None
+    assert output.metadata["openrouter_cost"] == 0.0001
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        _usage_with(),
+        _usage_with(cost=None),
+        _usage_with(cost=True),
+        _usage_with(cost="0.001"),
+    ],
+    ids=["missing", "null", "bool", "string"],
+)
+async def test_generate_without_usable_cost_records_nothing(
+    usage: dict[str, Any],
+) -> None:
+    output = await _mock_model(_completion_with_usage(usage)).generate("hello")
+
+    assert "openrouter_cost" not in (output.metadata or {})

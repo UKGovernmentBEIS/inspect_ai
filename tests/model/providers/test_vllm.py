@@ -3,10 +3,12 @@ from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
 from typing import Any, NamedTuple
+from unittest.mock import AsyncMock
 
 import anyio
 import pytest
 from anyio.abc import TaskStatus
+from openai.types.chat import ChatCompletion
 from test_helpers.utils import skip_if_github_action, skip_if_no_vllm
 
 from inspect_ai._util.constants import BASE_64_DATA_REMOVED
@@ -14,6 +16,8 @@ from inspect_ai._util.images import UnresolvedMediaError
 from inspect_ai.event import ModelEvent
 from inspect_ai.log._transcript import Transcript, init_transcript, transcript
 from inspect_ai.model import (
+    ChatMessageAssistant,
+    ChatMessageTool,
     ChatMessageUser,
     ContentImage,
     ContentText,
@@ -30,6 +34,7 @@ from inspect_ai.model._providers.vllm import (
     VLLMAPI,
     _server_context_length,
 )
+from inspect_ai.tool import ToolCall, ToolCallError
 
 
 class _VLLMHTTPServer(NamedTuple):
@@ -179,6 +184,54 @@ async def test_vllm_serializer_rejects_unresolved_video(
     )
     with pytest.raises(UnresolvedMediaError, match="materialized"):
         await api.messages_to_openai([message])
+
+
+@pytest.mark.parametrize("follow_up", ["", "Try again."])
+async def test_vllm_mistral_preserves_timeout_after_image(
+    monkeypatch: pytest.MonkeyPatch, follow_up: str
+) -> None:
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
+    image = "data:image/png;base64,AAAA"
+    create = AsyncMock(
+        return_value=ChatCompletion(
+            id="stub", created=0, model="my-model", object="chat.completion", choices=[]
+        )
+    )
+    async with get_model(
+        "vllm/my-model",
+        base_url="http://localhost:8000/v1",
+        is_mistral=True,
+        lazy_init=False,
+        memoize=False,
+    ) as model:
+        assert isinstance(model.api, VLLMAPI)
+        monkeypatch.setattr(model.api, "_register_context_window", AsyncMock())
+        monkeypatch.setattr(model.api.client.chat.completions, "create", create)
+        await model.generate(
+            [
+                ChatMessageAssistant(
+                    content="",
+                    tool_calls=[
+                        ToolCall(id="a", function="draw", arguments={}),
+                        ToolCall(id="b", function="post", arguments={}),
+                    ],
+                ),
+                ChatMessageTool(tool_call_id="a", content=[ContentImage(image=image)]),
+                ChatMessageTool(
+                    tool_call_id="b",
+                    content="",
+                    error=ToolCallError(type="timeout", message="Post timed out."),
+                ),
+                *([ChatMessageUser(content=follow_up)] if follow_up else []),
+            ]
+        )
+
+    assistant, first, second = create.call_args.kwargs["messages"]
+    assert [call["id"] for call in assistant["tool_calls"]] == ["a", "b"]
+    assert first["role"] == second["role"] == "tool"
+    assert [first["tool_call_id"], second["tool_call_id"]] == ["a", "b"]
+    assert first["content"] == "Image content is included below."
+    assert second["content"] == f"Error: Post timed out.[Image: {image}]{follow_up}"
 
 
 async def test_vllm_reresolve_preserves_pending_rebuild(
@@ -596,3 +649,94 @@ def test_redacted_base_url_is_kept_for_the_log(
         "vllm/org/model", base_url=base_url, lazy_init=lazy_init, memoize=False
     )
     assert model_to_model_config(model).base_url == base_url
+
+
+def _capture_vllm_launch(
+    monkeypatch: pytest.MonkeyPatch, **kwargs: Any
+) -> tuple[VLLMAPI, list[str], dict[str, Any]]:
+    """Construct a VLLMAPI that starts a server; capture the launch."""
+    import sys
+    from subprocess import Popen
+    from unittest.mock import Mock
+
+    from inspect_ai.model._providers import vllm as _vllm
+
+    monkeypatch.delenv("VLLM_BASE_URL", raising=False)
+    monkeypatch.delenv("INSPECT_EVAL_MODEL_BASE_URL", raising=False)
+    monkeypatch.setitem(sys.modules, "vllm", Mock())
+    monkeypatch.setattr(_vllm, "_vllm_servers", {})
+    captured: dict[str, Any] = {}
+
+    def fake_start_local_server(
+        cmd: list[str], **start_kwargs: Any
+    ) -> tuple[str, Any, int]:
+        captured["cmd"] = cmd
+        captured.update(start_kwargs)
+        return "http://localhost:1234/v1", Mock(spec=Popen), 1234
+
+    monkeypatch.setattr(_vllm, "start_local_server", fake_start_local_server)
+    api = VLLMAPI("org/model", lazy_init=False, **kwargs)
+    return api, captured["cmd"], captured
+
+
+def _flag(cmd: list[str], flag: str) -> str:
+    return cmd[cmd.index(flag) + 1]
+
+
+def test_vllm_started_server_binds_loopback_with_generated_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    api, cmd, captured = _capture_vllm_launch(monkeypatch)
+    key = _flag(cmd, "--api-key")
+    assert _flag(cmd, "--host") == "127.0.0.1"
+    assert captured["host"] == "127.0.0.1"
+    assert key != "inspectai" and len(key) >= 32
+    assert api.api_key == key
+    assert captured["api_key"] == key
+
+
+def test_vllm_started_server_keeps_configured_host_and_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VLLM_API_KEY", "env-key")
+    api, cmd, _ = _capture_vllm_launch(monkeypatch, host="0.0.0.0")
+    assert _flag(cmd, "--host") == "0.0.0.0"
+    assert _flag(cmd, "--api-key") == "env-key"
+    assert api.api_key == "env-key"
+
+    api, cmd, _ = _capture_vllm_launch(monkeypatch, api_key="arg-key")
+    assert _flag(cmd, "--api-key") == "arg-key"
+    assert api.api_key == "arg-key"
+
+
+@pytest.mark.parametrize("source", ["arg", "env"])
+def test_vllm_started_server_keeps_an_explicit_old_default_key(
+    monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    kwargs: dict[str, Any] = {}
+    if source == "arg":
+        kwargs["api_key"] = "inspectai"
+    else:
+        monkeypatch.setenv("VLLM_API_KEY", "inspectai")
+    api, cmd, _ = _capture_vllm_launch(monkeypatch, **kwargs)
+    assert _flag(cmd, "--api-key") == "inspectai"
+    assert api.api_key == "inspectai"
+
+
+def test_vllm_generated_key_is_never_parsed_as_a_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    for _ in range(200):
+        _, cmd, _ = _capture_vllm_launch(monkeypatch)
+        assert _flag(cmd, "--api-key").isalnum()
+
+
+def test_vllm_named_server_keeps_default_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("VLLM_API_KEY", raising=False)
+    api = VLLMAPI("org/model", base_url="http://localhost:8000/v1", lazy_init=False)
+    assert api.api_key == "inspectai"

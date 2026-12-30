@@ -1,9 +1,14 @@
 """The model layer keeps the headers of each attempt's latest HTTP response."""
 
+import base64
 import json
+import os
+import threading
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import AbstractContextManager
 from contextvars import ContextVar
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -11,10 +16,16 @@ import anyio
 import httpx
 import httpx2
 import pytest
+from google.genai.errors import ClientError, ServerError
+from tenacity import RetryError
 
+import inspect_ai.log._samples as samples_module
 import inspect_ai.model._model as model_module
 from inspect_ai._util._async import current_async_backend
+from inspect_ai.event._model import ModelEvent
 from inspect_ai.model import GenerateConfig, Model, get_model
+from inspect_ai.model._model import ModelGenerateError
+from inspect_ai.model._model_call import ModelRequestId
 from inspect_ai.model._response_headers import (
     ResponseHeaders,
     track_response_headers,
@@ -641,3 +652,445 @@ async def test_background_call_cancelled_in_the_sdks_backoff_keeps_the_polls_hea
         "POST /v1/responses/resp_test/cancel",
     ]
     assert [_served_by(headers) for _, headers in attempts] == ["poll"]
+
+
+@dataclass
+class _GoogleReply:
+    status: int
+    headers: dict[str, str]
+    body: bytes
+    content_type: str = "application/json"
+
+
+class _GoogleScriptedServer:
+    def __init__(self, base_url: str) -> None:
+        self.base_url = base_url
+        self._lock = threading.Lock()
+        self.script: list[_GoogleReply] = []
+        self.responder: Callable[[dict[str, Any]], _GoogleReply] | None = None
+
+    def next_reply(self, body: dict[str, Any]) -> _GoogleReply:
+        if self.responder is not None:
+            return self.responder(body)
+        with self._lock:
+            return self.script.pop(0)
+
+
+def _google_json_reply(
+    served_by: str,
+    request_id: str,
+    *,
+    text: str = "ok",
+    finish_reason: str = "STOP",
+    continuation_token: bytes | None = None,
+) -> _GoogleReply:
+    candidate: dict[str, Any] = {
+        "content": {"role": "model", "parts": [{"text": text}]},
+        "finishReason": finish_reason,
+    }
+    if continuation_token is not None:
+        candidate["continuationToken"] = base64.b64encode(continuation_token).decode(
+            "ascii"
+        )
+    return _GoogleReply(
+        200,
+        {"X-Served-By": served_by, "X-Request-Id": request_id},
+        json.dumps({"candidates": [candidate]}).encode(),
+    )
+
+
+def _google_sse_reply(
+    served_by: str,
+    request_id: str,
+    events: list[dict[str, Any]],
+) -> _GoogleReply:
+    body = "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
+    return _GoogleReply(
+        200,
+        {"X-Served-By": served_by, "X-Request-Id": request_id},
+        body,
+        content_type="text/event-stream",
+    )
+
+
+def _google_chunk_event(
+    text: str,
+    *,
+    finish_reason: str | None = None,
+    continuation_token: bytes | None = None,
+) -> dict[str, Any]:
+    candidate: dict[str, Any] = {
+        "index": 0,
+        "content": {"role": "model", "parts": [{"text": text}]},
+    }
+    if finish_reason is not None:
+        candidate["finishReason"] = finish_reason
+    if continuation_token is not None:
+        candidate["continuationToken"] = base64.b64encode(continuation_token).decode(
+            "ascii"
+        )
+    return {"candidates": [candidate]}
+
+
+def _google_error_reply(
+    status: int, served_by: str, request_id: str, message: str = "no"
+) -> _GoogleReply:
+    error_status = "UNAVAILABLE" if status == 503 else "INVALID_ARGUMENT"
+    headers = {"X-Served-By": served_by, "X-Request-Id": request_id}
+    return _GoogleReply(
+        status,
+        headers,
+        json.dumps(
+            {"error": {"code": status, "message": message, "status": error_status}}
+        ).encode(),
+    )
+
+
+@pytest.fixture
+def model_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[list[tuple[str, ModelEvent]]]:
+    """ModelEvent objects tracked for each attempt, in order, with who called."""
+    kept: list[tuple[str, ModelEvent]] = []
+    real_track = samples_module.track_active_model_event
+
+    def tracking(event: ModelEvent) -> AbstractContextManager[Any]:
+        kept.append((_caller.get(), event))
+        return real_track(event)
+
+    monkeypatch.setattr(samples_module, "track_active_model_event", tracking)
+    yield kept
+
+
+@pytest.fixture
+def google_server(monkeypatch: pytest.MonkeyPatch) -> Iterator[_GoogleScriptedServer]:
+    """A local Gemini Developer API endpoint serving scripted replies."""
+    state = _GoogleScriptedServer("")
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            body = json.loads(raw) if raw else {}
+            reply = state.next_reply(body)
+            self.send_response(reply.status)
+            self.send_header("Content-Type", reply.content_type)
+            self.send_header("Content-Length", str(len(reply.body)))
+            for name, value in reply.headers.items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(reply.body)
+            self.wfile.flush()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    for var in ("NO_PROXY", "no_proxy"):
+        hosts = [h for h in os.environ.get(var, "").split(",") if h]
+        for host in ("127.0.0.1", "localhost"):
+            if host not in hosts:
+                hosts.append(host)
+        monkeypatch.setenv(var, ",".join(hosts))
+    for var in (
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_GENAI_API_VERSION",
+        "GEMINI_API_KEY",
+        "GOOGLE_USE_ADC",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    state.base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield state
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def _google_model(base_url: str, *, streaming: bool) -> Model:
+    return get_model(
+        "google/gemini-2.5-flash",
+        api_key="test-key",
+        base_url=base_url,
+        streaming=streaming,
+        memoize=False,
+    )
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["plain", "streamed"])
+async def test_google_headers_and_request_id_of_a_reply_are_kept(
+    attempts: list[tuple[str, ResponseHeaders]],
+    model_events: list[tuple[str, ModelEvent]],
+    google_server: _GoogleScriptedServer,
+    streaming: bool,
+) -> None:
+    if streaming:
+        google_server.script.append(
+            _google_sse_reply(
+                "gateway-1",
+                "req-1",
+                [
+                    _google_chunk_event("part1"),
+                    _google_chunk_event("part2"),
+                    _google_chunk_event("part3", finish_reason="STOP"),
+                ],
+            )
+        )
+    else:
+        google_server.script.append(
+            _google_json_reply("gateway-1", "req-1", text="part1part2part3")
+        )
+
+    output = await _google_model(google_server.base_url, streaming=streaming).generate(
+        "hello"
+    )
+
+    assert output.completion == "part1part2part3"
+    assert [_served_by(headers) for _, headers in attempts] == ["gateway-1"]
+    assert [event.request_ids for _, event in model_events] == [
+        [ModelRequestId(id="req-1", header="x-request-id", status=200)]
+    ]
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["plain", "streamed"])
+async def test_google_headers_and_request_id_of_a_client_error_are_kept(
+    attempts: list[tuple[str, ResponseHeaders]],
+    model_events: list[tuple[str, ModelEvent]],
+    google_server: _GoogleScriptedServer,
+    streaming: bool,
+) -> None:
+    google_server.script.append(_google_error_reply(400, "gateway-1", "req-1"))
+
+    with pytest.raises(ModelGenerateError) as exc_info:
+        await _google_model(google_server.base_url, streaming=streaming).generate(
+            "hello", config=GenerateConfig(max_retries=0)
+        )
+
+    assert isinstance(exc_info.value.__cause__, ClientError)
+    assert [_served_by(headers) for _, headers in attempts] == ["gateway-1"]
+    assert [event.request_ids for _, event in model_events] == [
+        [ModelRequestId(id="req-1", header="x-request-id", status=400)]
+    ]
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["plain", "streamed"])
+async def test_google_headers_and_request_id_of_a_server_error_are_kept(
+    attempts: list[tuple[str, ResponseHeaders]],
+    model_events: list[tuple[str, ModelEvent]],
+    google_server: _GoogleScriptedServer,
+    streaming: bool,
+) -> None:
+    google_server.script.append(_google_error_reply(503, "gateway-1", "req-1"))
+
+    with pytest.raises(RetryError) as exc_info:
+        await _google_model(google_server.base_url, streaming=streaming).generate(
+            "hello", config=GenerateConfig(max_retries=0)
+        )
+
+    assert isinstance(exc_info.value.__cause__, ServerError)
+    assert [_served_by(headers) for _, headers in attempts] == ["gateway-1"]
+    assert [event.request_ids for _, event in model_events] == [
+        [ModelRequestId(id="req-1", header="x-request-id", status=503)]
+    ]
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["plain", "streamed"])
+async def test_google_each_attempt_keeps_only_its_own_headers_and_request_id(
+    attempts: list[tuple[str, ResponseHeaders]],
+    model_events: list[tuple[str, ModelEvent]],
+    google_server: _GoogleScriptedServer,
+    streaming: bool,
+) -> None:
+    google_server.script.extend(
+        [
+            _google_error_reply(503, "first", "req-1"),
+            _google_sse_reply(
+                "second",
+                "req-2",
+                [_google_chunk_event("ok", finish_reason="STOP")],
+            )
+            if streaming
+            else _google_json_reply("second", "req-2", text="ok"),
+        ]
+    )
+
+    output = await _google_model(google_server.base_url, streaming=streaming).generate(
+        "hello", config=GenerateConfig(max_retries=1)
+    )
+
+    assert output.completion == "ok"
+    assert [_served_by(headers) for _, headers in attempts] == ["first", "second"]
+    assert [event.request_ids for _, event in model_events] == [
+        [ModelRequestId(id="req-1", header="x-request-id", status=503)],
+        [ModelRequestId(id="req-2", header="x-request-id", status=200)],
+    ]
+
+
+async def test_google_mid_stream_error_as_first_event_keeps_http_200_headers(
+    attempts: list[tuple[str, ResponseHeaders]],
+    model_events: list[tuple[str, ModelEvent]],
+    google_server: _GoogleScriptedServer,
+) -> None:
+    google_server.script.append(
+        _google_sse_reply(
+            "gateway-1",
+            "req-1",
+            [{"error": {"code": 503, "message": "boom", "status": "UNAVAILABLE"}}],
+        )
+    )
+
+    with pytest.raises(RetryError) as exc_info:
+        await _google_model(google_server.base_url, streaming=True).generate(
+            "hello", config=GenerateConfig(max_retries=0)
+        )
+
+    assert isinstance(exc_info.value.__cause__, ServerError)
+    assert [_served_by(headers) for _, headers in attempts] == ["gateway-1"]
+    assert [event.request_ids for _, event in model_events] == [
+        [ModelRequestId(id="req-1", header="x-request-id", status=200)]
+    ]
+
+
+async def test_google_mid_stream_error_after_chunk_keeps_single_http_200_record(
+    attempts: list[tuple[str, ResponseHeaders]],
+    model_events: list[tuple[str, ModelEvent]],
+    google_server: _GoogleScriptedServer,
+) -> None:
+    google_server.script.append(
+        _google_sse_reply(
+            "gateway-1",
+            "req-1",
+            [
+                _google_chunk_event("part1"),
+                {"error": {"code": 503, "message": "boom", "status": "UNAVAILABLE"}},
+            ],
+        )
+    )
+
+    with pytest.raises(RetryError) as exc_info:
+        await _google_model(google_server.base_url, streaming=True).generate(
+            "hello", config=GenerateConfig(max_retries=0)
+        )
+
+    assert isinstance(exc_info.value.__cause__, ServerError)
+    assert [_served_by(headers) for _, headers in attempts] == ["gateway-1"]
+    assert [event.request_ids for _, event in model_events] == [
+        [ModelRequestId(id="req-1", header="x-request-id", status=200)]
+    ]
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["plain", "streamed"])
+async def test_google_continuation_keeps_latest_leg_headers_and_all_request_ids(
+    attempts: list[tuple[str, ResponseHeaders]],
+    model_events: list[tuple[str, ModelEvent]],
+    google_server: _GoogleScriptedServer,
+    streaming: bool,
+) -> None:
+    if streaming:
+        google_server.script.extend(
+            [
+                _google_sse_reply(
+                    "leg-1",
+                    "req-1",
+                    [
+                        _google_chunk_event("part"),
+                        _google_chunk_event(
+                            "1",
+                            finish_reason="CONTINUATION",
+                            continuation_token=b"tok-1",
+                        ),
+                    ],
+                ),
+                _google_sse_reply(
+                    "leg-2",
+                    "req-2",
+                    [
+                        _google_chunk_event("part"),
+                        _google_chunk_event("2", finish_reason="STOP"),
+                    ],
+                ),
+            ]
+        )
+    else:
+        google_server.script.extend(
+            [
+                _google_json_reply(
+                    "leg-1",
+                    "req-1",
+                    text="part1",
+                    finish_reason="CONTINUATION",
+                    continuation_token=b"tok-1",
+                ),
+                _google_json_reply(
+                    "leg-2",
+                    "req-2",
+                    text="part2",
+                    finish_reason="STOP",
+                ),
+            ]
+        )
+
+    output = await _google_model(google_server.base_url, streaming=streaming).generate(
+        "hello"
+    )
+
+    assert output.completion == "part1part2"
+    assert [_served_by(headers) for _, headers in attempts] == ["leg-2"]
+    assert [event.request_ids for _, event in model_events] == [
+        [
+            ModelRequestId(id="req-1", header="x-request-id", status=200),
+            ModelRequestId(id="req-2", header="x-request-id", status=200),
+        ]
+    ]
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["plain", "streamed"])
+async def test_google_concurrent_calls_keep_their_own_headers_and_request_ids(
+    attempts: list[tuple[str, ResponseHeaders]],
+    model_events: list[tuple[str, ModelEvent]],
+    google_server: _GoogleScriptedServer,
+    streaming: bool,
+) -> None:
+    def respond(body: dict[str, Any]) -> _GoogleReply:
+        caller = body["contents"][0]["parts"][0]["text"]
+        if streaming:
+            return _google_sse_reply(
+                caller,
+                f"req-{caller}",
+                [
+                    _google_chunk_event(caller),
+                    _google_chunk_event("!", finish_reason="STOP"),
+                ],
+            )
+        return _google_json_reply(caller, f"req-{caller}", text=f"{caller}!")
+
+    google_server.responder = respond
+    models = {
+        caller: _google_model(google_server.base_url, streaming=streaming)
+        for caller in "abc"
+    }
+
+    async def call(caller: str) -> None:
+        _caller.set(caller)
+        output = await models[caller].generate(caller)
+        assert output.completion == f"{caller}!"
+
+    async with anyio.create_task_group() as tg:
+        for caller in ("a", "b", "c"):
+            tg.start_soon(call, caller)
+
+    assert sorted((caller, _served_by(headers)) for caller, headers in attempts) == [
+        ("a", "a"),
+        ("b", "b"),
+        ("c", "c"),
+    ]
+    assert sorted((caller, event.request_ids) for caller, event in model_events) == [
+        ("a", [ModelRequestId(id="req-a", header="x-request-id", status=200)]),
+        ("b", [ModelRequestId(id="req-b", header="x-request-id", status=200)]),
+        ("c", [ModelRequestId(id="req-c", header="x-request-id", status=200)]),
+    ]

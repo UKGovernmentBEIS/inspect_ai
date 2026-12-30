@@ -164,7 +164,11 @@ def test_eee_aggregate_and_rows(tmp_path: pathlib.Path) -> None:
     assert match
     file_uuid = match.group(1)
     assert file_uuid[14] == "4" and file_uuid[19] in "89ab"
-    assert files.instances == files.aggregate.replace(".json", "_samples.jsonl")
+    assert files == EEEFiles(
+        aggregate=files.aggregate,
+        instances=files.aggregate.replace(".json", "_samples.jsonl"),
+        traces=None,
+    )
 
     assert aggregate["schema_version"] == EEE_SCHEMA_VERSION
     assert aggregate["evaluation_id"] == f"task/mock_model/{log.eval.eval_id}"

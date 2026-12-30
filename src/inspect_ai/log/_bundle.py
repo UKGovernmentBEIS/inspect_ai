@@ -4,19 +4,20 @@ import math
 import os
 import re
 import shutil
+import stat
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from inspect_ai._util.atomic_write import write_in_place
 from inspect_ai._util.error import PrerequisiteError, pip_dependency_error
-from inspect_ai._util.file import absolute_file_path, filesystem
+from inspect_ai._util.file import FileSystem, absolute_file_path, filesystem
 from inspect_ai._view._csp import read_content_security_policy
 
 from ._file import (
     contained_log_destination,
     log_files_from_ls,
-    resolve_local_path,
     without_excluded_dirs,
     without_merged_shards,
     write_log_listing,
@@ -293,20 +294,30 @@ def copy_file_to_bundle(
     log_fs.get_file(file_path, output_path)
 
 
-def _inside_log_dir(file_path: str, log_dir: str, log_fs: Any) -> bool:
+def _local_real_path(path: str, log_fs: FileSystem) -> str:
+    """The file a local filesystem opens for `path`, with links resolved.
+
+    The name is read the way the filesystem's own copy reads it (fsspec's
+    `_strip_protocol`), which keeps `#`, `?` and `%` in a name as written.
+    """
+    return os.path.realpath(str(log_fs.fs._strip_protocol(path)))
+
+
+def _inside_log_dir(file_path: str, log_dir: str, log_fs: FileSystem) -> bool:
     """Whether a file listed from a local log directory really is inside it.
 
     A symbolic link (or, on Windows, a junction) in a log directory can point
     anywhere, and copying through it would put a file from outside the log
     directory into the bundle. Both paths are compared after links are
     resolved, so a link that stays inside the log directory is fine, as is a
-    log directory that is itself a link. Remote stores have no links, so
-    their files are always inside.
+    log directory that is itself a link. Both are resolved with the log
+    directory's own filesystem, the one that does the copy. Remote stores
+    have no links, so their files are always inside.
     """
     if not log_fs.is_local():
         return True
-    root = resolve_local_path(log_dir)
-    resolved = resolve_local_path(file_path)
+    root = os.path.normcase(_local_real_path(log_dir, log_fs))
+    resolved = os.path.normcase(_local_real_path(file_path, log_fs))
     try:
         return os.path.commonpath([root, resolved]) == root
     except ValueError:
@@ -315,7 +326,7 @@ def _inside_log_dir(file_path: str, log_dir: str, log_fs: Any) -> bool:
 
 
 def _without_files_outside_log_dir(
-    file_paths: list[str], log_dir: str, log_fs: Any
+    file_paths: list[str], log_dir: str, log_fs: FileSystem
 ) -> list[str]:
     """Drop files that a link leads out of the log directory, with a warning."""
     inside = []
@@ -341,14 +352,18 @@ def copy_log_files(
         files = without_excluded_dirs(
             log_fs.ls(log_dir, recursive=True), log_dir, log_fs
         )
-        eval_logs = log_files_from_ls(files, ["json", "eval"], False)
-        # before anything reads a log: a link could lead outside log_dir
-        inside = set(
-            _without_files_outside_log_dir(
-                [eval_log.name for eval_log in eval_logs], log_dir, log_fs
-            )
+        # before anything reads a listed file (finding the logs can read a
+        # log's header): a link could lead outside log_dir
+        candidates = [
+            file.name
+            for file in files
+            if file.type != "directory" and file.name.endswith((".json", ".eval"))
+        ]
+        outside = set(candidates) - set(
+            _without_files_outside_log_dir(candidates, log_dir, log_fs)
         )
-        eval_logs = [eval_log for eval_log in eval_logs if eval_log.name in inside]
+        files = [file for file in files if file.name not in outside]
+        eval_logs = log_files_from_ls(files, ["json", "eval"], False)
         if len(eval_logs) == 0:
             raise PrerequisiteError(
                 f"The log directory {log_dir} doesn't contain any log files."
@@ -470,7 +485,26 @@ def _copy_viewer_to_log_dir(from_dir: str, to_dir: str, output_fs: Any) -> None:
             src = os.path.join(root, file)
             target = os.path.join(relative_dir, file) if relative_dir != "." else file
             dest = os.path.join(to_dir, target)
-            output_fs.put_file(src, dest)
+            if output_fs.is_local():
+                # read before the open empties an existing file
+                data = Path(src).read_bytes()
+                # the path and the parent directory handling of `put_file`
+                local = str(output_fs.fs._strip_protocol(dest))
+                # `put_file` made this check, as the open would wait for a reader;
+                # a pipe put there after the check is still waited on, as before
+                if _is_named_pipe(local):
+                    raise shutil.SpecialFileError(f"`{local}` is a named pipe")
+                with write_in_place(local, make_parents=output_fs.fs.auto_mkdir) as f:
+                    f.write(data)
+            else:
+                output_fs.put_file(src, dest)
+
+
+def _is_named_pipe(path: str) -> bool:
+    try:
+        return stat.S_ISFIFO(os.stat(path).st_mode)
+    except OSError:
+        return False
 
 
 def embed_log_dir(

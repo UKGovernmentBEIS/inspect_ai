@@ -34,7 +34,10 @@ from inspect_ai.model._providers._openai_timeout import (
     openai_client_timeout,
     openai_http_timeout,
 )
-from inspect_ai.model._providers.openai_responses import generate_responses
+from inspect_ai.model._providers.openai_responses import (
+    generate_responses,
+    responses_config_extra_body,
+)
 from inspect_ai.model._providers.util.chatapi import (
     ChatAPIHandler,
     ChatAPIMessage,
@@ -65,6 +68,7 @@ from .._openai import (
     reasons_by_default_model,
 )
 from .._openai_models import (
+    ReasoningEffort,
     TopEffort,
     always_reasons_model,
     is_gpt_5_model,
@@ -273,6 +277,7 @@ class OpenAICompatibleAPI(ModelAPI):
                 handle_bad_request=self.handle_bad_request,
                 handle_stream_error=self.handle_stream_error,
                 streaming=self.resolve_stream(config),
+                extra_body=responses_config_extra_body(config),
             )
 
         else:
@@ -691,6 +696,11 @@ class ModelInfo(ResponsesModelInfo):
 
     def top_reasoning_effort(self) -> TopEffort:
         return "max" if self.supports_max_reasoning_effort() else "xhigh"
+
+    def accepted_reasoning_effort(
+        self, effort: ReasoningEffort
+    ) -> ReasoningEffort | None:
+        return effort
 
     def reasons_by_default(self) -> bool:
         return reasons_by_default_model(self.model_family) and not self.is_gpt_5_chat()

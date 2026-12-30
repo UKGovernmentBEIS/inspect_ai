@@ -25,12 +25,19 @@ from typing import TYPE_CHECKING, Any, TextIO
 
 import boto3
 import pytest
+from hypothesis import settings
 from moto.server import ThreadedMotoServer
 
 if TYPE_CHECKING:
     from test_helpers.chunked_corpus import ChunkedCorpus
 
 sys.path.append(os.path.join(os.path.dirname(__file__), "helpers"))
+
+# Property tests run few, fixed examples by default, so the suite stays fast
+# and a run's result doesn't vary; set HYPOTHESIS_PROFILE=long to search harder.
+settings.register_profile("ci", max_examples=25, deadline=None, derandomize=True)
+settings.register_profile("long", max_examples=2000, deadline=None)
+settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "ci"))
 
 
 # ---------------------------------------------------------------------------
@@ -1155,7 +1162,10 @@ def mock_s3():
     # port (e.g. 19100) caused EADDRINUSE flakes when other tests or leftover
     # workers held it; the prior `time.sleep(1)` was working around that race
     # rather than a server-readiness issue.
-    server = ThreadedMotoServer(port=0, verbose=False)
+    # Bind a loopback address instead of ThreadedMotoServer's 0.0.0.0 default:
+    # get_host_and_port() returns that address for AWS_ENDPOINT_URL, and Windows
+    # refuses connections to 0.0.0.0 (WinError 10049).
+    server = ThreadedMotoServer(ip_address="127.0.0.1", port=0, verbose=False)
     server.start()
     host, port = server.get_host_and_port()
 

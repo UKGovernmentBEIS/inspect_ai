@@ -2,13 +2,16 @@ import base64
 import hashlib
 import json
 import os
+import shutil
+import sys
 import tempfile
+import threading
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
 import pytest
-from test_helpers.utils import skip_if_trio
+from test_helpers.utils import skip_if_link_followed, skip_if_trio, symlink_or_skip
 
 from inspect_ai import Task, eval
 from inspect_ai._util.error import PrerequisiteError
@@ -18,6 +21,7 @@ from inspect_ai._view._csp import CSP_FILENAME, read_content_security_policy
 from inspect_ai._view._dist import resolve_dist_directory
 from inspect_ai.dataset import Sample
 from inspect_ai.log._bundle import (
+    _copy_viewer_to_log_dir,
     _insert_content_security_policy,
     _inside_log_dir,
     _prepare_viewer,
@@ -557,3 +561,193 @@ def test_inside_log_dir_resolves_links_in_parent_directories(tmp_path: Path) -> 
 def test_inside_log_dir_does_not_apply_to_remote_stores(memory_fs: Any) -> None:
     fs = filesystem("memory://logs")
     assert _inside_log_dir(f"memory://logs/{_LOG_NAME}", "memory://logs", fs)
+
+
+@skip_if_link_followed
+@pytest.mark.parametrize("referent_exists", [True, False])
+@pytest.mark.parametrize(
+    "name",
+    ["index.html", "robots.txt", "listing.json", CSP_FILENAME, "assets/index.js"],
+)
+def test_embed_refuses_a_linked_viewer_file(
+    tmp_path: Path, name: str, referent_exists: bool
+) -> None:
+    log_dir = tmp_path / "logs"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    referent = outside / "referent"
+    if referent_exists:
+        referent.write_text("original")
+    (log_dir / name).parent.mkdir(parents=True)
+    symlink_or_skip((log_dir / name), referent)
+
+    with pytest.raises(OSError, match="symbolic link"):
+        embed_log_dir(str(log_dir))
+
+    assert (log_dir / name).is_symlink()
+    if referent_exists:
+        assert referent.read_text() == "original"
+    assert [path.name for path in outside.iterdir()] == (
+        ["referent"] if referent_exists else []
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no `:` in a Windows file name")
+def test_embed_in_a_log_dir_that_fsspec_reads_as_a_chain(tmp_path: Path) -> None:
+    # `file()` reads `::` as a chain of filesystems; the viewer copy does not
+    log_dir = tmp_path / "a::b"
+    log_dir.mkdir()
+
+    embed_log_dir(str(log_dir))
+
+    assert (log_dir / "index.html").is_file()
+    assert (log_dir / "assets" / "index.js").is_file()
+    assert not (tmp_path / "a").exists()
+
+
+def test_viewer_copy_keeps_a_file_whose_source_cannot_be_read(tmp_path: Path) -> None:
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    symlink_or_skip(staged / "index.html", staged / "missing")
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "index.html").write_text("previous")
+
+    with pytest.raises(OSError):
+        _copy_viewer_to_log_dir(str(staged), str(log_dir), filesystem(str(log_dir)))
+
+    assert (log_dir / "index.html").read_text() == "previous"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes here")
+def test_viewer_copy_refuses_a_named_pipe_without_waiting(tmp_path: Path) -> None:
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    (staged / "index.html").write_text("new")
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    pipe = log_dir / "index.html"
+    os.mkfifo(pipe)
+
+    # the pipe has no reader; the copy runs in a thread so that a copy that
+    # waits on it fails this test and does not hang it
+    raised: list[Exception] = []
+
+    def copy() -> None:
+        try:
+            _copy_viewer_to_log_dir(str(staged), str(log_dir), filesystem(str(log_dir)))
+        except Exception as ex:
+            raised.append(ex)
+
+    thread = threading.Thread(target=copy, daemon=True)
+    thread.start()
+    thread.join(timeout=30)
+    waited = thread.is_alive()
+    if waited:
+        # a reader lets the open return, which ends the thread
+        reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+        thread.join(timeout=30)
+        os.close(reader)
+
+    assert not waited
+    assert len(raised) == 1 and isinstance(raised[0], shutil.SpecialFileError)
+
+
+def test_embed_writes_through_a_linked_log_dir(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    log_dir = tmp_path / "logs"
+    symlink_or_skip(log_dir, real, directory=True)
+
+    embed_log_dir(str(log_dir))
+
+    assert log_dir.is_symlink()
+    assert (real / "index.html").is_file() and (real / "assets" / "index.js").is_file()
+
+
+@pytest.mark.parametrize(
+    "dir_name", ["logs #1", "logs%20archive", "logs?x=1", "logs with space"]
+)
+@pytest.mark.parametrize("as_uri", [False, True])
+def test_bundle_reads_a_log_dir_name_as_written(
+    tmp_path: Path, dir_name: str, as_uri: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    # `#`, `?` and `%` in a local log directory's name are part of the name
+    log_dir = tmp_path / dir_name
+    (log_dir / "sub").mkdir(parents=True)
+    (log_dir / "sub" / _LOG_NAME).write_bytes(b"log")
+    (log_dir / "sub" / "eval-set.json").write_bytes(b"{}")
+    bundle_logs = tmp_path / "bundle" / "logs"
+
+    copy_log_files(
+        f"file://{log_dir.as_posix()}" if as_uri else str(log_dir),
+        str(bundle_logs),
+        lambda _: None,
+    )
+
+    assert (bundle_logs / "sub" / _LOG_NAME).read_bytes() == b"log"
+    assert (bundle_logs / "sub" / "eval-set.json").read_bytes() == b"{}"
+    assert "outside the log directory" not in caplog.text
+
+
+def test_bundle_checks_listed_files_before_any_log_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # finding the logs reads the header of a log whose name does not carry
+    # its task, so the check has to run on the listing first
+    import inspect_ai.log._bundle as bundle
+    import inspect_ai.log._file as log_file
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / _LOG_NAME).write_bytes(b"log")
+    (log_dir / "custom.eval").write_bytes(b"log")
+    (log_dir / "kept.eval").write_bytes(b"log")
+
+    real_inside = bundle._inside_log_dir
+    monkeypatch.setattr(
+        bundle,
+        "_inside_log_dir",
+        lambda file_path, log_dir, log_fs: (
+            not file_path.endswith("custom.eval")
+            and real_inside(file_path, log_dir, log_fs)
+        ),
+    )
+    header_reads: list[str] = []
+    real_try_read = log_file._try_read_header
+
+    def recording_try_read(name: str) -> Any:
+        header_reads.append(name)
+        return real_try_read(name)
+
+    monkeypatch.setattr(log_file, "_try_read_header", recording_try_read)
+    bundle_logs = tmp_path / "bundle" / "logs"
+
+    copy_log_files(str(log_dir), str(bundle_logs), lambda _: None)
+
+    # the header reader is reached for an accepted entry, never a rejected one
+    assert any(name.endswith("kept.eval") for name in header_reads)
+    assert not any(name.endswith("custom.eval") for name in header_reads)
+    assert not (bundle_logs / "custom.eval").exists()
+    assert (bundle_logs / _LOG_NAME).exists()
+
+
+def test_inside_log_dir_resolves_with_the_filesystem_it_is_given(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the caller's filesystem carries its `fs_options`; building another one
+    # to resolve a path would lose them
+    import inspect_ai.log._bundle as bundle
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    fs = filesystem(str(log_dir))
+
+    def no_new_filesystem(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a second filesystem was built")
+
+    monkeypatch.setattr(bundle, "filesystem", no_new_filesystem)
+    monkeypatch.setattr("inspect_ai.log._file.filesystem", no_new_filesystem)
+
+    assert _inside_log_dir(str(log_dir / _LOG_NAME), str(log_dir), fs)
+    assert not _inside_log_dir(str(tmp_path / "other" / _LOG_NAME), str(log_dir), fs)

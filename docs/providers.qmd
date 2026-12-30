@@ -160,6 +160,20 @@ inspect eval math.py --model openai/azure/gpt-6-luna
 
 Note that if the `AZUREAI_OPENAI_API_VERSION` is not specified, Inspect will generally default to the latest deployed version, which as of this writing is `2025-03-01-preview`. When using managed identity for authentication, install the `azure-identity` package and leave `AZUREAI_OPENAI_API_KEY` undefined.
 
+To authenticate with your own Azure AD (Microsoft Entra ID) token, pass it as the `azure_ad_token` model arg. For tokens that expire during an eval, pass a function that returns a current token as `azure_ad_token_provider` instead (it is called for each request). For example:
+
+``` python
+model = get_model(
+    "openai/azure/gpt-6-luna",
+    azure_ad_token_provider=get_token,
+    default_headers={"x-project-id": "your-project-id"},
+)
+```
+
+A token passed this way is used even if an API key environment variable is defined. Pass only one of `api_key`, `azure_ad_token`, and `azure_ad_token_provider`.
+
+Eval logs don't record the token or the function. To [retry an eval](eval-logs.qmd#retrying-and-scoring-a-log) that used `azure_ad_token`, pass it again in the `model_args` of `eval_retry()` or with `-M azure_ad_token=...`. An eval that used `azure_ad_token_provider` can't be retried from its log: run it again, or use an [eval set](eval-sets.qmd), which resumes with the function you pass.
+
 ### OpenAI on AWS Bedrock {#openai-on-aws-bedrock}
 
 The `openai` provider supports OpenAI models served through [Amazon Bedrock](https://aws.amazon.com/bedrock/). Use the normal `openai` provider with the `bedrock` qualifier, and use a standard OpenAI model identifier (Inspect automatically adds prefixes and suffixes required by Bedrock). For example:
@@ -284,11 +298,11 @@ inspect eval arc.py --model anthropic/claude-sonnet-5-5 -M streaming=true
 
 ### Computer Use {#anthropic-computer-use}
 
-When the [`computer()`](tools-standard.qmd#sec-computer) tool is used with a Claude model, Inspect binds it to Anthropic's native computer use support. On the Claude API and Vertex, Claude Opus 5.5, Sonnet 5.5, and Haiku 5.5 (which reject the earlier tool there), and Fable/Mythos 5.x use Anthropic's [computer toolset](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) (`computer_toolset_20260801`). Other models, including Opus 5, Sonnet 5, and Opus 4.8, keep the legacy `computer_20251124` tool. Anthropic offers the toolset only on the Claude API and Vertex, with one exception: Fable 5.2 rejects the earlier tool everywhere except Bedrock, so it uses the toolset on Foundry too. Otherwise, on Bedrock and Foundry every model (Opus 5.5, Sonnet 5.5, Haiku 5.5, and Fable/Mythos included) uses the legacy tool.
+When the [`computer()`](tools-standard.qmd#sec-computer) tool is used with a Claude model, Inspect binds it to Anthropic's native computer use support. On the Claude API and Vertex, Claude Opus 5.5, Sonnet 5.5, Haiku 5.5, Opus 5.6, and Sonnet 5.6 (which reject the earlier tool there), and Fable/Mythos 5.x use Anthropic's [computer toolset](https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool) (`computer_toolset_20260801`). Other models, including Opus 5, Sonnet 5, and Opus 4.8, keep the legacy `computer_20251124` tool. Anthropic offers the toolset on the Claude API and Vertex, and on Bedrock and Foundry only for models that reject the earlier tool there: Fable 5.2 uses the toolset on Foundry, and Opus 5.6 and Sonnet 5.6, which reject the earlier tool everywhere, use it on Bedrock and Foundry too. Otherwise, on Bedrock and Foundry every model (Opus 5.5, Sonnet 5.5, Haiku 5.5, and Fable/Mythos included) uses the legacy tool.
 
 With the toolset, each computer action arrives as its own tool call. Inspect executes the actions in one assistant turn in order and stops at the first failure, reporting the remaining actions to the model as not executed. Logs record each action as a `computer` tool call with an `action` argument, exactly as with the legacy tool.
 
-Use the `computer_toolset` model arg (`-M`) to force either mode where the platform supports it (`false` is rejected for Opus 5.5, Sonnet 5.5, and Haiku 5.5 on the Claude API or Vertex, and for Fable 5.2 everywhere except Bedrock, where the legacy tool returns an error). The toolset requires Claude Opus 4.8, Sonnet 5, Opus 5 or later on the Claude API or Vertex; for example, to use it with Opus 5:
+Use the `computer_toolset` model arg (`-M`) to force either mode where the platform supports it (`false` is rejected for Opus 5.5, Sonnet 5.5, and Haiku 5.5 on the Claude API or Vertex, for Fable 5.2 everywhere except Bedrock, and for Opus 5.6 and Sonnet 5.6 everywhere, where the legacy tool returns an error). The toolset requires Claude Opus 4.8, Sonnet 5, Opus 5 or later on the Claude API or Vertex; for example, to use it with Opus 5:
 
 ``` bash
 inspect eval computer.py --model anthropic/claude-opus-5 -M computer_toolset=true
@@ -348,6 +362,7 @@ inspect eval arc.py --model google/gemini-2.5-pro
 ```
 
 For the `google` provider, custom model args (`-M`) are forwarded to the `genai.Client` function.
+You can pass additional REST `GenerateContentRequest` fields using `GenerateConfig(extra_body=...)` or `--extra-body` (for example, `'{"generationConfig": {"mediaResolution": "MEDIA_RESOLUTION_HIGH"}}'`). Nested dicts are deep-merged into direct, streamed, and batched requests, while list and scalar values (such as `tools` or `safetySettings`) replace Inspect-generated values; `extra_body` is not sent to `count_tokens`. Do not place credentials in `extra_body` (unlike `extra_headers`, it is logged verbatim, apart from URL credentials in `webhook_config.uris`). `continuation_token` (managed by Inspect) and `extra_headers` (use `GenerateConfig.extra_headers` instead) are rejected in `extra_body`. Remote MCP servers in `extra_body["tools"]` are rejected; use `mcp_server_http()` with default local execution (`execution="local"`), or pass `execution="remote"` with `-M interactions_api=true` (and no active approval policy) for remote execution via the Interactions API.
 Google GenAI requests use a default SDK transport timeout of 1 hour when `timeout` is not configured; setting `timeout` applies the same value to each Google SDK request attempt and to Inspect's overall retry budget.
 
 The following environment variables are supported by the Google provider
@@ -417,7 +432,36 @@ gcloud auth application-default login
 
 If you have authorised the CLI then no additional auth is needed for the model API. Alternatively, if you are running in [Vertex Express Mode](https://cloud.google.com/vertex-ai/generative-ai/docs/start/express-mode/overview), set `VERTEX_API_KEY` to authenticate with an Express Mode API key.
 
-You can optionally specify a custom `GOOGLE_VERTEX_BASE_URL` to override the default base URL for Vertex.
+You can optionally specify a custom `GOOGLE_VERTEX_BASE_URL` to override the default base URL for Vertex. Vertex AI requires the `asyncio` backend and does not work with Trio.
+
+### Interactions API {#google-interactions-api}
+
+You can route Gemini Developer API (`google/<model>`) and Vertex AI (`google/vertex/<model>`) requests through Google's [Interactions API](https://aistudio.google.com/docs/interactions-overview) with `-M interactions_api=true`:
+
+``` bash
+# Gemini Developer API
+inspect eval task.py --model google/gemini-4-hydrogen -M interactions_api=true
+
+# Vertex AI (requires Application Default Credentials and a supported location such as global, us, or eu)
+inspect eval task.py --model google/vertex/gemini-4-hydrogen \
+   -M interactions_api=true -M project=project-12345 -M location=global
+```
+
+Vertex Express Mode API keys are not supported by Vertex AI's Interactions endpoint; authenticate with ADC (`gcloud auth application-default login` or attached service-account credentials).
+
+The Google provider requires `google-genai>=3.6.0`. The following custom model args (`-M`) configure Interactions behavior:
+
+| Option | Description |
+|-----------------------|---------------------------------------------------|
+| `interactions_api` | `true` forces Interactions, `false` forces GenerateContent, and unset (`null`) stays on GenerateContent unless an Interactions-only feature is active: `interactions_store=true`, `background=true`, `service_tier`, Interactions-only `safety_settings` (`jailbreak`, `image_hate`, `image_dangerous_content`, `image_harassment`, `image_sexually_explicit`), `extra_body` keys (`previous_interaction_id`, `agent`, `agent_config`, `environment`, `service_tier`, `store=true`, `background=true`), or (when `internal_tools` is not `false`) `file_search`, `url_context`, or `google_maps` tools. Remote MCP servers (`execution="remote"` via `mcp_server_http()` / `mcp_server_sse()`) require explicit `interactions_api=true` and do not auto-route. |
+| `interactions_store` | Store interactions server-side (`true` or `false`). Defaults to `false`, except when `background=true` or `previous_interaction_id` is set (which require `store=true`) or on `agent` requests (where `store` is omitted if unset). When `true`, multi-turn conversations pass `previous_interaction_id` when prior message history (including system messages), model, endpoint, and credentials match, and fall back to full replay if history is edited or compacted. |
+| `background` | Run the interaction asynchronously (`true` or `false`, requires `interactions_store` not `false`) and poll `interactions.get` until completion, cancelling only on caller cancellation or timeout expiry. |
+| `service_tier` | Optional serving tier (trimmed and lowercased, for example `standard`, `flex`, `priority`, or `deferred` on Vertex AI). |
+| `streaming` | Enable or disable SSE streaming (`true`, `false`, or `auto`). Under `auto`, streaming stays off for `background=true`, `agent`, and `service_tier="deferred"` requests. |
+
+: {tbl-colwidths="\[35,65\]"}
+
+When `safety_settings` is not specified, Interactions requests disable the four shared harm categories (`dangerous_content`, `harassment`, `hate_speech`, and `sexually_explicit`) with threshold `off`. Model-arg `-M safety_settings` entries merge onto those defaults and expand Inspect shorthands (passing unrecognized categories or thresholds through directly), while `extra_body.safety_settings` replaces the list and non-Inspect-owned `extra_body` fields pass through verbatim. Inspect materializes media inputs (image, document, audio, and video) to inline data URIs and sends them inline up to the API's 20 MB request limit, and server-side and native tools (`web_search`, `code_execution`, `computer_use`, remote MCP servers when `interactions_api=true`, `url_context`, `file_search`, and `google_maps`) round-trip automatically. Batch mode is not supported (raises `NotImplementedError`), the Trio async backend is not supported (raises `PrerequisiteError`; use `asyncio`), and GenerateContent-only fields (`top_k`, `frequency_penalty`, `presence_penalty`, `logprobs`, `top_logprobs`, `logit_bias`, `num_choices > 1`, `reasoning_tokens`, and `video_metadata`) emit a one-time warning and are omitted. Document tool results and model-level tool requirement declarations enable automatically when Interactions is configured on the model instance (for example `-M interactions_api=true`, `interactions_store=true`, `background=true`, `service_tier`, or Interactions-only `safety_settings`); pass `-M interactions_api=true` if you need document tool results during per-request auto-routing.
 
 ### Safety Settings {#safety-settings}
 
@@ -560,7 +604,7 @@ export MOONSHOT_API_KEY=your-moonshot-api-key
 inspect eval arc.py --model moonshot/kimi-k3
 ```
 
-Note that Kimi K3 uses fixed sampling (Moonshot recommends omitting sampling parameters), so the `moonshot` provider does not pass `temperature`, `top_p`, or penalty options to K3 models. K3's thinking effort accepts `low`, `high`, and `max` (the default): `none` and `minimal` are submitted as `low`, `medium` as `high`, and `xhigh` as `max`. K3 always reasons, so `none` uses the lowest effort rather than the default.
+Note that Kimi K3 uses fixed sampling (Moonshot recommends omitting sampling parameters), so the `moonshot` provider does not pass `temperature`, `top_p`, or penalty options to K3 models. Thinking effort defaults to `max`. `low` through `max` are submitted unchanged, and `none` and `minimal` are submitted as `low`. Moonshot documents all five levels for Kimi K3.2 Flash. On K3 and K3.1 Pro, its API runs `medium` as `high` and `xhigh` as `max`. Moonshot documents K3 models as always reasoning, so `none` uses the lowest effort rather than the default.
 
 The `moonshot` provider streams only when the caller passes an `on_stream` callback to `generate()` or sets [`stream_idle_timeout`](models.qmd#stream-idle-timeout). Pass `-M stream=false` to never stream.
 
@@ -1111,6 +1155,8 @@ Or to bypass templates:
 inspect eval gsm8k.py --model hf/Qwen/Qwen3-1.7B-Base -M use_chat_template=false
 ```
 
+To use prefilled chat templates, please note that a `transformers` version of at least 4.46.0 is required.
+
 ### Hidden States
 
 If you wish to access hidden states (activations) from generation, use the `hidden_states` model arg. For example:
@@ -1240,8 +1286,12 @@ The following environment variables are supported by the vLLM provider:
 | Variable | Description |
 |----------------------------|--------------------------------------------|
 | `VLLM_BASE_URL` | Base URL for requests (optional, defaults to the server started by Inspect) |
-| `VLLM_API_KEY` | API key for the vLLM server (optional, defaults to "local") |
+| `VLLM_API_KEY` | API key for the vLLM server (optional; a server started by Inspect gets a randomly generated key if this is unset) |
 | `VLLM_DEFAULT_SERVER_ARGS` | JSON string of default server args (e.g., '{"tensor_parallel_size": 4, "max_model_len": 8192}') |
+
+By default, Inspect binds the HTTP API of a vLLM or SGLang server it starts to `127.0.0.1`. The server's worker processes can still listen on other interfaces, so restrict network access to the host. To reach the API from another machine, pass `-M host=0.0.0.0` and a key of your own (`VLLM_API_KEY`, or `-M api_key=...` for either provider); note that [some vLLM routes do not require the key](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/entrypoints/common/cli_args.py#L350-L360).
+
+Inspect passes the generated key to the server on its command line, which may be visible to other users on the same machine. Other Inspect processes, such as the workers of a multi-process Inspect Scout scan, do not inherit the generated key. If another process needs to use that server, set `VLLM_API_KEY` before creating the model so that every process uses the same key, or run the scan with `max_processes=1`.
 
 You can also access models from ModelScope rather than Hugging Face, see the [vLLM documentation](https://docs.vllm.ai/en/stable/getting_started/quickstart.html) for details on this.
 
@@ -1504,7 +1554,7 @@ The following environment variables are supported by the SGLang provider:
 | Variable | Description |
 |----------------------------|--------------------------------------------|
 | `SGLANG_BASE_URL` | Base URL for requests (optional, defaults to the server started by Inspect) |
-| `SGLANG_API_KEY` | API key for the SGLang server (optional, defaults to "local") |
+| `SGLANG_API_KEY` | API key for an existing SGLang server. For evaluation, Inspect uses `-M api_key=...` or generates a key. A model-info lookup can start a separate server with a fixed key. |
 | `SGLANG_DEFAULT_SERVER_ARGS` | JSON string of default server args (e.g., '{"tp": 4, "context_length": 8192}') |
 
 SGLang is a fast and efficient language model server that supports a variety of model architectures and configurations. Its usage in Inspect is almost identical to the [vLLM provider](#vllm). You can either let Inspect start and stop the server for you, or start the server manually and then connect to it:
@@ -1810,6 +1860,8 @@ In addition, [Tool Emulation](#tool-emulation-openai) is available for models th
 
 The `openrouter` provider streams only when the caller passes an `on_stream` callback to `generate()` or sets [`stream_idle_timeout`](models.qmd#stream-idle-timeout). Pass `-M stream=false` to never stream.
 
+OpenRouter reports what it charged for each response in its usage, and Inspect records that value in the output metadata as `openrouter_cost`. An output served from Inspect's model cache keeps the cost of the original response. The value is not added to `ModelUsage.total_cost`, which is priced from Inspect's model cost data, so it does not count toward `cost_limit`.
+
 For `openrouter/anthropic/*` models, Anthropic [prompt caching](https://docs.claude.com/en/docs/build-with-claude/prompt-caching) is enabled by default: per-block `cache_control` markers are inserted on the last system block, the last tool definition, and the last two non-system text blocks of the conversation (a rolling pair of history breakpoints, so later turns can read the history cached by earlier ones). The markers are accepted by OpenRouter across Anthropic-direct, Bedrock, and Vertex routing. Cache writes returned upstream are surfaced as `ModelUsage.input_tokens_cache_write`. Pass `--cache-prompt=false` (or set `cache_prompt=False` in `GenerateConfig`) to disable. Single-turn evaluations that never re-issue the same prefix pay a premium on the whole prompt (Anthropic charges ~1.25× for cache writes) with no offsetting cache reads — disable caching for those workloads.
 
 Note that OpenRouter may distribute consecutive requests for the same model across multiple backends (for Anthropic models: Anthropic-direct, Bedrock, Vertex), and each backend maintains its own prompt cache. To keep a sample on one backend, Inspect sends OpenRouter's [`x-session-id`](https://openrouter.ai/docs/guides/best-practices/prompt-caching) header set to the running sample's unique id: OpenRouter uses it as the sticky routing key, so every turn of a sample returns to the backend holding its warm cache, from the first request rather than only after a cache hit is observed. Override it by setting your own value in `GenerateConfig(extra_headers={"x-session-id": ...})`. For stricter control you can still pin routing to a single backend via the `provider` model-arg, for example `-M provider='{"order":["anthropic"],"allow_fallbacks":false}'`.
@@ -1908,7 +1960,7 @@ When the upstream model is a Meta Muse model (recognized by LiteLLM's `meta` pro
 
 ### Reasoning Effort {#litellm-proxy-reasoning-effort}
 
-Google models get the same `reasoning_effort` mapping as the [Google](#google-gemini) provider: Gemini 3 and later (and names matching no known Gemini model, such as predeployment codenames) take `minimal` through `high`, with `xhigh` and `max` lowered to `high` and `minimal` raised to `low` where the model does not support it.
+Google models get the same `reasoning_effort` mapping as the [Google](#google-gemini) provider: Gemini 3 and later (and names matching no known Gemini model, such as predeployment codenames) take `minimal` through `high`, and models that take `xhigh` (Gemini 4 Hydrogen, Gemini 4 Neon, Gemini Helium, and other Gemini 4 and later names and codenames) also get `xhigh` for `xhigh` and `max`. `xhigh` and `max` are lowered to `high`, with a warning, where the model does not take `xhigh`, and `minimal` is raised to `low` where the model does not support it. An older LiteLLM proxy, or a model that rejects `xhigh`, gets the next lower effort on retry (see below).
 
 When the proxy or upstream model rejects the requested `reasoning_effort`, Inspect retries with the nearest effort the model accepts (or with no effort, if the model takes none), warns once, and uses that effort for later requests. Reasoning returned by the upstream model (including Claude thinking blocks and Gemini thought signatures) is sent back on the next turn.
 

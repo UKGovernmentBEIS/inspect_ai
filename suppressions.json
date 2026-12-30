@@ -741,6 +741,11 @@
       "count": 1
     }
   },
+  "src/inspect_ai/model/_providers/_google_interactions_common.py": {
+    "noqa:PLC2701": {
+      "count": 1
+    }
+  },
   "src/inspect_ai/model/_providers/_grok_batch.py": {
     "type: ignore": {
       "count": 3,
@@ -771,8 +776,8 @@
   },
   "src/inspect_ai/model/_providers/anthropic.py": {
     "type: ignore[comparison-overlap]": {
-      "count": 3,
-      "undescribed": 3
+      "count": 1,
+      "undescribed": 1
     },
     "type: ignore[misc]": {
       "count": 1,
@@ -793,7 +798,7 @@
       "count": 2
     },
     "noqa:SLF001": {
-      "count": 5
+      "count": 4
     },
     "type: ignore[arg-type]": {
       "count": 4,
@@ -802,6 +807,11 @@
     "type: ignore[union-attr]": {
       "count": 2,
       "undescribed": 2
+    }
+  },
+  "src/inspect_ai/model/_providers/google_interactions.py": {
+    "noqa:PLC2701": {
+      "count": 1
     }
   },
   "src/inspect_ai/model/_providers/grok.py": {
