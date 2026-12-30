@@ -122,6 +122,7 @@ from inspect_ai.model._google_parts import (
     is_final_media,
     is_gemini_thought,
     is_media_signature,
+    is_signed_as_sent,
     mark_unsigned_finals,
     parts_to_inspect_content,
     place_signatures,
@@ -2479,14 +2480,6 @@ async def content(
                     # server side tool use
                     if isinstance(content, ContentToolUse):
                         parts_to_append = parts_from_server_tool_use(content)
-                        if (
-                            signatures_in_place
-                            and isinstance(content.internal, dict)
-                            and "gemini_parts" in content.internal
-                        ):
-                            # its saved parts have their own signatures, so one
-                            # before it is of text that a filter removed
-                            working_reasoning_block = None
 
                     # an empty text that carries a signature (as Gemini sends
                     # one) is replayed as it came, not as placeholder text
@@ -2504,6 +2497,10 @@ async def content(
                         parts_to_append = [await content_part(client, content)]
                         if is_gemini_thought(content):
                             parts_to_append[0].thought = True
+
+                    if signatures_in_place and is_signed_as_sent(content):
+                        # a signature before it is of text that a filter removed
+                        working_reasoning_block = None
 
                     if not parts_to_append:
                         continue

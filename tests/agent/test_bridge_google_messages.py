@@ -2968,19 +2968,21 @@ for _part in _GEMINI_IMAGE_SEARCH:
 @pytest.mark.parametrize("before", [[], [_SIGNED_IMAGE]], ids=["", "image"])
 @pytest.mark.parametrize("reader", ["provider", "import", "bridge", "reply"])
 @pytest.mark.parametrize(
-    "tool",
+    "after",
     [
         _GEMINI_SEARCH,
         _GEMINI_IMAGE_SEARCH,
         [_CODE, _CODE_RESULT],
         [_CODE.model_copy(update={"thought_signature": None}), _CODE_RESULT],
+        [_PLOT],
+        [_DRAFT],
     ],
-    ids=["search", "image search", "code", "unsigned code"],
+    ids=["search", "image search", "code", "unsigned code", "plot", "draft"],
 )
-async def test_a_replaced_captions_signature_does_not_sign_a_server_tool(
-    tool: list[types.Part], reader: str, before: list[types.Part], replaced: bool
+async def test_a_replaced_captions_signature_goes_on_no_other_part(
+    after: list[types.Part], reader: str, before: list[types.Part], replaced: bool
 ) -> None:
-    turn = [*before, _SIGNED_TEXT, *tool]
+    turn = [*before, _SIGNED_TEXT, *after]
     output = _gemini_output(*turn)
     message = output.message if reader == "reply" else await _read_turn(reader, *turn)
     assert isinstance(message.content, list)
@@ -2990,15 +2992,16 @@ async def test_a_replaced_captions_signature_does_not_sign_a_server_tool(
     message.content[index : index + 1] = [image] if replaced else []
     if reader == "reply":
         response = gemini_response_from_output(output, "model", from_gemini=True)
-        # the client doesn't get the added image
+        # the client doesn't get the added image or a draft
         added = []
+        after = [part for part in after if part != _DRAFT]
         parts = await _echoed_to_gemini(response["candidates"][0]["content"])
     else:
         # without a signed image, the turn looks like an old log's signed image
         signature = _PLACEHOLDER if before else b"text"
         added = [types.Part(inline_data=_OTHER_PNG, thought_signature=signature)]
         parts = (await google_content(MagicMock(), message)).parts or []
-    assert parts == [*before, *(added if replaced else []), *tool]
+    assert parts == [*before, *(added if replaced else []), *after]
 
 
 @pytest.mark.parametrize("edit", [{"reasoning": ""}, {"redacted": False}])

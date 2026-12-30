@@ -331,6 +331,16 @@ def is_media_signature(content: Content) -> bool:
     )
 
 
+def is_signed_as_sent(content: Content) -> bool:
+    """Whether Gemini sent the content with no signature but any it has saved.
+
+    That is a server tool use with its parts, a draft or an unsigned image.
+    """
+    if isinstance(content, ContentToolUse):
+        return isinstance(content.internal, dict) and "gemini_parts" in content.internal
+    return is_gemini_thought(content) or is_unsigned_final(content)
+
+
 def is_final_media(content: Content) -> bool:
     """Whether the content is media that Gemini requires a signature for.
 
