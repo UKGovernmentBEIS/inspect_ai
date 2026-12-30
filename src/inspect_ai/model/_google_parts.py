@@ -371,10 +371,12 @@ def place_media_signatures(turn: Sequence[Content]) -> list[Content]:
 
 
 def _signed_hash(signature: Content) -> object:
-    """The hash of the media that the signature names, or None if it is empty."""
+    """The hash of the media that the signature names, or None if it isn't one now."""
     assert isinstance(signature, ContentReasoning)
     assert isinstance(signature.internal, dict)
-    return signature.internal[_MEDIA_SIGNATURE_KEY] if signature.reasoning else None
+    if not signature.reasoning or not signature.redacted:
+        return None
+    return signature.internal[_MEDIA_SIGNATURE_KEY]
 
 
 def _media_hash(media: Content) -> str:

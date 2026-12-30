@@ -2510,14 +2510,13 @@ async def content(
                         # a filter added it, replaced it or removed its signature,
                         # and Gemini 3's image models reject it unsigned
                         parts_to_append[0].thought_signature = _PLACEHOLDER_SIGNATURE
-                        # a signature before it is for the text after it
-                        following = next(
-                            (c for c in turn[i + 1 :] if not is_final_media(c)), None
-                        )
-                        if signatures_in_place and not isinstance(
-                            following, ContentText
-                        ):
-                            working_reasoning_block = None
+                        if pending is not None:
+                            # it is for the text after the added media
+                            following = (
+                                c for c in turn[i + 1 :] if not is_final_media(c)
+                            )
+                            if not isinstance(next(following, None), ContentText):
+                                working_reasoning_block = None
                         content_parts.extend(parts_to_append)
                         continue
 

@@ -2872,12 +2872,14 @@ async def test_a_replaced_captions_signature_does_not_sign_code() -> None:
     assert parts == [_SIGNED_IMAGE, added, code, _CODE_RESULT]
 
 
-async def test_an_image_with_an_emptied_signature_is_as_one_without() -> None:
+@pytest.mark.parametrize("edit", [{"reasoning": ""}, {"redacted": False}])
+async def test_an_image_whose_signature_a_filter_spoils_is_as_one_without(
+    edit: dict[str, Any],
+) -> None:
     output = _gemini_output(_SIGNED_IMAGE, types.Part(text="Done."))
     assert isinstance(output.message.content, list)
-    [signature, _, _] = output.message.content
-    assert isinstance(signature, ContentReasoning)
-    signature.reasoning = ""
+    [signature, *rest] = output.message.content
+    output.message.content = [signature.model_copy(update=edit), *rest]
     [image, _] = (await google_content(MagicMock(), output.message)).parts or []
     assert image.thought_signature == _PLACEHOLDER
     response = gemini_response_from_output(output, "model", from_gemini=True)
