@@ -454,6 +454,8 @@ def test_answer_patterns_preserve_single_capture_group(
         ("ANSWER: `Yes`", "Yes"),
         ("ANSWER: $42$", "42"),
         ("ANSWER: $$42$$", "42"),
+        ("ANSWER: Yes\r", "Yes"),
+        ("ANSWER: Yes.\r", "Yes"),
         ("ANSWER: **Yes**.", "Yes"),
         ("ANSWER: **3.14**", "3.14"),
         ("ANSWER: $35", "$35"),
@@ -549,6 +551,14 @@ async def test_multi_char_underscores_are_preserved(
 @pytest.mark.parametrize(
     "model_output",
     [
+        "ANSWER: $A + 1$",
+        "ANSWER: $A^2$",
+        "ANSWER: $A = B$",
+        "ANSWER: **A***",
+        "ANSWER: $$A$$$",
+        "ANSWER: **A**\xa0/\xa0**B**",
+        "ANSWER: **A** / **B**\xa0",
+        "ANSWER: $A$,\xa0or $B$",
         "ANSWER: **A/B**",
         "ANSWER: $A/B$",
         "ANSWER: **A** / **B**",
@@ -585,6 +595,8 @@ async def test_letter_rejects_wrapped_hedges_and_non_letters(model_output: str):
 
     assert result is not None
     assert result.text == INCORRECT
+    assert result.answer is None
+    assert result.reason == "invalid_response_format"
 
 
 @pytest.mark.anyio

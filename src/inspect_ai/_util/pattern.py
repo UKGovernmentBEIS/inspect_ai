@@ -32,30 +32,33 @@
 # `A, because ...` and `A / Paris` still read as `A`. Repeating the same
 # letter (`B/b`) is not a hedge. With no choice list, a single-letter word at
 # the end (`B; I.`) also counts as a letter, and `N/A` is not matched. Its
-# `[ \t]*+` runs are possessive so a long run of spaces is scanned once.
-_LETTER_SEPARATOR = r"(?:[/&;+|]|,(?:[ \t]*+(?:or|and)\b)?|(?:or|and)\b)"
+# whitespace runs are possessive so a long run of spaces is scanned once.
+_HWS = r"[^\S\r\n]"
+_LETTER_SEPARATOR = rf"(?:[/&;+|]|,(?:{_HWS}*+(?:or|and)\b)?|(?:or|and)\b)"
 _LETTER_HEDGE_OPEN = r"(?:\*\*|\*|__|_|\$\$|\$|`|\()?"
 _LETTER_HEDGE_CLOSE = r"(?:\*\*|\*|__|_|\$\$|\$|`|\))?"
-_HWS = r"[^\S\r\n]"
-_WORD_END_TAIL = rf"[.,;:!?]?{_HWS}*+(?:\r?\n|$)"
+_WORD_END_TAIL = r"[.,;:!?]?[^\S\n]*+(?:\n|$)"
 
 ANSWER_PATTERN_LETTER = (
     r"(?is)ANSWER\s*:\s*"
     r"(?:\*\*|\*|__|_|\$\$|\$|`|\()?"
     r"([A-Za-z])"
     r"(?:"
-    r"(?<=\*\*[A-Za-z])\*\*"
+    r"(?<=\*\*[A-Za-z])\*\*(?!\*)"
     r"|(?<=(?<!\*)\*[A-Za-z])\*(?!\*)"
     r"|(?<=__[A-Za-z])__"
     r"|(?<=(?<!_)_[A-Za-z])_"
-    r"|(?<=\$\$[A-Za-z])\$\$"
-    r"|(?<=(?<!\$)\$[A-Za-z])\$?+(?!\$)"
+    r"|(?<=\$\$[A-Za-z])\$\$(?!\$)"
+    # A copied $LETTER placeholder can lack its closing dollar. Don't
+    # mistake the first variable in an expression like $A + 1$ for a choice.
+    r"|(?<=(?<!\$)\$[A-Za-z])"
+    rf"(?:\$(?!\$)|(?={_HWS}*+(?:[.,;:!?](?=\s|$)(?![^\r\n]*\$)|\r?\n|$)))"
     r"|(?<=`[A-Za-z])`(?!`)"
     r"|(?<=\([A-Za-z])\)"
     r"|(?<![*_$(\x60][A-Za-z])"
     r")"
-    rf"(?![ \t]*+{_LETTER_SEPARATOR}[ \t]*+{_LETTER_HEDGE_OPEN}(?!\1)[A-Za-z]{_LETTER_HEDGE_CLOSE}"
-    rf"(?=[ \t]*+(?:{_LETTER_SEPARATOR}|[.!?,)`$]?[*_$]*[.!?,)`$]?[ \t]*(?:\r?\n|$))))"
+    rf"(?!{_HWS}*+{_LETTER_SEPARATOR}{_HWS}*+{_LETTER_HEDGE_OPEN}(?!\1)[A-Za-z]{_LETTER_HEDGE_CLOSE}"
+    rf"(?={_HWS}*+(?:{_LETTER_SEPARATOR}|[.!?,)`$]?[*_$]*[.!?,)`$]?{_HWS}*+(?:\r?\n|$))))"
     r"(?:[^\w]|\n|$)(?!.*ANSWER\s*:)"
 )
 ANSWER_PATTERN_WORD = (
@@ -108,7 +111,9 @@ ANSWER_PATTERN_LINE = (
     r"|(?<=__)[A-Za-z]"
     r"|(?<=(?<!_)_)[A-Za-z]"
     r"|(?<=\()[A-Za-z]"
-    r"|(?<=[:\s])\S[^\r\n]*+"
+    # Reject non-final lines with a fast single-character scan before
+    # scanning for both CR and LF at each candidate ANSWER: on the line.
+    r"|(?<=[:\s])(?=[^\n]*+\s*+\Z)\S[^\r\n]*+"
     r")"
     r"(?:\*\*|\*|`|__|_|\$\$|\$|\))?\s*+\Z"
 )
