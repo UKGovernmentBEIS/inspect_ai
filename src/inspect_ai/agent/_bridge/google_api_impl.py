@@ -39,7 +39,6 @@ from inspect_ai.tool._tool_call import ToolCall
 from inspect_ai.tool._tool_choice import ToolChoice, ToolFunction
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.tool._tool_params import ToolParams
-from inspect_ai.util._json import resolve_schema_references
 from inspect_ai.tool._tools._code_execution import (
     CodeExecutionProviders,
     code_execution,
@@ -49,6 +48,7 @@ from inspect_ai.tool._tools._web_search._web_search import (
     WebSearchProviders,
     web_search,
 )
+from inspect_ai.util._json import resolve_schema_references_safe
 
 from ._errors import BridgePolicyError
 from .types import AgentBridge
@@ -393,7 +393,7 @@ def tools_from_google_tools(
                         name=func_decl.get("name", ""),
                         description=func_decl.get("description", ""),
                         parameters=ToolParams.model_validate(
-                            resolve_schema_references(parameters)
+                            resolve_schema_references_safe(dict(parameters))
                         )
                         if parameters
                         else ToolParams(),

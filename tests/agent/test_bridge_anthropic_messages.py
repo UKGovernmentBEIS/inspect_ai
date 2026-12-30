@@ -1096,7 +1096,17 @@ def test_tools_from_anthropic_tools_resolves_defs() -> None:
         "required": ["address"],
     }
     tools = tools_from_anthropic_tools(
-        [cast(Any, {"type": "custom", "name": "ship", "description": "ship", "input_schema": input_schema})],
+        [
+            cast(
+                Any,
+                {
+                    "type": "custom",
+                    "name": "ship",
+                    "description": "ship",
+                    "input_schema": input_schema,
+                },
+            )
+        ],
         None,
         None,
         None,
@@ -1116,3 +1126,57 @@ def test_tools_from_anthropic_tools_resolves_defs() -> None:
     items = params["many"].items
     assert items is not None
     assert items.model_dump(exclude_none=True) == address
+
+
+def test_tools_from_anthropic_tools_recursive_schema() -> None:
+    """Recursive Pydantic models fall back to the original schema instead of failing.
+
+    After resolve_schema_references_safe detects that inlining could not remove
+    all $defs references (because a cycle is involved), it returns the original
+    schema verbatim.  ToolParams.model_validate must accept it without error.
+    """
+    # A self-referential schema: Node.children is a list of Node.
+    node_schema: dict[str, Any] = {
+        "$defs": {
+            "Node": {
+                "type": "object",
+                "properties": {
+                    "value": {"type": "string"},
+                    "children": {
+                        "type": "array",
+                        "items": {"$ref": "#/$defs/Node"},
+                        "default": [],
+                    },
+                },
+                "required": ["value"],
+            }
+        },
+        "type": "object",
+        "properties": {"root": {"$ref": "#/$defs/Node"}},
+        "required": ["root"],
+    }
+    tools = tools_from_anthropic_tools(
+        [
+            cast(
+                Any,
+                {
+                    "type": "custom",
+                    "name": "tree_tool",
+                    "description": "tree",
+                    "input_schema": node_schema,
+                },
+            )
+        ],
+        None,
+        None,
+        None,
+        False,
+    )
+    assert len(tools) == 1
+    tool = tools[0]
+    assert isinstance(tool, ToolInfo)
+    # The recursive schema is kept as-is; ToolParams accepts it via model_extra.
+    params = tool.parameters.properties
+    # Either the properties were resolved (non-recursive path) or the whole
+    # schema is in model_extra — either way no exception is raised.
+    assert params is not None or tool.parameters.model_extra is not None

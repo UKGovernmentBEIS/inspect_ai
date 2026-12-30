@@ -454,9 +454,22 @@ def python_type_to_json_type(python_type: str | None) -> JSONType:
 
 
 def resolve_schema_references(schema: dict[str, Any]) -> dict[str, Any]:
-    """Resolves all $ref references in a JSON schema by inlining the definitions."""
+    """Resolve all $ref references in a JSON schema by inlining the definitions.
+
+    Returns a new schema with every ``#/$defs/`` reference replaced by the
+    corresponding definition.  When a recursive definition is encountered the
+    cycle guard leaves the ``$ref`` in place; use
+    :func:`resolve_schema_references_safe` at call sites that must subsequently
+    validate against the result.
+
+    Per-definition memoisation prevents the exponential work that would
+    otherwise occur when multiple properties reference the same definition.
+    """
     schema = deepcopy(schema)
     definitions = schema.pop("$defs", {})
+    # Cache resolved definitions to avoid repeated deep-copies (and exponential
+    # blowup when several properties reference the same definition).
+    cache: dict[str, Any] = {}
 
     def _resolve_refs(obj: Any, expanding: frozenset[str] = frozenset()) -> Any:
         if isinstance(obj, dict):
@@ -465,20 +478,24 @@ def resolve_schema_references(schema: dict[str, Any]) -> dict[str, Any]:
             if isinstance(ref, str) and ref.startswith("#/$defs/"):
                 ref_key = ref.split("/")[-1]
                 if ref_key in definitions:
-                    # Replace with a deep copy of the definition
-                    resolved = deepcopy(definitions[ref_key])
                     if ref_key not in expanding:
-                        # Safe to recurse — not yet expanding this def
-                        resolved = _resolve_refs(resolved, expanding | {ref_key})
-                    # else: self-referential — skip recursion to break cycle
+                        # Resolve at most once per definition (empty expanding
+                        # set means we are at the top-level call path).
+                        if ref_key not in cache:
+                            cache[ref_key] = _resolve_refs(
+                                deepcopy(definitions[ref_key]),
+                                expanding | {ref_key},
+                            )
+                        resolved = deepcopy(cache[ref_key])
+                    else:
+                        # Self-referential: return a shallow copy of the
+                        # original definition so the caller can detect the
+                        # remaining $ref and fall back if needed.
+                        resolved = deepcopy(definitions[ref_key])
 
-                    # Merge in the current object fields, which should take priority
-                    # This means that if you have e.g.
-                    # {"$ref": "#/$defs/SubType", "description": "subtype of type SubType"},
-                    # and SubType resolves to
-                    # {"description": "The SubType Class", "parameters": {"param1": {"type": "string"}}},
-                    # the final result will be:
-                    # {"description": "subtype of type SubType", "parameters": {"param1": {"type": "string"}}}
+                    # Merge in the current object fields (they take priority)
+                    # e.g. {"$ref": "#/$defs/T", "description": "override"}
+                    # keeps the override description from the ref site.
                     return resolved | {k: o for k, o in obj.items() if k != "$ref"}
 
             # Process all entries in the dictionary
@@ -489,6 +506,32 @@ def resolve_schema_references(schema: dict[str, Any]) -> dict[str, Any]:
             return obj
 
     return cast(dict[str, Any], _resolve_refs(schema))
+
+
+def _has_unresolved_defs_ref(obj: Any) -> bool:
+    """Return True if *obj* still contains any ``#/$defs/`` reference."""
+    if isinstance(obj, dict):
+        ref = obj.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            return True
+        return any(_has_unresolved_defs_ref(v) for v in obj.values())
+    elif isinstance(obj, list):
+        return any(_has_unresolved_defs_ref(item) for item in obj)
+    return False
+
+
+def resolve_schema_references_safe(schema: dict[str, Any]) -> dict[str, Any]:
+    """Resolve ``$ref`` references, falling back to the original schema for recursive models.
+
+    When any reference cannot be fully inlined (e.g. for recursive Pydantic
+    models), returns the original schema so that
+    :class:`ToolParams.model_validate` can still validate against the intact
+    ``$defs`` rather than a schema with dangling references.
+    """
+    resolved = resolve_schema_references(schema)
+    if _has_unresolved_defs_ref(resolved):
+        return schema
+    return resolved
 
 
 def set_additional_properties_false(schema: JSONSchema) -> None:
