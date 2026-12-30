@@ -2412,7 +2412,8 @@ async def content(
                 for c in message.content
             )
             signed_media = any(map(is_media_signature, message.content))
-            for content in place_media_signatures(message.content):
+            turn = place_media_signatures(message.content)
+            for i, content in enumerate(turn):
                 if isinstance(content, ContentReasoning):
                     if emulate_reasoning:
                         # Gemini position anchors are protocol state (a function_call
@@ -2509,7 +2510,14 @@ async def content(
                         # a filter added it, replaced it or removed its signature,
                         # and Gemini 3's image models reject it unsigned
                         parts_to_append[0].thought_signature = _PLACEHOLDER_SIGNATURE
-                        # a signature before it is for the content after it
+                        # a signature before it is for the text after it
+                        following = next(
+                            (c for c in turn[i + 1 :] if not is_final_media(c)), None
+                        )
+                        if signatures_in_place and not isinstance(
+                            following, ContentText
+                        ):
+                            working_reasoning_block = None
                         content_parts.extend(parts_to_append)
                         continue
 

@@ -2781,9 +2781,9 @@ async def _read_turn(reader: str, *parts: types.Part) -> ChatMessageAssistant:
     else:
         wire = turn.model_dump(mode="json", exclude_none=True)
         handed = frozenset({"read_file"})
-        message = messages_from_google_contents([wire], None, handed=lambda _: handed)[
-            -1
-        ]
+        [*_, message] = messages_from_google_contents(
+            [wire], None, handed=lambda _: handed
+        )
     assert isinstance(message, ChatMessageAssistant)
     return message
 
@@ -2797,6 +2797,7 @@ async def _read_turn(reader: str, *parts: types.Part) -> ChatMessageAssistant:
         ([_IMAGE_A, _IMAGE_B], "remove last", [b"A"]),
         ([_IMAGE_C, _IMAGE_A], "copy last over first", [_PLACEHOLDER, b"A"]),
         ([_IMAGE_A, _IMAGE_B], "remove first, separate", [_PLACEHOLDER]),
+        ([_IMAGE_A, _IMAGE_B], "move images last", [b"A", b"B"]),
         (
             [_IMAGE_C, _IMAGE_A],
             "copy last after, separate",
@@ -2817,6 +2818,8 @@ async def test_identical_images_keep_their_own_signatures(
     assert isinstance(copied, ContentImage)
     if edit.startswith("copy last after"):
         message.content.append(ContentImage(image=copied.image))
+    if edit == "move images last":
+        message.content.sort(key=lambda c: isinstance(c, ContentImage))
     if edit.endswith("separate"):
         message.content.insert(last, ContentText(text="Added."))
     if edit == "copy last over first":
@@ -2835,9 +2838,10 @@ async def test_identical_images_keep_their_own_signatures(
     assert [p.thought_signature for p in parts if p.inline_data] == expected
 
 
+@pytest.mark.parametrize("count", [1, 2])
 @pytest.mark.parametrize("reader", ["provider", "import", "bridge", "reply"])
 async def test_a_caption_keeps_its_signature_if_a_filter_adds_an_image_before_it(
-    reader: str,
+    reader: str, count: int
 ) -> None:
     turn = [_SIGNED_TEXT, _SIGNED_IMAGE, _call_with_id(signed=True)]
     output = _gemini_output(*turn)
@@ -2845,14 +2849,48 @@ async def test_a_caption_keeps_its_signature_if_a_filter_adds_an_image_before_it
     assert isinstance(message.content, list)
     index = next(i for i, c in enumerate(message.content) if isinstance(c, ContentText))
     data = base64.b64encode(b"other").decode()
-    message.content.insert(index, ContentImage(image=f"data:image/png;base64,{data}"))
+    image = ContentImage(image=f"data:image/png;base64,{data}")
+    message.content[index:index] = [image] * count
     if reader == "reply":
         response = gemini_response_from_output(output, "model", from_gemini=True)
         assert await _echoed_to_gemini(response["candidates"][0]["content"]) == turn
     else:
         added = types.Part(inline_data=_OTHER_PNG, thought_signature=_PLACEHOLDER)
         parts = (await google_content(MagicMock(), message)).parts
-        assert parts == [added, *turn]
+        assert parts == [*[added] * count, *turn]
+
+
+async def test_a_replaced_captions_signature_does_not_sign_code() -> None:
+    code = _CODE.model_copy(update={"thought_signature": b"code"})
+    message = _gemini_output(_SIGNED_IMAGE, _SIGNED_TEXT, code, _CODE_RESULT).message
+    assert isinstance(message.content, list)
+    index = next(i for i, c in enumerate(message.content) if isinstance(c, ContentText))
+    data = base64.b64encode(b"other").decode()
+    message.content[index] = ContentImage(image=f"data:image/png;base64,{data}")
+    added = types.Part(inline_data=_OTHER_PNG, thought_signature=_PLACEHOLDER)
+    parts = (await google_content(MagicMock(), message)).parts
+    assert parts == [_SIGNED_IMAGE, added, code, _CODE_RESULT]
+
+
+async def test_an_image_with_an_emptied_signature_is_as_one_without() -> None:
+    output = _gemini_output(_SIGNED_IMAGE, types.Part(text="Done."))
+    assert isinstance(output.message.content, list)
+    [signature, _, _] = output.message.content
+    assert isinstance(signature, ContentReasoning)
+    signature.reasoning = ""
+    [image, _] = (await google_content(MagicMock(), output.message)).parts or []
+    assert image.thought_signature == _PLACEHOLDER
+    response = gemini_response_from_output(output, "model", from_gemini=True)
+    assert response["candidates"][0]["content"]["parts"] == [{"text": "Done."}]
+
+
+async def test_a_signature_that_names_no_media_signs_nothing() -> None:
+    signature = ContentReasoning(
+        reasoning="c2ln", redacted=True, internal={"gemini_media_signature": None}
+    )
+    message = ChatMessageAssistant(content=[signature, ContentText(text="hi")])
+    parts = (await google_content(MagicMock(), message)).parts
+    assert parts == [types.Part(text="hi")]
 
 
 async def test_a_removed_texts_signature_does_not_sign_an_added_image() -> None:
