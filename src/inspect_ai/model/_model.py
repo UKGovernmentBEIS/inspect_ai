@@ -3480,6 +3480,12 @@ def get_model(
     model_cache_key: str = ""  # for mypy below
     if model.startswith("mockllm/"):
         memoize = False
+    # the key is the same for any two functions, so models with different token
+    # providers would share an entry
+    if model.startswith("openai/azure/") and callable(
+        model_args.get("azure_ad_token_provider")
+    ):
+        memoize = False
     if memoize:
         model_cache_key = (
             model
