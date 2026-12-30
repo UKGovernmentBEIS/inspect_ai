@@ -2479,6 +2479,14 @@ async def content(
                     # server side tool use
                     if isinstance(content, ContentToolUse):
                         parts_to_append = parts_from_server_tool_use(content)
+                        if (
+                            signatures_in_place
+                            and isinstance(content.internal, dict)
+                            and "gemini_parts" in content.internal
+                        ):
+                            # its saved parts have their own signatures, so one
+                            # before it is of text that a filter removed
+                            working_reasoning_block = None
 
                     # an empty text that carries a signature (as Gemini sends
                     # one) is replayed as it came, not as placeholder text

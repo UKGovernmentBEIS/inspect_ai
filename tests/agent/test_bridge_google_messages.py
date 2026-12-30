@@ -2957,16 +2957,43 @@ async def test_only_a_texts_signature_moves_past_an_image(
     assert (await google_content(MagicMock(), message)).parts == turn
 
 
-async def test_a_replaced_captions_signature_does_not_sign_code() -> None:
-    code = _CODE.model_copy(update={"thought_signature": b"code"})
-    message = _gemini_output(_SIGNED_IMAGE, _SIGNED_TEXT, code, _CODE_RESULT).message
+_GEMINI_IMAGE_SEARCH = [part.model_copy(deep=True) for part in _GEMINI_SEARCH]
+for _part in _GEMINI_IMAGE_SEARCH:
+    for _side in (_part.tool_call, _part.tool_response):
+        if _side is not None:
+            _side.tool_type = types.ToolType.GOOGLE_SEARCH_IMAGE
+
+
+@pytest.mark.parametrize("replaced", [True, False])
+@pytest.mark.parametrize("before", [[], [_SIGNED_IMAGE]], ids=["", "image"])
+@pytest.mark.parametrize("reader", ["provider", "import", "bridge", "reply"])
+@pytest.mark.parametrize(
+    "tool",
+    [
+        _GEMINI_SEARCH,
+        _GEMINI_IMAGE_SEARCH,
+        [_CODE, _CODE_RESULT],
+        [_CODE.model_copy(update={"thought_signature": None}), _CODE_RESULT],
+    ],
+    ids=["search", "image search", "code", "unsigned code"],
+)
+async def test_a_replaced_captions_signature_does_not_sign_a_server_tool(
+    tool: list[types.Part], reader: str, before: list[types.Part], replaced: bool
+) -> None:
+    turn = [*before, _SIGNED_TEXT, *tool]
+    output = _gemini_output(*turn)
+    message = output.message if reader == "reply" else await _read_turn(reader, *turn)
     assert isinstance(message.content, list)
     index = next(i for i, c in enumerate(message.content) if isinstance(c, ContentText))
     data = base64.b64encode(b"other").decode()
-    message.content[index] = ContentImage(image=f"data:image/png;base64,{data}")
-    added = types.Part(inline_data=_OTHER_PNG, thought_signature=_PLACEHOLDER)
-    parts = (await google_content(MagicMock(), message)).parts
-    assert parts == [_SIGNED_IMAGE, added, code, _CODE_RESULT]
+    image = ContentImage(image=f"data:image/png;base64,{data}")
+    message.content[index : index + 1] = [image] if replaced else []
+    if reader == "reply":
+        response = gemini_response_from_output(output, "model", from_gemini=True)
+        parts = await _echoed_to_gemini(response["candidates"][0]["content"])
+    else:
+        parts = (await google_content(MagicMock(), message)).parts or []
+    assert [part for part in parts if part.inline_data is None] == tool
 
 
 @pytest.mark.parametrize("edit", [{"reasoning": ""}, {"redacted": False}])
