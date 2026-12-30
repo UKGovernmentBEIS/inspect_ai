@@ -199,7 +199,7 @@ As described above, the `react()` agent uses a special `submit()` tool internall
 
 2.  An explicit `submit()` tool call to signal completion enables the implementation of multiple [attempts](#attempts), which is often a good way to model the underlying domain (e.g. a engineer can attempt to fix a bug multiple times with tests providing feedback on success or failure).
 
-When `submit()` is called, its answer is added to `state.output.completion` for scoring. By default, the submit tool call and result are removed from `state.messages` when the agent finishes, so custom scorers should use the output completion rather than look for the tool call. Pass `submit=AgentSubmit(keep_in_messages=True)` to retain them in the message history.
+When `submit()` is called, its answer is added to `state.output.completion` for scoring. By default, the submit tool call and result are removed from `state.messages` when the agent finishes, so custom scorers should use the output completion rather than look for the tool call. Pass `submit=AgentSubmit(keep_in_messages=True)` to retain them in the message history. If the agent is used with `handoff()` and the handoff passes tool results through unchanged (for example `output_filter=None`), leave `keep_in_messages` off so that the parent agent doesn't take the child's submission for its own and stop early.
 
 That said, the `submit()` tool might not be appropriate for every domain or agent. You can disable the use of the submit tool with:
 
