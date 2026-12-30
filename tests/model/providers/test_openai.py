@@ -10,6 +10,7 @@ import openai
 import pytest
 from click.testing import CliRunner
 from openai import DefaultAsyncHttpxClient
+from pydantic import BaseModel
 from test_helpers.output_cache import check_output_cache_round_trip
 from test_helpers.utils import (
     skip_if_no_openai,
@@ -3150,14 +3151,27 @@ class _DataclassTokenProvider:
         return self.value
 
 
+class _PydanticTokenProvider(BaseModel):
+    value: str
+
+    def __call__(self) -> str:
+        return self.value
+
+
+@pytest.mark.parametrize(
+    "provider_type", [_DataclassTokenProvider, _PydanticTokenProvider]
+)
 @pytest.mark.parametrize("log_format", ["eval", "json"])
 def test_azure_ad_token_provider_is_not_written_to_logs(
-    azure_requests: _AzureRequests, tmp_path: Path, log_format: Literal["eval", "json"]
+    azure_requests: _AzureRequests,
+    tmp_path: Path,
+    log_format: Literal["eval", "json"],
+    provider_type: type[_DataclassTokenProvider] | type[_PydanticTokenProvider],
 ) -> None:
     """A provider with fields is logged as `None`, as a plain function is."""
     model = get_model(
         "openai/azure/gpt-4o",
-        azure_ad_token_provider=_DataclassTokenProvider("my-token"),
+        azure_ad_token_provider=provider_type(value="my-token"),
     )
     log = eval(
         _hello_task(),
