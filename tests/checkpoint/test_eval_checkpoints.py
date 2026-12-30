@@ -1308,6 +1308,38 @@ async def test_loaded_log_with_an_escaped_name_resumes_under_an_override(
     assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="'\\' is a separator on Windows")
+async def test_log_name_holding_a_backslash_resumes_its_own_checkpoints(
+    tmp_path: Path,
+) -> None:
+    """A POSIX log whose name holds a backslash resumes from its own checkpoints.
+
+    Under a ``file://`` override, the decoded name stays one name, so a
+    retry does not restore another log's state from ``b.checkpoints``.
+    """
+    log_dir = str(tmp_path / "logs")
+    ck = tmp_path / "ck"
+    attempts_file = tmp_path / "attempts.txt"
+    (log,) = await eval_async(
+        _checkpoint_store_task(str(attempts_file), ["s"], ["s"], ck.as_uri()),
+        model="mockllm/model",
+        log_dir=log_dir,
+    )
+    assert log.status == "error"
+    written = Path(log.location)
+    renamed = written.rename(written.with_name("a\\b.eval"))
+    (ck / f"{written.stem}.checkpoints").rename(ck / "a\\b.checkpoints")
+    (ck / "b.checkpoints").mkdir()
+    loaded = await read_eval_log_async(str(renamed))
+    loaded.location = renamed.as_uri()
+    assert loaded.location.endswith("a%5Cb.eval")
+
+    (retried,) = await eval_retry_async(loaded, log_dir=log_dir)
+    assert retried.status == "success"
+    assert _attempt_lines(attempts_file, "s") == ["s initial None", "s resume stored-s"]
+    assert list((ck / "b.checkpoints").iterdir()) == []
+
+
 async def test_returned_json_log_in_an_escaped_file_uri_dir_resumes(
     tmp_path: Path,
 ) -> None:

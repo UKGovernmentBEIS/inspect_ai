@@ -8,6 +8,8 @@ rendering of a pending requeue, and an end-to-end requeue through a live
 eval.
 """
 
+import json
+import os
 from typing import Any, Literal, cast
 
 import anyio
@@ -660,6 +662,26 @@ async def test_requeue_refused_checkpoint_path_is_rejected(
     assert result["ok"] is False
     assert "cannot be requeued" in result["error"] and str(error) in result["error"]
     assert handle.accepts == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file names are bytes")
+async def test_requeue_refusal_escapes_undecodable_path_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refused path holding undecodable bytes gives a rejection JSON can encode."""
+    _patch_active_samples(monkeypatch, [])
+    path = os.fsdecode(b"/x/s\xfe__1")
+    _register_requeueable(
+        prior=_errored_sample(),
+        handle=_FakeRequeueHandle(
+            checkpoint=UnsafePathError(f"Refusing to use {path}: it is a link.")
+        ),
+    )
+
+    result = await requeue_sample("e1", "s1", 1)
+    assert result is not None and result["ok"] is False
+    assert "/x/s\\udcfe__1" in result["error"]
+    json.dumps(result, ensure_ascii=False).encode("utf-8")
 
 
 class _BackendError(Exception):

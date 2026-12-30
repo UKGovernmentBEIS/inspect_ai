@@ -239,7 +239,11 @@ async def requeue_sample(
     try:
         resume = await handle.checkpoint_available(prior.id, epoch)
     except UnsafePathError as ex:
-        return _reject(f"sample {prior.id} (epoch {epoch}) cannot be requeued: {ex}")
+        # a POSIX path can hold undecodable bytes; escape them for JSON
+        reason = str(ex).encode("utf-8", errors="backslashreplace").decode("utf-8")
+        return _reject(
+            f"sample {prior.id} (epoch {epoch}) cannot be requeued: {reason}"
+        )
     retries = len(prior.error_retries or [])
     detail: RequeueAccepted = {
         "ok": True,

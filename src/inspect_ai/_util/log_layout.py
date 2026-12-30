@@ -112,10 +112,12 @@ def log_basename(log_location: str) -> str:
     copy share; the host-local staging dir derives from that
     destination, so they share staging too.
     """
-    base = merged_log_name(log_location)
-    if base.endswith(_RECOVERED_SUFFIX):
-        base = base[: -len(_RECOVERED_SUFFIX)]
-    return base
+    return _log_name_base(basename(log_location))
+
+
+def _log_name_base(name: str) -> str:
+    """Strip the ``.eval`` and then the ``-recovered`` suffix from a log file name."""
+    return name.removesuffix(_LOG_SUFFIX).removesuffix(_RECOVERED_SUFFIX)
 
 
 _NAMED_FILESYSTEM = re.compile(r"[A-Za-z][A-Za-z0-9+.-]+:")
@@ -157,13 +159,16 @@ def eval_checkpoints_dir(
     if override_root:
         if log_location.startswith("file://") and override_root.startswith("file://"):
             # decoded to the filesystem's bytes on every Python version, so
-            # distinct undecodable names (%FE, %FF) stay distinct
-            name = unquote(
-                basename(log_location),
-                encoding=sys.getfilesystemencoding(),
-                errors=sys.getfilesystemencodeerrors(),
+            # distinct undecodable names (%FE, %FF) stay distinct; split with
+            # the native rules, so a POSIX name holding a backslash stays whole
+            base = os.path.basename(
+                unquote(
+                    basename(log_location),
+                    encoding=sys.getfilesystemencoding(),
+                    errors=sys.getfilesystemencodeerrors(),
+                )
             )
-            name = f"{log_basename(name)}.checkpoints"
+            name = f"{_log_name_base(base)}.checkpoints"
         path = f"{local_path(parent)}/{name}"
     else:
         path = local_path(path)
