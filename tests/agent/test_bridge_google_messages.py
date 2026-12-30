@@ -1826,12 +1826,37 @@ async def test_reasoning_history_removes_a_readable_thought_that_anchors_a_call(
     assert first.function_call
 
 
-async def test_an_image_keeps_its_signature_if_a_filter_adds_a_call() -> None:
-    message = _gemini_output(_SIGNED_IMAGE).message
-    message.tool_calls = [ToolCall(id="added", function="bash", arguments={})]
-    image, call = (await google_content(MagicMock(), message)).parts or []
+@pytest.mark.parametrize("reader", ["provider", "import", "bridge"])
+@pytest.mark.parametrize("clear", ["all", "none", "last", "edit"])
+@pytest.mark.parametrize(
+    "turn",
+    [
+        [_SIGNED_IMAGE],
+        [_SIGNED_IMAGE, types.Part(text="Hi", thought_signature=b"text")],
+        [types.Part(text="Hi", thought_signature=b"text"), _SIGNED_IMAGE],
+    ],
+    ids=["image", "image, caption", "caption, image"],
+)
+async def test_calls_a_filter_adds_beside_a_signed_image_borrow_no_signature(
+    turn: list[types.Part],
+    clear: Literal["all", "none", "last", "edit"],
+    reader: str,
+) -> None:
+    """Gemini rejects a turn whose first call is unsigned."""
+    message = await _read_turn(reader, *turn)
+    assert isinstance(message.content, list)
+    message.content = [c for c in message.content if not isinstance(c, ContentText)]
+    message.tool_calls = [
+        ToolCall(id=id, function="check", arguments={}) for id in ("added", "also")
+    ]
+    message = await _with_old_reasoning_cleared(message, clear)
+    image, *calls = (await google_content(MagicMock(), message)).parts or []
     assert image == _SIGNED_IMAGE
-    assert call.function_call and call.thought_signature is None
+    assert [(c.function_call and c.function_call.id) for c in calls] == [
+        "added",
+        "also",
+    ]
+    assert [c.thought_signature for c in calls] == [_PLACEHOLDER, None]
 
 
 @pytest.mark.parametrize("supported", [True, False])
@@ -2695,12 +2720,7 @@ def test_a_signed_image_is_not_sent_if_a_filter_removes_its_signature() -> None:
 async def test_a_signature_goes_with_the_image_a_request_filter_removes(
     rest: list[types.Part], clear: Literal["all", "none", "last", "edit"], reader: str
 ) -> None:
-    from inspect_ai.model import (
-        CompactionEdit,
-        GenerateConfig,
-        get_model,
-        messages_from_google,
-    )
+    from inspect_ai.model import messages_from_google
 
     turn = types.Content(role="model", parts=[_SIGNED_IMAGE, *rest])
     [older] = (
@@ -2710,20 +2730,10 @@ async def test_a_signature_goes_with_the_image_a_request_filter_removes(
             [turn.model_dump(mode="json", exclude_none=True)], None
         )
     )
+    assert isinstance(older, ChatMessageAssistant)
     assert isinstance(older.content, list)
     del older.content[1]  # the signed image
-    user = ChatMessageUser(content="Go.")
-    newer = ChatMessageAssistant(content=[ContentReasoning(reasoning="hmm")])
-    messages: list[ChatMessage] = [user, older, user, newer, user]
-    model = get_model(_GEMINI, api_key="unused", memoize=False)
-    if clear == "edit":
-        strategy = CompactionEdit(keep_thinking_turns=1)
-        messages = list((await strategy.compact(model, messages, []))[0])
-    else:
-        config = GenerateConfig(reasoning_history=clear)
-        messages = (await model._prepare_input(messages, [], None, config)).input
-    replayed = messages[1]
-    assert isinstance(replayed, ChatMessageAssistant)
+    replayed = await _with_old_reasoning_cleared(older, clear)
     if clear != "all":
         rest = [p.model_copy(update={"thought_signature": None}) for p in rest]
     assert (await google_content(MagicMock(), replayed)).parts == rest
@@ -2923,6 +2933,31 @@ _PLOT = types.Part(inline_data=_PNG)
 _IMAGE_A = types.Part(inline_data=_PNG, thought_signature=b"A")
 _IMAGE_B = types.Part(inline_data=_PNG, thought_signature=b"B")
 _IMAGE_C = types.Part(inline_data=_OTHER_PNG, thought_signature=b"C")
+
+
+async def _with_old_reasoning_cleared(
+    older: ChatMessageAssistant, clear: Literal["all", "none", "last", "edit"]
+) -> ChatMessageAssistant:
+    """The turn as Gemini gets it when a newer one has reasoning."""
+    from inspect_ai.model import CompactionEdit, GenerateConfig, get_model
+
+    user = ChatMessageUser(content="Go.")
+    newer = ChatMessageAssistant(content=[ContentReasoning(reasoning="hmm")])
+    results: list[ChatMessage] = [
+        ChatMessageTool(content="ok", tool_call_id=call.id, function=call.function)
+        for call in older.tool_calls or []
+    ]
+    messages: list[ChatMessage] = [user, older, *results, user, newer, user]
+    model = get_model(_GEMINI, api_key="unused", memoize=False)
+    if clear == "edit":
+        strategy = CompactionEdit(keep_thinking_turns=1)
+        messages = list((await strategy.compact(model, messages, []))[0])
+    else:
+        config = GenerateConfig(reasoning_history=clear)
+        messages = (await model._prepare_input(messages, [], None, config)).input
+    replayed = messages[1]
+    assert isinstance(replayed, ChatMessageAssistant)
+    return replayed
 
 
 async def _read_turn(reader: str, *parts: types.Part) -> ChatMessageAssistant:

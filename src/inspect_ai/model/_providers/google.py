@@ -2406,6 +2406,9 @@ async def content(
                     "Reasoning block must have a reasoning signature to set thought_signature."
                 )
 
+        signed_media = isinstance(message.content, list) and any(
+            map(is_media_signature, message.content)
+        )
         if isinstance(message.content, str):
             content_parts.append(Part(text=message.content or NO_CONTENT))
         else:
@@ -2416,7 +2419,6 @@ async def content(
                 gemini_anchor_call_id(c) is not None or is_media_signature(c)
                 for c in message.content
             )
-            signed_media = any(map(is_media_signature, message.content))
             for content in place_signatures(message.content):
                 if isinstance(content, ContentReasoning):
                     if emulate_reasoning:
@@ -2554,7 +2556,12 @@ async def content(
             #
             # If a working_reasoning_block is in flight (visible thought-text
             # consolidation), its signature goes on the first call; the rest
-            # stay unsigned, as Gemini sends parallel calls.
+            # stay unsigned, as Gemini sends parallel calls. In a turn with signed
+            # media, that signature is of a text a filter removed, and the call is
+            # one it added. Gemini rejects the turn if its first call is unsigned.
+            needs_placeholder = signed_media and not any(
+                part.function_call for part in content_parts
+            )
             for tool_call in message.tool_calls:
                 if id(tool_call) in emitted_tool_calls:
                     continue
@@ -2562,7 +2569,11 @@ async def content(
                 part = part_from_tool_call(tool_call)
 
                 # handle reasoning block if available
-                if working_reasoning_block is not None:
+                if signed_media:
+                    if needs_placeholder:
+                        part.thought_signature = _PLACEHOLDER_SIGNATURE
+                        needs_placeholder = False
+                elif working_reasoning_block is not None:
                     apply_reasoning_signature(part, working_reasoning_block)
                     working_reasoning_block = None
 
