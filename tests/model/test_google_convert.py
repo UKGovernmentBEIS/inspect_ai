@@ -45,6 +45,7 @@ from inspect_ai.agent._bridge.google_api_impl import (
 from inspect_ai.agent._bridge.util import _check_provider_owned_content
 from inspect_ai.model import (
     CompactionEdit,
+    _google_parts,
     get_model,
     messages_from_google,
     model_output_from_google,
@@ -58,9 +59,11 @@ from inspect_ai.model._chat_message import (
 )
 from inspect_ai.model._compaction.edit import TOOL_RESULT_REMOVED
 from inspect_ai.model._google_parts import (
+    InlineMediaPart,
     ServerToolCallPart,
     ServerToolResponsePart,
     parts_to_inspect_content,
+    place_signatures,
 )
 from inspect_ai.model._model_output import ChatCompletionChoice, ModelOutput
 from inspect_ai.model._providers.google import (
@@ -1385,6 +1388,48 @@ def test_pairing_searches_that_share_an_id_is_linear() -> None:
     small, large = work(16), work(128)
     assert small > 0
     # linear is 8x; scanning the responses for each call is 64x
+    assert large <= 12 * small, (small, large)
+
+
+@pytest.mark.parametrize("identical", [False, True])
+@pytest.mark.parametrize("unsigned", [0, 1])
+def test_placing_the_signatures_of_many_images_is_linear(
+    unsigned: int, identical: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bridge places a client's signatures on the event loop all samples share."""
+    comparisons = 0
+
+    class CountedHash(str):
+        def __eq__(self, other: object) -> bool:
+            nonlocal comparisons
+            comparisons += 1
+            return super().__eq__(other)
+
+        __hash__ = str.__hash__
+
+    media_hash = _google_parts._media_hash
+    monkeypatch.setattr(
+        _google_parts, "_media_hash", lambda media: CountedHash(media_hash(media))
+    )
+
+    def work(n: int) -> int:
+        nonlocal comparisons
+        parts = [
+            InlineMediaPart(
+                data=b"0" if identical else b"%d" % i,
+                mime_type="image/png",
+                thought_signature=b"%d" % i if i >= unsigned else None,
+            )
+            for i in range(n)
+        ]
+        content = parts_to_inspect_content(parts).content
+        comparisons = 0
+        assert place_signatures(content) == content
+        return comparisons
+
+    small, large = work(16), work(128)
+    assert small > 0
+    # linear is 8x; comparing each image with each signature is 64x
     assert large <= 12 * small, (small, large)
 
 

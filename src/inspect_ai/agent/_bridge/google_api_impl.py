@@ -1368,13 +1368,17 @@ def gemini_response_from_output(
                 if text_part["text"] or "thoughtSignature" in text_part:
                     parts.append(text_part)
             case ContentReasoning():
-                ids = [tc.id for tc in calls]
                 call_id = gemini_anchor_call_id(c)
+                call_index = (
+                    next((i for i, tc in enumerate(calls) if tc.id == call_id), None)
+                    if call_id is not None
+                    else None
+                )
                 following = contents[i + 1] if i + 1 < len(contents) else None
-                if call_id in ids:
+                if call_index is not None:
                     # the call goes where the model made it, after any that a
                     # filter put before it
-                    append_calls(ids.index(call_id) + 1)
+                    append_calls(call_index + 1)
                 elif not c.redacted or not c.reasoning or call_id is not None:
                     pass
                 elif is_media_signature(c) or (

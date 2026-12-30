@@ -2357,10 +2357,10 @@ async def content(
         if (derived := gemini_anchors_with_functions(message)) is not None:
             message = message.model_copy(update={"content": derived})
         content_parts: list[Part] = []
-        # by object, as calls can share an id: an anchor takes the next call
-        # under its id, and one naming an id several calls or anchors share
+        # the calls not sent yet. Calls can share an id: an anchor takes the next
+        # call under its id, and one naming an id several calls or anchors share
         # gives it no signature, as the signatures can't be told apart by call
-        emitted_tool_calls: set[int] = set()
+        tool_calls = list(message.tool_calls or [])
         shared_ids = gemini_shared_call_ids(message)
         sent_calls = gemini_computer_calls(message)
 
@@ -2437,14 +2437,13 @@ async def content(
                                 else None
                             )
                             if isinstance(function_call_id, str):
-                                tool_call = next(
+                                call_index, tool_call = next(
                                     (
-                                        tool_call
-                                        for tool_call in message.tool_calls or []
+                                        (i, tool_call)
+                                        for i, tool_call in enumerate(tool_calls)
                                         if tool_call.id == function_call_id
-                                        and id(tool_call) not in emitted_tool_calls
                                     ),
-                                    None,
+                                    (0, None),
                                 )
                                 # an anchor's signature and position are its
                                 # call's: with no call to its function under
@@ -2466,10 +2465,13 @@ async def content(
                                 # "Tool type of function_call part does not
                                 # match with tool call context").
                                 content_parts.append(part)
-                                emitted_tool_calls.add(id(tool_call))
+                                del tool_calls[call_index]
                                 working_reasoning_block = None
                                 continue
-                            working_reasoning_block = content
+                            # a filter can empty a signature, which leaves none
+                            working_reasoning_block = (
+                                content if content.reasoning else None
+                            )
                         else:
                             # unencrypted reasoning (for older models or debugging)
                             content_parts.append(
@@ -2545,7 +2547,7 @@ async def content(
             _sign_text_before_signed_image(content_parts)
 
         # Now handle tool calls
-        if message.tool_calls is not None:
+        if tool_calls:
             # New captures anchor every function_call by id in the content list,
             # so this loop is a fallback path for tool_calls that did NOT get
             # an anchor — typically legacy eval logs from before
@@ -2555,10 +2557,7 @@ async def content(
             # If a working_reasoning_block is in flight (visible thought-text
             # consolidation), its signature goes on the first call; the rest
             # stay unsigned, as Gemini sends parallel calls.
-            for tool_call in message.tool_calls:
-                if id(tool_call) in emitted_tool_calls:
-                    continue
-
+            for tool_call in tool_calls:
                 part = part_from_tool_call(tool_call)
 
                 # handle reasoning block if available

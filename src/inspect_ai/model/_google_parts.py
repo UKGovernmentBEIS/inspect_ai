@@ -10,6 +10,7 @@ google-genai is an optional dependency, so it is not imported at module level.
 
 import base64
 import json
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
@@ -373,14 +374,20 @@ def place_signatures(turn: Sequence[Content]) -> list[Content]:
         for i, c in enumerate(turn)
         if signatures and is_final_media(c)
     }
+    identical: dict[str, list[int]] = defaultdict(list)
+    for i, media_hash in media.items():
+        identical[media_hash].append(i)
+    signs: dict[str | None, list[int]] = defaultdict(list)
+    for i, signed_hash in signed.items():
+        signs[signed_hash].append(i)
     signature_of: dict[int, int] = {}
-    for media_hash in set(media.values()):
-        same = [i for i in media if media[i] == media_hash]
-        signs = [i for i in signed if signed[i] == media_hash]
-        if len(same) == len(signs):
-            signature_of.update(zip(same, signs))
+    for media_hash, same in identical.items():
+        if len(same) == len(signs[media_hash]):
+            signature_of.update(zip(same, signs[media_hash]))
         else:
-            signature_of.update({i: i - 1 for i in same if i - 1 in signs})
+            signature_of.update(
+                {i: i - 1 for i in same if signed.get(i - 1) == media_hash}
+            )
     placed: list[Content] = []
     for i, content in enumerate(turn):
         if i in signature_of:
@@ -409,13 +416,14 @@ def place_signatures(turn: Sequence[Content]) -> list[Content]:
     return placed
 
 
-def _signed_hash(signature: Content) -> object:
+def _signed_hash(signature: Content) -> str | None:
     """The hash of the media that the signature names, or None if it isn't one now."""
     assert isinstance(signature, ContentReasoning)
     assert isinstance(signature.internal, dict)
     if not signature.reasoning or not signature.redacted:
         return None
-    return signature.internal[_MEDIA_SIGNATURE_KEY]
+    signed = signature.internal[_MEDIA_SIGNATURE_KEY]
+    return signed if isinstance(signed, str) else None
 
 
 def _media_hash(media: Content) -> str:

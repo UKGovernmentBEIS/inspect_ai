@@ -2185,16 +2185,21 @@ async def test_audio_gemini_sent_unsigned_stays_unsigned() -> None:
     assert audio.thought_signature is None
 
 
-async def test_an_image_from_an_old_log_keeps_its_signature() -> None:
+@pytest.mark.parametrize(
+    "signature,sent", [("c2ln", b"sig"), ("", b"skip_thought_signature_validator")]
+)
+async def test_an_image_from_an_old_log_keeps_its_signature(
+    signature: str, sent: bytes
+) -> None:
     message = ChatMessageAssistant(
         content=[
-            ContentReasoning(reasoning="c2ln", redacted=True),
+            ContentReasoning(reasoning=signature, redacted=True),
             ContentImage(image="data:image/png;base64,AAAA"),
             ContentText(text="Drawn."),
         ]
     )
     [image, text] = (await google_content(MagicMock(), message)).parts or []
-    assert image.thought_signature == b"sig"
+    assert image.inline_data and image.thought_signature == sent
     assert text == types.Part(text="Drawn.")
 
 
@@ -2254,6 +2259,27 @@ async def test_media_only_gemini_takes_is_not_validated_for_others(
         await model.compact(imported, [])
     [[message]] = received
     assert message.text == "Hi"
+
+
+@pytest.mark.parametrize("use", ["generate", "count_tokens"])
+@pytest.mark.parametrize("mime_type", ["image/png", "audio/wav", "application/pdf"])
+async def test_gemini_rejects_a_signed_file_reference_before_a_request(
+    mime_type: str, use: str
+) -> None:
+    from inspect_ai.model import get_model, messages_from_google
+    from inspect_ai.util import UnresolvedMediaError
+
+    file = types.FileData(mime_type=mime_type, file_uri="gs://bucket/a")
+    part = types.Part(file_data=file, thought_signature=b"image")
+    imported = await messages_from_google(
+        [types.Content(role="model", parts=[part, types.Part(text="Hi")])]
+    )
+    model = get_model(_GEMINI, api_key="unused", memoize=False)
+    with pytest.raises(UnresolvedMediaError, match="materialize_media"):
+        if use == "generate":
+            await model.generate(imported)
+        else:
+            await model.count_tokens(imported)
 
 
 _THOUGHT = types.Part(text="Drawing.", thought=True)
@@ -2942,6 +2968,44 @@ async def test_an_image_that_replaces_an_unsigned_one_has_the_placeholder(
     else:
         parts = (await google_content(MagicMock(), message)).parts or []
     assert parts == [*turn[:2], *replaced, *turn[3:]]
+
+
+@pytest.mark.parametrize("reader", ["replay", "reply"])
+async def test_placing_many_calls_beside_an_image_is_linear(reader: str) -> None:
+    """The bridge places calls on the event loop all samples share."""
+    reads = 0
+
+    class CountedCall(ToolCall):
+        def __getattribute__(self, name: str) -> Any:
+            nonlocal reads
+            reads += name == "id"
+            return super().__getattribute__(name)
+
+    async def work(n: int) -> int:
+        nonlocal reads
+        calls = [_call_with_id(signed=True) for _ in range(n)]
+        for i, call in enumerate(calls):
+            assert call.function_call
+            call.function_call.id = f"call-{i}"
+        output = _gemini_output(_SIGNED_IMAGE, *calls)
+        output.message.tool_calls = [
+            CountedCall(id=call.id, function=call.function, arguments=call.arguments)
+            for call in output.message.tool_calls or []
+        ]
+        reads = 0
+        if reader == "reply":
+            response = gemini_response_from_output(output, "model", from_gemini=True)
+            replied = response["candidates"][0]["content"]["parts"]
+            assert sum("functionCall" in part for part in replied) == n
+        else:
+            parts = (await google_content(MagicMock(), output.message)).parts
+            assert parts == [_SIGNED_IMAGE, *calls]
+        return reads
+
+    small, large = await work(16), await work(128)
+    assert small > 0
+    # linear is 8x; looking through the calls already placed is 64x
+    assert large <= 12 * small, (small, large)
 
 
 @pytest.mark.parametrize(
