@@ -2667,6 +2667,159 @@ def test_standalone_viewer_roundtrips_literal_special_chars_in_log_dir(
         assert sub_traversal_resp.status_code == 403
 
 
+@pytest.mark.parametrize("sub_name", ["a%20b", "a#b", "sub/a%20b"])
+def test_standalone_viewer_serves_literal_special_char_subfolder_flow_and_eval_set(
+    tmp_path: Path, sub_name: str
+) -> None:
+    from inspect_ai._view.network import resolve_viewer_network_policy
+
+    logs = tmp_path / "logs"
+    outside = tmp_path / "outside"
+    sub = logs / sub_name
+    spaced = logs / "my logs"
+    sub.mkdir(parents=True)
+    spaced.mkdir(parents=True)
+    outside.mkdir()
+
+    (sub / "flow.yaml").write_text(f"name: {sub_name}")
+    (sub / "eval-set.json").write_text(
+        json.dumps({"eval_set_id": f"set-{sub_name}", "tasks": []})
+    )
+    (spaced / "flow.yaml").write_text("name: spaced")
+    (spaced / "eval-set.json").write_text(
+        json.dumps({"eval_set_id": "set-spaced", "tasks": []})
+    )
+    (outside / "flow.yaml").write_text("name: outside-secret")
+    (outside / "eval-set.json").write_text(
+        json.dumps({"eval_set_id": "outside-secret", "tasks": []})
+    )
+
+    app = fastapi_server.standalone_view_app(
+        log_dir=str(logs),
+        network_policy=resolve_viewer_network_policy(bind_host="127.0.0.1", port=7575),
+    )
+    with fastapi.testclient.TestClient(app, base_url="http://127.0.0.1:7575") as client:
+        issued_uri = client.get("/api/logs").json()["log_dir_uri"]
+        assert issued_uri is not None
+
+        # Viewer sends dir via URLSearchParams (single-encoded on the wire), so
+        # FastAPI receives the literal subfolder name (e.g. "a%20b").
+        for params in ({"dir": sub_name}, {"log_dir": issued_uri, "dir": sub_name}):
+            flow_resp = client.get("/api/flow", params=params)
+            assert flow_resp.status_code == 200
+            assert flow_resp.text == f"name: {sub_name}"
+
+            eval_set_resp = client.get("/api/eval-set", params=params)
+            assert eval_set_resp.status_code == 200
+            assert eval_set_resp.json()["eval_set_id"] == f"set-{sub_name}"
+
+        # Space-named subfolder still works whether sent decoded or percent-encoded.
+        for resp in (
+            client.get("/api/flow?dir=my%20logs"),
+            client.get("/api/flow", params={"dir": "my logs"}),
+            client.get("/api/flow", params={"dir": "my%20logs"}),
+        ):
+            assert resp.status_code == 200
+            assert resp.text == "name: spaced"
+
+        for resp in (
+            client.get("/api/eval-set?dir=my%20logs"),
+            client.get("/api/eval-set", params={"dir": "my logs"}),
+            client.get("/api/eval-set", params={"dir": "my%20logs"}),
+        ):
+            assert resp.status_code == 200
+            assert resp.json()["eval_set_id"] == "set-spaced"
+
+        # Encoded traversal via dir must still be decoded and rejected 403.
+        for bad_dir in (
+            "%2e%2e",
+            "%2e%2e/outside",
+            "%2e%2e%2foutside",
+            f"{sub_name}/%2e%2e/%2e%2e/outside",
+        ):
+            for endpoint in ("/api/flow", "/api/eval-set"):
+                resp = client.get(
+                    endpoint, params={"log_dir": issued_uri, "dir": bad_dir}
+                )
+                assert resp.status_code == 403, (endpoint, bad_dir)
+                assert "outside-secret" not in resp.text
+
+
+def test_standalone_viewer_disambiguates_literal_vs_spaced_subfolder(
+    tmp_path: Path,
+) -> None:
+    from inspect_ai._view.network import resolve_viewer_network_policy
+
+    logs = tmp_path / "logs"
+    literal_dir = logs / "a%20b"
+    spaced_dir = logs / "a b"
+    empty_literal_dir = logs / "c%20d"
+    spaced_sibling = logs / "c d"
+    for d in (literal_dir, spaced_dir, empty_literal_dir, spaced_sibling):
+        d.mkdir(parents=True)
+
+    (literal_dir / "flow.yaml").write_text("name: literal")
+    (literal_dir / "eval-set.json").write_text(
+        json.dumps({"eval_set_id": "set-literal", "tasks": []})
+    )
+    (spaced_dir / "flow.yaml").write_text("name: spaced")
+    (spaced_dir / "eval-set.json").write_text(
+        json.dumps({"eval_set_id": "set-spaced", "tasks": []})
+    )
+    (spaced_sibling / "flow.yaml").write_text("name: spaced-c")
+    (spaced_sibling / "eval-set.json").write_text(
+        json.dumps({"eval_set_id": "set-spaced-c", "tasks": []})
+    )
+
+    app = fastapi_server.standalone_view_app(
+        log_dir=str(logs),
+        network_policy=resolve_viewer_network_policy(bind_host="127.0.0.1", port=7575),
+    )
+    with fastapi.testclient.TestClient(app, base_url="http://127.0.0.1:7575") as client:
+        # Both exist: literal dir=a%20b serves a%20b, decoded dir=a b serves "a b".
+        assert client.get("/api/flow", params={"dir": "a%20b"}).text == "name: literal"
+        assert (
+            client.get("/api/eval-set", params={"dir": "a%20b"}).json()["eval_set_id"]
+            == "set-literal"
+        )
+        assert client.get("/api/flow", params={"dir": "a b"}).text == "name: spaced"
+        assert client.get("/api/flow?dir=a%20b").text == "name: spaced"
+        assert (
+            client.get("/api/eval-set", params={"dir": "a b"}).json()["eval_set_id"]
+            == "set-spaced"
+        )
+
+        # Literal c%20d exists without flow/eval-set: must not fall back to "c d".
+        assert client.get("/api/flow", params={"dir": "c%20d"}).status_code == 404
+        assert client.get("/api/eval-set", params={"dir": "c%20d"}).json() is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks need privileges on Windows")
+def test_standalone_viewer_rejects_symlink_in_literal_percent_subfolder(
+    tmp_path: Path,
+) -> None:
+    from inspect_ai._view.network import resolve_viewer_network_policy
+
+    logs = tmp_path / "logs"
+    outside = tmp_path / "outside"
+    literal_dir = logs / "a%20b"
+    literal_dir.mkdir(parents=True)
+    outside.mkdir()
+    (outside / "secret.txt").write_text("outside-secret")
+    (literal_dir / "flow.yaml").symlink_to(outside / "secret.txt")
+    (literal_dir / "eval-set.json").symlink_to(outside / "secret.txt")
+
+    app = fastapi_server.standalone_view_app(
+        log_dir=str(logs),
+        network_policy=resolve_viewer_network_policy(bind_host="127.0.0.1", port=7575),
+    )
+    with fastapi.testclient.TestClient(app, base_url="http://127.0.0.1:7575") as client:
+        for endpoint in ("/api/flow", "/api/eval-set"):
+            resp = client.get(endpoint, params={"dir": "a%20b"})
+            assert resp.status_code == 403, endpoint
+            assert "outside-secret" not in resp.text
+
+
 def test_fastapi_only_dir_access_policy_accepts_listed_file_uri(
     tmp_path: Path,
 ) -> None:
