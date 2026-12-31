@@ -53,4 +53,19 @@ MISSING: list[Missing] = [
     *_missing("grok", "content_filter", "streamed"),
 ]
 
-DOES_NOT_APPLY: list[DoesNotApply] = []
+DOES_NOT_APPLY: list[DoesNotApply] = [
+    DoesNotApply(
+        adapter,
+        "schema_enforcement_failed",
+        None,
+        "only Anthropic's Messages API has this stop reason",
+    )
+    for adapter in (
+        "openai",
+        "openai-api",
+        "openai-responses",
+        "google",
+        "bedrock",
+        "grok",
+    )
+]
