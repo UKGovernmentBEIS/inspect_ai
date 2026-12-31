@@ -2,7 +2,7 @@ import asyncio
 import base64
 import hashlib
 import json
-import time
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, NamedTuple
@@ -4578,19 +4578,38 @@ async def test_google_oauth_concurrent_refresh_single_flight() -> None:
 @pytest.mark.anyio
 async def test_google_oauth_refresh_cancellable() -> None:
     """A cancelled waiter must not be shielded until the refresh thread finishes."""
+    started = threading.Event()
+    release = threading.Event()
 
-    class _SlowCreds(_FakeCreds):
+    class _BlockedCreds(_FakeCreds):
         def refresh(self, request: Any) -> None:
-            time.sleep(2)
+            started.set()
+            # The timeout only bounds how long a shielding regression hangs.
+            release.wait(timeout=60)
             super().refresh(request)
 
-    creds = _SlowCreds(valid=False)
+    creds = _BlockedCreds(valid=False)
     api = _adc_api(creds)
-    start = time.monotonic()
-    with pytest.raises(TimeoutError):
-        with anyio.fail_after(0.1):
-            await api._ensure_oauth_token()
-    assert time.monotonic() - start < 1.0
+    returned = False
+
+    async def ensure_token() -> None:
+        nonlocal returned
+        await api._ensure_oauth_token()
+        returned = True
+
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(ensure_token)
+            assert await anyio.to_thread.run_sync(
+                started.wait, 60, abandon_on_cancel=True
+            ), "refresh did not start"
+            tg.cancel_scope.cancel()
+        # The refresh cannot finish until `release` is set, so a waiter that
+        # got here was not shielded until the refresh thread finished.
+        assert not returned
+        assert creds.refresh_calls == 0
+    finally:
+        release.set()
 
 
 @pytest.mark.anyio
@@ -5457,6 +5476,11 @@ async def test_google_generate_forwards_extra_body_and_preserves_headers(
 ) -> None:
     """`GenerateConfig.extra_body` reaches direct, streamed, and Vertex requests."""
     import httpx
+
+    from inspect_ai._util._async import current_async_backend
+
+    if model_name.startswith("vertex/") and current_async_backend() == "trio":
+        pytest.skip("Google Vertex AI is not supported with the trio async backend.")
 
     captured: list[tuple[dict[str, str], dict[str, Any]]] = []
 

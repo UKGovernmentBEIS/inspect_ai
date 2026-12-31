@@ -31,6 +31,8 @@ MODEL_INFO_LOOKUP_API_KEY = "__model_info_lookup__"
 
 # Custom model registry (populated by set_model_info)
 _custom_models: dict[str, ModelInfo] = {}
+# set_model_cost copies catalog fields, but does not explicitly set a window.
+_cost_only_models: set[str] = set()
 
 # Cached model info database
 _model_info_cache: dict[str, ModelInfo] | None = None
@@ -299,6 +301,10 @@ def get_model_info(model: str | Model) -> ModelInfo | None:
     provider SDKs to be installed. It only falls back to full provider
     instantiation if direct lookup fails.
 
+    Pass a Model instance to include a context window discovered from its
+    server. String lookups do not identify an endpoint. Closing the provider
+    or refreshing credentials invalidates its discovered window.
+
     Args:
         model: Model name or Model instance. Standard Inspect model strings
             are supported (e.g., "together/meta-llama/Llama-3.1-8B-Instruct").
@@ -339,6 +345,14 @@ def _get_model_info(
     from inspect_ai.model._model import Model
 
     identifier = str(model) if isinstance(model, Model) else model
+    # An endpoint's limit and a lazy adapter's original name cannot be
+    # recovered from the shared name cache.
+    if isinstance(model, Model) and (
+        model.api._served_context_window is not None
+        or model.api.qualified_model_name not in (None, identifier)
+    ):
+        return _resolve_model_info(model, resolve_provider=resolve_provider)
+
     cache_key = (identifier, resolve_provider)
     if cache_key in _result_cache:
         return _result_cache[cache_key]
@@ -368,11 +382,33 @@ def _resolve_model_info(
         # route prefix in canonical_name() (together, hf-inference-providers,
         # custom routed providers), so check both, preferring the more specific
         # full string. The database is keyed by canonical name only.
-        for name in (str(model), canonical):
-            if name in _custom_models:
-                return _custom_models[name]
+        window = model.api._served_context_window
+        info: ModelInfo | None = None
+        for name in (model.api.qualified_model_name, str(model), canonical):
+            if name is None or name not in _custom_models:
+                continue
+            custom = _custom_models[name]
+            if info is None:
+                info = custom
+            if window is None:
+                return info
+            # A price or family override should not hide a less specific
+            # registration that explicitly sets the input budget.
+            if custom.input_tokens is not None and name not in _cost_only_models:
+                if custom is info:
+                    return custom
+                fields = info.model_dump()
+                fields["context_length"] = custom.context_length
+                return ModelInfo(_input_tokens=custom.input_tokens, **fields)
 
-        return _lookup_in_db(canonical, db)
+        if info is None:
+            info = _lookup_in_db(canonical, db)
+        if window is not None:
+            # Keep catalog metadata but drop its private input_tokens override.
+            fields = info.model_dump() if info else {}
+            fields["context_length"] = window
+            return ModelInfo(**fields)
+        return info
 
     # For string model names, try direct lookup first (no SDK required)
     # The database includes aliases for common model name formats
@@ -413,8 +449,15 @@ def get_model_input_tokens(model: Model) -> int | None:
     # explicit registration means the caller knows the real window). Check the
     # custom registry under both the model string and canonical name, since
     # set_model_info() may be keyed by either.
-    explicit = _custom_models.get(str(model)) or _custom_models.get(
-        model.canonical_name()
+    if model.api._served_context_window is not None:
+        served = _get_model_info_direct(model)
+        if served is not None:
+            return served.input_tokens
+
+    explicit = (
+        _custom_models.get(model.api.qualified_model_name or str(model))
+        or _custom_models.get(str(model))
+        or _custom_models.get(model.canonical_name())
     )
     if explicit is not None and explicit.input_tokens is not None:
         return explicit.input_tokens
@@ -482,6 +525,7 @@ def set_model_info(model: str, info: ModelInfo) -> None:
         )
         ```
     """
+    _cost_only_models.discard(model)
     _custom_models[model] = info
     _result_cache.clear()
 
@@ -499,6 +543,8 @@ def set_model_cost(model: str, cost: ModelCost) -> None:
     info = get_model_info(model)
     if info is None:
         raise ValueError(f"Model '{model}' not found.")
+    if model not in _custom_models:
+        _cost_only_models.add(model)
     _custom_models[model] = info.model_copy(update={"cost": cost})
     _result_cache.clear()
 
@@ -515,5 +561,6 @@ def clear_model_info_cache() -> None:
     the latter via model_copy), so re-reading it yields the same data at a cost
     of ~0.2s per call — which an autouse fixture pays once per test.
     """
+    _cost_only_models.clear()
     _custom_models.clear()
     _result_cache.clear()

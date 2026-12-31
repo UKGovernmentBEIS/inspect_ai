@@ -143,7 +143,7 @@ The scoring tab shows additional details including the full input and full model
 
 ### Metadata
 
-The metadata tab shows additional data made available by solvers, tools, an scorers (in this case the `web_search()` tool records which URLs it visited to retrieve additional context):
+The metadata tab shows additional data made available by solvers, tools, and scorers (in this case the `web_search()` tool records which URLs it visited to retrieve additional context):
 
 ![](images/inspect-view-metadata.png){.border .lightbox fig-alt="The Inspect log viewer showing a sample expanded, with details on the metadata recorded by the web search tool during the evaluation (specifically, the URLs queried by the web search tool for the sample)."}
 

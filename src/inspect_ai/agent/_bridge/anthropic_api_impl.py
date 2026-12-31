@@ -49,7 +49,11 @@ from inspect_ai.model._internal import (
 )
 from inspect_ai.model._message_ids import shown_text
 from inspect_ai.model._model import Model, ModelName
-from inspect_ai.model._model_output import ModelUsage, StopReason
+from inspect_ai.model._model_output import (
+    ChatCompletionChoice,
+    ModelUsage,
+    schema_enforcement_failed,
+)
 from inspect_ai.model._providers._anthropic_citations import to_inspect_citation
 from inspect_ai.model._providers.anthropic import (
     _WEB_SEARCH_TOOL_TYPES,
@@ -227,7 +231,7 @@ async def inspect_anthropic_api_request_impl(
         content=await assistant_message_blocks(output.message, beta=beta),
         model=output.model,
         role="assistant",
-        stop_reason=anthropic_stop_reason(output.stop_reason),
+        stop_reason=anthropic_stop_reason(output.choices[0]),
         type="message",
         usage=anthropic_usage(output.usage or ModelUsage(), beta=beta),
     )
@@ -744,7 +748,9 @@ def content_block_to_contents(
             if isinstance(c, str):
                 return [ContentText(text=c)]
             else:
-                return content_block_to_contents(list(c)[0])
+                return [
+                    content for item in c for content in content_block_to_contents(item)
+                ]
         else:
             raise RuntimeError(f"Unsupported document source type: {source['type']}")
     else:
@@ -760,8 +766,10 @@ def base_64_data(data: str | IO[bytes] | PathLike[str]) -> str:
         raise RuntimeError(f"Unsupported image content type: {data}")
 
 
-def anthropic_stop_reason(stop_reason: StopReason) -> AnthropicStopReason:
-    match stop_reason:
+def anthropic_stop_reason(choice: ChatCompletionChoice) -> AnthropicStopReason:
+    if schema_enforcement_failed(choice):
+        return "schema_enforcement_failed"
+    match choice.stop_reason:
         case "stop":
             return "end_turn"
         case "max_tokens":

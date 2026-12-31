@@ -8,7 +8,8 @@ Covers:
   produce a `budget_tokens` / `thinking_budget` via the fixed-table translation.
 - Clamp tests: Groq/Ollama/SageMaker/SambaNova/Together should map extended
   effort values (`minimal`/`xhigh`/`max`) down to the `low`/`medium`/`high` tier;
-  Perplexity's Agent API takes every effort value as given.
+  Ollama passes `none` through (turns thinking off); Perplexity's Agent API
+  takes every effort value as given.
 - Fireworks is model-conditional (superset schema): `minimal`->`low` on all
   models; `none` is dropped and `xhigh`/`max` clamped to `high` only for gpt-oss and
   MiniMax M2 (which reject them), while other models (deepseek/glm/kimi and MiniMax
@@ -520,12 +521,12 @@ def test_ollama_clamps_extended_effort_values(effort, expected):
     assert params["extra_body"]["reasoning"] == {"effort": expected}
 
 
-def test_ollama_effort_none_omitted():
+def test_ollama_effort_none_sent():
     from inspect_ai.model._providers.ollama import OllamaAPI
 
     api = OllamaAPI(model_name="qwen3:8b")
     params = api.completion_params(GenerateConfig(reasoning_effort="none"), tools=False)
-    assert "extra_body" not in params or "reasoning" not in params.get("extra_body", {})
+    assert params["extra_body"]["reasoning"] == {"effort": "none"}
 
 
 @pytest.mark.parametrize(

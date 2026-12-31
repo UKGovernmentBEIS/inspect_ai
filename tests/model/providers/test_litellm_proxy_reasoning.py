@@ -1029,9 +1029,11 @@ LIVE_PROVIDERS = [
 
 
 LIVE_GEMINI_EFFORT_ONLY = [
-    # thinking-only, and a Flash that rejects minimal thinking
+    # thinking-only, a Flash that rejects minimal thinking, and a model that
+    # takes xhigh
     ("gemini-2.5-pro", "gemini/gemini-2.5-pro"),
     ("gemini-3.8-flash", "gemini/gemini-3.8-flash"),
+    ("gemini-4-hydrogen", "gemini/gemini-4-hydrogen"),
 ]
 """Gemini models served only for the reasoning effort test."""
 
@@ -1251,6 +1253,9 @@ LIVE_GEMINI_EFFORT_MODELS = [p.name for p in LIVE_PROVIDERS if p.family == "gemi
 LIVE_GEMINI_EFFORT_SENT: dict[tuple[str, str], dict[str, Any] | None] = {
     ("gemini-3.8-flash", "minimal"): {"thinkingLevel": "low"},
     ("gemini-3.8-flash", "max"): {"thinkingLevel": "high"},
+    ("gemini-4-hydrogen", "high"): {"thinkingLevel": "high"},
+    ("gemini-4-hydrogen", "xhigh"): {"thinkingLevel": "xhigh"},
+    ("gemini-4-hydrogen", "max"): {"thinkingLevel": "xhigh"},
     ("gemini-3.1-pro", "minimal"): {"thinkingLevel": "low"},
     ("gemini-3.1-pro", "none"): None,
     ("gemini-2.5-pro", "none"): None,

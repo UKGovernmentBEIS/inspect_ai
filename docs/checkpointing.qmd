@@ -62,14 +62,14 @@ Note that the above example assumes that you are using a checkpointing-aware age
 
 ### Recovery
 
-If a crash occurs during an evaluation that was configured for checkpointing, recovery occurs when the sample is retried. For both `eval_set()` and `eval_retry()` this occurs automatically:
+If a crash occurs during an evaluation that was configured for checkpointing, recovery occurs when the sample is retried. If you turned checkpointing on with `--checkpoint` (or the `checkpoint` argument), pass it again when you retry, because it isn't recorded in the log. Without it, incomplete samples start again from the beginning:
 
 ``` bash
 inspect eval-set arc.py ctf.py --checkpoint # CRASH!
 inspect eval-set arc.py ctf.py --checkpoint # recover
 
-inspect eval arc.py --checkpoint             # CRASH!
-inspect eval-retry logs/<log-file-name>.eval # recover
+inspect eval arc.py --checkpoint                          # CRASH!
+inspect eval-retry logs/<log-file-name>.eval --checkpoint # recover
 ```
 
 Sample-level retries with `retry_on_error` also restore the latest committed checkpoint. If no checkpoint has been committed, the sample restarts from the beginning.

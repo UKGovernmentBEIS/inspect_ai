@@ -210,7 +210,7 @@ def basic_agent(
                     if state.output.message.tool_calls:
                         # execute tool functions
                         tool_results, _ = await execute_tools(
-                            [state.output.message],
+                            state.messages,
                             state.tools,
                             max_output=max_tool_output,
                         )

@@ -526,12 +526,15 @@ This replay needs a log from Inspect 0.3.277 or later, which marks the model cal
 You can execute subtasks in parallel using the `collect()` function. For example, to run 3 `web_search()` coroutines in parallel:
 
 ``` python
+from inspect_ai.tool import web_search
 from inspect_ai.util import collect
 
-results = collect(
-  web_search(keywords="solar power"),
-  web_search(keywords="wind power"),
-  web_search(keywords="hydro power"),
+search = web_search("tavily")
+
+results = await collect(
+  search(query="solar power"),
+  search(query="wind power"),
+  search(query="hydro power"),
 )
 ```
 

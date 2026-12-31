@@ -212,6 +212,7 @@ from .._generate_config import GenerateConfig, normalized_batch_config
 from .._model import CompactionNotApplied, ModelAPI, RetryDecision
 from .._model_call import ModelCall, as_error_response
 from .._model_output import (
+    SCHEMA_ENFORCEMENT_FAILED,
     ChatCompletionChoice,
     ModelFallback,
     ModelOutput,
@@ -221,6 +222,7 @@ from .._model_output import (
     StopDetails,
     StopReason,
     collect_stop_details,
+    schema_enforcement_failed,
     sum_usage,
     usage_input_tokens,
 )
@@ -1616,6 +1618,14 @@ class AnthropicAPI(ModelAPI):
             head_content = _content_list(head_model_output.message.content)
             tail_content = _content_list(tail_model_output.message.content)
             tail_model_output.message.content = head_content + tail_content
+
+            # client tool call positions on the tail were recorded against
+            # tail_content alone; shift them past the prepended head_content
+            if head_content and tail_model_output.message.tool_calls:
+                positions = assistant_internal().client_tool_call_positions
+                for tool_call in tail_model_output.message.tool_calls:
+                    if tool_call.id in positions:
+                        positions[tool_call.id] += len(head_content)
 
             # server tool spans were recorded under the head and tail message
             # ids -- the merged content above lives on the tail message so
@@ -4693,6 +4703,9 @@ async def model_output_from_message(
             input_context_tokens=accounting.input_context_tokens,
             fallback=accounting.fallback,
             metadata=metadata,
+            error=choice.stop_details.explanation
+            if choice.stop_details and schema_enforcement_failed(choice)
+            else None,
             response_id=message.id,
         ),
         pause_turn,
@@ -5705,7 +5718,7 @@ def _warn_refusal_without_fallback(
 
 # The HTTP status Anthropic sends with each error type on the Messages API. Batch
 # results classify some of these types differently (`_anthropic_batch.py`): a batch
-# result carries no HTTP response, so it borrows each SDK subclass's own status
+# result carries no HTTP response, so Inspect supplies the status
 # (a billing error becomes a 403 PermissionDeniedError there). These are the wire
 # statuses, and the sandbox proxy's inverse table must invert exactly this one.
 _ANTHROPIC_ERROR_TYPE_STATUS = {
@@ -6052,12 +6065,21 @@ def message_stop_reason(message: Message) -> tuple[StopReason, bool]:
 
 
 def message_stop_details(message: Message) -> StopDetails | None:
-    """Extract refusal detail from an Anthropic `Message.stop_details` (Opus 4.7+).
+    """Detail for a schema enforcement failure or a refusal.
+
+    A schema enforcement failure (models after Claude 5.5) is identified by its
+    stop reason. Refusal detail comes from `Message.stop_details` (Opus 4.7+).
 
     Anthropic reports a single named category (`cyber`/`bio`/`reasoning_extraction`);
     it is mirrored into `categories` so callers can read the list uniformly across
     providers.
     """
+    if message.stop_reason == SCHEMA_ENFORCEMENT_FAILED:
+        return StopDetails(
+            type=SCHEMA_ENFORCEMENT_FAILED,
+            explanation="The response does not match the requested schema and "
+            "should be discarded.",
+        )
     details = getattr(message, "stop_details", None)
     if details is None:
         return None
