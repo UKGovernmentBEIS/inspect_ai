@@ -35,6 +35,7 @@ from unittest.mock import patch
 import anyio
 import pytest
 import zstandard
+from test_helpers.checkpoint import resume_checkpoint
 from test_helpers.local_shell_sandbox import (
     LocalShellSandbox,
     linux_like_path,
@@ -75,7 +76,6 @@ from inspect_ai.util._checkpoint._snapshot.types import (
     SandboxSnapshotSession,
     SnapshotContext,
 )
-from inspect_ai.util._checkpoint.checkpointer import ResumeCheckpoint
 from inspect_ai.util._checkpoint.hydrate import _hydrate_sandbox
 from inspect_ai.util._checkpoint.sandbox_paths import SandboxBackupPaths
 from inspect_ai.util._sandbox import _privileged as privileged
@@ -1067,7 +1067,7 @@ async def test_hydrate_removes_image_symlinks_before_the_strategy_stages_under_t
                 ctx,
                 paths,
             ),
-            resume=ResumeCheckpoint(attempt="resume"),
+            resume=resume_checkpoint("resume", checkpoint),
             committed_checkpoints=[checkpoint],
             action="test",
         )

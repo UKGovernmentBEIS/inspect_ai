@@ -75,6 +75,8 @@ from ._layout.host_context import (
     STORE,
 )
 from ._layout.sample_checkpoints_dir import (
+    checkpoint_digest,
+    checkpoint_file_bytes,
     scan_latest_committed_id,
     write_checkpoint_file,
 )
@@ -89,7 +91,7 @@ from .checkpointer import (
     ResumeCheckpoint,
 )
 from .config import ResolvedCheckpointConfig
-from .hydrate import HydrationResult, hydrate
+from .hydrate import HydrationResult, hydrate, store_record_writer
 
 logger = getLogger(__name__)
 
@@ -487,6 +489,11 @@ class _EnteredCheckpointer:
             async with self._checkpoint_lock:
                 await self._fire_once(trigger, metadata=metadata, final=final)
         except Exception as err:
+            # a failed tamper-evident store write is not a tolerated
+            # checkpoint failure: the sample stops now
+            store_writer = store_record_writer()
+            if store_writer is not None and store_writer.failed:
+                raise
             self._consecutive_failures += 1
             self._record_fire_failure(trigger, err)
             max_failures = self._config.max_consecutive_failures
@@ -618,6 +625,16 @@ class _EnteredCheckpointer:
                     sandboxes=sandbox_infos,
                 )
 
+                # the tamper-evident record comes before the commit, so no
+                # committed checkpoint lacks one
+                store_writer = store_record_writer()
+                if store_writer is not None:
+                    await store_writer.checkpoint(
+                        checkpoint.checkpoint_id,
+                        checkpoint_digest(checkpoint_file_bytes(checkpoint)),
+                        checkpoint.host.snapshot_id,
+                    )
+
                 await write_checkpoint_file(
                     sample_checkpoints_dir=self._sample_root,
                     checkpoint=checkpoint,
@@ -640,6 +657,10 @@ class _EnteredCheckpointer:
                 # events.json. On resume, hydrate synthesizes the trailing
                 # event from the latest checkpoint file (working.md §8a).
                 transcript()._event(CheckpointEvent.from_details(checkpoint))
+                if store_writer is not None:
+                    await store_writer.committed(
+                        checkpoint.checkpoint_id, checkpoint.host.snapshot_id
+                    )
 
             finally:
                 # Reopen even if checkpointing fails after closing the prior

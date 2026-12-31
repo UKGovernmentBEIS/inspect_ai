@@ -24,16 +24,21 @@ from inspect_ai.log._recorders.buffer.database import SampleBufferDatabase
 from inspect_ai.log._recorders.buffer.types import BufferRows
 from inspect_ai.scorer._metric import SampleScore
 
+from ._lineage import CheckpointLineage, ResumeProblem
 from ._records import (
+    CHECKPOINT,
     CLOSING,
     RESCORES,
+    RESUME,
     START,
+    CheckpointRecord,
     EvalClosingRecord,
     RescoreClosingRecord,
     RescoreMarker,
     RescoreRef,
     RescoreSampleRecord,
     RescoreStartRecord,
+    ResumeRecord,
     SampleAttemptRef,
     SampleClosingRecord,
     SampleRecord,
@@ -52,6 +57,15 @@ if TYPE_CHECKING:
     from inspect_ai.tool._mcp._tools_bridge import BridgedToolsSpec
 
 
+_RESUME_PROBLEMS: dict[ResumeProblem, str] = {
+    "mismatch": "no checkpoint this run wrote or restored has its digest "
+    "(the checkpoint was changed)",
+    "rollback": "a later checkpoint this run committed was passed over "
+    "(an older checkpoint was restored)",
+    "unknown": "its checkpoints cannot be checked",
+}
+
+
 def _body(record: BaseModel) -> bytes:
     return to_json_safe(record, indent=None)
 
@@ -59,10 +73,18 @@ def _body(record: BaseModel) -> bytes:
 class EvalRecordWriter:
     """One eval's writes. Holds the eval's nonce, which exists only in memory."""
 
-    def __init__(self, store: TamperEvidentStore, eval_id: str, nonce: str) -> None:
+    def __init__(
+        self,
+        store: TamperEvidentStore,
+        eval_id: str,
+        nonce: str,
+        lineage: CheckpointLineage | None = None,
+    ) -> None:
         self.store = store
         self.eval_id = eval_id
         self.nonce = nonce
+        self.lineage = lineage or CheckpointLineage()
+        """The checkpoints this eval's ``TaskLogger`` wrote or restored."""
         self._attempts: list[SampleAttemptRef] = []
 
     @classmethod
@@ -71,12 +93,14 @@ class EvalRecordWriter:
         store: TamperEvidentStore,
         eval_id: str,
         prior_eval_id: str | None = None,
+        lineage: CheckpointLineage | None = None,
     ) -> "EvalRecordWriter":
         """Write the start record and check the store's settings.
 
         ``prior_eval_id`` is the eval a retry reuses samples from.
+        ``lineage`` is the ``TaskLogger``'s, kept across its task retries.
         """
-        writer = cls(store, eval_id, secrets.token_hex(32))
+        writer = cls(store, eval_id, secrets.token_hex(32), lineage)
         await put_start_and_check(
             store,
             f"{eval_id}/{START}",
@@ -152,6 +176,7 @@ class SampleRecordWriter:
         # rows from an earlier attempt (removed on retry) are not this one's
         self._marks = buffer_db.sample_row_marks(ref.sample_id, ref.epoch)
         self._seq = 0
+        self._checkpoints = 0
         # puts not yet confirmed, by sequence number
         self._unconfirmed: dict[int, anyio.Event] = {}
         self._failure: Exception | None = None
@@ -217,13 +242,22 @@ class SampleRecordWriter:
             rows=rows,
         )
         try:
-            # shielded: a cancel already pending would otherwise stop the put
-            # before it starts, after its sequence number was taken, and the
-            # cancelled sample could not then write its closing record
+            await self._put_kept(str(seq), record)
+        finally:
+            self._unconfirmed.pop(seq).set()
+
+    async def _put_kept(self, last: str, record: BaseModel) -> None:
+        """Put one of the attempt's records; a failure is kept, so the eval stops.
+
+        Shielded: a cancel already pending would otherwise stop the put
+        before it starts, after its key was taken, and the cancelled sample
+        could not then write its closing record.
+        """
+        try:
             with anyio.CancelScope(shield=True):
                 await put(
                     self._eval.store,
-                    self._ref.key(self._eval.eval_id, str(seq)),
+                    self._ref.key(self._eval.eval_id, last),
                     _body(record),
                 )
         except BaseException as ex:
@@ -231,8 +265,79 @@ class SampleRecordWriter:
                 f"An earlier write to the tamper-evident store failed for this sample: {ex}"
             )
             raise
-        finally:
-            self._unconfirmed.pop(seq).set()
+
+    @property
+    def _sample(self) -> str:
+        return sample_key_part(self._ref.sample_id, self._ref.epoch)
+
+    async def checkpoint(
+        self, checkpoint_id: int, digest: str, host_snapshot_id: str
+    ) -> None:
+        """Record a checkpoint before its commit, and wait for the store.
+
+        Raises:
+           TamperEvidentStoreError: The write failed (or an earlier one did).
+        """
+        self._raise_if_failed()
+        self._checkpoints += 1
+        await self._put_kept(
+            f"{CHECKPOINT}-{self._checkpoints}",
+            CheckpointRecord(
+                eval_id=self._eval.eval_id,
+                nonce=self._eval.nonce,
+                sample=self._ref,
+                number=self._checkpoints,
+                checkpoint_id=checkpoint_id,
+                digest=digest,
+                host_snapshot_id=host_snapshot_id,
+            ),
+        )
+        self._eval.lineage.written(
+            self._sample, checkpoint_id, digest, host_snapshot_id
+        )
+
+    async def committed(self, checkpoint_id: int, host_snapshot_id: str) -> None:
+        """Store the events since the last write, with the commit's ``CheckpointEvent``.
+
+        That stored event confirms the commit for the checker. Call it right
+        after the commit, so the window in which a rollback past this
+        checkpoint goes unreported ends with this write.
+        """
+        self._eval.lineage.committed(self._sample, checkpoint_id, host_snapshot_id)
+        await self.write()
+
+    async def resume(self, checkpoint_id: int, digest: str) -> None:
+        """Record the checkpoint a resume restores, before anything is restored.
+
+        A sample this eval's ``TaskLogger`` wrote or restored is checked
+        against those checkpoints first (``CheckpointLineage``). A checkpoint
+        that fails stays out of the lineage, so each retry stops again.
+
+        Raises:
+           TamperEvidentStoreError: The checkpoint fails the check (kept as a
+              failed write: the sample is not retried, and the eval stops),
+              or the write failed.
+        """
+        self._raise_if_failed()
+        problem = self._eval.lineage.check(self._sample, checkpoint_id, digest)
+        await self._put_kept(
+            RESUME,
+            ResumeRecord(
+                eval_id=self._eval.eval_id,
+                nonce=self._eval.nonce,
+                sample=self._ref,
+                checkpoint_id=checkpoint_id,
+                digest=digest,
+            ),
+        )
+        if problem is not None:
+            self._failure = self._failure or TamperEvidentStoreError(
+                f"Refused to resume sample {self._ref.sample_id} epoch "
+                f"{self._ref.epoch} from checkpoint {checkpoint_id}: "
+                f"{_RESUME_PROBLEMS[problem]}."
+            )
+            raise self._failure
+        self._eval.lineage.restored(self._sample, checkpoint_id, digest)
 
     async def close(self, scores: dict[str, SampleScore]) -> None:
         """Write the last rows and the closing record.

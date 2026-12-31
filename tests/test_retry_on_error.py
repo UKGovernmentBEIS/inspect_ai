@@ -4,6 +4,7 @@ from typing import Sequence
 
 import anyio
 import pytest
+from test_helpers.checkpoint import resume_checkpoint
 from test_helpers.utils import failing_solver_deterministic, skip_if_github_action
 
 from inspect_ai import Task, eval, eval_async
@@ -475,7 +476,7 @@ async def test_retry_with_committed_checkpoint_keeps_destination(
     async def fake_resolve(
         eval_dir: str | None, sample_id: int | str, epoch: int
     ) -> ResumeCheckpoint:
-        return ResumeCheckpoint(attempt="resume")
+        return resume_checkpoint("resume")
 
     monkeypatch.setattr(
         "inspect_ai._eval.task.run.delete_sample_checkpoints_dir", fake_delete

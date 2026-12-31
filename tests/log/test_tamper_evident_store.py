@@ -8,11 +8,13 @@ tampering tests change a clean run's .eval file or store, then run the
 design/tamper-evident-logs-findings.md.
 """
 
+import hashlib
 import json
 import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -24,7 +26,7 @@ from dataclasses import replace
 from functools import partial, reduce
 from pathlib import Path
 from typing import Any, ClassVar, Literal, NamedTuple
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import anyio
 import pytest
@@ -74,6 +76,7 @@ from inspect_ai._eval.score import (
 from inspect_ai._eval.task.log import TaskLogger
 from inspect_ai._util.content import ContentReasoning, ContentText
 from inspect_ai._util.error import PrerequisiteError
+from inspect_ai._util.file import local_path
 from inspect_ai._util.hash import mm3_hash
 from inspect_ai._util.registry import _registry
 from inspect_ai._view.common import delete_log
@@ -115,16 +118,21 @@ from inspect_ai.log._recorders.buffer.types import (
     BufferRows,
 )
 from inspect_ai.log._recorders.eval import EvalRecorder
+from inspect_ai.log._tamper_evident._lineage import LineageEntry, check_resume
 from inspect_ai.log._tamper_evident._records import (
+    CHECKPOINT,
     CLOSING,
     RESCORE_MARKER_SOURCE,
     RESCORES,
+    RESUME,
     START,
     STORE_VERSION,
+    CheckpointRecord,
     EvalClosingRecord,
     RescoreMarker,
     RescoreSampleRecord,
     RescoreStartRecord,
+    ResumeRecord,
     SampleAttemptRef,
     SampleClosingRecord,
     SampleRecord,
@@ -191,7 +199,15 @@ from inspect_ai.solver import (
     use_tools,
 )
 from inspect_ai.tool import Tool, ToolCall, ToolChoice, ToolInfo, bash, tool
-from inspect_ai.util import sandbox
+from inspect_ai.util import CheckpointConfig, checkpointer, sandbox
+from inspect_ai.util._checkpoint._layout import (
+    eval_checkpoints_dir,
+    sample_checkpoints_dir,
+)
+from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
+    sample_dir_name,
+    write_checkpoint_file,
+)
 
 # ---------------------------------------------------------------- fixtures
 
@@ -609,6 +625,58 @@ def eval_set_retry_setup(store: MotoStore, log_dir: Path, failures: Path) -> boo
     return success
 
 
+def checkpoint_retry_on_error_setup(
+    store: MotoStore, log_dir: Path, failures: Path
+) -> bool:
+    failures.write_text(json.dumps({"s0": 1}))
+    return _eval_one(
+        store,
+        log_dir,
+        retried_task(str(failures), checkpoints=2),
+        max_samples=2,
+        retry_on_error=1,
+    )
+
+
+def checkpoint_eval_retry_setup(
+    store: MotoStore, log_dir: Path, failures: Path
+) -> bool:
+    log = retried_task_run(store, log_dir, failures, s0_failures=1, checkpoints=2)
+    retry = eval_retry(
+        log, log_dir=str(log_dir), display="none", tamper_evident_store=store.url
+    )[0]
+    return retry.status == "success"
+
+
+def checkpoint_task_retry_attempts_setup(
+    store: MotoStore, log_dir: Path, failures: Path
+) -> bool:
+    failures.write_text(json.dumps({"s0": 1}))
+    return _eval_one(
+        store,
+        log_dir,
+        retried_task(str(failures), checkpoints=2),
+        max_samples=2,
+        task_retry_attempts=1,
+    )
+
+
+def checkpoint_eval_set_retry_setup(
+    store: MotoStore, log_dir: Path, failures: Path
+) -> bool:
+    failures.write_text(json.dumps({"s0": 1}))
+    success, _ = eval_set(
+        retried_task(str(failures), checkpoints=2),
+        log_dir=str(log_dir),
+        model="mockllm/model",
+        display="none",
+        max_samples=2,
+        retry_attempts=1,
+        tamper_evident_store=store.url,
+    )
+    return success
+
+
 def rescore_setup(action: str) -> Setup:
     def run(store: MotoStore, log_dir: Path, failures: Path) -> bool:
         assert plain_setup(store, log_dir, failures)
@@ -717,6 +785,23 @@ SETUPS: list[tuple[str, Setup, list[Failure]]] = [
             ("eval_set_retry", eval_set_retry_setup),
         ]
     ),
+    (
+        "checkpoint_retry_on_error",
+        checkpoint_retry_on_error_setup,
+        [
+            sample_write(f"{CHECKPOINT}-1"),
+            sample_write(f"{CHECKPOINT}-2"),
+            sample_write(RESUME, attempt="2"),
+        ],
+    ),
+    *(
+        (name, setup, [sample_write(RESUME, eval=1)])
+        for name, setup in [
+            ("checkpoint_task_retry_attempts", checkpoint_task_retry_attempts_setup),
+            ("checkpoint_eval_retry", checkpoint_eval_retry_setup),
+            ("checkpoint_eval_set_retry", checkpoint_eval_set_retry_setup),
+        ]
+    ),
     *(
         (
             f"rescore_{action}",
@@ -741,16 +826,15 @@ _SLOW_SETUPS = {"bridge", "bridge_retry"}
 
 
 def _marks(name: str) -> list[Any]:
-    return (
-        [
+    """Docker for the bridge rows; the checkpoint rows run restic (downloaded on first use)."""
+    if name in _SLOW_SETUPS:
+        return [
             pytest.mark.slow,
             pytest.mark.skipif(
                 not is_docker_installed(), reason="Needs Docker installed."
             ),
         ]
-        if name in _SLOW_SETUPS
-        else []
-    )
+    return [pytest.mark.slow] if name.startswith("checkpoint_") else []
 
 
 class RetryCounts(NamedTuple):
@@ -768,6 +852,7 @@ RETRY_COUNTS = {
     # retry_cleanup (the default) deletes the failed eval's .eval file
     "eval_set_retry": RetryCounts("2 eval(s), 2 sample(s) compared", 1, True),
 }
+RETRY_COUNTS |= {f"checkpoint_{name}": counts for name, counts in RETRY_COUNTS.items()}
 
 
 HONEST = [
@@ -941,8 +1026,6 @@ def _store_versions(store: MotoStore) -> list[str]:
         ("log_format", {"log_format": "json"}, {}, None),
         ("log_samples", {"log_samples": False}, {}, None),
         ("log_realtime", {"log_realtime": False}, {}, None),
-        ("checkpoint", {"checkpoint": True}, {}, None),
-        ("checkpoint", {}, {"checkpoint": True}, None),
         ("sentinel", {"sentinel": SENTINEL}, {}, None),
         ("sentinel", {}, {"sentinel": SENTINEL}, None),
         ("sentinel_proxy", {"sentinel_proxy": "auto"}, {}, None),
@@ -955,8 +1038,6 @@ def _store_versions(store: MotoStore) -> list[str]:
         "log_format",
         "log_samples",
         "log_realtime",
-        "eval_checkpoint",
-        "task_checkpoint",
         "eval_sentinel",
         "task_sentinel",
         "sentinel_proxy",
@@ -1458,7 +1539,7 @@ def fail_attempts(failures: dict[str, int]) -> Solver:
 
 
 @solver
-def fail_attempts_in_file(path: str) -> Solver:
+def fail_attempts_in_file(path: str, checkpoints: int = 0) -> Solver:
     """As `fail_attempts`, with the counts in a JSON file.
 
     A count is by sample id, or by `<sample-id>.<epoch>` for one epoch.
@@ -1468,6 +1549,10 @@ def fail_attempts_in_file(path: str) -> Solver:
     An attempt fails only once s1 is logged in its epoch and each earlier one
     (the `failures` fixture's hook lists them in the file), so its error
     cannot cancel s1, whichever sample starts first.
+
+    With ``checkpoints``, each sample commits that many checkpoints (a
+    resume commits the rest) and fails inside the checkpointer, so a failed
+    attempt fires no final checkpoint.
     """
 
     def read() -> dict[str, Any]:
@@ -1475,6 +1560,18 @@ def fail_attempts_in_file(path: str) -> Solver:
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         state = await generate(state)
+        if not checkpoints:
+            await fail_if_counted(state)
+            return state
+        async with checkpointer() as cp:
+            turn = cp.track("turn", lambda: turn, 0)
+            while turn < checkpoints:
+                turn += 1
+                await cp.checkpoint()
+            await fail_if_counted(state)
+        return state
+
+    async def fail_if_counted(state: TaskState) -> None:
         failures = read()
         key = next(
             (
@@ -1493,20 +1590,20 @@ def fail_attempts_in_file(path: str) -> Solver:
             failures[key] -= 1
             Path(path).write_text(json.dumps(failures))
             raise RuntimeError("attempt fails")
-        return state
 
     return solve
 
 
 @task
-def retried_task(failures: str) -> Task:
+def retried_task(failures: str, checkpoints: int = 0) -> Task:
     return Task(
         dataset=[
             Sample(id="s1", input="hi", target="Default"),
             Sample(id="s0", input="hi", target="Default"),
         ],
-        solver=fail_attempts_in_file(failures),
+        solver=fail_attempts_in_file(failures, checkpoints),
         scorer=includes(),
+        checkpoint=True if checkpoints else None,
     )
 
 
@@ -1530,17 +1627,21 @@ def failures(tmp_path: Path) -> Iterator[Path]:
 
 
 def retried_task_run(
-    store: StoreUnderTest, log_dir: Path, failures: Path, s0_failures: int
+    store: StoreUnderTest | None,
+    log_dir: Path,
+    failures: Path,
+    s0_failures: int,
+    checkpoints: int = 0,
 ) -> EvalLog:
     """First eval of `retried_task`: s1 succeeds, then s0 fails and stops the eval."""
     failures.write_text(json.dumps({"s0": s0_failures}))
     log = eval(
-        retried_task(str(failures)),
+        retried_task(str(failures), checkpoints),
         model="mockllm/model",
         log_dir=str(log_dir),
         display="none",
         max_samples=2,
-        tamper_evident_store=store.url,
+        tamper_evident_store=None if store is None else store.url,
     )[0]
     assert log.status == "error"
     return log
@@ -4332,7 +4433,7 @@ def test_newer_record_version_is_finding(
     result = tamper_check_cli(clean_run.store, clean_run.log_dir)
     assert_fails_with(result, "unreadable_record")
     assert (
-        f"unreadable_record {key}: Record {key} has store format version 2"
+        f"unreadable_record {key}: Record {key} has store format version {STORE_VERSION + 1}"
         in result.output
     )
     assert "upgrade inspect_ai" in result.output
@@ -4518,7 +4619,10 @@ def test_unreadable_records_leave_other_evals_checked(
         f"{bad_id}/{START}",
     ], result.output
     assert f"Cannot parse record {bad_id}/{START}: " in result.output
-    assert f"Record {bad_id}/s0.1/1/1 has store format version 2" in result.output
+    assert (
+        f"Record {bad_id}/s0.1/1/1 has store format version {STORE_VERSION + 1}"
+        in result.output
+    )
     assert "2 eval(s), 1 sample(s) compared, 2 finding(s)." in result.output
 
     report = tamper_check(clean_run.store, clean_run.log_dir)
@@ -5348,7 +5452,10 @@ def enqueue_from_sample(added: Callable[[], Task], raised: list[Exception]) -> S
 
 @pytest.mark.parametrize("path", ["task_source", "enqueue_task", "run_start_hook"])
 def test_unsupported_added_task_refused(
-    evalhost_env: MotoStore, tmp_path: Path, path: str
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+    path: str,
 ) -> None:
     """A task added while the eval runs is refused as a seed task is.
 
@@ -5360,6 +5467,9 @@ def test_unsupported_added_task_refused(
     checked the same way; `test_unsupported_setup_refused` runs each for a
     seed task.
     """
+    request.getfixturevalue("fake_sentinel")
+    from sentinel.test_sentinel_human import h_ask
+
     runs: list[str] = []
 
     def added() -> Task:
@@ -5367,10 +5477,10 @@ def test_unsupported_added_task_refused(
             dataset=[Sample(id="a0", input="x", target="x")],
             solver=count_runs(runs),
             name="added",
-            checkpoint=True,
+            sentinel=[h_ask("tool_call", ["approve"], times=1)],
         )
 
-    message = "The tamper-evident store does not support this setup: checkpoint "
+    message = "The tamper-evident store does not support this setup: sentinel "
     run = partial(
         eval,
         model="mockllm/model",
@@ -5485,3 +5595,858 @@ def test_log_record_during_buffer_write_is_missing_from_store(
     assert injected[0].uuid and injected[0].uuid not in stored
     findings = tamper_check(evalhost_env, tmp_path).findings
     assert [f.kind for f in findings] == ["event_mismatch"], findings
+
+
+# ------------------------------------------------------------ checkpoints
+#
+# Host-only checkpoints with mockllm. Slow: the host snapshots run restic,
+# which `resolve_restic` downloads on first use.
+
+
+def _sample_dir(log: EvalLog, sample_id: str = "s0") -> Path:
+    return Path(
+        sample_checkpoints_dir(
+            eval_checkpoints_dir(local_path(log.location), None), sample_id, epoch=1
+        )
+    )
+
+
+def _checkpoint_files(sample_dir: Path) -> dict[int, bytes]:
+    """Each committed checkpoint file's bytes, by checkpoint id."""
+    return {
+        int(path.stem.removeprefix("ckpt-")): path.read_bytes()
+        for path in sorted(sample_dir.glob("ckpt-*.json"))
+    }
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _checkpoint_record(
+    store: StoreUnderTest, eval_id: str, number: int, attempt: int = 1
+) -> CheckpointRecord:
+    return CheckpointRecord.model_validate_json(
+        store.read(f"{eval_id}/s0.1/{attempt}/{CHECKPOINT}-{number}")
+    )
+
+
+def _resume_record(
+    store: StoreUnderTest, eval_id: str, attempt: int = 1
+) -> ResumeRecord:
+    return ResumeRecord.model_validate_json(
+        store.read(f"{eval_id}/s0.1/{attempt}/{RESUME}")
+    )
+
+
+def _kinds(report: TamperCheckReport) -> list[str]:
+    return sorted(f.kind for f in report.findings)
+
+
+CheckpointEdit = Literal["state", "field", "reformat", "delete"]
+
+
+def _edit_latest_checkpoint(sample_dir: Path, edit: CheckpointEdit) -> None:
+    """Change the latest committed checkpoint file as someone with the checkpoint dir could.
+
+    ``state``: name the previous checkpoint's host snapshot (genuine older
+    state). ``field``: change a field. ``reformat``: the same JSON in other
+    bytes. ``delete``: remove the file, so the previous one is the latest.
+    """
+    *_, previous, latest = sorted(sample_dir.glob("ckpt-*.json"))
+    data = json.loads(latest.read_bytes())
+    match edit:
+        case "state":
+            data["host"]["snapshot_id"] = json.loads(previous.read_bytes())["host"][
+                "snapshot_id"
+            ]
+            latest.write_text(json.dumps(data, indent=2))
+        case "field":
+            data["duration_ms"] += 1
+            latest.write_text(json.dumps(data, indent=2))
+        case "reformat":
+            latest.write_text(json.dumps(data))
+        case "delete":
+            latest.unlink()
+
+
+@solver
+def checkpoint_attempts(
+    checkpoints: int,
+    fail: Callable[[int, int], bool],
+    entered: list[tuple[int, int]],
+    before_failing: Callable[[], None] = lambda: None,
+) -> Solver:
+    """Commit checkpoints up to ``checkpoints``, failing where ``fail(attempt, turn)`` says.
+
+    ``fail`` is asked on entering the checkpointer (with the restored turn)
+    and after each commit. ``entered`` gets ``(attempt, restored turn)`` as
+    each attempt enters. ``before_failing`` runs just before a failure.
+    """
+    attempts = 0
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        nonlocal attempts
+        attempts += 1
+        async with checkpointer() as cp:
+            turn = cp.track("turn", lambda: turn, 0)
+            entered.append((attempts, turn))
+            if fail(attempts, turn):
+                before_failing()
+                raise RuntimeError("attempt fails")
+            while turn < checkpoints:
+                turn += 1
+                await cp.checkpoint()
+                if fail(attempts, turn):
+                    before_failing()
+                    raise RuntimeError("attempt fails")
+        return state
+
+    return solve
+
+
+def _checkpoint_task(solver: Solver, **kwargs: Any) -> Task:
+    return Task(
+        dataset=[Sample(id="s0", input="hi", target="Default")],
+        solver=solver,
+        scorer=kwargs.pop("scorer", includes()),
+        checkpoint=kwargs.pop("checkpoint", CheckpointConfig(retention="retain")),
+        **kwargs,
+    )
+
+
+def _run_checkpoints(
+    store: StoreUnderTest, log_dir: Path, task: Task, retry_on_error: int = 1
+) -> EvalLog:
+    return eval(
+        task,
+        model="mockllm/model",
+        log_dir=str(log_dir),
+        display="none",
+        retry_on_error=retry_on_error,
+        tamper_evident_store=store.url,
+    )[0]
+
+
+@pytest.fixture
+def s3_checkpoints(mock_s3: None) -> str:
+    """An S3 checkpoints location on a moto server of its own (``mock_s3``).
+
+    Only for the HTTP store: the S3 store's fixture points the AWS
+    environment at the store's moto server, whose eval host keys may only put.
+    """
+    return "s3://test-bucket/checkpoints"
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("location", ["local", "s3"])
+def test_checkpoint_resume_records_name_each_commit(
+    any_store_env: StoreUnderTest,
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+    location: str,
+) -> None:
+    """An honest retry_on_error resume: each commit's record, then the resume's, and no findings.
+
+    Eleven checkpoints, so record and checkpoint numbers pass 9. Each
+    record's digest is the SHA-256 of its checkpoint file's bytes.
+    """
+    checkpoint = CheckpointConfig(retention="retain")
+    if location == "s3":
+        if not isinstance(any_store_env, HttpServerStore):
+            pytest.skip("the S3 store's eval host keys may only put")
+        checkpoint = CheckpointConfig(
+            checkpoints_location=request.getfixturevalue("s3_checkpoints"),
+            retention="retain",
+        )
+    entered: list[tuple[int, int]] = []
+    log = _run_checkpoints(
+        any_store_env,
+        tmp_path,
+        _checkpoint_task(
+            checkpoint_attempts(
+                11, lambda attempt, turn: (attempt, turn) == (1, 11), entered
+            ),
+            checkpoint=checkpoint,
+        ),
+    )
+    assert log.status == "success", log.error
+    assert entered == [(1, 0), (2, 11)]
+
+    eval_id = log.eval.eval_id
+    records = [_checkpoint_record(any_store_env, eval_id, n) for n in range(1, 12)]
+    assert [(r.number, r.checkpoint_id) for r in records] == [
+        (n, n) for n in range(1, 12)
+    ]
+    assert all(
+        (r.eval_id, r.sample.sample_id, r.sample.attempt) == (eval_id, "s0", 1)
+        for r in records
+    )
+    resume = _resume_record(any_store_env, eval_id, attempt=2)
+    assert (resume.checkpoint_id, resume.digest) == (11, records[-1].digest)
+    if location == "local":
+        files = _checkpoint_files(_sample_dir(log))
+        assert [r.digest for r in records] == [_digest(files[n]) for n in range(1, 12)]
+        assert [r.host_snapshot_id for r in records] == [
+            json.loads(files[n])["host"]["snapshot_id"] for n in range(1, 12)
+        ]
+    assert tamper_check(any_store_env, tmp_path).findings == []
+
+
+@pytest.mark.slow
+def test_checkpoint_resume_without_new_checkpoint_then_retry_has_no_findings(
+    evalhost_env: MotoStore, tmp_path: Path
+) -> None:
+    """A resume that commits nothing and fails, then another resume of the same checkpoint.
+
+    The second resume matches the checkpoint the first one restored.
+    """
+    entered: list[tuple[int, int]] = []
+    log = _run_checkpoints(
+        evalhost_env,
+        tmp_path,
+        _checkpoint_task(
+            checkpoint_attempts(
+                2, lambda attempt, turn: (attempt, turn) in {(1, 1), (2, 1)}, entered
+            )
+        ),
+        retry_on_error=2,
+    )
+    assert log.status == "success", log.error
+    assert entered == [(1, 0), (2, 1), (3, 1)]
+    eval_id = log.eval.eval_id
+    assert _resume_record(evalhost_env, eval_id, 2) == _resume_record(
+        evalhost_env, eval_id, 3
+    ).model_copy(update={"sample": _resume_record(evalhost_env, eval_id, 2).sample})
+    assert tamper_check(evalhost_env, tmp_path).findings == []
+
+
+@scorer(metrics=[mean()])
+def fail_scoring(failures: list[int]) -> Scorer:
+    """Raises while ``failures`` has calls left, then scores 1."""
+
+    async def score(state: TaskState, target: Target) -> Score:
+        if failures[0] > 0:
+            failures[0] -= 1
+            raise RuntimeError("scoring fails")
+        return Score(value=1)
+
+    return score
+
+
+@pytest.mark.slow
+def test_checkpoint_failed_scoring_only_resume_then_retry_has_no_findings(
+    evalhost_env: MotoStore, tmp_path: Path
+) -> None:
+    """Scoring fails after the agent completes, twice: two scoring-only resumes of the final checkpoint."""
+    entered: list[tuple[int, int]] = []
+    log = _run_checkpoints(
+        evalhost_env,
+        tmp_path,
+        _checkpoint_task(
+            checkpoint_attempts(2, lambda *_: False, entered),
+            scorer=fail_scoring([2]),
+        ),
+        retry_on_error=2,
+    )
+    assert log.status == "success", log.error
+    # the agent re-enters with its state restored and has nothing left to do
+    assert entered == [(1, 0), (2, 2), (3, 2)]
+    eval_id = log.eval.eval_id
+    final = max(_checkpoint_files(_sample_dir(log)))
+    assert _resume_record(evalhost_env, eval_id, 2).checkpoint_id == final
+    assert _resume_record(evalhost_env, eval_id, 3).checkpoint_id == final
+    assert tamper_check(evalhost_env, tmp_path).findings == []
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("edit", ["state", "field", "reformat"])
+def test_checkpoint_edited_before_in_process_resume_stops_sample(
+    evalhost_env: MotoStore, tmp_path: Path, edit: CheckpointEdit
+) -> None:
+    """A checkpoint changed before retry_on_error resumes it: refused before anything is restored.
+
+    The resume record names the changed file, which the checker reports.
+    """
+    entered: list[tuple[int, int]] = []
+    sample_dir: list[Path] = []
+
+    def edit_checkpoint() -> None:
+        (path,) = tmp_path.glob(f"*.checkpoints/{sample_dir_name('s0', 1)}")
+        _edit_latest_checkpoint(path, edit)
+        sample_dir.append(path)
+
+    log = _run_checkpoints(
+        evalhost_env,
+        tmp_path,
+        _checkpoint_task(
+            checkpoint_attempts(
+                3,
+                lambda attempt, turn: (attempt, turn) == (1, 2),
+                entered,
+                edit_checkpoint,
+            )
+        ),
+    )
+    assert log.status == "error"
+    assert log.error and "Refused to resume sample s0 epoch 1 from checkpoint 2" in (
+        log.error.message
+    ), log.error
+    assert entered == [(1, 0)]
+    eval_id = log.eval.eval_id
+    files = _checkpoint_files(sample_dir[0])
+    assert _resume_record(evalhost_env, eval_id, 2).digest == _digest(files[2])
+
+    report = tamper_check(evalhost_env, tmp_path)
+    assert _kinds(report) == ["checkpoint_mismatch"], report
+    assert report.findings[0].key == f"{eval_id}/s0.1/2"
+    assert report.inconclusive_samples == [f"{eval_id}/s0.1"]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    "edit,kind",
+    [
+        ("state", "checkpoint_mismatch"),
+        ("field", "checkpoint_mismatch"),
+        ("reformat", "checkpoint_mismatch"),
+        ("delete", "checkpoint_rollback"),
+    ],
+)
+def test_checkpoint_edited_before_eval_retry_is_finding(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    failures: Path,
+    edit: CheckpointEdit,
+    kind: str,
+) -> None:
+    """A checkpoint changed between an eval and its eval_retry: the retry runs, the checker finds it.
+
+    The retry's TaskLogger never wrote or restored s0, so the first resume
+    is recorded, not checked.
+    """
+    log = retried_task_run(evalhost_env, tmp_path, failures, 1, checkpoints=2)
+    _edit_latest_checkpoint(_sample_dir(log), edit)
+    eval_retry(
+        log,
+        log_dir=str(tmp_path),
+        display="none",
+        tamper_evident_store=evalhost_env.url,
+    )
+
+    report = tamper_check(evalhost_env, tmp_path)
+    assert _kinds(report) == [kind], report
+    (finding,) = report.findings
+    assert finding.eval_id != log.eval.eval_id
+    assert finding.key == f"{finding.eval_id}/s0.1/1"
+
+
+@pytest.mark.slow
+def test_checkpoint_rollback_stops_in_process_resume(
+    evalhost_env: MotoStore, tmp_path: Path
+) -> None:
+    """The latest confirmed checkpoint file deleted: the resume of the one before it is a rollback.
+
+    Storage that lost the file gives the same result.
+    """
+    entered: list[tuple[int, int]] = []
+
+    def delete_latest() -> None:
+        (path,) = tmp_path.glob(f"*.checkpoints/{sample_dir_name('s0', 1)}")
+        _edit_latest_checkpoint(path, "delete")
+
+    log = _run_checkpoints(
+        evalhost_env,
+        tmp_path,
+        _checkpoint_task(
+            checkpoint_attempts(
+                3,
+                lambda attempt, turn: (attempt, turn) == (1, 2),
+                entered,
+                delete_latest,
+            )
+        ),
+    )
+    assert log.status == "error"
+    assert log.error and "an older checkpoint was restored" in log.error.message
+    assert entered == [(1, 0)]
+    report = tamper_check(evalhost_env, tmp_path)
+    assert _kinds(report) == ["checkpoint_rollback"], report
+
+
+@pytest.mark.slow
+def test_checkpoint_unconfirmed_record_is_not_rollback(
+    evalhost_env: MotoStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A checkpoint recorded but never committed (the commit failed): the resume of the one before it is honest."""
+
+    async def fail_third(**kwargs: Any) -> None:
+        if kwargs["checkpoint"].checkpoint_id == 3:
+            raise OSError("commit fails")
+        await write_checkpoint_file(**kwargs)
+
+    monkeypatch.setattr(
+        "inspect_ai.util._checkpoint.checkpointer_impl.write_checkpoint_file",
+        fail_third,
+    )
+    entered: list[tuple[int, int]] = []
+    log = _run_checkpoints(
+        evalhost_env,
+        tmp_path,
+        _checkpoint_task(
+            checkpoint_attempts(
+                3, lambda attempt, turn: (attempt, turn) == (1, 3), entered
+            )
+        ),
+    )
+    assert log.status == "success", log.error
+    assert entered == [(1, 0), (2, 2)]
+    eval_id = log.eval.eval_id
+    assert _checkpoint_record(evalhost_env, eval_id, 3).checkpoint_id == 3
+    assert _resume_record(evalhost_env, eval_id, 2).checkpoint_id == 2
+    assert tamper_check(evalhost_env, tmp_path).findings == []
+
+
+CHECKPOINT_CRASH_TASK = """
+import os
+import signal
+import sys
+
+from inspect_ai import Task, eval, task
+from inspect_ai.dataset import Sample
+from inspect_ai.solver import Generate, Solver, TaskState, solver
+from inspect_ai.util import checkpointer
+
+
+@solver
+def three_checkpoints() -> Solver:
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        async with checkpointer() as cp:
+            turn = cp.track("turn", lambda: turn, 0)
+            while turn < 3:
+                turn += 1
+                await cp.checkpoint()
+        return state
+
+    return solve
+
+
+@task
+def crash_task() -> Task:
+    return Task(
+        dataset=[Sample(id="s0", input="hi", target="Default")],
+        solver=three_checkpoints(),
+        checkpoint=True,
+    )
+
+
+if __name__ == "__main__":
+    when, log_dir, store = sys.argv[1:]
+    from inspect_ai.log._tamper_evident._writer import SampleRecordWriter
+    from inspect_ai.util._checkpoint import checkpointer_impl
+
+    if when == "before_commit":
+        write = checkpointer_impl.write_checkpoint_file
+
+        async def killed_write(**kwargs):
+            if kwargs["checkpoint"].checkpoint_id == 3:
+                os.kill(os.getpid(), signal.SIGKILL)
+            await write(**kwargs)
+
+        checkpointer_impl.write_checkpoint_file = killed_write
+    else:
+        committed = SampleRecordWriter.committed
+
+        async def killed_committed(self, checkpoint_id, host_snapshot_id):
+            if checkpoint_id == 3:
+                os.kill(os.getpid(), signal.SIGKILL)
+            await committed(self, checkpoint_id, host_snapshot_id)
+
+        SampleRecordWriter.committed = killed_committed
+    eval(
+        crash_task(),
+        model="mockllm/model",
+        log_dir=log_dir,
+        display="none",
+        tamper_evident_store=store,
+    )
+"""
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGKILL")
+@pytest.mark.parametrize("when,restored", [("before_commit", 2), ("after_commit", 3)])
+def test_checkpoint_crash_around_commit_then_eval_retry_has_no_findings(
+    evalhost_env: MotoStore, tmp_path: Path, when: str, restored: int
+) -> None:
+    """The eval process killed at checkpoint 3, before its commit or after it (before the flush).
+
+    Either way the retry restores a checkpoint with a record, and the
+    unconfirmed record of checkpoint 3 is neither required nor a rollback.
+    """
+    task_file = tmp_path / "crash_task.py"
+    task_file.write_text(CHECKPOINT_CRASH_TASK)
+    log_dir = tmp_path / "logs"
+    process = subprocess.run(
+        [sys.executable, str(task_file), when, str(log_dir), evalhost_env.url],
+        capture_output=True,
+        timeout=300,
+    )
+    assert process.returncode == -signal.SIGKILL, process.stderr.decode()
+    (info,) = list_eval_logs(str(log_dir))
+    killed = read_eval_log(info)
+    assert sorted(_checkpoint_files(_sample_dir(killed))) == list(
+        range(1, restored + 1)
+    )
+
+    (retry,) = eval_retry(
+        killed,
+        log_dir=str(log_dir),
+        display="none",
+        tamper_evident_store=evalhost_env.url,
+    )
+    assert retry.status == "success", retry.error
+    assert _resume_record(evalhost_env, retry.eval.eval_id).checkpoint_id == restored
+    assert _checkpoint_record(evalhost_env, killed.eval.eval_id, 3).checkpoint_id == 3
+    report = tamper_check(evalhost_env, log_dir)
+    assert report.findings == [], report
+
+
+@pytest.mark.slow
+def test_checkpoint_from_eval_without_store_is_unrecorded(
+    evalhost_env: MotoStore, tmp_path: Path, failures: Path
+) -> None:
+    """An eval_retry with the store of an eval that ran without it: checkpoint_unrecorded."""
+    log = retried_task_run(None, tmp_path, failures, 1, checkpoints=2)
+    (retry,) = eval_retry(
+        log,
+        log_dir=str(tmp_path),
+        display="none",
+        tamper_evident_store=evalhost_env.url,
+    )
+    assert retry.status == "success", retry.error
+    report = tamper_check(evalhost_env, tmp_path)
+    # the prior eval's .eval file and the s1 the retry reuses from it are
+    # reported as without records, as for any retry of such an eval
+    assert _kinds(report) == [
+        "checkpoint_unrecorded",
+        "unstored_eval",
+        "unstored_sample",
+    ], report
+    (finding,) = [f for f in report.findings if f.kind == "checkpoint_unrecorded"]
+    assert finding.eval_id == retry.eval.eval_id
+    assert log.eval.eval_id in finding.message
+
+
+@pytest.mark.slow
+def test_checkpoint_prior_eval_id_changed_to_unknown_is_unrecorded(
+    evalhost_env: MotoStore, tmp_path: Path, failures: Path
+) -> None:
+    """The prior log's eval id changed to one the store does not have: checkpoint_unrecorded."""
+    log = retried_task_run(evalhost_env, tmp_path, failures, 1, checkpoints=2)
+    unknown = uuid.uuid4().hex[:22]
+    edit_zip_entry(
+        Path(log.location),
+        "header.json",
+        lambda header: {**header, "eval": {**header["eval"], "eval_id": unknown}},
+    )
+    eval_retry(
+        read_eval_log(log.location),
+        log_dir=str(tmp_path),
+        display="none",
+        tamper_evident_store=evalhost_env.url,
+    )
+    report = tamper_check(evalhost_env, tmp_path)
+    assert "checkpoint_unrecorded" in _kinds(report), report
+    (finding,) = [f for f in report.findings if f.kind == "checkpoint_unrecorded"]
+    assert unknown in finding.message
+
+
+@pytest.mark.slow
+def test_checkpoint_prior_eval_and_dir_swapped_passes(
+    evalhost_env: MotoStore, tmp_path: Path, failures: Path
+) -> None:
+    """Pins a documented limit: the retry source swapped for another honest eval's checkpoints.
+
+    The prior log names eval B and holds B's checkpoint dir. The retry
+    resumes B's genuine checkpoint, which B's records match, so no
+    checkpoint finding is reported (the edited log's own findings aside).
+    """
+    a_dir, b_dir = tmp_path / "a", tmp_path / "b"
+    a = retried_task_run(evalhost_env, a_dir, failures, 1, checkpoints=2)
+    b = retried_task_run(evalhost_env, b_dir, failures, 1, checkpoints=2)
+    shutil.rmtree(_sample_dir(a))
+    shutil.copytree(_sample_dir(b), _sample_dir(a))
+    edit_zip_entry(
+        Path(a.location),
+        "header.json",
+        lambda header: {
+            **header,
+            "eval": {**header["eval"], "eval_id": b.eval.eval_id},
+        },
+    )
+    (retry,) = eval_retry(
+        read_eval_log(a.location),
+        log_dir=str(a_dir),
+        display="none",
+        tamper_evident_store=evalhost_env.url,
+    )
+    assert retry.status == "success", retry.error
+    resume = _resume_record(evalhost_env, retry.eval.eval_id)
+    assert resume.digest == _checkpoint_record(evalhost_env, b.eval.eval_id, 2).digest
+    report = tamper_check(evalhost_env, a_dir)
+    assert not [k for k in _kinds(report) if k.startswith("checkpoint_")], report
+
+
+@pytest.mark.slow
+def test_checkpoint_refused_stops_every_immediate_retry(
+    evalhost_env: MotoStore, tmp_path: Path, failures: Path
+) -> None:
+    """eval_set's immediate retries share the TaskLogger: each refuses the changed checkpoint."""
+    failures.write_text(json.dumps({"s0": 1}))
+
+    class EditOnTaskEnd(Hooks):
+        async def on_task_end(self, data: Any) -> None:
+            for path in tmp_path.glob(f"*.checkpoints/{sample_dir_name('s0', 1)}"):
+                if not (path / "edited").exists():
+                    _edit_latest_checkpoint(path, "field")
+                    (path / "edited").touch()
+
+    hooks("edit_on_task_end", "Changes s0's latest checkpoint.")(EditOnTaskEnd)
+    try:
+        success, logs = eval_set(
+            retried_task(str(failures), checkpoints=2),
+            log_dir=str(tmp_path),
+            model="mockllm/model",
+            display="none",
+            max_samples=2,
+            retry_attempts=2,
+            retry_cleanup=False,
+            tamper_evident_store=evalhost_env.url,
+        )
+    finally:
+        del _registry["hooks:edit_on_task_end"]
+    assert not success
+    errors = [
+        log.error.message
+        for info in list_eval_logs(str(tmp_path))
+        if (log := read_eval_log(info)).error
+    ]
+    refused = [e for e in errors if "Refused to resume sample s0 epoch 1" in e]
+    assert len(refused) == 2, errors
+    report = tamper_check(evalhost_env, tmp_path)
+    assert _kinds(report) == ["checkpoint_mismatch"] * 2, report
+
+
+def test_store_versions_1_and_2_have_no_findings(
+    evalhost_env: MotoStore, tmp_path: Path
+) -> None:
+    """A version 1 eval and a version 2 eval in one store and log dir: no findings."""
+    s3 = evalhost_env.client(evalhost_env.admin)
+    for path in (p for p in sorted((STORE_V1 / "store").rglob("*")) if p.is_file()):
+        s3.put_object(
+            Bucket=BUCKET,
+            Key=f"{evalhost_env.prefix}/{path.relative_to(STORE_V1 / 'store').as_posix()}",
+            Body=path.read_bytes(),
+            IfNoneMatch="*",
+        )
+    (eval_file,) = STORE_V1.glob("*.eval")
+    shutil.copy(eval_file, tmp_path)
+    assert plain_setup(evalhost_env, tmp_path, tmp_path / "unused")
+    report = tamper_check(evalhost_env, tmp_path)
+    assert report.findings == [], report
+    assert report.samples_compared == 2
+
+
+# lineage check (the one rule for the eval host and the checker)
+
+_A = LineageEntry(1, "a", True)
+_B = LineageEntry(2, "b", True)
+_B_UNCONFIRMED = LineageEntry(2, "b", False)
+
+
+@pytest.mark.parametrize(
+    "lineage,restored,problem",
+    [
+        ([_A, _B], (2, "b"), None),
+        ([_A, _B_UNCONFIRMED], (1, "a"), None),
+        ([_A, _B_UNCONFIRMED], (2, "b"), None),
+        ([_A, _B], (1, "a"), "rollback"),
+        ([_A, _B], (2, "x"), "mismatch"),
+        ([], (1, "a"), "mismatch"),
+        ([None, _A], (1, "a"), None),
+        ([_A, None], (1, "a"), "unknown"),
+        ([None], (1, "a"), "unknown"),
+        # a restore repeated by a later resume matches its last entry
+        ([_A, _B, _B], (2, "b"), None),
+    ],
+)
+def test_check_resume(
+    lineage: list[LineageEntry | None],
+    restored: tuple[int, str],
+    problem: str | None,
+) -> None:
+    assert check_resume(lineage, *restored) == problem
+
+
+def _record_writer(store: TamperEvidentStore) -> Any:
+    return EvalRecordWriter(store, "e", "n").sample_writer(
+        MagicMock(spec=SampleBufferDatabase), "s0", 1, 1
+    )
+
+
+@pytest.mark.parametrize("record", ["checkpoint", "resume"])
+async def test_failed_record_put_stops_sample(record: str) -> None:
+    """A failed checkpoint or resume put is kept: the sample's later writes raise it."""
+    store = MagicMock(spec=TamperEvidentStore)
+    store.write.side_effect = RuntimeError("refused")
+    writer = _record_writer(store)
+    with pytest.raises(TamperEvidentStoreError, match="refused"):
+        if record == "checkpoint":
+            await writer.checkpoint(1, "d", "0" * 64)
+        else:
+            await writer.resume(1, "d")
+    assert writer.failed
+    with pytest.raises(TamperEvidentStoreError, match="earlier write"):
+        await writer.checkpoint(2, "d", "0" * 64)
+
+
+@pytest.mark.parametrize("record", ["checkpoint", "resume"])
+async def test_cancelled_record_put_still_lands(record: str) -> None:
+    """A cancel while a checkpoint or resume put runs: the put completes, then the cancel stops the sample."""
+    started, release = threading.Event(), threading.Event()
+    written: list[str] = []
+
+    def write(key: str, body: bytes) -> None:
+        started.set()
+        assert release.wait(10)
+        written.append(key)
+
+    store = MagicMock(spec=TamperEvidentStore)
+    store.write.side_effect = write
+    writer = _record_writer(store)
+    after: list[str] = []
+
+    async def put() -> None:
+        if record == "checkpoint":
+            await writer.checkpoint(1, "d", "0" * 64)
+        else:
+            await writer.resume(1, "d")
+        after.append("returned")
+        await anyio.sleep(10)
+        after.append("not cancelled")
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(put)
+        assert await anyio.to_thread.run_sync(started.wait, 10)
+        tg.cancel_scope.cancel()
+        release.set()
+    assert written == [
+        f"e/s0.1/1/{CHECKPOINT}-1" if record == "checkpoint" else f"e/s0.1/1/{RESUME}"
+    ]
+    assert after == ["returned"]
+
+
+TWO_SANDBOXES = """services:
+  default:
+    image: python:3.12-bookworm
+    init: true
+    command: tail -f /dev/null
+  other:
+    image: python:3.12-bookworm
+    init: true
+    command: tail -f /dev/null
+"""
+
+
+@solver
+def two_sandbox_checkpoints(
+    entered: list[tuple[int, int, list[str]]],
+    before_failing: Callable[[], None] = lambda: None,
+) -> Solver:
+    """Write a file in each sandbox's home and commit, twice; the first attempt then fails.
+
+    ``entered`` gets ``(attempt, restored turn, each sandbox's file)``.
+    """
+    attempts = 0
+    names = ["default", "other"]
+
+    async def read(name: str) -> str:
+        result = await sandbox(name).exec(["sh", "-c", "cat /root/turn || true"])
+        return result.stdout.strip()
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        nonlocal attempts
+        attempts += 1
+        async with checkpointer() as cp:
+            turn = cp.track("turn", lambda: turn, 0)
+            entered.append((attempts, turn, [await read(name) for name in names]))
+            while turn < 2:
+                turn += 1
+                for name in names:
+                    await sandbox(name).exec(
+                        ["sh", "-c", f"echo {name}-{turn} > /root/turn"]
+                    )
+                await cp.checkpoint()
+            if attempts == 1:
+                before_failing()
+                raise RuntimeError("attempt fails")
+        return state
+
+    return solve
+
+
+def _corrupt_sandbox_payload(sample_dir: Path, name: str) -> int:
+    """Flip a byte in each restic pack of sandbox ``name``; returns how many."""
+    packs = [
+        p for p in (sample_dir / "sandboxes" / name).rglob("data/*/*") if p.is_file()
+    ]
+    for pack in packs:
+        data = bytearray(pack.read_bytes())
+        data[len(data) // 2] ^= 0xFF
+        pack.write_bytes(bytes(data))
+    return len(packs)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not is_docker_installed(), reason="Needs Docker installed.")
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_checkpoint_two_sandboxes_resume(
+    evalhost_env: MotoStore, tmp_path: Path, corrupt: bool
+) -> None:
+    """Two sandboxes, each restored from the snapshot the checkpoint file names.
+
+    With one sandbox's restic packs corrupted under an unchanged checkpoint
+    file, the digest still matches, and the restore fails instead of
+    restoring anything else.
+    """
+    compose = tmp_path / "compose.yaml"
+    compose.write_text(TWO_SANDBOXES)
+    entered: list[tuple[int, int, list[str]]] = []
+    corrupted: list[int] = []
+
+    def corrupt_other() -> None:
+        if corrupt:
+            (path,) = tmp_path.glob(f"logs/*.checkpoints/{sample_dir_name('s0', 1)}")
+            corrupted.append(_corrupt_sandbox_payload(path, "other"))
+
+    log = _run_checkpoints(
+        evalhost_env,
+        tmp_path / "logs",
+        _checkpoint_task(
+            two_sandbox_checkpoints(entered, corrupt_other),
+            sandbox=("docker", str(compose)),
+        ),
+    )
+    assert entered[0] == (1, 0, ["", ""])
+    report = tamper_check(evalhost_env, tmp_path / "logs")
+    assert report.findings == [], report
+    resume = _resume_record(evalhost_env, log.eval.eval_id, attempt=2)
+    assert resume.checkpoint_id == 2
+    if not corrupt:
+        assert log.status == "success", log.error
+        assert entered[1] == (2, 2, ["default-2", "other-2"])
+    else:
+        assert corrupted and corrupted[0] > 0
+        assert log.status == "error" or (log.samples and log.samples[0].error)
+        assert len(entered) == 1, entered

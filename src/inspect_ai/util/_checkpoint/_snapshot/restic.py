@@ -25,7 +25,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
-from inspect_ai.util._restic import list_changed_files, resolve_restic
+from inspect_ai.util._restic import (
+    is_full_snapshot_id,
+    list_changed_files,
+    resolve_restic,
+)
 from inspect_ai.util._sandbox.environment import SandboxEnvironment
 
 from .._copy import probe_dd_fullblock
@@ -115,6 +119,12 @@ class ResticIncrementalStrategy(SandboxSnapshotStrategy):
         ctx: SnapshotContext,
     ) -> None:
         label = f"restic snapshot restore for sandbox {ctx.sandbox_name!r}"
+        # a full id names the whole snapshot tree; a prefix could match a
+        # snapshot added later
+        if not is_full_snapshot_id(ref.snapshot_id):
+            raise RuntimeError(
+                f"{label}: {ref.snapshot_id!r} is not a full restic snapshot id"
+            )
         roots = RestoreRoots.from_include(paths.include, label=label)
         check_recorded_roots(ref, roots, label=label)
         await ingress_sandbox(

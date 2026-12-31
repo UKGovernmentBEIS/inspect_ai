@@ -7,6 +7,7 @@ data types — read/write helpers live with the write code.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -81,6 +82,16 @@ class Checkpoint(BaseModel):
     sandboxes: dict[str, SnapshotDetails] = Field(default_factory=dict)
     """Per-sandbox stats keyed by sandbox name. Empty when checkpointing is
     host-only."""
+
+
+@dataclass(frozen=True)
+class CommittedCheckpoint:
+    """A committed checkpoint file, as one read of it parsed and hashed it."""
+
+    checkpoint: Checkpoint
+
+    digest: str
+    """SHA-256 (hex) of the file's bytes, as read."""
 
 
 class ResticConfig(BaseModel):

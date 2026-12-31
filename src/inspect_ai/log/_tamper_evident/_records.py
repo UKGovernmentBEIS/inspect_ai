@@ -6,6 +6,8 @@ Tamper-evident logs. Keys, under the store prefix:
     <eval-id>/closing
     <eval-id>/<sample-id>.<epoch>/<attempt>/<sequence-number>
     <eval-id>/<sample-id>.<epoch>/<attempt>/closing
+    <eval-id>/<sample-id>.<epoch>/<attempt>/checkpoint-<number>
+    <eval-id>/<sample-id>.<epoch>/<attempt>/resume
     rescores/<eval-id>/<rescore-id>/start
     rescores/<eval-id>/<rescore-id>/<sample-id>.<epoch>
     rescores/<eval-id>/<rescore-id>/closing
@@ -24,9 +26,11 @@ from ._store import sample_key_part
 
 START = "start"
 CLOSING = "closing"
+CHECKPOINT = "checkpoint"
+RESUME = "resume"
 RESCORES = "rescores"
 RESCORE_MARKER_SOURCE = "tamper_evident_rescore"
-STORE_VERSION = 1
+STORE_VERSION = 2
 """The store format version each record holds. The checker reads every
 version from 1 to this one (a store can hold records of several), and
 stops at a later one."""
@@ -78,6 +82,36 @@ class SampleClosingRecord(_StoreRecord):
     records: int
     """Number of sample records the attempt wrote."""
     scores: dict[str, SampleScore]
+
+
+class CheckpointRecord(_StoreRecord):
+    """A checkpoint the attempt is about to commit (written before the commit)."""
+
+    type: Literal["checkpoint"] = "checkpoint"
+    eval_id: str
+    nonce: str
+    sample: SampleAttemptRef
+    number: int
+    """1, 2, ... in the attempt (a checkpoint id can repeat after a torn fire)."""
+    checkpoint_id: int
+    digest: str
+    """SHA-256 (hex) of the checkpoint file's bytes."""
+    host_snapshot_id: str
+    """The host snapshot the checkpoint names. The attempt's own
+    ``CheckpointEvent`` with this id and ``checkpoint_id`` confirms the
+    commit."""
+
+
+class ResumeRecord(_StoreRecord):
+    """The checkpoint a resume restores (written before anything is restored)."""
+
+    type: Literal["resume"] = "resume"
+    eval_id: str
+    nonce: str
+    sample: SampleAttemptRef
+    checkpoint_id: int
+    digest: str
+    """SHA-256 (hex) of the checkpoint file's bytes, as the resume read them."""
 
 
 class EvalClosingRecord(_StoreRecord):

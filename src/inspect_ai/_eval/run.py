@@ -96,7 +96,6 @@ from inspect_ai.util._checkpoint import CheckpointConfig
 from inspect_ai.util._checkpoint._layout import (
     eval_checkpoints_dir_from_config,
 )
-from inspect_ai.util._checkpoint.config import merge_checkpoint_configs
 from inspect_ai.util._display import display_type
 from inspect_ai.util._sandbox.environment import (
     SandboxEnvironmentConfigType,
@@ -402,12 +401,7 @@ async def eval_run(
 
                 # every way a task enters the run is configured here
                 if tamper_evident_store is not None:
-                    check_supported(
-                        checkpoint=merge_checkpoint_configs(
-                            task.checkpoint, None, eval_checkpoint
-                        ),
-                        sentinel=task.sentinel,
-                    )
+                    check_supported(sentinel=task.sentinel)
 
                 # sentinel (eval_config already reflects an eval-level one)
                 if sentinel is not None:

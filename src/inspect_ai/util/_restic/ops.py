@@ -113,17 +113,23 @@ async def restore_repo(
     password: str,
     target: str,
     *,
+    snapshot_id: str,
     max_files: int,
     max_bytes: int,
 ) -> None:
-    """Restore the latest snapshot's single source directory into ``target``.
+    """Restore snapshot ``snapshot_id``'s single source directory into ``target``.
+
+    ``snapshot_id`` is the full id the checkpoint records (64 hex
+    characters), never a prefix or ``latest``: restic checks that a
+    snapshot's content hashes to its id, so the id names the whole tree,
+    and a newer snapshot added to the repo is never restored in its place.
 
     The repo is untrusted input on resume: it is copied byte-for-byte from
     whatever the resume source holds, and a repo that opens cleanly says
     nothing about who wrote it. So the snapshot is checked before restic
     writes anything and the restored layout is never interpreted. One
-    ``restic ls --json latest`` call yields the snapshot record and its
-    node listing (:func:`_list_latest_snapshot`); the snapshot must record
+    ``restic ls --json <id>`` call yields the snapshot record and its
+    node listing (:func:`_list_snapshot`); the snapshot must record
     exactly one source path, every node must be a ``dir`` or ``file``, no
     path may be listed twice, no file may record a mode bit beyond the
     permission bits, and the entry count / summed sizes must fit
@@ -162,8 +168,9 @@ async def restore_repo(
             the restored tree holds something other than regular files
             and directories, or a file whose setuid, setgid or sticky bit
             could not be cleared.
-        RuntimeError: ``target`` is a symlink or not a directory, the repo
-            has no snapshot, the snapshot records no/several source paths,
+        RuntimeError: ``snapshot_id`` is not a full snapshot id, ``target``
+            is a symlink or not a directory, the repo has no such snapshot,
+            the snapshot records no/several source paths,
             or its source path is not a directory in the listing.
         OSError: ``target`` could not be created or emptied, a restored
             entry's mode could not be set, or the restored tree could not
@@ -171,14 +178,18 @@ async def restore_repo(
         subprocess.CalledProcessError: ``restic restore`` failed, including
             a ``--verify`` mismatch.
     """
+    if not is_full_snapshot_id(snapshot_id):
+        raise RuntimeError(
+            f"restic restore: {snapshot_id!r} is not a full restic snapshot id"
+        )
     target_dir = _prepare_target(target)
-    snapshot, nodes = await _list_latest_snapshot(
-        restic, repo, password, max_nodes=max_files
+    snapshot, nodes = await _list_snapshot(
+        restic, repo, password, snapshot_id, max_nodes=max_files
     )
     paths = snapshot.get("paths") or []
     if len(paths) != 1:
         raise RuntimeError(
-            f"restic restore: expected the latest snapshot in {repo} to record "
+            f"restic restore: expected snapshot {snapshot_id} in {repo} to record "
             f"exactly one source path, found {paths}"
         )
     subfolder = _check_snapshot_nodes(
@@ -198,7 +209,7 @@ async def restore_repo(
             "--exclude-xattr",
             "*",
             "--",
-            f"{snapshot['id']}:{subfolder}",
+            f"{snapshot_id}:{subfolder}",
         ],
         env=restic_env(password),
         check=True,
@@ -335,16 +346,22 @@ def _empty_dir(path: Path) -> None:
             os.unlink(entry.path)
 
 
-async def _list_latest_snapshot(
-    restic: Path, repo: str, password: str, *, max_nodes: int
+def is_full_snapshot_id(snapshot_id: str) -> bool:
+    """Whether ``snapshot_id`` is a full restic snapshot id (64 lowercase hex characters)."""
+    return re.fullmatch(r"[0-9a-f]{64}", snapshot_id) is not None
+
+
+async def _list_snapshot(
+    restic: Path, repo: str, password: str, snapshot_id: str, *, max_nodes: int
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """The latest snapshot's record and node records, from ``restic ls --json latest``.
+    """A snapshot's record and node records, from ``restic ls --json <id>``.
 
     The first record ``ls --json`` prints is the snapshot itself (``id``,
     ``paths``, ...), so no separate ``snapshots`` call is needed; each
     restic invocation re-derives the repo key, which costs about half a
-    second. Restic exits non-zero when the repo has no snapshot; that is
-    reported as ``RuntimeError`` carrying restic's message.
+    second. Restic exits non-zero when the repo has no such snapshot (or
+    the snapshot file does not hash to its id); that is reported as
+    ``RuntimeError`` carrying restic's message.
 
     Node parsing stops after ``max_nodes + 1`` node records. The listing
     is untrusted and is decoded synchronously on the event loop, so the
@@ -357,15 +374,14 @@ async def _list_latest_snapshot(
     """
     try:
         proc = await anyio.run_process(
-            [str(restic), "-r", repo, "ls", "--json", "--", "latest"],
+            [str(restic), "-r", repo, "ls", "--json", "--", snapshot_id],
             env=restic_env(password),
             check=True,
         )
     except CalledProcessError as ex:
         stderr = ex.stderr.decode(errors="replace").strip() if ex.stderr else ""
-        detail = "no snapshot to restore" if "no snapshot found" in stderr else "failed"
         raise RuntimeError(
-            f"restic restore: listing the latest snapshot in {repo} {detail}: {stderr}"
+            f"restic restore: listing snapshot {snapshot_id} in {repo} failed: {stderr}"
         ) from ex
     snapshot: dict[str, Any] | None = None
     nodes: list[dict[str, Any]] = []
@@ -382,10 +398,10 @@ async def _list_latest_snapshot(
             nodes.append(record)
             if len(nodes) > max_nodes:
                 break
-    if snapshot is None or not isinstance(snapshot.get("id"), str):
+    if snapshot is None or snapshot.get("id") != snapshot_id:
         raise RuntimeError(
-            f"restic restore: `restic ls --json latest` on {repo} produced no "
-            "snapshot record"
+            f"restic restore: `restic ls --json {snapshot_id}` on {repo} produced "
+            "no record of that snapshot"
         )
     return snapshot, nodes
 

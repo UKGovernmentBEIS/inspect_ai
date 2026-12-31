@@ -25,7 +25,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import anyio
 import pytest
 from pydantic import JsonValue
-from test_helpers.checkpoint import RecordingCheckpointer
+from test_helpers.checkpoint import RecordingCheckpointer, resume_checkpoint
 from test_helpers.transcript import FakeTranscriptHistoryProvider, make_model_event
 
 from inspect_ai._util.content import ContentImage, ContentText
@@ -64,7 +64,7 @@ from inspect_ai.util._checkpoint._layout.staging_dir import (
 )
 from inspect_ai.util._checkpoint._restore_scope import remove_existing_symlinks_command
 from inspect_ai.util._checkpoint._triggers import CheckpointTriggerKind
-from inspect_ai.util._checkpoint.checkpointer import Checkpointer, ResumeCheckpoint
+from inspect_ai.util._checkpoint.checkpointer import Checkpointer
 from inspect_ai.util._checkpoint.checkpointer_impl import (
     CheckpointFailureLimitExceeded,
     _CheckpointerSetup,
@@ -517,6 +517,32 @@ def _write_checkpoint_files(sample_root: Path, count: int) -> None:
         )
 
 
+async def test_scan_latest_committed_digests_the_bytes_read(tmp_path: Path) -> None:
+    """The digest is of the file's bytes, not of the parsed checkpoint written again.
+
+    A file from an older version, laid out differently and without fields
+    added since, keeps the digest its record has.
+    """
+    from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
+        checkpoint_digest,
+        checkpoint_file_bytes,
+        scan_latest_committed,
+    )
+
+    checkpoint = _make_checkpoint(1)
+    older = json.dumps(
+        checkpoint.model_dump(mode="json", exclude={"sandboxes", "trigger_metadata"})
+    ).encode()
+    assert older != checkpoint_file_bytes(checkpoint)
+    tmp_path.joinpath("ckpt-00001.json").write_bytes(older)
+
+    committed = await scan_latest_committed(str(tmp_path))
+
+    assert committed is not None
+    assert committed.checkpoint == checkpoint
+    assert committed.digest == checkpoint_digest(older)
+
+
 async def test_scan_next_checkpoint_id_reuses_torn_checkpoint_id(
     tmp_path: Path,
 ) -> None:
@@ -595,14 +621,12 @@ def _checkpoint_resume_events_with_failed_fires(
     return _wrap_prior_run(events, parent_span_id="current")
 
 
-def test_synthesize_trailing_checkpoint_event(tmp_path: Path) -> None:
-    """Hydrate reconstructs the trailing CheckpointEvent from a checkpoint file."""
+def test_synthesize_trailing_checkpoint_event() -> None:
+    """Hydrate reconstructs the trailing CheckpointEvent from the resumed checkpoint."""
     from inspect_ai.util._checkpoint.hydrate import (
         _synthesize_trailing_checkpoint_event,
     )
 
-    sample_dir = tmp_path / "1__0"
-    sample_dir.mkdir()
     checkpoint = Checkpoint(
         checkpoint_id=7,
         trigger="turn",
@@ -613,9 +637,7 @@ def test_synthesize_trailing_checkpoint_event(tmp_path: Path) -> None:
         host=SnapshotDetails(snapshot_id="abc", size_bytes=456, duration_ms=100),
         sandboxes={},
     )
-    (sample_dir / "ckpt-00007.json").write_text(checkpoint.model_dump_json())
-
-    event = _synthesize_trailing_checkpoint_event(str(sample_dir), 7)
+    event = _synthesize_trailing_checkpoint_event(checkpoint)
 
     assert isinstance(event, CheckpointEvent)
     assert event.checkpoint_id == 7
@@ -1082,7 +1104,7 @@ async def test_resume_with_span_open_at_latest_checkpoint_keeps_checkpoint_event
 
     live = Transcript(bounded=False)
     init_transcript(live)
-    host = _load_host_state(str(context_dir), str(sample_root), 1, "current")
+    host = _load_host_state(str(context_dir), _make_checkpoint(1), "current")
     with patch(
         "inspect_ai.util._checkpoint.hydrate.sample_state",
         return_value=SimpleNamespace(store=Store()),
@@ -1166,7 +1188,7 @@ async def test_resume_fire_inside_span_keeps_latest_marker_in_firing_span(
     ]
 
     init_transcript(Transcript(bounded=False))
-    host = _load_host_state(str(context_dir), str(sample_root), 2, "current")
+    host = _load_host_state(str(context_dir), _make_checkpoint(2), "current")
     with patch(
         "inspect_ai.util._checkpoint.hydrate.sample_state",
         return_value=SimpleNamespace(store=Store()),
@@ -2329,7 +2351,7 @@ async def test_resume_for_scoring_over_limit_does_not_raise(tmp_path: Path) -> N
         log_location=str(tmp_path / "t.eval"),
         sample_id="s",
         epoch=0,
-        resume_checkpoint=ResumeCheckpoint(attempt="resume_for_scoring"),
+        resume_checkpoint=resume_checkpoint("resume_for_scoring"),
     )
     with (
         token_limit(10) as limit,
@@ -2371,7 +2393,7 @@ def _resume_over_limit(
         log_location=str(tmp_path / "t.eval"),
         sample_id="s",
         epoch=0,
-        resume_checkpoint=ResumeCheckpoint(attempt="resume"),
+        resume_checkpoint=resume_checkpoint("resume"),
     )
     return setup, hydration, limit
 
@@ -2463,18 +2485,17 @@ def test_noop_checkpointer_restored_is_none() -> None:
 
 
 def test_attempt_reflects_resume_checkpoint() -> None:
-    from inspect_ai.util._checkpoint.checkpointer import ResumeCheckpoint
 
     assert _make_cp().attempt == "initial"
     assert (
         _make_cp(
-            resume_checkpoint=ResumeCheckpoint(attempt="resume"),
+            resume_checkpoint=resume_checkpoint("resume"),
         ).attempt
         == "resume"
     )
     assert (
         _make_cp(
-            resume_checkpoint=ResumeCheckpoint(attempt="resume_for_scoring"),
+            resume_checkpoint=resume_checkpoint("resume_for_scoring"),
         ).attempt
         == "resume_for_scoring"
     )
@@ -3113,7 +3134,7 @@ def _finalize_setup(
     hydration.host.agent_state = agent_state
     Path(hydration.sample_checkpoints_dir).mkdir(parents=True)
     Path(hydration.context_dir).mkdir(parents=True)
-    resume = ResumeCheckpoint(attempt=attempt) if attempt is not None else None
+    resume = resume_checkpoint(attempt) if attempt is not None else None
     setup = _CheckpointerSetup(
         config=ResolvedCheckpointConfig(trigger=TurnInterval(every=1)),
         log_location=str(tmp_path / "t.eval"),
@@ -3254,7 +3275,7 @@ async def test_resume_ignores_transcript_store_restored_into_context_dir(
         log_location=str(tmp_path / "t.eval"),
         sample_id="s",
         epoch=0,
-        resume_checkpoint=ResumeCheckpoint(attempt="resume"),
+        resume_checkpoint=resume_checkpoint("resume"),
     )
 
     with (
@@ -3300,7 +3321,7 @@ def test_resume_seed_skips_restored_resident_events(
     cp = _EnteredCheckpointer(
         config=ResolvedCheckpointConfig(trigger=TurnInterval(every=1)),
         hydration=hydration,
-        resume_checkpoint=ResumeCheckpoint(attempt="resume"),
+        resume_checkpoint=resume_checkpoint("resume"),
     )
     snapshot = tmp_path / "snapshot"
     snapshot.mkdir()
@@ -3546,7 +3567,7 @@ async def test_resume_delivers_restored_events_with_attachments_resolved(
     monkeypatch.setattr(session, "publish", published.append)
     _AcpEventRouter(session).attach()
 
-    host = _load_host_state(str(context_dir), str(sample_root), 1, None)
+    host = _load_host_state(str(context_dir), _make_checkpoint(1), None)
     with patch(
         "inspect_ai.util._checkpoint.hydrate.sample_state",
         return_value=SimpleNamespace(store=Store()),
@@ -3587,7 +3608,7 @@ async def test_resume_delivers_restored_events_with_attachments_resolved(
     resumed = _EnteredCheckpointer(
         config=ResolvedCheckpointConfig(trigger=TurnInterval(every=1)),
         hydration=hydration,
-        resume_checkpoint=ResumeCheckpoint(attempt="resume"),
+        resume_checkpoint=resume_checkpoint("resume"),
     )
     snapshot = tmp_path / "snapshot"
     snapshot.mkdir()
@@ -3696,7 +3717,7 @@ async def test_resume_keeps_literal_reference_text(tmp_path: Path) -> None:
     token = _transcript.set(None)
     try:
         init_transcript(resumed)
-        host = _load_host_state(str(context_dir), str(sample_root), 1, None)
+        host = _load_host_state(str(context_dir), _make_checkpoint(1), None)
         with patch(
             "inspect_ai.util._checkpoint.hydrate.sample_state",
             return_value=SimpleNamespace(store=Store()),
@@ -3709,7 +3730,7 @@ async def test_resume_keeps_literal_reference_text(tmp_path: Path) -> None:
         resumed_cp = _EnteredCheckpointer(
             config=ResolvedCheckpointConfig(trigger=TurnInterval(every=1)),
             hydration=hydration,
-            resume_checkpoint=ResumeCheckpoint(attempt="resume"),
+            resume_checkpoint=resume_checkpoint("resume"),
         )
         snapshot = tmp_path / "snapshot"
         snapshot.mkdir()
@@ -3875,14 +3896,12 @@ async def _run_resume_outcome(
     """Build and enter a _CheckpointerSetup with a resume checkpoint; return (cp, resume_events)."""
     from unittest.mock import patch
 
-    from inspect_ai.util._checkpoint.checkpointer import ResumeCheckpoint
-
     setup = _CheckpointerSetup(
         config=ResolvedCheckpointConfig(trigger=Manual(), on_resume=on_resume),
         log_location=str(Path(dirs.checkpoints) / "t.eval"),
         sample_id="s",
         epoch=0,
-        resume_checkpoint=ResumeCheckpoint(attempt="resume"),
+        resume_checkpoint=resume_checkpoint("resume"),
     )
     with patch(
         "inspect_ai.util._checkpoint.checkpointer_impl.hydrate",
@@ -3966,8 +3985,6 @@ async def test_resume_outcome(
 async def test_on_resume_exception_fails_resume(dirs: _Dirs) -> None:
     from unittest.mock import patch
 
-    from inspect_ai.util._checkpoint.checkpointer import ResumeCheckpoint
-
     async def on_resume(state: object, attempt: str) -> None:
         raise RuntimeError("cannot reconnect")
 
@@ -3976,7 +3993,7 @@ async def test_on_resume_exception_fails_resume(dirs: _Dirs) -> None:
         log_location=str(Path(dirs.checkpoints) / "t.eval"),
         sample_id="s",
         epoch=0,
-        resume_checkpoint=ResumeCheckpoint(attempt="resume"),
+        resume_checkpoint=resume_checkpoint("resume"),
     )
     with patch(
         "inspect_ai.util._checkpoint.checkpointer_impl.hydrate",
@@ -3990,8 +4007,6 @@ async def test_on_resume_receives_attempt_resume_for_scoring(dirs: _Dirs) -> Non
     """on_resume fires on resume_for_scoring and receives the attempt string."""
     from unittest.mock import patch
 
-    from inspect_ai.util._checkpoint.checkpointer import ResumeCheckpoint
-
     attempts_seen: list[str] = []
 
     async def on_resume(state: object, attempt: str) -> None:
@@ -4002,7 +4017,7 @@ async def test_on_resume_receives_attempt_resume_for_scoring(dirs: _Dirs) -> Non
         log_location=str(Path(dirs.checkpoints) / "t.eval"),
         sample_id="s",
         epoch=0,
-        resume_checkpoint=ResumeCheckpoint(attempt="resume_for_scoring"),
+        resume_checkpoint=resume_checkpoint("resume_for_scoring"),
     )
     with patch(
         "inspect_ai.util._checkpoint.checkpointer_impl.hydrate",
@@ -4029,8 +4044,6 @@ async def test_on_resume_fires_only_once_across_reentry(dirs: _Dirs) -> None:
     """on_resume is called exactly once even when __aenter__ is called twice."""
     from unittest.mock import patch
 
-    from inspect_ai.util._checkpoint.checkpointer import ResumeCheckpoint
-
     calls: list[object] = []
 
     async def on_resume(state: object, attempt: str) -> None:
@@ -4041,7 +4054,7 @@ async def test_on_resume_fires_only_once_across_reentry(dirs: _Dirs) -> None:
         log_location=str(Path(dirs.checkpoints) / "t.eval"),
         sample_id="s",
         epoch=0,
-        resume_checkpoint=ResumeCheckpoint(attempt="resume"),
+        resume_checkpoint=resume_checkpoint("resume"),
     )
     with patch(
         "inspect_ai.util._checkpoint.checkpointer_impl.hydrate",
@@ -4293,7 +4306,6 @@ async def _hydrate_one_sandbox(
         SandboxSnapshotSession,
         SnapshotContext,
     )
-    from inspect_ai.util._checkpoint.checkpointer import ResumeCheckpoint
     from inspect_ai.util._checkpoint.hydrate import _hydrate_sandbox
 
     session = SandboxSnapshotSession(
@@ -4311,30 +4323,25 @@ async def _hydrate_one_sandbox(
         await _hydrate_sandbox(
             name="default",
             session=session,
-            resume=ResumeCheckpoint(attempt="resume"),
+            resume=resume_checkpoint("resume", committed[-1]),
             committed_checkpoints=committed,
             action="Checkpoint Hydrate",
         )
 
 
 async def test_hydrate_sandbox_refuses_resume_without_committed_record() -> None:
-    """No committed checkpoint records this sandbox: nothing is restored or discarded."""
+    """The resumed checkpoint records no snapshot of this sandbox: nothing is touched."""
     strategy = _RecordingStrategy()
     env = _RecordingSandbox()
-    with pytest.raises(
-        RuntimeError, match="no committed checkpoint records a snapshot"
-    ):
+    with pytest.raises(RuntimeError, match="records no snapshot for sandbox 'default'"):
         await _hydrate_one_sandbox(
             strategy,
             env,
             SandboxBackupPaths(include=["/root"], home="/root"),
             [_sandbox_checkpoint(1, {"other": "o1"})],
         )
-    assert strategy.calls == ["setup"]
-    assert env.commands == [
-        pinned_command(["stat", "-L", "-c", "%u", "/root"]),
-        _symlink_pass("/root"),
-    ]
+    assert strategy.calls == []
+    assert env.commands == []
 
 
 async def test_hydrate_sandbox_reowns_auto_home_around_restore() -> None:

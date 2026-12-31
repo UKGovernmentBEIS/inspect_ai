@@ -1113,6 +1113,33 @@ async def test_restic_strategy_rejects_recorded_roots_mismatch(tmp_path: Path) -
     assert env.execs == 0
 
 
+@pytest.mark.parametrize("snapshot_id", ["latest", "a" * 8, "A" * 64])
+async def test_restic_strategy_refuses_partial_snapshot_id(
+    tmp_path: Path, snapshot_id: str
+) -> None:
+    """Only a full id names one snapshot tree; anything else is refused before touching anything."""
+    from inspect_ai.util._checkpoint._snapshot import ResticIncrementalStrategy
+    from inspect_ai.util._checkpoint._snapshot.types import SnapshotContext
+    from inspect_ai.util._checkpoint.sandbox_paths import SandboxBackupPaths
+
+    env = _CountingSandbox()
+    ctx = SnapshotContext(
+        sandbox_name="default",
+        storage_dir=str(tmp_path / "nowhere"),
+        storage_subpath="restic/sandboxes/default",
+        secret=PASSWORD,
+        resuming=True,
+    )
+    details = SnapshotDetails.model_validate(
+        dict(snapshot_id=snapshot_id, size_bytes=1, duration_ms=1, roots=["/data"])
+    )
+    with pytest.raises(RuntimeError, match="not a full restic snapshot id"):
+        await ResticIncrementalStrategy().restore(
+            env, SandboxBackupPaths(include=["/data"]), details, ctx
+        )
+    assert env.execs == 0
+
+
 # --- listing streamer (fake restic) ------------------------------------
 #
 # `walk_snapshot_nodes` streams `restic ls --json` off the process pipe.

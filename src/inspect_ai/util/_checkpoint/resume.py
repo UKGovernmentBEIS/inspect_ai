@@ -14,7 +14,7 @@ from typing import Literal
 
 from ._layout.sample_checkpoints_dir import (
     sample_checkpoints_dir,
-    scan_latest_committed_checkpoint,
+    scan_latest_committed,
 )
 from .checkpointer import ResumeCheckpoint
 
@@ -25,15 +25,17 @@ async def resolve_resume_checkpoint(
     """The sample's checkpoint resume, or ``None`` when it has nothing committed."""
     if eval_checkpoints_dir is None:
         return None
-    checkpoint = await scan_latest_committed_checkpoint(
+    committed = await scan_latest_committed(
         sample_checkpoints_dir(eval_checkpoints_dir, sample_id, epoch)
     )
-    if checkpoint is None:
+    if committed is None:
         return None
     # Latest parseable checkpoint with ``trigger == "agent_complete"`` =
     # agent finished cleanly, scoring is the next thing → the re-run can
     # skip the agent loop (the ``"resume_for_scoring"`` attempt).
     attempt: Literal["initial", "resume", "resume_for_scoring"] = (
-        "resume_for_scoring" if checkpoint.trigger == "agent_complete" else "resume"
+        "resume_for_scoring"
+        if committed.checkpoint.trigger == "agent_complete"
+        else "resume"
     )
-    return ResumeCheckpoint(attempt=attempt)
+    return ResumeCheckpoint(attempt=attempt, checkpoint=committed)

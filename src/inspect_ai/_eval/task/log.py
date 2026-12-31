@@ -68,6 +68,7 @@ from inspect_ai.log._tamper_evident import (
     TamperEvidentStoreError,
     store_from_url,
 )
+from inspect_ai.log._tamper_evident._lineage import CheckpointLineage
 from inspect_ai.model import (
     GenerateConfig,
     Model,
@@ -406,6 +407,8 @@ class TaskLogger:
 
         # tamper-evident store writer (tamper-evident logs)
         self.tamper_evident: EvalRecordWriter | None = None
+        # the checkpoints it wrote or restored, kept across task retries (reinit)
+        self._checkpoint_lineage = CheckpointLineage()
 
         # how many of the run's process-scoped ctl config updates this log
         # has recorded (see record_inherited_config_updates)
@@ -785,7 +788,10 @@ class TaskLogger:
         # a store of its own for each eval (a task retry reuses this logger),
         # so each eval's client resolves credentials afresh
         self.tamper_evident = await EvalRecordWriter.start(
-            store_from_url(store.url), self.eval.eval_id, prior_eval_id
+            store_from_url(store.url),
+            self.eval.eval_id,
+            prior_eval_id,
+            self._checkpoint_lineage,
         )
 
     async def start_sample(self, sample: EvalSampleSummary) -> None:

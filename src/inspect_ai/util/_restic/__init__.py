@@ -13,6 +13,7 @@ particular inspect_ai concept:
 from .ops import (
     RestoredTreeError,
     init_repo,
+    is_full_snapshot_id,
     list_changed_files,
     restic_env,
     restore_repo,
@@ -33,6 +34,7 @@ __all__ = [
     "SUPPORTED_PLATFORMS",
     "cache_path",
     "init_repo",
+    "is_full_snapshot_id",
     "list_changed_files",
     "resolve_restic",
     "restic_env",
