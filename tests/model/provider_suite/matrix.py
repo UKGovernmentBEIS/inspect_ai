@@ -58,7 +58,7 @@ DOES_NOT_APPLY: list[DoesNotApply] = [
         adapter,
         "schema_enforcement_failed",
         None,
-        "only Anthropic's Messages API has this stop reason",
+        "only the Claude API has this stop reason; Bedrock returns a 400 instead",
     )
     for adapter in (
         "openai",

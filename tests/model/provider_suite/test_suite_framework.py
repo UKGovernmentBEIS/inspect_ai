@@ -399,6 +399,8 @@ def _capture_base_url(player: Player, wire: str) -> str:
         ("bedrock-converse", "ok.recorded.streamed"),
         ("bedrock-converse", "ok.recorded.non_streamed"),
         ("bedrock-converse", "max_tokens.documented.streamed"),
+        ("anthropic-messages", "schema_enforcement_failed.recorded.streamed"),
+        ("anthropic-messages", "schema_enforcement_failed.recorded.non_streamed"),
     ],
 )
 async def test_capture_stores_what_the_server_sent(
@@ -2324,8 +2326,9 @@ async def test_grpc_capture_stores_what_the_server_sent(
     assert captured.response == served.response
 
 
-def test_capture_refuses_a_bad_request_on_a_wire_without_a_trigger(
-    tmp_path: Path,
+@pytest.mark.parametrize("case", ["bad_request", "schema_enforcement_failed"])
+def test_capture_refuses_a_case_on_a_wire_without_a_trigger(
+    case: str, tmp_path: Path
 ) -> None:
     with pytest.raises(ValueError, match="not captured on request"):
-        capture("openai-chat", "bad_request", "non_streamed", directory=tmp_path)
+        capture("openai-chat", case, "non_streamed", directory=tmp_path)
