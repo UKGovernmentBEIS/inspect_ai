@@ -1016,7 +1016,7 @@ def _seeded_prior_run_wrap() -> list[Event]:
 @pytest.mark.parametrize("seeded_wrap", [False, True])
 @pytest.mark.parametrize("open_across", [1, 3])
 def test_wrap_prior_run_keeps_checkpoints_in_wrap_while_subagent_span_open(
-    tmp_path: Path, open_across: int, seeded_wrap: bool
+    open_across: int, seeded_wrap: bool
 ) -> None:
     """A span open across checkpoint fires doesn't push checkpoints out of the wrap.
 
@@ -1217,7 +1217,7 @@ async def test_resume_fire_inside_span_keeps_latest_marker_in_firing_span(
     ]
 
 
-def test_validate_resume_state_accepts_wrapped_checkpoint_shape(tmp_path: Path) -> None:
+def test_validate_resume_state_accepts_wrapped_checkpoint_shape() -> None:
     from inspect_ai.util._checkpoint.hydrate import _validate_resume_state
 
     events = _checkpoint_resume_events(2)
@@ -1256,9 +1256,7 @@ def test_warn_if_sample_dir_renamed_fires_once_per_process(
     assert hydrate_mod._sample_dir_rename_warned is True
 
 
-def test_validate_resume_state_accepts_failed_fire_retry_span(
-    tmp_path: Path,
-) -> None:
+def test_validate_resume_state_accepts_failed_fire_retry_span() -> None:
     """Resume must accept duplicate ``checkpoint K`` spans from failed fires.
 
     A tolerated capture failure leaves a duplicate ``checkpoint K`` span
@@ -1272,9 +1270,7 @@ def test_validate_resume_state_accepts_failed_fire_retry_span(
     _validate_resume_state(events, 3)
 
 
-def test_validate_resume_state_accepts_multiple_consecutive_failed_fires(
-    tmp_path: Path,
-) -> None:
+def test_validate_resume_state_accepts_multiple_consecutive_failed_fires() -> None:
     """`consecutive_failures > 1`: the same `checkpoint K` span repeats.
 
     The same span repeats several times before its `CheckpointEvent K` commits.
@@ -1286,9 +1282,7 @@ def test_validate_resume_state_accepts_multiple_consecutive_failed_fires(
     _validate_resume_state(events, 3)
 
 
-def test_validate_resume_state_rejects_nonsequential_checkpoint_events(
-    tmp_path: Path,
-) -> None:
+def test_validate_resume_state_rejects_nonsequential_checkpoint_events() -> None:
     """Out-of-sequence CheckpointEvent.checkpoint_id triggers the ordered-walk check.
 
     The ordered walk in ``_validate_resume_state`` has two sequential-order
@@ -1310,7 +1304,7 @@ def test_validate_resume_state_rejects_nonsequential_checkpoint_events(
         _validate_resume_state(events, 2)
 
 
-def test_validate_resume_state_rejects_missing_prior_run_wrap(tmp_path: Path) -> None:
+def test_validate_resume_state_rejects_missing_prior_run_wrap() -> None:
     from inspect_ai.util._checkpoint.hydrate import _validate_resume_state
 
     events = _checkpoint_resume_events(2)
@@ -1324,9 +1318,7 @@ def test_validate_resume_state_rejects_missing_prior_run_wrap(tmp_path: Path) ->
         _validate_resume_state(unwrapped, 2)
 
 
-def test_validate_resume_state_rejects_nonsequential_checkpoint_names(
-    tmp_path: Path,
-) -> None:
+def test_validate_resume_state_rejects_nonsequential_checkpoint_names() -> None:
     from inspect_ai.util._checkpoint.hydrate import _validate_resume_state
 
     events = _checkpoint_resume_events(2)
@@ -1343,9 +1335,7 @@ def test_validate_resume_state_rejects_nonsequential_checkpoint_names(
         _validate_resume_state(events, 2)
 
 
-def test_validate_resume_state_rejects_latest_committed_count_mismatch(
-    tmp_path: Path,
-) -> None:
+def test_validate_resume_state_rejects_latest_committed_count_mismatch() -> None:
     from inspect_ai.util._checkpoint.hydrate import _validate_resume_state
 
     events = _checkpoint_resume_events(2)
@@ -1354,7 +1344,7 @@ def test_validate_resume_state_rejects_latest_committed_count_mismatch(
         _validate_resume_state(events, 1)
 
 
-def test_validate_resume_state_rejects_commit_without_span(tmp_path: Path) -> None:
+def test_validate_resume_state_rejects_commit_without_span() -> None:
     """A committed checkpoint with no preceding span_begin is rejected.
 
     Distinct from a tolerated retry, which repeats the span before the commit.
