@@ -311,8 +311,8 @@ async def _empty_stream(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> Non
 
 async def _no_retry(
     test: SuiteTest, monkeypatch: pytest.MonkeyPatch, stop_reason: str
-) -> None:
-    """Rows 7 and 8: an output with `stop_reason`, no exception, no retry."""
+) -> ModelOutput:
+    """Rows 7, 8 and 11: an output with `stop_reason`, no exception, no retry."""
     with recorded_retries(monkeypatch) as retries:
         outputs, player = await generate(
             test.adapter, test.mode, [Delivery(test.fixture)], gap=test.gap
@@ -320,6 +320,7 @@ async def _no_retry(
     assert outputs[0].stop_reason == stop_reason
     assert retries == []
     assert player.requests == 1
+    return outputs[0]
 
 
 async def _bad_request(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -340,6 +341,17 @@ async def _content_filter(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> N
 
 async def _model_length(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
     await _no_retry(test, monkeypatch, "model_length")
+
+
+async def _schema_enforcement_failed(
+    test: SuiteTest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = await _no_retry(test, monkeypatch, "unknown")
+    details = output.choices[0].stop_details
+    assert details is not None
+    assert details.type == "schema_enforcement_failed"
+    assert output.error is not None
+    assert output.error == details.explanation
 
 
 async def _max_tokens(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -434,4 +446,5 @@ _RUNNERS = {
     "model_length": _model_length,
     "max_tokens": _max_tokens,
     "concurrent": _concurrent,
+    "schema_enforcement_failed": _schema_enforcement_failed,
 }

@@ -78,9 +78,10 @@ def test_anthropic_message_stop_details_mirrors_category() -> None:
     msg = cast(
         Message,
         SimpleNamespace(
+            stop_reason="refusal",
             stop_details=RefusalStopDetails(
                 type="refusal", category="cyber", explanation="can't help with that"
-            )
+            ),
         ),
     )
     details = collect_stop_details(
@@ -101,7 +102,7 @@ def test_anthropic_message_stop_details_none_when_absent() -> None:
 
     from inspect_ai.model._providers.anthropic import message_stop_details
 
-    msg = cast(Message, SimpleNamespace(stop_details=None))
+    msg = cast(Message, SimpleNamespace(stop_reason="end_turn", stop_details=None))
     assert message_stop_details(msg) is None
 
 

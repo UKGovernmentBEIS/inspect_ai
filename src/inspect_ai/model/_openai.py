@@ -110,6 +110,7 @@ from ._model_output import (
     StopReason,
     as_stop_reason,
     collect_stop_details,
+    truncated_stop_reason,
 )
 from ._openai_models import is_gpt_5_model, is_o_series_model, openai_gpt_version
 from ._stream import (
@@ -679,7 +680,7 @@ def openai_chat_choices(choices: list[ChatCompletionChoice]) -> list[Choice]:
         )
         oai_choices.append(
             Choice(
-                finish_reason=openai_finish_reason(choice.stop_reason),
+                finish_reason=openai_finish_reason(truncated_stop_reason(choice)),
                 index=index,
                 message=message,
                 logprobs=ChoiceLogprobs(**choice.logprobs.model_dump())
