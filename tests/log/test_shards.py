@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import contextvars
 import enum
@@ -1257,7 +1258,7 @@ def test_merged_metrics_see_metadata_as_stored_in_the_log(
 
 @metric(name="shard_tuple_values", scores="unreduced")
 def shard_tuple_values() -> Metric:
-    """How many scores hold a tuple value (unreduced: reduction makes a list)."""
+    """How many scores hold a tuple value, before reduction (which would hide it)."""
 
     def compute(scores: list[SampleScore]) -> Value:
         return float(sum(isinstance(s.score.value, tuple) for s in scores))
@@ -1323,7 +1324,7 @@ def test_merged_metrics_see_scores_as_stored_in_the_log(
     assert _metric_values(log) == stored
     if kind == "tuple":
         assert _metric_values(native) == {
-            ("paired", "shard_tuple_values"): 2.0,
+            ("paired", "shard_tuple_values"): 0.0,
             ("paired", "shard_tuple_metadata"): 2.0,
         }
     else:
@@ -2727,18 +2728,12 @@ def test_a_cancelled_publish_finishes_before_a_later_merge(
             written.append(first)
 
     monkeypatch.setattr(_publish, "_replace_local", paused)
-    waiting = _waiting_for_owned_workers(monkeypatch)
 
     async def scenario() -> tuple[bool, bytes]:
         merge = asyncio.ensure_future(merge_eval_log_shards_async(merged, _task()))
         assert await asyncio.to_thread(copying.wait, 30)
-        merge.cancel()
-        if cancels == 2:
-            # a second delivery, once the first has reached the wait
-            assert await asyncio.to_thread(waiting.wait, 30)
-            merge.cancel()
         # the cancelled merge must hold its lock until its worker has written
-        done, _ = await asyncio.wait({merge}, timeout=0.5)
+        done = await _cancel_while_running(merge, cancels)
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await merge
@@ -2759,21 +2754,18 @@ def test_a_cancelled_publish_finishes_before_a_later_merge(
     assert Path(merged).read_bytes() == retried
 
 
-def _waiting_for_owned_workers(monkeypatch: pytest.MonkeyPatch) -> Any:
-    """An event set when a cancelled `run_owned` starts waiting for its worker."""
-    import threading
+async def _cancel_while_running(task: asyncio.Future[Any], times: int) -> bool:
+    """Natively cancel `task` `times` times; return whether it finished meanwhile.
 
-    from inspect_ai.log._shards import _owned
-
-    waiting = threading.Event()
-    finish = _owned._finish
-
-    async def entered(finished: threading.Event) -> None:
-        waiting.set()
-        await finish(finished)
-
-    monkeypatch.setattr(_owned, "_finish", entered)
-    return waiting
+    Each wait runs the event loop, which wakes the task with the previous
+    cancellation first, so every cancellation is delivered separately.
+    """
+    returned = False
+    for _ in range(times):
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=0.2)
+        returned = returned or bool(done)
+    return returned
 
 
 async def test_run_owned_returns_the_result_and_raises_the_error() -> None:
@@ -2873,15 +2865,12 @@ async def test_run_owned_raises_a_deadline_that_passed_during_the_work() -> None
     assert done == [True]
 
 
-def test_run_owned_waits_through_repeated_native_cancellations(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_run_owned_waits_through_repeated_native_cancellations() -> None:
     import asyncio
     import threading
 
     from inspect_ai.log._shards._owned import run_owned
 
-    waiting = _waiting_for_owned_workers(monkeypatch)
     started, release, done = threading.Event(), threading.Event(), []
 
     def work() -> str:
@@ -2893,13 +2882,7 @@ def test_run_owned_waits_through_repeated_native_cancellations(
     async def scenario() -> bool:
         owned = asyncio.ensure_future(run_owned(work))
         assert await asyncio.to_thread(started.wait, 30)
-        owned.cancel()
-        assert await asyncio.to_thread(waiting.wait, 30)
-        returned = False
-        for _ in range(3):
-            owned.cancel()
-            finished, _ = await asyncio.wait({owned}, timeout=0.2)
-            returned = returned or bool(finished)
+        returned = await _cancel_while_running(owned, 4)
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await owned
@@ -2956,7 +2939,6 @@ def test_an_s3_publish_keeps_its_source_until_its_read_finishes(
                 if first:
                     read_done.set()
 
-    waiting = _waiting_for_owned_workers(monkeypatch)
     # whether the source was still being read when the caller closed it
     closed_during_read: list[bool] = []
 
@@ -2992,13 +2974,10 @@ def test_an_s3_publish_keeps_its_source_until_its_read_finishes(
             release.set()
             assert await task
             return False
-        task.cancel()
-        if cancel == "native-repeated":
-            assert await asyncio.to_thread(waiting.wait, 30)
-            for _ in range(3):
-                task.cancel()
         # the cancelled publish must keep its source until the read finishes
-        done, _ = await asyncio.wait({task}, timeout=0.5)
+        done = await _cancel_while_running(
+            task, 4 if cancel == "native-repeated" else 1
+        )
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await task

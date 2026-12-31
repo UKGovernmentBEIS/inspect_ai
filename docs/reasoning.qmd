@@ -176,7 +176,7 @@ Sends the requested value, which LiteLLM maps to the upstream provider's paramet
 
 For Gemini models, Inspect generally follows the native Google provider's mapping. When sending effort levels, Inspect uses `high` for `xhigh` and `max` because LiteLLM's Gemini mapping rejects `xhigh`. For Gemini 3.5 Flash-Lite, Inspect initially sends `reasoning_effort="none"` to the proxy unchanged. The native provider uses `MINIMAL`.
 
-#### Groq / Ollama / SageMaker / SambaNova
+#### Groq / SageMaker / SambaNova
 
 Upstream APIs accept only `low` / `medium` / `high`. Inspect clamps the extended values. `none` is not a supported value, so it is omitted and the provider/model default applies — this does not disable reasoning (always-on models keep reasoning):
 
@@ -186,6 +186,19 @@ Upstream APIs accept only `low` / `medium` / `high`. Inspect clamps the extended
 | `minimal` / `low`        | `low`                            |
 | `medium`                 | `medium`                         |
 | `high` / `xhigh` / `max` | `high`                           |
+
+#### Ollama
+
+Ollama accepts `none` (at least since Ollama 0.12.6) as well as `low` / `medium` / `high`. Inspect sends `none` as-is and clamps the extended values:
+
+| Inspect input            | API value             |
+|--------------------------|-----------------------|
+| `none`                   | `none`                |
+| `minimal` / `low`        | `low`                 |
+| `medium`                 | `medium`              |
+| `high` / `xhigh` / `max` | `high`                |
+
+`none` turns thinking off only for models that can turn it off; for models that cannot, such as gpt-oss, Ollama [uses the lowest supported level](https://docs.ollama.com/capabilities/thinking).
 
 #### Together
 

@@ -5,7 +5,7 @@ import os
 import subprocess
 import sys
 import textwrap
-import threading
+import time
 import weakref
 from typing import (
     Any,
@@ -203,22 +203,17 @@ def test_run_coroutine_releases_result() -> None:
     class Payload:
         pass
 
-    async def make_payload(workers: list[threading.Thread]) -> Payload:
-        workers.append(await anyio.to_thread.run_sync(threading.current_thread))
+    async def make_payload() -> Payload:
+        await anyio.to_thread.run_sync(lambda: None)
         return Payload()
 
-    def released_result_ref() -> "weakref.ref[Payload]":
-        workers: list[threading.Thread] = []
-        result = run_coroutine(make_payload(workers))
-        # The worker retains the root task and its result until it exits.
-        # Keep thread references in this helper so they are released before GC.
-        for worker in workers:
-            worker.join(timeout=10)
-            assert not worker.is_alive(), "AnyIO worker did not exit"
-        return weakref.ref(result)
-
-    ref = released_result_ref()
-    gc.collect()
+    ref = weakref.ref(run_coroutine(make_payload()))
+    # Before anyio 4.17 the worker holds the root task, and so the result,
+    # until it exits soon after the run; later workers idle without it.
+    deadline = time.monotonic() + 10
+    while ref() is not None and time.monotonic() < deadline:
+        gc.collect()
+        time.sleep(0.01)
     assert ref() is None, "result still referenced after release"
 
 

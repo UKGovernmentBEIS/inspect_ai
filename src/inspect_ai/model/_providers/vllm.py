@@ -905,7 +905,12 @@ def fold_user_message_into_tool_message(
             else content
         )
 
-    tool_content = normalise_content(tool_message.content)
+    # Chat Completions serializes a tool error in place of the content.
+    tool_content = (
+        f"Error: {tool_message.error.message}"
+        if tool_message.error
+        else normalise_content(tool_message.content)
+    )
     user_content = normalise_content(user_message.content)
 
     return ChatMessageTool(
