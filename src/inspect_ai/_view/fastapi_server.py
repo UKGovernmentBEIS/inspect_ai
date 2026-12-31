@@ -406,8 +406,7 @@ def view_server_app(
         request: Request,
         log_dir: str | None = Query(None, alias="log_dir"),
     ) -> LogDirResponse:
-        if log_dir is None:
-            log_dir = default_dir
+        log_dir = normalize_uri(log_dir) if log_dir is not None else default_dir
         await _validate_list(request, log_dir)
         return get_log_dir(log_dir)
 
@@ -416,8 +415,7 @@ def view_server_app(
         request: Request,
         log_dir: str | None = Query(None, alias="log_dir"),
     ) -> LogFilesResponse:
-        if log_dir is None:
-            log_dir = default_dir
+        log_dir = normalize_uri(log_dir) if log_dir is not None else default_dir
         await _validate_list(request, log_dir)
 
         client_etag = request.headers.get("If-None-Match")
@@ -445,8 +443,7 @@ def view_server_app(
         request: Request,
         log_dir: str | None = Query(None, alias="log_dir"),
     ) -> LogListingResponse | Response:
-        if log_dir is None:
-            log_dir = default_dir
+        log_dir = normalize_uri(log_dir) if log_dir is not None else default_dir
         await _validate_list(request, log_dir)
         listing = await get_logs(
             await _map_file(request, log_dir),
@@ -475,7 +472,9 @@ def view_server_app(
         sub_dir: str = Query(None, alias="dir"),
     ) -> EvalSet | None:
         # resolve the eval-set directory (using the log_dir and dir params)
-        base_dir = log_dir if log_dir else default_dir
+        base_dir = normalize_uri(log_dir) if log_dir else default_dir
+        if sub_dir:
+            sub_dir = normalize_uri(sub_dir)
         if sub_dir and base_dir:
             eval_set_dir = base_dir + "/" + sub_dir.lstrip("/")
         elif sub_dir:
@@ -502,7 +501,9 @@ def view_server_app(
         sub_dir: str = Query(None, alias="dir"),
     ) -> Response:
         # resolve the eval-set directory (using the log_dir and dir params)
-        base_dir = log_dir if log_dir else default_dir
+        base_dir = normalize_uri(log_dir) if log_dir else default_dir
+        if sub_dir:
+            sub_dir = normalize_uri(sub_dir)
         if sub_dir and base_dir:
             flow_dir = base_dir + "/" + sub_dir.lstrip("/")
         elif sub_dir:
