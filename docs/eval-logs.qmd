@@ -910,35 +910,32 @@ See [Run Config File](tasks.qmd#run-config) for the full schema that `--run-conf
 
 ### Log Schema
 
-Log files are stored in JSON. You can get the OpenAPI 3.1 schema for the log file format with a call to `inspect log schema`:
+Log files are stored in JSON. You can get the JSON schema for the log file format with a call to `inspect log schema`:
 
 ``` bash
 $ inspect log schema
 ```
 
-The output is an [OpenAPI 3.1](https://spec.openapis.org/oas/v3.1.0) document rather than a standalone JSON Schema. To validate a log file against it, use the `EvalLog` schema at `#/components/schemas/EvalLog`:
+The schema describes an `EvalLog`, with the types it references under `$defs`, so you can pass it directly to a JSON Schema validator. For example, to validate the header of a log (everything but its samples) using the `jsonschema` package:
 
 ``` python
 import json
 import subprocess
-import sys
 
 import jsonschema
 
-schema = json.loads(
-    subprocess.run(
-        [sys.executable, "-m", "inspect_ai", "log", "schema"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-)
-validator = jsonschema.Draft202012Validator(
-    {**schema, "$ref": "#/components/schemas/EvalLog"}
-)
-```
 
-The example requires the `jsonschema` package.
+def inspect_json(*args: str) -> object:
+    result = subprocess.run(
+        ["inspect", *args], capture_output=True, text=True, check=True
+    )
+    return json.loads(result.stdout)
+
+
+schema = inspect_json("log", "schema")
+header = inspect_json("log", "dump", "--header-only", "my_eval.eval")
+jsonschema.validate(header, schema)
+```
 
 ::: {.callout-important appearance="simple"}
 #### NaN and Inf

@@ -1,6 +1,6 @@
 import functools
 import os
-from json import dumps
+from json import dumps, load
 from typing import Any, Callable, Literal, cast
 from urllib.parse import urlparse
 
@@ -298,14 +298,51 @@ def headers(files: tuple[str, ...]) -> None:
 
 @log_command.command("schema")
 def schema_command() -> None:
-    """Print the OpenAPI 3.1 schema for log files."""
+    """Print JSON schema for log files."""
     schema()
 
 
 def schema() -> None:
+    print(dumps(log_schema(), indent=2))
+
+
+def log_schema() -> dict[str, Any]:
+    """JSON Schema for log files, rooted at `EvalLog`.
+
+    Derived from the packaged OpenAPI document so it matches the viewer's
+    types: the `EvalLog` component is the root and the components it
+    references become `$defs`.
+    """
     resource = PKG_PATH / "_view" / "inspect-openapi.json"
     with open(resource, "r", encoding="utf-8") as f:
-        print(f.read())
+        components: dict[str, Any] = load(f)["components"]["schemas"]
+
+    prefix = "#/components/schemas/"
+    root = "EvalLog"
+    pending = [root]
+
+    def rewrite(node: Any) -> Any:
+        if isinstance(node, dict):
+            return {k: rewrite(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [rewrite(v) for v in node]
+        if isinstance(node, str) and node.startswith(prefix):
+            name = node.removeprefix(prefix)
+            pending.append(name)
+            return "#" if name == root else f"#/$defs/{name}"
+        return node
+
+    schemas: dict[str, Any] = {}
+    while pending:
+        name = pending.pop()
+        if name not in schemas:
+            schemas[name] = rewrite(components[name])
+
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        **schemas.pop(root),
+        "$defs": dict(sorted(schemas.items())),
+    }
 
 
 @log_command.command("types", hidden=True)
