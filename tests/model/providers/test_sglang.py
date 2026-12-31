@@ -13,8 +13,13 @@ import pytest
 from openai import DefaultAsyncHttpxClient
 
 from inspect_ai.model import get_model, get_model_info
-from inspect_ai.model._model_data.model_data import ModelInfo
-from inspect_ai.model._model_info import _get_model_info_direct, set_model_info
+from inspect_ai.model._model_data.model_data import ModelCost, ModelInfo
+from inspect_ai.model._model_info import (
+    MODEL_INFO_LOOKUP_API_KEY,
+    _get_model_info_direct,
+    set_model_cost,
+    set_model_info,
+)
 from inspect_ai.model._providers.openai_compatible import OpenAICompatibleAPI
 from inspect_ai.model._providers.sglang import (
     CONTEXT_WINDOW_MAX_ATTEMPTS,
@@ -635,6 +640,76 @@ def test_sglang_started_server_keeps_configured_host_and_key(
     # an explicit key equal to the old default is kept
     api, cmd, _ = _capture_sglang_launch(monkeypatch, api_key="inspectai")
     assert _flag(cmd, "--api-key") == "inspectai"
+
+
+def test_sglang_started_server_replaces_model_info_placeholder_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.model._providers import sglang as _sglang
+
+    monkeypatch.delenv("SGLANG_API_KEY", raising=False)
+    generator = Mock(token_hex=Mock(side_effect=["generated-1", "generated-2"]))
+    monkeypatch.setattr(_sglang, "secrets", generator)
+    for generated in ("generated-1", "generated-2"):
+        api, cmd, captured = _capture_sglang_launch(
+            monkeypatch, api_key=MODEL_INFO_LOOKUP_API_KEY
+        )
+        assert _flag(cmd, "--api-key") == generated
+        assert captured["api_key"] == generated
+        assert api.api_key == api.client.api_key == generated
+
+
+@pytest.mark.anyio
+async def test_sglang_get_model_with_placeholder_key_is_usable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("SGLANG_API_KEY", raising=False)
+    _capture_sglang_launch(monkeypatch)  # stubs the launch
+    async with get_model(
+        "sglang/org/model", api_key=MODEL_INFO_LOOKUP_API_KEY, memoize=False
+    ) as model:
+        assert isinstance(model.api, SGLangAPI)
+        assert model.api.client.api_key == model.api.api_key
+        assert model.api.api_key != MODEL_INFO_LOOKUP_API_KEY
+    assert model.api.client.is_closed()
+
+
+def test_sglang_model_info_lookup_starts_no_server(
+    isolated_model_registry: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("SGLANG_BASE_URL", raising=False)
+    monkeypatch.delenv("INSPECT_EVAL_MODEL_BASE_URL", raising=False)
+    start_server = Mock(side_effect=RuntimeError("server started"))
+    monkeypatch.setattr(SGLangAPI, "_start_server", start_server)
+
+    # registered without the provider prefix, so the direct lookup misses
+    set_model_info("acme/not-in-catalog", ModelInfo(context_length=2048))
+    info = get_model_info("sglang/acme/not-in-catalog")
+
+    assert info is not None and info.context_length == 2048
+    start_server.assert_not_called()
+
+
+def test_sglang_lookup_by_string_uses_the_provider_canonical_name(
+    isolated_model_registry: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A path holding the service name resolves alike by string and by model."""
+    name = "/data/SGLang/not-in-catalog"
+    canonical = _sglang_api(name, Mock()).canonical_name()
+    monkeypatch.delenv("SGLANG_BASE_URL", raising=False)
+    monkeypatch.delenv("INSPECT_EVAL_MODEL_BASE_URL", raising=False)
+    start_server = Mock(side_effect=RuntimeError("server started"))
+    monkeypatch.setattr(SGLangAPI, "_start_server", start_server)
+
+    set_model_info(canonical, ModelInfo(context_length=2048))
+    info = get_model_info(f"sglang/{name}")
+    assert info is not None and info.context_length == 2048
+
+    cost = ModelCost(input=1, output=2, input_cache_write=0, input_cache_read=0)
+    set_model_cost(f"sglang/{name}", cost)
+    priced = get_model_info(f"sglang/{name}")
+    assert priced is not None and priced.cost == cost
+    start_server.assert_not_called()
 
 
 def test_sglang_generated_key_is_never_parsed_as_a_flag(

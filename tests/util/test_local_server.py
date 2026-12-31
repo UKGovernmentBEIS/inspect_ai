@@ -110,6 +110,55 @@ def test_start_failure_does_not_expose_api_key(
     assert "vllm serve my-model" in error
 
 
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"api_key": "other-key-value"},
+        {"api-key": "other-key-value"},
+        {"api_key=other-key-value": True},
+        {"api-key=other-key-value": None},
+    ],
+)
+def test_server_args_cannot_set_a_second_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    args: dict[str, Any],
+) -> None:
+    caplog.set_level(logging.DEBUG, logger=local_server.__name__)
+    commands: list[list[str]] = []
+    readiness_auth: list[str] = []
+
+    def fake_popen(command: list[str], **kwargs: Any) -> _FakeProcess:
+        commands.append(list(command))
+        return _FakeProcess()
+
+    def fake_get(url: str, headers: dict[str, str], **kwargs: Any) -> httpx.Response:
+        readiness_auth.append(headers["Authorization"])
+        return httpx.Response(200)
+
+    monkeypatch.setattr("subprocess.Popen", fake_popen)
+    monkeypatch.setattr("httpx.get", fake_get)
+    local_server.start_local_server(
+        ["vllm", "serve", "my-model", "--api-key", SECRET],
+        host="127.0.0.1",
+        port=31234,
+        api_key=SECRET,
+        server_type="vLLM",
+        server_args={**args, "seed": 1},
+    )
+
+    [command] = commands
+    key_flags = [arg for arg in command if arg.partition("=")[0] == "--api-key"]
+    assert key_flags == ["--api-key"]
+    assert command[command.index("--api-key") + 1] == SECRET
+    assert command[command.index("--seed") + 1] == "1"
+    assert readiness_auth == [f"Bearer {SECRET}"]
+    [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert "Ignoring 'api" in warning.getMessage()
+    assert "-M api_key=..." in warning.getMessage()
+    assert "other-key-value" not in caplog.text
+
+
 def test_start_timeout_does_not_expose_api_key(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

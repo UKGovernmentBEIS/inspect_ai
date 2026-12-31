@@ -40,6 +40,7 @@ from inspect_ai.model._model import RetryDecision
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_data.model_data import ModelInfo
 from inspect_ai.model._model_info import (
+    MODEL_INFO_LOOKUP_API_KEY,
     _get_custom_model_info,
     _get_model_info_direct,
     set_model_info,
@@ -252,7 +253,9 @@ class VLLMAPI(OpenAICompatibleAPI):
                 self._apply_api_key_overrides()
                 # no key was configured or supplied by a hook: a server this
                 # process starts gets a random one, not a known default
-                if not self._api_key_configured and self.api_key == "inspectai":
+                if self.api_key in (None, "", MODEL_INFO_LOOKUP_API_KEY) or (
+                    not self._api_key_configured and self.api_key == "inspectai"
+                ):
                     self.api_key = secrets.token_hex(32)
             server.api_key = self.api_key
             if external_url:
