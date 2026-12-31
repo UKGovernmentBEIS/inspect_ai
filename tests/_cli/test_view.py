@@ -5,7 +5,9 @@ import pytest
 from click.testing import CliRunner
 
 import inspect_ai._cli.view as view_cli
+from inspect_ai._util import dotenv
 from inspect_ai._view.network import ViewerNetworkPolicyError
+from inspect_ai.util import _display as display_module
 
 
 def test_view_network_options_are_forwarded(monkeypatch: Any) -> None:
@@ -229,3 +231,117 @@ def test_view_restrict_log_dir_before_start(
     result = CliRunner().invoke(view_cli.view_command, args)
     assert result.exit_code == 0, result.output
     assert captured_trust["view"]["restrict_to_log_dir"] is expected
+
+
+@pytest.fixture
+def captured_view(monkeypatch: Any) -> dict[str, Any]:
+    """Capture what `inspect view` hands to the viewer, with the real common options."""
+    call: dict[str, Any] = {}
+    monkeypatch.setattr(view_cli, "view", lambda **kwargs: call.update(kwargs))
+    # `--env` writes to the process environment; undo it after the test
+    monkeypatch.setattr(dotenv, "_cli_env", {})
+    for name in ["INSPECT_VIEW_RESTRICT_LOG_DIR", "INSPECT_VIEW_TRUST_CONTENT"]:
+        # set first so that the variable is removed again after the test
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    # the common options also set the process display type
+    for name in ["_display_type", "_process_display_type"]:
+        monkeypatch.setattr(display_module, name, getattr(display_module, name))
+    return call
+
+
+@pytest.mark.parametrize(
+    "args, expected",
+    [
+        (["--env", "INSPECT_VIEW_RESTRICT_LOG_DIR=true"], True),
+        (["--env", "INSPECT_VIEW_RESTRICT_LOG_DIR=false"], False),
+        (["start", "--env", "INSPECT_VIEW_RESTRICT_LOG_DIR=true"], True),
+        (["--env", "INSPECT_VIEW_RESTRICT_LOG_DIR=true", "start"], True),
+        # a flag on the command line wins over the variable
+        (
+            ["--env", "INSPECT_VIEW_RESTRICT_LOG_DIR=true", "--no-restrict-log-dir"],
+            False,
+        ),
+        (
+            ["--restrict-log-dir", "start", "--env", "INSPECT_VIEW_RESTRICT_LOG_DIR=0"],
+            True,
+        ),
+    ],
+)
+def test_view_restrict_log_dir_from_env_option(
+    captured_view: dict[str, Any], args: list[str], expected: bool
+) -> None:
+    result = CliRunner().invoke(view_cli.view_command, args)
+    assert result.exit_code == 0, result.output
+    assert captured_view["restrict_to_log_dir"] is expected
+
+
+@pytest.mark.parametrize("command", [[], ["start"]])
+def test_view_trust_content_from_env_option(
+    captured_view: dict[str, Any], command: list[str]
+) -> None:
+    result = CliRunner().invoke(
+        view_cli.view_command,
+        command + ["--env", "INSPECT_VIEW_TRUST_CONTENT=false"],
+    )
+    assert result.exit_code == 0, result.output
+    assert captured_view["trust_content"] is False
+
+
+def test_view_env_option_rejects_an_invalid_flag_value(
+    captured_view: dict[str, Any],
+) -> None:
+    result = CliRunner().invoke(
+        view_cli.view_command, ["--env", "INSPECT_VIEW_RESTRICT_LOG_DIR=maybe"]
+    )
+    assert result.exit_code == 2
+    assert captured_view == {}
+
+
+def test_view_options_before_start_apply_to_it(captured_view: dict[str, Any]) -> None:
+    result = CliRunner().invoke(
+        view_cli.view_command,
+        [
+            "--log-dir",
+            "shared-logs",
+            "--restrict-log-dir",
+            "--trusted-host",
+            "proxy.example",
+            "--trusted-origin",
+            "https://proxy.example",
+            "--port",
+            "8001",
+            "start",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert captured_view["log_dir"] == "shared-logs"
+    assert captured_view["restrict_to_log_dir"] is True
+    assert captured_view["trusted_hosts"] == ("proxy.example",)
+    assert captured_view["trusted_origins"] == ("https://proxy.example",)
+    assert captured_view["port"] == 8001
+
+
+def test_view_start_options_win_over_those_before_it(
+    captured_view: dict[str, Any],
+) -> None:
+    result = CliRunner().invoke(
+        view_cli.view_command,
+        [
+            "--log-dir",
+            "shared-logs",
+            "--trusted-host",
+            "proxy.example",
+            "--port",
+            "8001",
+            "start",
+            "--log-dir",
+            "other-logs",
+            "--port",
+            "8002",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert captured_view["log_dir"] == "other-logs"
+    assert captured_view["port"] == 8002
+    assert captured_view["trusted_hosts"] == ("proxy.example",)

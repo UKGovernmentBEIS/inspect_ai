@@ -32,9 +32,9 @@ def view(
     trusted_origins: tuple[str, ...] = (),
     trusted_hosts: tuple[str, ...] = (),
     unsafe_allow_unauthenticated: bool = False,
-    restrict_to_log_dir: bool | None = None,
     show_shards: bool = False,
     trust_content: bool | None = None,
+    restrict_to_log_dir: bool | None = None,
 ) -> None:
     """Run the Inspect View server.
 
@@ -54,17 +54,18 @@ def view(
             clients.
         unsafe_allow_unauthenticated: Allow a non-loopback bind without request
             authorization.
-        restrict_to_log_dir: Serve only paths inside `log_dir`. This always
-            applies without `authorization` and when `host` is not a loopback
-            address. With `authorization` on a loopback host (how the VS Code
-            extension runs the viewer) it applies only when `True`; `False`
-            is accepted only there.
         show_shards: List shard logs (under `<name>.shards/`) that their merged
             log already covers. By default these are hidden.
         trust_content: `False` shows the content of every log as plain text,
             whatever the log's own `ViewerConfig(trust_content=...)`. `None`
             (the default) or `True` defers to each log; it never shows an
             untrusted log richly.
+        restrict_to_log_dir: Restrict requests to paths inside `log_dir`. The
+            viewer always does this without `authorization` or when `host` is
+            not a loopback address. On a loopback host with `authorization`
+            (how the VS Code extension runs the viewer), it does so by default
+            only when a trusted host or origin is given; `True` or `False`
+            overrides that default there.
     """
     init_dotenv()
     init_logger(log_level)

@@ -22,38 +22,56 @@ TRUST_CONTENT_HELP = (
 )
 
 
-def resolve_trust_content(trust_content: bool | None) -> bool | None:
-    """A subcommand's --trust-content, else one given before the subcommand.
+_FLAG_ENVIRONMENT = {
+    "restrict_log_dir": "INSPECT_VIEW_RESTRICT_LOG_DIR",
+    "trust_content": "INSPECT_VIEW_TRUST_CONTENT",
+}
+
+
+def _on_command_line(ctx: click.Context | None, name: str) -> bool:
+    return (
+        ctx is not None
+        and ctx.get_parameter_source(name) == ParameterSource.COMMANDLINE
+    )
+
+
+def start_or_group_options(options: dict[str, Any]) -> dict[str, Any]:
+    """`start`'s options, with those given before the subcommand filled in.
 
     `inspect view` itself accepts the start options, so without this
-    `inspect view --no-trust-content start` would silently drop the setting.
-    The subcommand's own command-line value wins; otherwise the environment
-    (or default) value it already has applies.
+    `inspect view --log-dir shared --restrict-log-dir start` would serve the
+    default log directory with the settings given for another. An option on
+    the subcommand's own command line wins; otherwise one given on the
+    command line before it applies.
     """
-    return _start_or_group_flag("trust_content", trust_content)
-
-
-def resolve_restrict_log_dir(restrict_log_dir: bool | None) -> bool | None:
-    """A subcommand's --restrict-log-dir, else one given before the subcommand.
-
-    As `resolve_trust_content()`, so `inspect view --restrict-log-dir start`
-    does not silently drop the setting.
-    """
-    return _start_or_group_flag("restrict_log_dir", restrict_log_dir)
-
-
-def _start_or_group_flag(name: str, value: bool | None) -> bool | None:
     ctx = click.get_current_context()
-    if ctx.get_parameter_source(name) == ParameterSource.COMMANDLINE:
+    return {
+        name: (
+            ctx.parent.params[name]
+            if ctx.parent is not None
+            and not _on_command_line(ctx, name)
+            and _on_command_line(ctx.parent, name)
+            else value
+        )
+        for name, value in options.items()
+    }
+
+
+def flag_or_environment(name: str, value: bool | None) -> bool | None:
+    """A flag's command-line value, else its environment variable as it is now.
+
+    Click read the variable before `--env` was applied, so a value given with
+    `--env` is only seen by reading it again.
+    """
+    ctx = click.get_current_context()
+    if _on_command_line(ctx, name) or _on_command_line(ctx.parent, name):
         return value
-    parent = ctx.parent
-    if (
-        parent is not None
-        and parent.get_parameter_source(name) == ParameterSource.COMMANDLINE
-    ):
-        parent_value: bool | None = parent.params[name]
-        return parent_value
-    return value
+    raw = os.environ.get(_FLAG_ENVIRONMENT[name])
+    if not raw:
+        return None
+    param = next(param for param in ctx.command.params if param.name == name)
+    converted: bool = click.BOOL.convert(raw, param, ctx)
+    return converted
 
 
 def start_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
@@ -97,7 +115,7 @@ def start_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         type=bool,
         default=None,
         is_flag=True,
-        help="Serve only paths inside the log directory. Always on without request authorization and when binding beyond loopback; with authorization on a loopback bind, on only when given.",
+        help="Restrict requests to paths inside the log directory. Always on without request authorization or when binding beyond loopback. On loopback with authorization, on by default only when a trusted host or origin is given; this option overrides that default there.",
         envvar="INSPECT_VIEW_RESTRICT_LOG_DIR",
     )
     @click.option(
@@ -156,7 +174,21 @@ def start(
     **common: Unpack[CommonOptions],
 ) -> None:
     """View evaluation logs."""
-    # read common options
+    # options given before the subcommand, then the common options (--env)
+    options = start_or_group_options(
+        dict(
+            recursive=recursive,
+            show_shards=show_shards,
+            host=host,
+            port=port,
+            trusted_origin=trusted_origin,
+            trusted_host=trusted_host,
+            unsafe_allow_unauthenticated=unsafe_allow_unauthenticated,
+            restrict_log_dir=restrict_log_dir,
+            trust_content=trust_content,
+        )
+    )
+    common = cast(CommonOptions, start_or_group_options(dict(common)))
     process_common_options(common)
 
     # resolve optional auth token
@@ -174,17 +206,21 @@ def start(
     try:
         view(
             log_dir=common["log_dir"],
-            recursive=recursive,
-            host=host,
-            port=port,
-            trusted_origins=trusted_origin,
-            trusted_hosts=trusted_host,
+            recursive=options["recursive"],
+            host=options["host"],
+            port=options["port"],
+            trusted_origins=options["trusted_origin"],
+            trusted_hosts=options["trusted_host"],
             authorization=authorization,
-            unsafe_allow_unauthenticated=unsafe_allow_unauthenticated,
-            restrict_to_log_dir=resolve_restrict_log_dir(restrict_log_dir),
+            unsafe_allow_unauthenticated=options["unsafe_allow_unauthenticated"],
+            restrict_to_log_dir=flag_or_environment(
+                "restrict_log_dir", options["restrict_log_dir"]
+            ),
             log_level=common["log_level"],
-            show_shards=show_shards,
-            trust_content=resolve_trust_content(trust_content),
+            show_shards=options["show_shards"],
+            trust_content=flag_or_environment(
+                "trust_content", options["trust_content"]
+            ),
         )
     except ViewerNetworkPolicyError as ex:
         raise click.UsageError(str(ex)) from ex

@@ -76,7 +76,7 @@ Load `UPSTREAM_SECRET` through your normal secret-management mechanism and set i
 
 A viewer bound beyond loopback restricts log requests to its log directory: a request for a log, a directory listing, an edit or a delete that names a path outside it is refused, with or without authorization. Everyone the proxy admits can read, edit and delete the logs in that directory, so the proxy should admit only people meant to have that access.
 
-A viewer bound to loopback with an authorization value and no `--trusted-origin` or `--trusted-host` serves any path the request names, because that is how the VS Code extension opens logs in other folders. Giving a trusted origin or host turns the log directory restriction on. If the proxy runs on the same machine as a loopback-bound viewer, add `--restrict-log-dir` (or set `INSPECT_VIEW_RESTRICT_LOG_DIR=true`) so the restriction does not depend on that:
+The viewer always restricts access to its log directory when it runs without authorization or binds beyond loopback. On loopback with authorization, it restricts access by default only if you specify a trusted host or origin; without one it serves any path the request names, because that is how the VS Code extension opens logs in other folders. You can override that default on authorized loopback with `--restrict-log-dir` or `--no-restrict-log-dir` (or `INSPECT_VIEW_RESTRICT_LOG_DIR`). If the proxy runs on the same machine as a loopback-bound viewer, add `--restrict-log-dir` so the restriction does not depend on the trusted origin:
 
 ``` bash
 $ INSPECT_VIEW_AUTHORIZATION_TOKEN="$UPSTREAM_SECRET" \
