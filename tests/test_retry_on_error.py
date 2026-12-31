@@ -422,3 +422,74 @@ def test_cancel_during_sample_teardown_suppresses_retry() -> None:
     assert attempts == 1
     assert log.status == "success"
     assert not log.samples
+
+
+async def test_retry_without_committed_checkpoint_clears_destination(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A prior attempt may have uploaded packs without its checkpoint
+    # record landing; the fresh repository must not mix with them.
+    cleared: list[tuple[str, int | str, int]] = []
+
+    async def fake_delete(eval_dir: str, sample_id: int | str, epoch: int) -> None:
+        cleared.append((eval_dir, sample_id, epoch))
+
+    monkeypatch.setattr(
+        "inspect_ai._eval.task.run.delete_sample_checkpoints_dir", fake_delete
+    )
+    log = (
+        await eval_async(
+            Task(solver=failing_solver_deterministic([True, False]), checkpoint=True),
+            model="mockllm/model",
+            retry_on_error=1,
+            log_dir=str(tmp_path),
+        )
+    )[0]
+    assert log.status == "success"
+    assert log.samples is not None
+    # Exactly this sample's destination prefix is cleared, once: the
+    # eval checkpoints dir derived from this log (no override here),
+    # not a sibling eval's or another sample's prefix.
+    from inspect_ai._util.log_layout import eval_checkpoints_dir
+
+    assert cleared == [
+        (
+            eval_checkpoints_dir(log.location, None),
+            log.samples[0].id,
+            log.samples[0].epoch,
+        )
+    ]
+
+
+async def test_retry_with_committed_checkpoint_keeps_destination(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The data-loss side: a committed checkpoint must survive the retry.
+    from inspect_ai.util._checkpoint.checkpointer import ResumeCheckpoint
+
+    cleared: list[tuple[str, int | str, int]] = []
+
+    async def fake_delete(eval_dir: str, sample_id: int | str, epoch: int) -> None:
+        cleared.append((eval_dir, sample_id, epoch))
+
+    async def fake_resolve(
+        eval_dir: str | None, sample_id: int | str, epoch: int
+    ) -> ResumeCheckpoint:
+        return ResumeCheckpoint(attempt="resume")
+
+    monkeypatch.setattr(
+        "inspect_ai._eval.task.run.delete_sample_checkpoints_dir", fake_delete
+    )
+    monkeypatch.setattr(
+        "inspect_ai._eval.task.run.resolve_resume_checkpoint", fake_resolve
+    )
+    log = (
+        await eval_async(
+            Task(solver=failing_solver_deterministic([True, False]), checkpoint=True),
+            model="mockllm/model",
+            retry_on_error=1,
+            log_dir=str(tmp_path),
+        )
+    )[0]
+    assert log.status == "success"
+    assert cleared == []

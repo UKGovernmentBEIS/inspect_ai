@@ -29,6 +29,7 @@ from test_helpers.litellm_proxy.proxy import (
     UpstreamExchange,
     isolate_model_info,
     run_litellm_proxy,
+    shared_litellm_proxy,
     skip_if_no_litellm_proxy,
     upstream_exchange,
 )
@@ -1028,9 +1029,11 @@ LIVE_PROVIDERS = [
 
 
 LIVE_GEMINI_EFFORT_ONLY = [
-    # thinking-only, and a Flash that rejects minimal thinking
+    # thinking-only, a Flash that rejects minimal thinking, and a model that
+    # takes xhigh
     ("gemini-2.5-pro", "gemini/gemini-2.5-pro"),
     ("gemini-3.8-flash", "gemini/gemini-3.8-flash"),
+    ("gemini-4-hydrogen", "gemini/gemini-4-hydrogen"),
 ]
 """Gemini models served only for the reasoning effort test."""
 
@@ -1060,11 +1063,12 @@ def live_proxy(tmp_path_factory: pytest.TempPathFactory) -> Iterator[LiteLLMProx
         ]
     }
     env_vars = sorted({name for p in available for name in p.env})
-    with run_litellm_proxy(
-        tmp_path_factory.mktemp("litellm-live"),
-        config,
-        capture=True,
-        env_vars=env_vars,
+    # an xdist worker's temp directory is inside the run's, which the workers share
+    run_dir = tmp_path_factory.getbasetemp()
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        run_dir = run_dir.parent
+    with shared_litellm_proxy(
+        run_dir / "litellm-live", config, env_vars=env_vars
     ) as proxy:
         yield proxy
 
@@ -1249,6 +1253,9 @@ LIVE_GEMINI_EFFORT_MODELS = [p.name for p in LIVE_PROVIDERS if p.family == "gemi
 LIVE_GEMINI_EFFORT_SENT: dict[tuple[str, str], dict[str, Any] | None] = {
     ("gemini-3.8-flash", "minimal"): {"thinkingLevel": "low"},
     ("gemini-3.8-flash", "max"): {"thinkingLevel": "high"},
+    ("gemini-4-hydrogen", "high"): {"thinkingLevel": "high"},
+    ("gemini-4-hydrogen", "xhigh"): {"thinkingLevel": "xhigh"},
+    ("gemini-4-hydrogen", "max"): {"thinkingLevel": "xhigh"},
     ("gemini-3.1-pro", "minimal"): {"thinkingLevel": "low"},
     ("gemini-3.1-pro", "none"): None,
     ("gemini-2.5-pro", "none"): None,

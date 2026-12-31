@@ -9,6 +9,18 @@
 moonshotai:
   display_name: Moonshot AI
   models:
+    kimi-k3.2-flash:
+      display_name: "Kimi K3.2 Flash"
+      release_date: 2026-12-22
+      # Knowledge cutoff not stated in Moonshot's docs; omit for now.
+      context_length: 1048576
+      # Default output cap is 131072 but it is settable up to the full 1M window.
+      output_tokens: 1048576
+      reasoning: True
+      # Moonshot documents thinking as always on, with reasoning_effort
+      # low/medium/high/xhigh/max (default max).
+      # https://platform.kimi.ai/docs/guide/kimi-k3-2-flash-quickstart
+      reasoning_effort_default: max
     kimi-k3.1-pro:
       display_name: "Kimi K3.1 Pro"
       # Release date and knowledge cutoff not stated in Moonshot's docs; omit for now.

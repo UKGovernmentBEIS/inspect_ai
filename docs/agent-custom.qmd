@@ -84,14 +84,16 @@ def my_agent(tools: Sequence[Tool | ToolDef | ToolSource]):        # <1>
                     input=state.messages,                          
                     tools=tools,                                   
                 )                                                  
-                state.messages.append(output.message)              
+                state.messages.append(state.output.message)
 
                 # make tool calls or terminate if there are none   
-                if output.message.tool_calls:                      
-                    messages, state.output = await execute_tools(  # <4>
-                        message, tools     
+                if state.output.message.tool_calls:
+                    messages, output = await execute_tools(        # <4>
+                        state.messages, tools
                     )
                     state.messages.extend(messages)
+                    if output is not None:
+                        state.output = output
                 else:
                     break
 
@@ -176,10 +178,12 @@ def my_agent(tools: Sequence[Tool | ToolDef | ToolSource]):
 
                 # make tool calls or terminate if there are none
                 if state.output.message.tool_calls:
-                    messages, state.output = await execute_tools(
-                        state.output.message, tools
+                    messages, output = await execute_tools(
+                        state.messages, tools
                     )
                     state.messages.extend(messages)
+                    if output is not None:
+                        state.output = output
                 else:
                     break
 
@@ -522,12 +526,15 @@ This replay needs a log from Inspect 0.3.277 or later, which marks the model cal
 You can execute subtasks in parallel using the `collect()` function. For example, to run 3 `web_search()` coroutines in parallel:
 
 ``` python
+from inspect_ai.tool import web_search
 from inspect_ai.util import collect
 
-results = collect(
-  web_search(keywords="solar power"),
-  web_search(keywords="wind power"),
-  web_search(keywords="hydro power"),
+search = web_search("tavily")
+
+results = await collect(
+  search(query="solar power"),
+  search(query="wind power"),
+  search(query="hydro power"),
 )
 ```
 

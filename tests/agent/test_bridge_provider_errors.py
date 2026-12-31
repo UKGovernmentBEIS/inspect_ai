@@ -30,7 +30,10 @@ from test_helpers.service_dispatch import (
 import inspect_ai
 from inspect_ai import Task, eval
 from inspect_ai._sentinel._sidecar._endpoint import SentinelProxyError
-from inspect_ai._sentinel._sidecar._lookup import SidecarNotJudgedError
+from inspect_ai._sentinel._sidecar._lookup import (
+    SidecarNotJudgedError,
+    UnfinishedCallError,
+)
 from inspect_ai._util.exception import SampleRefusedError, TerminateSampleError
 from inspect_ai._util.http import status_code_of
 from inspect_ai._util.registry import _registry
@@ -770,6 +773,10 @@ def _refusal() -> ModelRefusalError:
         pytest.param(
             lambda: SentinelProxyError("The sidecar couldn't register it."),
             id="sidecar_registration_failed",
+        ),
+        pytest.param(
+            lambda: UnfinishedCallError("A later request of the call was paused."),
+            id="sidecar_call_unfinished",
         ),
         pytest.param(
             lambda: UnmeteredCallError("No cost data for 'mockllm/model'."),

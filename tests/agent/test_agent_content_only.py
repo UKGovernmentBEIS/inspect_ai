@@ -367,6 +367,31 @@ def recorder(seen: list[list[ChatMessage]]) -> Agent:
     return execute
 
 
+async def test_handoff_reuses_empty_filtered_history() -> None:
+    history: list[ChatMessage] = []
+    seen: list[list[ChatMessage]] = []
+
+    async def select(messages: list[ChatMessage]) -> list[ChatMessage]:
+        return history
+
+    tool = handoff(recorder(seen), input_filter=select)
+    for call_id in ("first", "second"):
+        call = ToolCall(id=call_id, function="transfer_to_recorder", arguments={})
+        await execute_tools(
+            [
+                ChatMessageUser(content="Start"),
+                ChatMessageAssistant(content="", tool_calls=[call]),
+            ],
+            [tool],
+        )
+
+    assert history == []
+    assert [[(m.role, m.text) for m in batch] for batch in seen] == [
+        [("user", "Successfully transferred to recorder.")],
+        [("user", "Successfully transferred to recorder.")],
+    ]
+
+
 async def test_handoff_input_filter_does_not_modify_conversation() -> None:
     seen: list[list[ChatMessage]] = []
     tool = handoff(recorder(seen), input_filter=content_only)

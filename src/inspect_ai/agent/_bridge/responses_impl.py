@@ -183,6 +183,7 @@ from .util import (
     client_request_string,
     client_response_schema,
     client_tool_options,
+    drop_client_extra_body_for_google,
     eval_tool_options,
     narrow_to_false,
     relax_tool_choice_for_withheld,
@@ -380,6 +381,7 @@ async def inspect_responses_api_request_impl(
         bridge, config, _eval_request_settings(model, has_computer_use)
     )
     validate_client_config(config)
+    drop_client_extra_body_for_google(model, config)
     config.extra_headers = headers
     if config.system_message:
         messages.insert(0, ChatMessageSystem(content=config.system_message))
@@ -494,11 +496,13 @@ def _reject_previous_response_id(json_data: dict[str, Any]) -> None:
 
 
 def _has_native_computer_tool(tools: list[ToolInfo | Tool]) -> bool:
-    """Whether the request sends the provider's native computer tool.
+    """Whether the request declares the provider's native computer tool.
 
-    Uses the provider's own test: Inspect's `computer()` tool, unless it is a
-    verbatim function or custom declaration that only shares the name. The
-    provider turns storage on for such a request.
+    That is Inspect's `computer()` tool, unless it is a verbatim function or
+    custom declaration that only shares the name. The provider turns storage on
+    when it sends the tool natively. It sends `computer()` as a function tool,
+    with storage left off, to a model without native computer use; the bridge
+    treats that request as a computer use request all the same.
     """
     for tool in tools:
         info = tool if isinstance(tool, ToolInfo) else tool_to_tool_info(tool)

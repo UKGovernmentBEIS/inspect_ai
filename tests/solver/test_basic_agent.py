@@ -1,10 +1,17 @@
 import pytest
 
 from inspect_ai import Task, eval, eval_async
+from inspect_ai.agent import handoff, react
 from inspect_ai.dataset import Sample
-from inspect_ai.event import ScoreEvent
+from inspect_ai.event import ModelEvent, ScoreEvent
 from inspect_ai.log import EvalLog
-from inspect_ai.model import ChatMessageTool, ChatMessageUser, ModelOutput, get_model
+from inspect_ai.model import (
+    ChatMessageAssistant,
+    ChatMessageTool,
+    ChatMessageUser,
+    ModelOutput,
+    get_model,
+)
 from inspect_ai.model._model_output import ModelUsage
 from inspect_ai.scorer import (
     CORRECT,
@@ -20,6 +27,7 @@ from inspect_ai.scorer import (
 from inspect_ai.solver import Solver, TaskState, basic_agent, solver, system_message
 from inspect_ai.solver._solver import Generate
 from inspect_ai.tool import Tool, ToolCall, tool
+from inspect_ai.util import time_limit
 
 
 @tool
@@ -175,6 +183,58 @@ def test_basic_agent_custom_text():
     assert model_event
     assert model_event.tools[1].name == AGENT_SUBMIT_TOOL_NAME
     assert model_event.tools[1].description == AGENT_SUBMIT_TOOL_DESCRIPTION
+
+
+async def test_basic_agent_handoff_shares_user_message() -> None:
+    numbers = "The numbers are 3 and 4."
+    question = "What is double their sum?"
+    doubler = react(name="doubler", description="Double a number.")
+    task = Task(
+        dataset=[
+            Sample(
+                input=[
+                    ChatMessageUser(content=numbers),
+                    ChatMessageUser(content=question),
+                ],
+                target="14",
+            )
+        ],
+        # Bound the child's wait for user input without timing eval startup.
+        solver=basic_agent(
+            tools=[addition(), handoff(doubler, limits=[time_limit(10)])]
+        ),
+        scorer=match(),
+    )
+    model_name = "mockllm/model"
+    add = ModelOutput.for_tool_call(model_name, "addition", {"x": 3, "y": 4})
+    model = get_model(
+        model_name,
+        custom_outputs=[
+            add,
+            ModelOutput.for_tool_call(model_name, "transfer_to_doubler", {}),
+            ModelOutput.for_tool_call(model_name, "submit", {"answer": "14"}),
+            ModelOutput.for_tool_call(model_name, "submit", {"answer": "14"}),
+        ],
+    )
+
+    log = (await eval_async(task, model=model))[0]
+    assert log.status == "success"
+    assert log.samples
+    sample = log.samples[0]
+    turns = [event for event in sample.events if isinstance(event, ModelEvent)]
+    assert len(turns) == 4
+    # the helper sees the user's messages, then the earlier tool call and result
+    received = [m for m in turns[2].input if m.role != "system"]
+    assert [(m.role, m.text) for m in received[:4]] == [
+        ("user", numbers),
+        ("user", question),
+        ("assistant", add.message.text),
+        ("tool", "7"),
+    ]
+    assert isinstance(received[2], ChatMessageAssistant)
+    assert received[2].tool_calls == add.message.tool_calls
+    assert sample.output.completion == "14"
+    assert sample.scores and sample.scores["match"].value == CORRECT
 
 
 def test_basic_agent_empty_string_submit():

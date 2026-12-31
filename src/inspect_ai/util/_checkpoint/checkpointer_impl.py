@@ -29,6 +29,7 @@ from logging import getLogger
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
+import anyio
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
 from inspect_ai._sentinel._stats import restore_sentinel_stats
@@ -63,6 +64,7 @@ from inspect_ai.util._span import SpanRotationScope
 from inspect_ai.util._store import Store, store_jsonable
 
 from ._host_egress import host_egress
+from ._layout.eval_checkpoints_dir import eval_checkpoints_dir
 from ._layout.host_context import (
     AGENT_STATE,
     ASSISTANT_INTERNAL,
@@ -77,6 +79,7 @@ from ._layout.sample_checkpoints_dir import (
     write_checkpoint_file,
 )
 from ._layout.schemas import Checkpoint, SnapshotDetails
+from ._layout.staging_dir import clear_sample_staging_dir
 from ._repo_ops import checkpoint_tag
 from ._snapshot import SandboxSnapshotSession
 from ._triggers import CheckpointTriggerKind, create_trigger
@@ -246,6 +249,31 @@ class _CheckpointerSetup(AbstractAsyncContextManager[Checkpointer]):
             self._cached.close()
             self._cached = None
 
+    async def cleanup_staging(self) -> None:
+        """Remove the sample staging dir at teardown.
+
+        Runs whether or not the setup entered: hydrate can create staging
+        and then fail before entry completes. The path is keyed by the
+        resolved destination, so another eval's staging is never at it.
+        Local destinations create no staging dir, so the clear is a no-op.
+        """
+        try:
+            await clear_sample_staging_dir(
+                eval_checkpoints_dir(
+                    self._log_location, self._config.checkpoints_location
+                ),
+                self._sample_id,
+                self._epoch,
+            )
+        except Exception:
+            logger.warning(
+                "checkpoint: failed to remove sample staging dir for "
+                "sample %s epoch %s",
+                self._sample_id,
+                self._epoch,
+                exc_info=True,
+            )
+
 
 class CheckpointFailureLimitExceeded(RuntimeError):
     """Raised when a sample exceeds ``max_consecutive_failures``.
@@ -277,6 +305,12 @@ class _EnteredCheckpointer:
         self._config = config
         self._sample_checkpoints_dir = hydration.sample_checkpoints_dir
         self._sample_staging_dir = hydration.sample_staging_dir
+        # Prevent pruning packs queued for upload by another checkpoint.
+        self._checkpoint_lock = (
+            anyio.Lock()
+            if self._sample_staging_dir is not None
+            else contextlib.nullcontext()
+        )
         self._sample_root = hydration.sample_root
         self._context_dir = hydration.context_dir
         self._host_restic = hydration.host_restic
@@ -450,7 +484,8 @@ class _EnteredCheckpointer:
         will land in it).
         """
         try:
-            await self._fire_once(trigger, metadata=metadata, final=final)
+            async with self._checkpoint_lock:
+                await self._fire_once(trigger, metadata=metadata, final=final)
         except Exception as err:
             self._consecutive_failures += 1
             self._record_fire_failure(trigger, err)

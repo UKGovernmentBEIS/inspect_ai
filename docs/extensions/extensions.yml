@@ -90,7 +90,7 @@
 - name: "[CJE](https://github.com/cimo-labs/cje)"
   description: |
     Calibrated judge evaluation — calibrate model-graded scorer accuracy using causal inference with optional oracle labels.
-  author: "[CIMO Labs](https://cimolabs.com)"
+  author: "[CIMO Labs](https://eddielandesberg.com)"
   categories: ["Analysis"]
 
 - name: "[Inspect Claim Support](https://github.com/avalyset/inspect-claim-support)"
@@ -244,6 +244,12 @@
   categories: ["Sandboxes"]
 
 
+- name: "[Platinum Sandbox](https://www.platinum.dev/docs/frameworks/inspect-ai)"
+  description: |
+    Runs each Inspect sample in its own Platinum cloud microVM (Cloud Hypervisor), from a template, an image or a one-service compose file, with optional network isolation. Install `platinum-sdk[inspect-ai]`.
+  author: "[Platinum](https://www.platinum.dev)"
+  categories: ["Sandboxes"]
+
 - name: "[Policy Sandbox](https://github.com/Dedulus/inspect-policy-sandbox)"
   description: |
     Sandbox wrapper that allows fine grained control
@@ -251,10 +257,10 @@
   author: "[Arnab Mitra](https://github.com/Dedulus)"
   categories: ["Sandboxes"]
 
-- name: "[Runtime Sandbox](https://withruntime.com/docs/inspect)"
+- name: "[Runtime Cloud](https://withruntime.com/docs/inspect)"
   description: |
-    Runs each sample in a Firecracker microVM on Runtime Cloud, from the same Dockerfile or single-service compose file as the Docker sandbox.
-  author: "[Runtime](https://github.com/withruntime/runtime)"
+    Runs each sample in its own virtual machine on Runtime Cloud, from the task's own Dockerfile or compose file, one service or several.
+  author: "[Runtime](https://withruntime.com)"
   categories: ["Sandboxes"]
 
 - name: "[briq Sandbox](https://github.com/briq-cloud/inspect-briq)"
@@ -285,6 +291,30 @@
   description: |
     Runs each sample in its own Sandcovery sandbox and destroys it when the sample ends. Sandcovery routes sandbox creation requests to providers through one API.
   author: "[Sandcovery](https://www.sandcovery.com)"
+  categories: ["Sandboxes"]
+
+- name: "[PC Place Sandbox](https://github.com/kay-pcplace/inspect-pcplace)"
+  description: |
+    Runs each sample on its own PC Place VM (Ubuntu, Docker, open internet), deleted when the sample ends. The VM runs supported Compose projects and Dockerfiles with Docker.
+  author: "[PC Place](https://pc.place/?ref=inspect_ai)"
+  categories: ["Sandboxes"]
+
+- name: "[Capsulate Sandbox](https://github.com/capsulatedev/inspect-capsulate)"
+  description: |
+    Runs each sample in its own KVM virtual machine on Capsulate, destroyed when the sample ends. Capsulate runs Docker inside the VM for supported Dockerfile and Compose configurations.
+  author: "[Capsulate](https://github.com/capsulatedev)"
+  categories: ["Sandboxes"]
+
+- name: "[Runcrate Sandbox](https://github.com/runcrateai/inspect-runcrate)"
+  description: |
+    Runs each Inspect sample in its own Runcrate GPU or CPU virtual machine (inspect-runcrate), with automatic SSH key setup, binary file transfer, and cleanup on sample completion.
+  author: "[Runcrate](https://www.runcrate.ai)"
+  categories: ["Sandboxes"]
+
+- name: "[Agent37 Sandbox](https://github.com/agentrohit37/inspect-agent37)"
+  description: |
+    Runs each sample in its own Agent37 Linux VM, deleted when the sample ends. Files stay between tool calls.
+  author: "[Agent37](https://www.agent37.com/?ref=inspect_ai)"
   categories: ["Sandboxes"]
 
 
@@ -429,3 +459,105 @@
     Model API provider (`idemcore/<model>`) for the Idemcore chat API (greedy decoding). Stores the signed receipt of each model call with its sample and includes a command to check the receipts offline.
   author: "[Idemcore](https://github.com/idemcore)"
   categories: ["Tooling"]
+
+- name: "[Inspect Tinker](https://github.com/jammastergirish/inspect-tinker)"
+  description: |
+    Evaluate fine-tuned Tinker checkpoints with the `tinker/<checkpoint-path>` model provider. Install from the GitHub repository.
+  author: "[Girish Gupta](https://github.com/jammastergirish)"
+  categories: ["Tooling"]
+
+- name: "[ScopeLock](https://github.com/amirshaikh-sec/scopelock/blob/main/docs/inspect.md)"
+  description: |
+    Tests whether a model would reuse an approval after a payment destination, permission or ticket state changes. The Inspect task scores 61 synthetic cases and reports unsafe approvals, false stops and invalid answers separately.
+  author: "[Amir Shaikh](https://github.com/amirshaikh-sec)"
+  categories: ["Tooling"]
+
+- name: "[AIGov Inspect](https://github.com/AIGovDev/aigov-inspect)"
+  description: |
+    Synthetic tool-execution reference using AIGov Core's signed authorization and independent SQLite state readback in Inspect evaluations.
+  author: "[AIGovDev](https://github.com/AIGovDev)"
+  categories: ["Tooling"]
+
+- name: "[CacheCheck](https://github.com/aditi-p31/cache-divergence-study/blob/main/cachecheck/INSPECT.md)"
+  description: |
+    Compare two Inspect logs of the same task, one run with prompt caching and one without, and find samples whose grades changed, even when the overall score stayed the same. Uses the reported token counts to check that one run reused cached tokens and the other reused none.
+  author: "[Aditi Patodiya](https://github.com/aditi-p31)"
+  categories: ["Analysis"]
+
+- name: "[EffectProbe](https://github.com/plasticmemories-0823/effectprobe/blob/main/docs/inspect.md)"
+  description: |
+    Tests how agents recover when a dispatch tool times out before or after sending a parcel.
+    The scorer compares tool calls and final reports with a simulated ledger to flag unsafe retries, duplicate dispatches and unsupported claims of success.
+  author: "[infinity0823](https://github.com/plasticmemories-0823)"
+  categories: ["Tooling"]
+
+- name: "[evalgate](https://github.com/mojopoly/evalgate#with-inspect-ai)"
+  description: |
+    CI gate for LLM features over Inspect logs. Fails a run on mean absolute error against hand labels, on any flagged span you marked never flag, or on mean cost per sample over a cap. Loads its JSON fixtures as an Inspect dataset.
+  author: "[Cyrus Eslamian](https://github.com/mojopoly)"
+  categories: ["Analysis"]
+
+- name: "[inspect-receipts (ZAP1)](https://github.com/Zk-nd3r/inspect-receipts)"
+  description: |
+    Writes a local ZAP1 receipt when an evaluation task ends. Use inspect-receipts-verify to check the receipt against the evaluation log.
+  author: "[Zk-nd3r](https://github.com/Zk-nd3r)"
+  categories: ["Tooling"]
+
+- name: "[Inspect Ops MCP](https://github.com/balajeekalyan/inspect-ops-mcp)"
+  description: |
+    MCP server for launching, monitoring, comparing and debugging Inspect evals from Claude and other MCP clients. Compares two runs with paired per-sample differences, a confidence interval and a p-value, and asks for confirmation before expensive launches.
+  author: "[Balajee K](https://github.com/balajeekalyan)"
+  categories: ["Tooling"]
+
+- name: "[grader-check](https://github.com/tunassahin/grader-check)"
+  description: |
+    Scorer for numeric answers with units. If the target is 87.97 N·m, it accepts 0.088 kN·m and marks 87.97 kN·m as incorrect. Replies it can't settle, such as two different answers, are counted in a separate `unclear` metric.
+  author: "[Tuna Şahin](https://github.com/tunassahin)"
+  categories: ["Analysis"]
+
+- name: "[Inspect Trace Audit](https://github.com/kaustubhneemkar/inspect-trace-audit)"
+  description: Compare model refusals with trace annotations and log per-sample flags to JSONL.
+  author: "[kaustubhneemkar](https://github.com/kaustubhneemkar)"
+  categories: ["Analysis"]
+
+- name: "[Evidence Audit](https://github.com/DeepNeuron/open-recursion/tree/main/integrations/inspect_ai)"
+  description: |
+    Compares two Inspect logs against a separate answer key. Shows which exact-match scores change and whether the winner changes. Withholds the ranking if either run lacks a usable score for any planned sample and epoch.
+  author: "[Open Recursion](https://github.com/DeepNeuron/open-recursion)"
+  categories: ["Analysis"]
+
+- name: "[PopNow Model API](https://github.com/popnow-ai/inspect-popnow)"
+  description: |
+    Model API provider (`popnow/<publisher>/<model>/chat`) and multimodal tools for PopNow's OpenAI-compatible inference and media API (`inspect-popnow`).
+  author: "[PopNow](https://popnow.ai)"
+  categories: ["Tooling"]
+
+- name: "[SparkRay Model API](https://github.com/sparkray-ai/inspect-sparkray)"
+  description: |
+    Model API provider (sparkray/<model>) and read-only catalog and USD quoting tools for SparkRay's OpenAI-compatible inference endpoint and multimodal API, with direct USD pay-as-you-go metering.
+  author: "[SparkRay](https://sparkray.ai)"
+  categories: ["Tooling"]
+
+- name: "[Sidehop Sandbox](https://github.com/SidehopAI/inspect-sidehop)"
+  description: |
+    Runs each sample in its own Sidehop sandbox (`inspect-sidehop`), a CPU virtual machine or a container with a GPU, billed by the second and stopped when the sample ends.
+  author: "[Sidehop](https://sidehop.com)"
+  categories: ["Sandboxes"]
+
+- name: "[Afterword](https://github.com/swestfall/afterword)"
+  description: |
+    Saves model answers from Inspect logs before a model is retired, then replays them through a local server so the same evaluation can be rerun. Only exact repeat requests are answered.
+  author: "[Stephen Westfall](https://github.com/swestfall)"
+  categories: ["Analysis"]
+
+- name: "[Nodecode Model API](https://github.com/nodecode-ai/inspect-nodecode)"
+  description: |
+    Model API provider (`nodecode/<model>`) for Cyber v1, an uncensored DeepSeek V4.1 Flash for coding and authorized security testing, with a 1M-token context window, tool calling, reasoning and image input.
+  author: "[Nodecode](https://nodecode.ai)"
+  categories: ["Tooling"]
+
+- name: "[Judge Calibration Metrics](https://github.com/hiddenlif/inspect-judge-calibration)"
+  description: |
+    Calibration-aware `@metric` estimators (`inspect-judge-calibration`) for LLM-as-judge evaluations: Rogan-Gladen prevalence correction, calibration-propagated Rogan-Gladen intervals, Prediction-Powered Inference (PPI/PPI++), and clustered bootstrap confidence intervals.
+  author: "[Kalif Shear](https://github.com/hiddenlif)"
+  categories: ["Analysis"]

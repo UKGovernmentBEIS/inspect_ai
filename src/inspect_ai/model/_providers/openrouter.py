@@ -7,6 +7,7 @@ from openai.types.chat import (
     ChatCompletion,
     ChatCompletionMessageParam,
 )
+from openai.types.completion_usage import CompletionUsage
 from openai.types.responses import (
     Response,
     ResponseFunctionWebSearch,
@@ -21,6 +22,7 @@ from typing_extensions import NotRequired, TypedDict, override
 from inspect_ai._util.content import ContentReasoning
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.logger import warn_once
+from inspect_ai.log._samples import active_model_event_call
 from inspect_ai.model import _openrouter_reasoning
 from inspect_ai.model._chat_message import ChatMessage, ChatMessageAssistant
 from inspect_ai.model._model import RetryDecision
@@ -29,13 +31,16 @@ from inspect_ai.model._model_output import (
     ChatCompletionChoice,
     ModelOutput,
     ServedModelUsage,
+    StopDetails,
 )
 from inspect_ai.model._openai import (
     CompletionsReasoningContent,
     CompletionsReasoningSource,
     OpenAIResponseError,
     chat_choices_from_openai,
+    model_usage_from_openai,
     openai_chat_message,
+    settle_converted_error,
 )
 from inspect_ai.model._openai_responses import RESPONSES_VERBATIM
 from inspect_ai.tool import ToolChoice, ToolFunction
@@ -93,6 +98,14 @@ class OpenRouterError(Exception):
             if "metadata" in self.response
             else ""
         )
+
+
+class _GeminiContentBlock(OpenRouterError):
+    """A prompt rejected before generation, reported in a successful HTTP response."""
+
+    def __init__(self, error: ErrorResponse, response: dict[str, Any]) -> None:
+        super().__init__(error)
+        self.body = response
 
 
 class OpenRouterAPI(OpenAICompatibleAPI):
@@ -393,6 +406,12 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         error: ErrorResponse | None = response.get("error", None)
         if error is None:
             error = _choice_error(choices or [])
+        elif (
+            not choices
+            and error["code"] == 400
+            and error["message"] == "Gemini blocked the request: PROHIBITED_CONTENT"
+        ):
+            raise _GeminiContentBlock(error, response)
         if error is not None:
             if error["code"] == 429:
                 raise OpenAIResponseError("rate_limit_exceeded", error["message"])
@@ -429,16 +448,42 @@ class OpenRouterAPI(OpenAICompatibleAPI):
         # send OpenRouter's request fields and adapt its output items) and
         # post-process usage to surface Anthropic-style cache_creation_input_tokens
         # (which OpenRouter passes through for Anthropic-routed models but the
-        # base does not parse) and server tool usage.
+        # base does not parse), OpenRouter's reported cost and server tool usage.
         if self.uses_responses_api(tools, config):
             result = await self._generate_responses(input, tools, tool_choice, config)
         else:
-            result = await super().generate(input, tools, tool_choice, config)
+            try:
+                result = await super().generate(input, tools, tool_choice, config)
+            except _GeminiContentBlock as ex:
+                if self.resolve_stream(config):
+                    raise
+                message = ex.response["message"]
+                refusal = ModelOutput.from_content(
+                    model=ex.body.get("model") or self.service_model_name(),
+                    content=message,
+                    stop_reason="content_filter",
+                    stop_details=StopDetails(type="refusal", explanation=message),
+                )
+                refusal.response_id = ex.body.get("id")
+                usage = ex.body.get("usage")
+                settle_converted_error(
+                    refusal,
+                    received_output=False,
+                    usage=model_usage_from_openai(CompletionUsage.model_validate(usage))
+                    if usage is not None
+                    else None,
+                    model=refusal.model,
+                )
+                call = active_model_event_call()
+                if call is None:
+                    return refusal
+                call.error = True
+                result = refusal, call
         if isinstance(result, tuple):
             output, call = result
             if isinstance(output, ModelOutput):
                 _apply_cache_creation_usage(output, call)
-                _add_server_tool_usage(output, call)
+                _add_reported_usage(output, call)
         return result
 
     async def _generate_responses(
@@ -673,16 +718,22 @@ def _web_search_item_action(action: Any) -> Action | None:
         return None
 
 
-def _add_server_tool_usage(output: ModelOutput, call: ModelCall | None) -> None:
-    """Record OpenRouter's search count and reported cost in the output metadata.
+def _add_reported_usage(output: ModelOutput, call: ModelCall | None) -> None:
+    """Record OpenRouter's reported cost and search count in the output metadata.
 
-    The reported cost includes per-search fees, which Inspect's cost (priced
-    from token rates) does not.
+    OpenRouter reports the billed cost of every response in `usage.cost`, so it
+    is recorded whenever it is present. It includes per-search fees, which
+    Inspect's cost (priced from token rates) does not. The search count is
+    recorded only for responses that report server tool usage.
     """
     raw = call.response if call is not None else None
     usage = raw.get("usage") if isinstance(raw, dict) else None
     if not isinstance(usage, dict):
         return
+    cost = usage.get("cost")
+    if isinstance(cost, int | float) and not isinstance(cost, bool):
+        output.metadata = output.metadata or {}
+        output.metadata["openrouter_cost"] = cost
     details = usage.get("server_tool_use_details")
     if not isinstance(details, dict):
         return
@@ -690,9 +741,6 @@ def _add_server_tool_usage(output: ModelOutput, call: ModelCall | None) -> None:
     searches = details.get("web_search_requests")
     if isinstance(searches, int) and not isinstance(searches, bool):
         output.metadata["num_search_queries"] = searches
-    cost = usage.get("cost")
-    if isinstance(cost, int | float) and not isinstance(cost, bool):
-        output.metadata["openrouter_cost"] = cost
 
 
 def _requires_reasoning_content(model_name: str) -> bool:

@@ -123,6 +123,16 @@ def _unreadable(read: JudgingUsage, entry: dict[str, Any]) -> str | None:
     return None
 
 
+class EarlierRequest(NamedTuple):
+    """What the sidecar said of a request of a call that the provider's code followed with another."""
+
+    request_id: str | None
+    """The `x-irid` the request was asked about under."""
+    looked: "Looked"
+    judging: float
+    """How much of the request's judging time `ReceivedCall.earlier_judging` holds, in seconds."""
+
+
 class CancelledCall(NamedTuple):
     """A call Inspect cancelled at the sidecar, and what the sidecar said of it then."""
 
@@ -204,6 +214,7 @@ class ReceivedCall:
         history: "list[ChatMessage] | None" = None,
         timeout: int | None = None,
         connection: "ConnectionSlot | None" = None,
+        bridged: bool = False,
     ) -> None:
         self.sidecar = sidecar
         """The sidecar the call goes through, which `request_result` asks."""
@@ -251,6 +262,8 @@ class ReceivedCall:
         """
         self.mode: "SentinelProxy" = mode
         """Whether the task requires a sidecar, so a call whose judgment is unavailable fails the sample."""
+        self.bridged = bridged
+        """Whether the call is a bridged agent's, which runs its own tools and is handed each turn as the sidecar left it."""
         self.request_id: str | None = None
         self.sent = False
         """Whether a request of the latest attempt was handed to the HTTP client. Until one is, the sidecar can know nothing of the attempt: its request id is allocated before the provider builds the request, which can fail."""
@@ -293,6 +306,36 @@ class ReceivedCall:
         """
         self.fetch_sent = False
         """Whether the latest attempt sent a fetch to the sidecar's judged-reply path."""
+        self.send_bodies: list[bytes] = []
+        """A digest of the body of each request the latest send has made, in order, each once.
+
+        A provider's code can make more than one request in a send, such as a
+        continuation of a reply that stopped short. The SDK's retries of a
+        request have its body, so they add nothing. The request the sidecar
+        paused is the send's last.
+        """
+        self.earlier_usage: ModelUsage | None = None
+        """What the provider billed for the requests of the latest send before the one that returned its error, if its code reported it.
+
+        A refusal of a later request, such as a continuation, counts it with what the refused request billed.
+        """
+        self.reply_continued = False
+        """Whether the latest request of the latest send continued the reply of the one before it, as Gemini's continuation of a reply that stopped short does.
+
+        The sidecar judges each request on its own, so a decision that changes or refuses the turn of such a request can't be applied to the whole reply.
+        """
+        self.earlier: list[EarlierRequest] = []
+        """What `request_result` said of each request of the latest attempt that the provider's code followed with another, in order.
+
+        The sidecar says what it decided of a call's latest request only. So each request that another follows is asked about before the next is sent (`judged_before_next_request`), and its answer is kept here until the call's reports are written.
+        """
+        self.earlier_judging = 0.0
+        """How long the sidecar spent judging the latest attempt's requests that another followed, in seconds, which it reports for a call's latest request only."""
+        self.earlier_input_context_tokens: int | None = None
+        """The input size of the latest send's first request, if its code reported it with `earlier_usage`.
+
+        A refusal of a later request gives it as its input's context size, which the summed usage overstates.
+        """
         self.resent = False
         """Whether the latest attempt has resent the request for the provider.
 
@@ -313,6 +356,8 @@ class ReceivedCall:
         """The error of Inspect's own that stopped the call, which the call fails on whatever its requests returned. Set by `stop()`."""
         self.send_scope: anyio.CancelScope | None = None
         """The scope a request of the call is being sent in, which `stop()` cancels. Set by `sending()`."""
+        self.idle_timeout: anyio.CancelScope | None = None
+        """The scope of the stream idle timeout a request of the call is being sent under, if it has one. Set by `sending()`."""
         self.handled_failures: set[int] = set()
         """The numbers of the failed tries that Inspect has handled.
 
@@ -431,6 +476,7 @@ def receiving_call(
     history: "list[ChatMessage] | None" = None,
     timeout: int | None = None,
     connection: "ConnectionSlot | None" = None,
+    bridged: bool = False,
 ) -> Iterator[ReceivedCall]:
     """Keep what is learned of an agent call through a sidecar, for the providers to report its request id into.
 
@@ -443,8 +489,11 @@ def receiving_call(
             person who is asked about the call.
         timeout: The call's `timeout`, in seconds, or None for no limit.
         connection: The model's connection slot the call holds.
+        bridged: Whether the call is a bridged agent's, which runs its own tools.
     """
-    received = ReceivedCall(sidecar, registration, mode, history, timeout, connection)
+    received = ReceivedCall(
+        sidecar, registration, mode, history, timeout, connection, bridged
+    )
     token = _received.set(received)
     try:
         yield received
@@ -477,6 +526,12 @@ def begin_attempt() -> None:
         received.judgment = None
         received.fetching = False
         received.fetch_body = None
+        received.send_bodies = []
+        received.earlier_usage = None
+        received.earlier_input_context_tokens = None
+        received.earlier = []
+        received.earlier_judging = 0.0
+        received.reply_continued = False
         received.reply_fetch_tried = False
         received.fetch_sent = False
         received.resent = False
@@ -516,6 +571,51 @@ def request_id_to_reuse() -> str | None:
     if received is None or received.request_id is not None:
         return None
     return received.reviewed_request_id
+
+
+def record_request_body(request: Any) -> None:
+    """Record the body of a request of the current agent call as it is sent, once for each body.
+
+    Args:
+        request: The request about to be sent, as the SDK's HTTP client built it.
+    """
+    received = _received.get()
+    if received is None or received.request_id is None:
+        return
+    from inspect_ai.model._providers.util.hooks import HttpHooks
+
+    if request.headers.get(HttpHooks.REQUEST_ID_HEADER) != received.request_id:
+        return
+    body = _body_digest(request)
+    if body not in received.send_bodies:
+        received.send_bodies.append(body)
+
+
+def report_earlier_usage(
+    usage: ModelUsage | None, input_context_tokens: int | None
+) -> None:
+    """Report what the provider billed for the requests of the current send that have returned a response.
+
+    A provider whose code makes more than one request in a send, such as a continuation of a reply, reports it as each request returns, so that a sidecar's refusal of a later request is counted with the requests before it.
+
+    Args:
+        usage: What the requests that returned a response billed, in total.
+        input_context_tokens: The input size of the send's first request.
+    """
+    received = _received.get()
+    if received is not None:
+        received.earlier_usage = usage
+        received.earlier_input_context_tokens = input_context_tokens
+
+
+def report_continued(continued: bool) -> None:
+    """Report whether the request the provider's code is about to send continues the reply of the one before it.
+
+    A provider whose code continues a reply that stopped short in a further request, as Google's does, reports it before each request of a send.
+    """
+    received = _received.get()
+    if received is not None:
+        received.reply_continued = continued
 
 
 def route_fetch_to_sidecar(request: Any) -> None:
@@ -598,11 +698,13 @@ def current_receiving() -> ReceivedCall | None:
 @contextmanager
 def sending(
     attempt_timeout: "anyio.CancelScope | AbstractContextManager[None]",
+    idle_timeout: anyio.CancelScope | None = None,
 ) -> Iterator[None]:
     """Send a request of the current agent call, ending at once on the error that stops the call if it is stopped meanwhile.
 
     Args:
         attempt_timeout: The scope of the attempt's timeout, which the request is sent under, or a context manager that does nothing if the attempt has none.
+        idle_timeout: The scope of the stream idle timeout the request is sent under, or None if the attempt has none.
 
     Raises:
         Exception: The error the call was stopped on, in place of whatever the stopped request came to.
@@ -614,6 +716,7 @@ def sending(
     received.attempt_timeout = (
         attempt_timeout if isinstance(attempt_timeout, anyio.CancelScope) else None
     )
+    received.idle_timeout = idle_timeout
     request_error: BaseException | None = None
     with anyio.CancelScope() as scope:
         received.send_scope = scope
@@ -626,6 +729,7 @@ def sending(
         finally:
             received.send_scope = None
             received.attempt_timeout = None
+            received.idle_timeout = None
     stopped_by = received.stopped_by
     if stopped_by is not None:
         # The request's error comes of this one, as the provider's connection
@@ -671,16 +775,35 @@ def registering(received: ReceivedCall) -> Iterator[None]:
 
     The registration is a call to the sidecar with a limit of its own, made before the model request is sent. The attempt's timeout stops while it runs and carries on after with the time it had left, and the call's `timeout` doesn't count it. Otherwise a sidecar that takes longer over a registration than the attempt's timeout allows would time out every attempt before its request was sent, holding the model's connection through each retry.
     """
-    timeout = received.attempt_timeout
+    began = time.monotonic()
+    with _stopped(received.attempt_timeout):
+        try:
+            yield
+        finally:
+            received.registration_time += time.monotonic() - began
+
+
+@contextmanager
+def asking_between_requests(received: ReceivedCall) -> Iterator[None]:
+    """Keep the time Inspect takes to ask the sidecar about a request of the call, before the provider's code sends the next, out of the timeouts the requests are sent under.
+
+    The sidecar may still be judging the reply, as one it released early, and it is waited for. Meanwhile no request is with the provider and no stream is open, so neither the attempt's timeout nor its stream idle timeout runs: each stops, and carries on after with the time it had left. One that ran out here would have Inspect send the call again, though the provider had answered and billed the request asked about.
+    """
+    with _stopped(received.attempt_timeout), _stopped(received.idle_timeout):
+        yield
+
+
+@contextmanager
+def _stopped(timeout: anyio.CancelScope | None) -> Iterator[None]:
+    # stop a timeout that is running, and start it again with the time it
+    # had left
     left: float | None = None
     if timeout is not None and timeout.deadline != math.inf:
         left = timeout.deadline - anyio.current_time()
         timeout.deadline = math.inf
-    began = time.monotonic()
     try:
         yield
     finally:
-        received.registration_time += time.monotonic() - began
         if timeout is not None and left is not None:
             timeout.deadline = anyio.current_time() + left
 

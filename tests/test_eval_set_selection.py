@@ -51,6 +51,7 @@ from inspect_ai.log import (
 )
 from inspect_ai.model._cache import CachePolicy
 from inspect_ai.model._generate_config import GenerateConfig
+from inspect_ai.model._providers.mockllm import MockLLM
 from inspect_ai.scorer import (
     Metric,
     SampleScore,
@@ -1278,6 +1279,44 @@ def test_eval_set_selection_cache_override_that_never_expires(
     assert success
     assert logs[0].plan.config.cache == CachePolicy(expiry=None)
     assert logs[0].plan.config.timeout == 60
+
+
+def test_eval_set_selection_transient_retry_override_reaches_a_worker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A worker's zero cap outranks the run's, stops at the first failure and keeps identity."""
+    capture = enumerate_eval_set(monkeypatch, tmp_path)
+    selected = next(t for t in capture.tasks if t.name == "selection_task_one")
+
+    overrides_path = tmp_path / "overrides.json"
+    overrides_path.write_text(
+        json.dumps({"generate_config": {"max_transient_retries": 3}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(INSPECT_EVAL_SET_OVERRIDES, str(overrides_path))
+    selection = selection_for(selected.identifier)
+    selection.overrides = EvalSetOverrides.model_validate(
+        {"generate_config": {"max_transient_retries": 0}}
+    )
+
+    attempts = 0
+
+    async def fail(*args: Any, **kwargs: Any) -> Any:
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError("transient")
+
+    monkeypatch.setattr(MockLLM, "generate", fail)
+    # a finite ceiling, so a lost cap fails the attempt count rather than hangs
+    monkeypatch.setattr(
+        MockLLM, "should_retry", lambda self, ex: attempts < 10 * selected.samples
+    )
+
+    _, logs = run_selection(monkeypatch, tmp_path, selection, tmp_path / "logs")
+
+    assert logs[0].plan.config.max_transient_retries == 0
+    assert attempts == selected.samples
+    assert task_identifier(logs[0], None) == selected.identifier
 
 
 def test_eval_set_selection_limit_override(

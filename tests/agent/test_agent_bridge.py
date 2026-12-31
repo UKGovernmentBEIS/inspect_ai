@@ -1,4 +1,5 @@
 import base64
+import enum
 import json
 from pathlib import Path
 from textwrap import dedent
@@ -23,7 +24,10 @@ from test_helpers.utils import (
 from inspect_ai import Task, eval, eval_async, task
 from inspect_ai._util.content import ContentReasoning, ContentToolUse
 from inspect_ai.agent import Agent, AgentState, agent, agent_bridge
-from inspect_ai.agent._bridge.google_api_impl import _extract_model_parts
+from inspect_ai.agent._bridge.google_api_impl import (
+    _extract_model_parts,
+    tools_from_google_tools,
+)
 from inspect_ai.agent._bridge.types import AgentBridge
 from inspect_ai.agent._bridge.util import bridge_generate
 from inspect_ai.dataset import Sample
@@ -829,6 +833,69 @@ async def test_google_bridge_sdk_round_trip_keeps_openrouter_reasoning() -> None
     assert reasoning_to_openrouter_reasoning_details(
         replayed[0]
     ) == reasoning_to_openrouter_reasoning_details(original)
+
+
+async def test_google_bridge_sdk_function_tool_keeps_parameters() -> None:
+    class Unit(enum.Enum):
+        CELSIUS = "Celsius"
+
+    def weather(city: str, unit: Unit = Unit.CELSIUS) -> str:
+        """Get the weather."""
+        return f"{city}: 20 {unit}"
+
+    @agent
+    def google_tool_agent() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            async with agent_bridge(state) as bridge:
+                async with genai.Client(api_key="inspect").aio as client:
+                    response = await client.models.generate_content(
+                        model="inspect",
+                        contents="What is the weather in Paris?",
+                        config=genai.types.GenerateContentConfig(tools=[weather]),
+                    )
+                assert response.text == "done"
+                return bridge.state
+
+        return execute
+
+    logs = await eval_async(
+        Task(dataset=[Sample(input="weather")], solver=google_tool_agent()),
+        model=get_model(
+            "mockllm/model",
+            custom_outputs=[ModelOutput.from_content("mockllm/model", "done")],
+        ),
+    )
+    assert logs[0].status == "success", logs[0].error
+    assert logs[0].samples
+    model_event = next(
+        e for e in logs[0].samples[0].events if isinstance(e, ModelEvent)
+    )
+    parameters = model_event.tools[0].parameters
+    assert parameters.required == ["city"]
+    assert parameters.properties["city"].type == "string"
+    assert parameters.properties["unit"].enum == ["Celsius"]
+    assert parameters.properties["unit"].default == "Celsius"
+
+
+@pytest.mark.parametrize("key", ["parameters", "parametersJsonSchema"])
+def test_google_bridge_reads_sdk_type_enums(key: str) -> None:
+    schema = genai.types.Schema(
+        type=genai.types.Type.OBJECT,
+        properties={"city": genai.types.Schema(type=genai.types.Type.STRING)},
+        required=["city"],
+    )
+    declaration = {
+        "name": "weather",
+        key: schema.model_dump(exclude_none=True),
+    }
+    [tool] = tools_from_google_tools(
+        [{"functionDeclarations": [declaration]}],
+        web_search_providers=None,
+        code_execution_providers=None,
+    )
+    assert isinstance(tool, ToolInfo)
+    assert tool.parameters.required == ["city"]
+    assert tool.parameters.properties["city"].type == "string"
 
 
 async def test_google_bridge_returns_logprobs_to_client() -> None:

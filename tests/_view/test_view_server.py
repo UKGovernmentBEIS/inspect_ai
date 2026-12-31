@@ -22,7 +22,7 @@ import httpx
 import pytest
 from starlette.requests import Request
 from starlette.testclient import TestClient
-from test_helpers.utils import skip_if_trio
+from test_helpers.utils import skip_if_trio, symlink_or_skip
 
 import inspect_ai._eval.evalset
 import inspect_ai._eval.task.resolved
@@ -602,6 +602,53 @@ def test_api_log_edit_invalid_tag_returns_400(view_client: ViewTestClient) -> No
         },
     )
     assert resp.status_code == 400
+
+
+def test_api_log_edit_of_a_linked_json_log_returns_400(
+    view_client: ViewTestClient,
+) -> None:
+    # A `.json` log is rewritten whole, which is refused at a symbolic link.
+    # An `.eval` log is edited in place, through the link.
+    edit = {
+        "edits": [{"type": "tags", "tags_add": ["qa_passed"], "tags_remove": []}],
+        "provenance": {"author": "alice"},
+    }
+    eval_name = "2025-01-01T00-00-00+00-00_task_taskid.eval"
+    json_name = "2025-01-01T00-00-00+00-00_task_taskid.json"
+    real_dir = view_client.log_dir / "real"
+    real_eval = Path(write_eval_log(real_dir, eval_name))
+    real_json = real_dir / json_name
+    inspect_ai.log.write_eval_log(
+        inspect_ai.log.read_eval_log(str(real_eval)), str(real_json)
+    )
+    original = real_json.read_bytes()
+    for name in (eval_name, json_name):
+        symlink_or_skip(view_client.log_dir / name, real_dir / name)
+
+    resp = view_client.frontend_request(
+        "POST", view_client.log_url("log-edit", json_name), json=edit
+    )
+
+    assert resp.status_code == 400
+    assert resp.json() == {"detail": "This log is a symbolic link."}
+    assert (view_client.log_dir / json_name).is_symlink()
+    assert real_json.read_bytes() == original
+
+    # the same edit of the regular file is saved
+    resp = view_client.frontend_request(
+        "POST", view_client.log_url("log-edit", f"real/{json_name}"), json=edit
+    )
+    resp.raise_for_status()
+    persisted = inspect_ai.log.read_eval_log(str(real_json), header_only=True)
+    assert persisted.tags == ["qa_passed"]
+
+    resp = view_client.frontend_request(
+        "POST", view_client.log_url("log-edit", eval_name), json=edit
+    )
+    resp.raise_for_status()
+    assert (view_client.log_dir / eval_name).is_symlink()
+    persisted = inspect_ai.log.read_eval_log(str(real_eval), header_only=True)
+    assert persisted.tags == ["qa_passed"]
 
 
 def test_api_log_edit_missing_provenance_returns_422(
@@ -3633,7 +3680,7 @@ def http_log_servers(
     # Async HTTP filesystems are cached and keep the event loop they were
     # created on; each TestClient runs its own loop.
     monkeypatch.setattr(inspect_ai._view.common, "_async_connections", {})
-    fsspec.get_filesystem_class("http").clear_instance_cache()
+    _drop_http_filesystems()
     fname = "2025-01-01T00-00-00+00-00_task_taskid.eval"
     write_eval_log(tmp_path, fname)
     target = _LogHTTPServer(root=tmp_path)
@@ -3641,8 +3688,24 @@ def http_log_servers(
     try:
         yield target, redirector, fname
     finally:
+        _drop_http_filesystems()
         redirector.close()
         target.close()
+
+
+def _drop_http_filesystems() -> None:
+    """Close and forget the cached HTTP filesystems.
+
+    An asynchronous `HTTPFileSystem` does not close its aiohttp session when
+    it is dropped. The garbage collector then logs "Unclosed client session",
+    and the record can land in the transcript of a later test.
+    """
+    http = fsspec.get_filesystem_class("http")
+    for fs in inspect_ai._view.common._async_connections.values():
+        if isinstance(fs, http) and fs._session is not None:
+            http.close_session(None, fs._session)
+    inspect_ai._view.common._async_connections.clear()
+    http.clear_instance_cache()
 
 
 _HTTP_READ_ROUTES = [
@@ -3748,8 +3811,7 @@ def test_http_log_read_with_double_colon_is_not_a_chain(
         direct.raise_for_status()
         target_requests = len(target.requests)
         # cached HTTP filesystems keep the first client's event loop
-        inspect_ai._view.common._async_connections.clear()
-        fsspec.get_filesystem_class("http").clear_instance_cache()
+        _drop_http_filesystems()
         with _http_view_client(redirector.url) as client:
             redirected = client.get(_http_route(route, fname))
     finally:

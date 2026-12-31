@@ -281,6 +281,7 @@ from .scheduler import (
     _SampleRun,
 )
 from .store import DiskSampleStore, maybe_page_to_disk
+from .task import task_score_names
 from .task_source import TaskSource
 from .util import (
     sample_id_filter,
@@ -373,6 +374,9 @@ class EvalSampleSource(NamedTuple):
     generated sample ids from repeating (see `dynamic_id_token`).
     `prior_eval_id` is the prior log's eval id: the eval a reused sample
     comes from (the tamper-evident store's start record holds it).
+    `prior_score_scorers` maps each score name the prior log's header records
+    to the name of the scorer that produced it, so a reused score is
+    attributed to its producer whatever the task's scorers are now.
     """
 
     lookup: SampleLookup
@@ -380,6 +384,7 @@ class EvalSampleSource(NamedTuple):
     prior_checkpoints_dir: str | None = None
     prior_created: str | None = None
     prior_eval_id: str | None = None
+    prior_score_scorers: dict[str, str] = {}
 
 
 # Bound on concurrent checkpoint-dir probes/deletes in `run_sample` (a retry
@@ -1465,9 +1470,16 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
     # and aggregation use the same names
     scorer_names: list[str] | None = None
     if scorers:
-        scorer_names = []
-        for s in scorers:
-            scorer_names.append(unique_scorer_name(s, scorer_names))
+        scorer_names = task_score_names(task)
+        if scorer_names is None:
+            scorer_names = []
+            for s in scorers:
+                scorer_names.append(unique_scorer_name(s, scorer_names))
+
+    # the scorer that produced each named score of the prior log: a reused
+    # sample's score is attributed to it (a score the prior header gives no
+    # name for keeps its key as the attribution, as before)
+    score_scorers = sample_source.prior_score_scorers if sample_source else {}
 
     scorer_profiles = (
         [registry_log_name(scorer) for scorer in scorers if is_registry_object(scorer)]
@@ -1892,7 +1904,7 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                                     score=score,
                                     sample_id=previous_sample.id,
                                     sample_metadata=previous_sample.metadata,
-                                    scorer=key,
+                                    scorer=score_scorers.get(key, key),
                                 )
                                 for key, score in previous_sample.scores.items()
                             }
@@ -1956,7 +1968,6 @@ async def task_run(options: TaskRunOptions, task_cancel: TaskCancel | None) -> E
                                         eval_checkpoints_dir,
                                         sample_id,
                                         epoch,
-                                        log_location=location,
                                     )
                         if resume_checkpoint is None and isinstance(
                             previous_sample, PreviousError
@@ -3120,7 +3131,7 @@ async def _task_run_sample_attempt(
         sample_transcript._subscribe(on_sample_event)
         init_sample_record_writer(sample_record_writer)
         if scorers:
-            init_scoring_context(scorers, Target(sample.target))
+            init_scoring_context(scorers, Target(sample.target), scorer_names)
         init_sample_assistant_internal()
 
         # use sandbox if provided
@@ -3362,13 +3373,24 @@ async def _task_run_sample_attempt(
                 # Probe inside the attempt's error boundary so storage failures
                 # follow the same retry policy as other initialization errors.
                 if not attempt.is_first and resolved_checkpoint is not None:
+                    checkpoints_dir = eval_checkpoints_dir_from_config(
+                        log_location, checkpoint, eval_checkpoint
+                    )
                     resume_checkpoint = await resolve_resume_checkpoint(
-                        eval_checkpoints_dir_from_config(
-                            log_location, checkpoint, eval_checkpoint
-                        ),
+                        checkpoints_dir,
                         sample_id,
                         state.epoch,
                     )
+                    if resume_checkpoint is None and checkpoints_dir is not None:
+                        # No committed checkpoint: packs a prior attempt
+                        # uploaded without its record landing must not
+                        # mix with the fresh repository provisioned in
+                        # the same prefix.
+                        await delete_sample_checkpoints_dir(
+                            checkpoints_dir,
+                            sample_id,
+                            state.epoch,
+                        )
                     active.checkpointer = create_checkpointer(
                         config=resolved_checkpoint,
                         log_location=log_location,
@@ -3796,7 +3818,7 @@ async def _task_run_sample_attempt(
                                 ):
                                     # once, even when the copy fails the sample
                                     monitor_state_copied = True
-                                    await copy_sidecar_monitor_state(state)
+                                    await copy_sidecar_monitor_state(state, final=True)
                                     async with span(name="scorers"):
                                         for scorer_idx, scorer in enumerate(
                                             scorers or []
@@ -4563,6 +4585,12 @@ def eval_log_sample_source(
             + "reusing prior samples by id and running only the newly added samples."
         )
 
+    prior_score_scorers = {
+        eval_scorer.score_name: eval_scorer.name
+        for eval_scorer in eval_log.eval.scorers or []
+        if eval_scorer.score_name is not None
+    }
+
     if eval_log_info:
         reader: AsyncZipReader | None = None
 
@@ -4592,6 +4620,7 @@ def eval_log_sample_source(
             prior_checkpoints_dir=eval_checkpoints_dir,
             prior_created=eval_log.eval.created,
             prior_eval_id=eval_log.eval.eval_id,
+            prior_score_scorers=prior_score_scorers,
         )
     else:
 
@@ -4616,6 +4645,7 @@ def eval_log_sample_source(
             prior_checkpoints_dir=eval_checkpoints_dir,
             prior_created=eval_log.eval.created,
             prior_eval_id=eval_log.eval.eval_id,
+            prior_score_scorers=prior_score_scorers,
         )
 
 

@@ -12,9 +12,11 @@
 | anthropic/claude-opus-4-8 | high |
 | anthropic/claude-opus-5 | high |
 | anthropic/claude-opus-5-5 | medium |
+| anthropic/claude-opus-5-6 | medium |
 | anthropic/claude-sonnet-4-6 | adaptive |
 | anthropic/claude-sonnet-5 | high |
 | anthropic/claude-sonnet-5-5 | high |
+| anthropic/claude-sonnet-5-6 | medium |
 | deepseek/deepseek-flash | high |
 | deepseek/deepseek-reasoner | no effort scale |
 | deepseek/deepseek-v4-flash | high |
@@ -34,6 +36,7 @@
 | google/gemini-4-carbon | medium |
 | google/gemini-4-hydrogen | high |
 | google/gemini-4-neon | high |
+| google/gemini-helium | high |
 | grok/grok-3-mini | low |
 | grok/grok-4 | no effort scale |
 | grok/grok-4.3 | low |
@@ -41,17 +44,21 @@
 | grok/grok-4.6 | high |
 | grok/grok-4.7 | high |
 | meta/muse-ember-1.0 | max |
+| meta/muse-ember-1.1 | max |
 | meta/muse-spark-1.1 | high |
 | meta/muse-spark-1.2 | high |
 | meta/muse-spark-1.3 | high |
 | meta/muse-wonder-1.0 | max |
 | mistral/magistral-medium-2506 | no effort scale |
 | mistral/magistral-small-2506 | no effort scale |
+| mistral/mistral-5-flash | high |
+| mistral/mistral-5-nano | high |
 | mistral/mistral-medium-2604 | none |
 | mistral/mistral-small-2603 | none |
 | moonshotai/kimi-k3 | max |
 | moonshotai/kimi-k3.1-pro | max |
 | moonshotai/kimi-k3.1-pro-highspeed | max |
+| moonshotai/kimi-k3.2-flash | max |
 | openai/gpt-5 | medium |
 | openai/gpt-5-mini | medium |
 | openai/gpt-5-nano | medium |

@@ -291,18 +291,17 @@ The HTTP protocol below is the integration point for other append-only services.
 
 You can write the server in any language from this specification. In Python, you can instead subclass `Backend` (methods `create(store, key, body) -> bool`, `read(store, key) -> bytes | None` and `list(store) -> list[Entry]`) and serve `create_app(backend, tokens)` from `inspect_ai.log._tamper_evident._server` with uvicorn. `create_app` handles tokens, key rules and the size cap, so the backend only stores records.
 
-The protocol (version 1). `<store>` is the store name from the URL (lowercase letters, digits, `_` and `-`):
+The protocol (version 1) is specified in OpenAPI 3.1: download [tamper-evident-store-openapi.json](tamper-evident-store-openapi.json). It is generated from the routes of `inspect log tamper-store serve`, and gives the token roles, the patterns for store names and keys, and every status code with its meaning. It has three requests, each with `Authorization: Bearer <token>`:
 
-| Request | Token role | Responses |
+| Request | Token role | Success |
 |----|----|----|
-| `PUT /v1/stores/<store>/records?key=<key>`, body = the record | `append` | `201` once the record is durable; `409` if the key exists (never replace it); `400` bad key; `413` too large |
-| `GET /v1/stores/<store>/records?key=<key>` | `read` | `200` with the exact bytes written; `404` no record |
+| `PUT /v1/stores/<store>/records?key=<key>`, body = the record | `append` | `201` once the record is durable |
+| `GET /v1/stores/<store>/records?key=<key>` | `read` | `200` with the exact bytes written |
 | `GET /v1/stores/<store>/keys` | `read` | `200` with a JSON array of `{"key": "<key>", "arrival": "<time>"}`, one for every record in the store |
 
--   **Tokens.** Each request has `Authorization: Bearer <token>`. No token or an unknown token gets `401`. A known token without the role on that store gets `403`. A token grants one role (or both) on one store only.
--   **Keys.** A key is one to four segments joined by `/`. Each segment is 1 to 255 characters from `A-Za-z0-9_.~%-` and is not `.` or `..`. The key is a query parameter, URL-encoded once. Accept every such key: Inspect writes keys such as `<eval-id>/start` and `<eval-id>/<sample-id>.<epoch>/<attempt>/1`, with the sample id percent-encoded.
--   **Listing.** `arrival` is the time the server stored the record, as an RFC 3339 time with an offset (for example `2026-01-31T12:00:00+00:00`). The listing must have every record, never a partial list: answer `5xx` if it cannot.
--   **No other writes.** There is no overwrite or delete request. A read or delete with an `append` token must be refused.
+-   **Keys.** Accept every key that matches the key pattern. Inspect writes keys such as `<eval-id>/start` and `<eval-id>/<sample-id>.<epoch>/<attempt>/1`, with the sample id percent-encoded.
+-   **Listing.** The listing must have every record, never a partial list: answer `5xx` if it cannot.
+-   **No other writes.** There is no overwrite or delete request. Refuse any other request, such as a delete, with `403` or `405`.
 -   **Errors.** The client retries a `5xx`, a timeout and a network error, and fails at once on any other status, a redirect included. Its messages show only the status code, never the body.
 
 To check a server, run an eval against it: the [start check](#start-check) writes a record, then expects `409` for the same write again, `403` for a read and `403` or `405` for a delete with the append token. Then run `inspect log tamper-check` with a read token; it should report no findings.

@@ -16,7 +16,7 @@ from typing import Any, NamedTuple
 from urllib.parse import SplitResult, urlsplit
 
 import httpx
-from pydantic import AwareDatetime, BaseModel, TypeAdapter, ValidationError
+from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter, ValidationError
 
 from ._store import RecordVersion, TamperEvidentStore, TamperEvidentStoreError
 
@@ -317,9 +317,14 @@ class _Response(NamedTuple):
         return f"HTTP {self.status}" + (f" ({phrase})" if phrase else "")
 
 
-class _ListedKey(BaseModel):
-    key: str
-    arrival: AwareDatetime
+class ListedKey(BaseModel):
+    """One record in a store's listing, as the server sends it and the client reads it."""
+
+    key: str = Field(description="The record's key.")
+    arrival: AwareDatetime = Field(
+        description="When the server stored the record: an RFC 3339 time with "
+        "an offset, for example `2026-01-31T12:00:00Z`."
+    )
 
 
-_LISTING = TypeAdapter(list[_ListedKey])
+_LISTING = TypeAdapter(list[ListedKey])

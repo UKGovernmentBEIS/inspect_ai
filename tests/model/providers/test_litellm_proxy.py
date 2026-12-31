@@ -11,6 +11,7 @@ import json
 import os
 import re
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -43,6 +44,7 @@ from test_helpers.litellm_proxy.proxy import (
     machine_slot,
     proxy_slot,
     run_litellm_proxy,
+    shared_label,
     skip_if_no_litellm_proxy,
     skip_if_no_litellm_proxy_database,
     start_reaper,
@@ -3156,18 +3158,33 @@ def _budget(tokens: int) -> dict[str, Any]:
         ("gemini-3.6-flash", "minimal", "minimal", None),
         ("gemini-3.7-flash", "minimal", "low", None),
         ("gemini-3.7-flash", "none", "none", None),
-        # LiteLLM rejects xhigh, which only Hydrogen and Neon accept natively
-        ("gemini/gemini-4-hydrogen", "xhigh", "high", None),
-        ("gemini/gemini-4-hydrogen", "max", "high", None),
-        ("gemini/gemini-4-neon", "xhigh", "high", None),
-        ("gemini/gemini-4-neon", "max", "high", None),
+        ("gemini/gemini-helium", "minimal", "minimal", None),
+        ("gemini/gemini-4-helium", "minimal", "minimal", None),
+        # models that take XHIGH get xhigh for xhigh and max
+        ("gemini/gemini-4-hydrogen", "xhigh", "xhigh", None),
+        ("gemini/gemini-4-hydrogen", "max", "xhigh", None),
+        ("gemini/gemini-4-neon", "xhigh", "xhigh", None),
+        ("gemini/gemini-4-neon", "max", "xhigh", None),
+        ("vertex_ai/gemini-4-neon", "xhigh", "xhigh", None),
+        ("gemini/gemini-helium", "xhigh", "xhigh", None),
+        ("gemini/gemini-helium", "max", "xhigh", None),
+        ("gemini/gemini-4-helium", "xhigh", "xhigh", None),
+        ("gemini/gemini-4-helium", "max", "xhigh", None),
+        # models that do not take XHIGH get high
+        ("gemini-3-pro-preview", "xhigh", "high", None),
+        ("gemini/gemini-4-argon", "xhigh", "high", None),
+        ("gemini/gemini-4-carbon", "max", "high", None),
         # thinking-only models keep thinking
         ("gemini-3-pro-preview", "none", None, None),
         ("gemini-2.5-pro", "none", None, None),
         ("gemini/gemini-4-hydrogen", "none", None, None),
         ("gemini/gemini-4-neon", "none", None, None),
+        ("gemini/gemini-helium", "none", None, None),
+        ("gemini/gemini-4-helium", "none", None, None),
         # codenames are the current frontier
-        ("gemini/nimbus-preview", "xhigh", "high", None),
+        ("gemini/nimbus-preview", "xhigh", "xhigh", None),
+        ("gemini/gemini-4-example", "xhigh", "xhigh", None),
+        ("gemini/gemini-4-example", "max", "xhigh", None),
         ("gemini/nimbus-preview", "minimal", "low", None),
         ("gemini/orion-pro-preview", "none", None, None),
         # Gemini 2.5: Inspect's thinking budgets
@@ -3227,11 +3244,17 @@ def test_litellm_proxy_gemini_effort_warnings(monkeypatch: pytest.MonkeyPatch) -
     _gemini_request("gemini-3-pro-preview", "minimal")
     _gemini_request("gemini-3-pro-preview", "none")
     _gemini_request("gemini-3-pro-preview", "max")
+    _gemini_request("gemini-3-pro-preview", "xhigh")
+    _gemini_request("gemini/gemini-4-argon", "max")
+    _gemini_request("gemini/gemini-4-neon", "xhigh")
+    _gemini_request("gemini/gemini-4-neon", "max")
     _gemini_request("gemini-2.5-pro", "high")
     assert warnings == [
         "Model gemini-3-pro-preview does not support minimal thinking; "
         "using low instead.",
         "Thinking cannot be disabled for model gemini-3-pro-preview.",
+        "Inspect maps xhigh and max to high for model gemini-3-pro-preview.",
+        "Inspect maps xhigh and max to high for model gemini/gemini-4-argon.",
     ]
 
 
@@ -4130,6 +4153,46 @@ async def test_effort_refused_hint_only_for_adaptive_claude(
 
 
 @skip_if_no_openai_package
+@pytest.mark.parametrize("alias", ["gemini/gemini-4-neon", "vertex_ai/gemini-4-neon"])
+@pytest.mark.parametrize("effort", ["xhigh", "max"])
+async def test_litellm_proxy_gemini_xhigh_rejected_is_lowered(
+    monkeypatch: pytest.MonkeyPatch, alias: str, effort: Effort
+) -> None:
+    # an older LiteLLM proxy, or a model without xhigh, rejects xhigh
+    warnings: list[str] = []
+    monkeypatch.setattr(litellm_proxy_module.logger, "warning", warnings.append)
+    monkeypatch.setattr(inspect_logger, "_warned", [])
+    efforts: list[str | None] = []
+
+    async def generate(
+        self: Any, input: Any, tools: Any, tool_choice: Any, config: GenerateConfig
+    ) -> ModelOutput | BadRequestError:
+        efforts.append(config.reasoning_effort)
+        if config.reasoning_effort == "xhigh":
+            return _bad_request(
+                "litellm.UnsupportedParamsError: Invalid `reasoning_effort`: "
+                "'xhigh'. Must be one of: 'minimal', 'low', 'medium', 'high'."
+            )
+        return ModelOutput.from_content(alias, "Hi")
+
+    monkeypatch.setattr(OpenAICompatibleAPI, "generate", generate)
+    api = _alias_provider(alias)
+    for _ in range(2):
+        result = await api.generate(
+            [ChatMessageUser(content="Hi")],
+            [],
+            "none",
+            GenerateConfig(reasoning_effort=effort),
+        )
+        assert isinstance(result, ModelOutput), result
+    # the rejection is remembered, so the second request sends high directly
+    assert efforts == ["xhigh", "high", "high"]
+    assert len(warnings) == 1, warnings
+    assert "does not accept reasoning_effort=" in warnings[0]
+    assert "using 'high'" in warnings[0]
+
+
+@skip_if_no_openai_package
 @pytest.mark.parametrize(
     "param,lowered", [("reasoning.effort", True), ("temperature", False)]
 )
@@ -4253,9 +4316,9 @@ def test_web_search_built_in_only_fails(alias: str) -> None:
 
 
 @skip_if_no_openai_package
-@pytest.mark.parametrize("external", ["tavily", "exa", "google"])
+@pytest.mark.parametrize("external", ["tavily", "exa"])
 def test_web_search_external_provider_passes(
-    external: Literal["tavily", "exa", "google"],
+    external: Literal["tavily", "exa"],
 ) -> None:
     _resolve_search_tools(
         _search_provider("claude-sonnet-5"), web_search(["anthropic", external])
@@ -5010,6 +5073,18 @@ with machine_slot(Path(sys.argv[1]), 1):
     sys.stdin.read()
 """
 
+# Says which proxy it uses, then uses it until stdin closes.
+_SHARED_PROXY_SCRIPT = """\
+import sys
+from pathlib import Path
+
+from test_helpers.litellm_proxy.proxy import shared_litellm_proxy
+
+with shared_litellm_proxy(Path(sys.argv[1]), {"model_list": []}) as proxy:
+    print(proxy.base_url, flush=True)
+    sys.stdin.read()
+"""
+
 
 def _helper_process(script: str, *args: str) -> subprocess.Popen[str]:
     return subprocess.Popen(
@@ -5110,3 +5185,97 @@ def test_machine_slot_is_held_by_one_process_until_it_dies(tmp_path: Path) -> No
                 pass
         finally:
             holder.kill()
+
+
+@skip_if_no_litellm_proxy
+@pytest.mark.skipif(sys.platform == "win32", reason="shared through POSIX file locks")
+def test_shared_proxy_runs_once_until_its_last_user_is_gone(tmp_path: Path) -> None:
+    def base_url(user: subprocess.Popen[str]) -> str:
+        assert user.stdout is not None
+        assert select.select([user.stdout], [], [], 180)[0], "no proxy"
+        return user.stdout.readline().strip()
+
+    with (
+        _helper_process(_SHARED_PROXY_SCRIPT, str(tmp_path)) as first,
+        _helper_process(_SHARED_PROXY_SCRIPT, str(tmp_path)) as second,
+    ):
+        try:
+            url = base_url(first)
+            assert url and base_url(second) == url
+            label = shared_label(tmp_path)
+            containers = _owned(["ps", "-aq"], label)
+            assert len(containers) == 1
+            # the process that started the proxy can be either, so both take a turn
+            first.kill()
+            first.wait()
+            with _helper_process(_SHARED_PROXY_SCRIPT, str(tmp_path)) as third:
+                try:
+                    assert base_url(third) == url
+                    assert _owned(["ps", "-aq"], label) == containers
+                    second.kill()
+                    second.wait()
+                    # a reaper that took the proxy with its starter has done so by now
+                    time.sleep(2)
+                    assert _owned(["ps", "-q"], label) == containers
+                finally:
+                    third.kill()
+            deadline = time.monotonic() + 30
+            while _owned(["ps", "-aq"], label):
+                assert time.monotonic() < deadline, "the proxy stayed"
+                time.sleep(0.5)
+        finally:
+            first.kill()
+            second.kill()
+            if ids := _owned(["ps", "-aq"], shared_label(tmp_path)):
+                subprocess.run(["docker", "rm", "-f", "-v", *ids], capture_output=True)
+
+
+def test_shared_label_is_new_for_a_directory_made_again(tmp_path: Path) -> None:
+    directory = tmp_path / "shared"
+    directory.mkdir()
+    label = shared_label(directory)
+    assert shared_label(directory) == label
+    shutil.rmtree(directory)
+    directory.mkdir()
+    assert shared_label(directory) != label
+
+
+@skip_if_no_litellm_proxy
+@pytest.mark.skipif(sys.platform == "win32", reason="waits on a POSIX file lock")
+def test_reaper_with_a_lock_file_waits_for_it_on_every_pass(tmp_path: Path) -> None:
+    import fcntl
+
+    label = f"{OWNER_LABEL}={uuid.uuid4().hex}"
+
+    def network() -> None:
+        subprocess.run(
+            ["docker", "network", "create", "--label", label, uuid.uuid4().hex],
+            capture_output=True,
+            check=True,
+        )
+
+    def wait_until_removed() -> None:
+        deadline = time.monotonic() + 60
+        while _owned(["network", "ls", "-q"], label):
+            assert time.monotonic() < deadline, "the network stayed"
+            time.sleep(0.5)
+
+    users = tmp_path / "users.lock"
+    users.touch()
+    network()
+    with start_reaper(label, users) as reaper:
+        try:
+            wait_until_removed()
+            # what a `docker run` in flight during the first pass leaves, with
+            # a process using it
+            with open(users) as user:
+                fcntl.flock(user, fcntl.LOCK_SH)
+                network()
+                # the second pass is 5 seconds after the first
+                time.sleep(7)
+                assert _owned(["network", "ls", "-q"], label)
+            wait_until_removed()
+        finally:
+            reaper.kill()
+            if ids := _owned(["network", "ls", "-q"], label):
+                subprocess.run(["docker", "network", "rm", *ids], capture_output=True)

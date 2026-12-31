@@ -172,7 +172,7 @@ _cache_write_ttl: ContextVar[Literal["5m", "1h"] | None] = ContextVar(
 )
 """TTL of the current request's cache writes, from its usage (for cost)."""
 
-_EXTERNAL_SEARCH_PROVIDERS = ("tavily", "exa", "google")
+_EXTERNAL_SEARCH_PROVIDERS = ("tavily", "exa")
 
 _PREFILL_REJECTED = re.compile(
     r"assistant (message )?prefill|prefill(ing)? (the )?assistant", re.IGNORECASE
@@ -736,9 +736,8 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         Of OpenAI's hosted tools, only web search has been verified through
         the proxy. The others (code interpreter, computer use, remote MCP,
         tool search) are sent as function tools, as on Chat Completions.
-        `computer()` is always marked as sent verbatim: the Responses code
-        requires `store=True` for any `computer()` tool, even one sent as a
-        function tool (for models without native computer use).
+        `computer()` is marked as sent verbatim for every model, also one
+        without native computer use, where it is a function tool already.
         """
         options = tool.options or {}
         if (
@@ -778,7 +777,7 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
             return
         fixes = [
             'add an external provider, e.g. web_search("tavily") or '
-            'web_search(["anthropic", "tavily"]) ("exa" and "google" also work).'
+            'web_search(["anthropic", "tavily"]) ("exa" also works).'
         ]
         if self._vendor == "openai" and not self.responses_api:
             fixes.append(
@@ -1127,15 +1126,18 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         return self._gemini_effort(requested, config)
 
     def _gemini_effort(self, requested: str, config: GenerateConfig) -> str | None:
-        """The effort to send to a Gemini model, as the native provider maps it.
+        """The effort for a Gemini model, mapped as the native provider does.
 
         Gemini 1.5 and 2.0 take none, and thinking-only (Pro) models cannot
         turn thinking off. Gemini 3 and later (including codenames) take
-        `minimal` (where supported) to `high`; LiteLLM rejects `xhigh` even
-        for models that accept it natively. Gemini 2.5 gets a thinking
-        budget instead (see `_thinking_for`), or, if the proxy rejects that,
-        the effort with `xhigh` and `max` lowered to `high`. Other Google
-        models (e.g. Gemma) get `requested`.
+        `minimal` (where supported) to `high`, and `xhigh` for `xhigh` and
+        `max` on models that take it (see `gemini_thinking_level`). A model
+        that gets `high` for `xhigh` or `max` is warned about once. A proxy
+        or model that rejects `xhigh` gets the next lower effort on retry
+        (see `generate`). Gemini 2.5 gets a thinking budget instead (see
+        `_thinking_for`), or, if the proxy rejects that, the effort with
+        `xhigh` and `max` lowered to `high`. Other Google models (e.g. Gemma)
+        get `requested`.
         """
         family = self._gemini_family()
         latest = gemini_is_latest(family)
@@ -1160,7 +1162,13 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
                     f"Model {self.service_model_name()} does not support "
                     "minimal thinking; using low instead.",
                 )
-            return "high" if level == "xhigh" else level
+            if requested in ("xhigh", "max") and level == "high":
+                warn_once(
+                    logger,
+                    "Inspect maps xhigh and max to high for model "
+                    f"{self.service_model_name()}.",
+                )
+            return level
         if self._gemini_thinking_budget(requested, config) is not None:
             return None
         return clamp_reasoning_effort_to_minimal_low_medium_high(requested)
