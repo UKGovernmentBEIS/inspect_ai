@@ -29,7 +29,8 @@ import anyio.to_thread
 from pydantic import BaseModel, ValidationError
 
 from inspect_ai._util.asyncfiles import get_async_filesystem, is_s3_filename
-from inspect_ai._util.file import local_path
+from inspect_ai._util.atomic_write import atomic_write_bytes
+from inspect_ai._util.file import filesystem, local_path
 
 from .._async_fs import async_mkdir
 from ._paths import sample_dir_segment
@@ -284,15 +285,19 @@ async def write_checkpoint_file(
 ) -> str:
     """Write ``ckpt-NNNNN.json`` for this checkpoint. Returns the path.
 
-    Non-atomic on purpose. Per ``checkpointing-working.md`` §4d, the
-    commit point is "checkpoint file that parses": resume globs
-    ``ckpt-*.json``, parse-and-skips torn / missing entries, and falls
-    back to the prior parseable checkpoint file. A mid-write crash
-    costs at most one checkpoint's progress — same as crashing before
-    the file starts.
+    A local file is replaced atomically: a fire whose write raised after
+    the file was complete leaves it uncommitted, and the next fire
+    rewrites the same id, so a torn rewrite must not destroy the
+    complete file. A remote PUT is atomic already.
     """
     path = f"{sample_checkpoints_dir}/{checkpoint_file_name(checkpoint.checkpoint_id)}"
-    await _write_model_json(path, checkpoint)
+    if filesystem(path).is_local():
+        atomic_write_bytes(
+            local_path(path),
+            checkpoint.model_dump_json(indent=2, exclude_none=True).encode(),
+        )
+    else:
+        await _write_model_json(path, checkpoint)
     return path
 
 

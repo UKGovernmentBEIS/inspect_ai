@@ -13,7 +13,7 @@ import os
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import BinaryIO
+from typing import IO, BinaryIO
 
 import anyio
 import pytest
@@ -21,6 +21,8 @@ import pytest
 from inspect_ai import Task, eval_async
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai.log import EvalLog
+from inspect_ai.model import ModelOutput
+from inspect_ai.scorer import Score, Scorer, Target, scorer
 from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.util import CheckpointConfig, checkpointer
 from inspect_ai.util._checkpoint._host_egress import MANIFEST_FILENAME, host_egress
@@ -198,6 +200,38 @@ async def test_resume_pruned_checkpoints(
     assert pruned[2] > 0 and pruned[3] > pruned[2]
 
 
+class _TornWriter:
+    """A binary file whose write stops with an error after 10 bytes."""
+
+    def __init__(self, f: IO[bytes]) -> None:
+        self._f = f
+
+    def __enter__(self) -> _TornWriter:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._f.close()
+
+    def write(self, data: bytes) -> int:
+        self._f.write(data[:10])
+        self._f.flush()
+        raise OSError("checkpoint file write interrupted")
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._f, name)
+
+
+def _torn_file(filename: str, mode: str) -> _TornWriter:
+    return _TornWriter(open(filename, mode))
+
+
+_real_fdopen = os.fdopen
+
+
+def _torn_fdopen(fd: int, mode: str) -> _TornWriter:
+    return _TornWriter(_real_fdopen(fd, mode))
+
+
 async def _resume_after_failures(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -206,6 +240,7 @@ async def _resume_after_failures(
     fires: int = 4,
     retry: bool = True,
     max_consecutive_failures: int | None = None,
+    checkpoints_location: str = f"{S3_BUCKET}/failed",
 ) -> tuple[EvalLog, list[int]]:
     """Run fires 1..``fires`` on moto S3, failing those in ``failures``.
 
@@ -213,7 +248,9 @@ async def _resume_after_failures(
     already at the destination), ``checkpoint`` fails the checkpoint file
     upload, ``lost`` uploads the checkpoint file and then raises,
     ``cancel`` cancels the fire during an index upload, and ``write`` fails
-    the local checkpoint file write (after the host backup). With
+    the local checkpoint file write (after the host backup), ``written``
+    raises after the whole local checkpoint file is written, and ``torn``
+    stops the local checkpoint file write after 10 bytes. With
     ``retry``, the sample then raises and `retry_on_error` resumes it.
     Returns the log and the tracked fire number at each attempt's start.
     """
@@ -243,9 +280,16 @@ async def _resume_after_failures(
     ) -> str:
         if failure == "write":
             raise OSError("checkpoint file write failed")
-        return await write_checkpoint_file(
-            sample_checkpoints_dir=sample_checkpoints_dir, checkpoint=checkpoint
-        )
+        with monkeypatch.context() as m:
+            if failure == "torn":
+                m.setattr("inspect_ai._util.asyncfiles.file", _torn_file)
+                m.setattr(os, "fdopen", _torn_fdopen)
+            path = await write_checkpoint_file(
+                sample_checkpoints_dir=sample_checkpoints_dir, checkpoint=checkpoint
+            )
+        if failure == "written":
+            raise OSError("checkpoint file close failed")
+        return path
 
     monkeypatch.setattr(AsyncFilesystem, "write_file_streaming", flaky_upload)
     monkeypatch.setattr(f"{_IMPL}.write_checkpoint_file", flaky_write)
@@ -274,7 +318,7 @@ async def _resume_after_failures(
     task = Task(
         solver=checkpoint_then_retry(),
         checkpoint=CheckpointConfig(
-            checkpoints_location=f"{S3_BUCKET}/failed",
+            checkpoints_location=checkpoints_location,
             retention="retain",
             max_consecutive_failures=max_consecutive_failures,
         ),
@@ -315,6 +359,113 @@ async def test_resume_after_failed_checkpoint_upload(
     log, resumed = await _resume_after_failures(tmp_path, monkeypatch, failures)
     assert log.status == "success", log.error
     assert resumed == [0, resumed_at]
+
+
+async def test_torn_rewrite_keeps_complete_local_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A torn rewrite of an uncommitted checkpoint file keeps the complete one.
+
+    Fire 2's file is complete but its write raised, so fire 3 reuses id 2
+    and its write stops after 10 bytes. The resume restores fire 2.
+    """
+    log, resumed = await _resume_after_failures(
+        tmp_path,
+        monkeypatch,
+        {2: "written", 3: "torn"},
+        fires=3,
+        checkpoints_location=str(tmp_path / "checkpoints"),
+    )
+    assert log.status == "success", log.error
+    assert resumed == [0, 2]
+
+
+async def test_scoring_resume_never_scores_a_replaced_checkpoint(
+    tmp_path: Path, mock_s3: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scoring resume never scores a manual checkpoint as the final answer.
+
+    A manual fire's checkpoint file upload is cancelled, and `agent_complete`
+    commits under its id. The scorer fails, so the retry picks a scoring
+    resume. The cancelled upload then lands before hydration copies the
+    files, replacing the `agent_complete` checkpoint.
+    """
+    monkeypatch.setattr(
+        "inspect_ai.util._checkpoint._layout.staging_dir.inspect_cache_dir",
+        lambda subdir: tmp_path / subdir,
+    )
+    upload = AsyncFilesystem.write_file_streaming
+    held: dict[str, bytes] = {}
+    hold = False
+
+    async def held_upload(
+        self: AsyncFilesystem, filename: str, source: BinaryIO
+    ) -> str | None:
+        if hold and "/ckpt-" in filename:
+            held[filename] = source.read()
+            raise OSError(f"{filename} upload cancelled")
+        return await upload(self, filename, source)
+
+    copy = copy_payload_files
+
+    async def late_upload_then_copy(source_dir: str, staging_dir: str) -> list[str]:
+        async with AsyncFilesystem() as fs:
+            for filename, content in held.items():
+                await fs.write_file(filename, content)
+        held.clear()
+        return await copy(source_dir, staging_dir)
+
+    monkeypatch.setattr(AsyncFilesystem, "write_file_streaming", held_upload)
+    monkeypatch.setattr(
+        "inspect_ai.util._checkpoint.hydrate.copy_payload_files",
+        late_upload_then_copy,
+    )
+
+    @solver
+    def answer_with_manual_checkpoint() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            nonlocal hold
+            async with checkpointer() as cp:
+                answer = cp.track("answer", lambda: answer, "none")
+                if cp.attempt == "initial":
+                    answer = "intermediate"
+                    hold = True
+                    await cp.checkpoint()
+                    hold = False
+                if cp.attempt != "resume_for_scoring":
+                    answer = "final"
+            state.output = ModelOutput.from_content("mockllm/model", answer)
+            return state
+
+        return solve
+
+    scored: list[str] = []
+
+    @scorer(metrics=[])
+    def record_answer() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            scored.append(state.output.completion)
+            if len(scored) == 1:
+                raise RuntimeError("scorer failed")
+            return Score(value=state.output.completion)
+
+        return score
+
+    task = Task(
+        solver=answer_with_manual_checkpoint(),
+        scorer=record_answer(),
+        checkpoint=CheckpointConfig(
+            checkpoints_location=f"{S3_BUCKET}/replaced", retention="retain"
+        ),
+    )
+    (log,) = await eval_async(
+        task, model="mockllm/model", retry_on_error=2, log_dir=str(tmp_path / "logs")
+    )
+    assert scored == ["final", "final"]
+    assert log.status == "success", log.error
+    assert log.samples is not None
+    retries = log.samples[0].error_retries or []
+    assert "does not match the 'resume_for_scoring' attempt" in retries[-1].message
 
 
 @pytest.mark.parametrize("failure", ["index", "lost"])

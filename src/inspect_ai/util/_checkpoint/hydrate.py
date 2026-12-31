@@ -344,6 +344,17 @@ async def hydrate(
         # Resume detection parsed a committed checkpoint in this directory.
         assert committed_checkpoints
         latest_checkpoint = committed_checkpoints[-1]
+        # Detection read the latest checkpoint earlier; a late upload can
+        # have replaced it since, and a scoring resume skips the agent.
+        if (resume_checkpoint.attempt == "resume_for_scoring") != (
+            latest_checkpoint.trigger == "agent_complete"
+        ):
+            raise RuntimeError(
+                f"[hydrate.validate] checkpoint {latest_checkpoint.checkpoint_id} "
+                f"has trigger '{latest_checkpoint.trigger}', which does not match "
+                f"the '{resume_checkpoint.attempt}' attempt chosen when the retry "
+                "started; the checkpoint changed in between"
+            )
 
     # Phase 2: host + sandboxes in parallel. Host work runs alongside
     # the per-sandbox fan-out; each sandbox's work is independent of
