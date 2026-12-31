@@ -4,7 +4,6 @@ import os
 import signal
 import tempfile
 import threading
-import time
 import traceback
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
@@ -703,6 +702,7 @@ def test_external_interrupt_with_pending_resolution_logs_cancelled(
     from inspect_ai.log import list_eval_logs, read_eval_log
 
     resolution_pending = threading.Event()
+    eval_returned = threading.Event()
 
     @solver(name="stamp_resolution_solver")
     def stamp_resolution_solver():
@@ -728,8 +728,10 @@ def test_external_interrupt_with_pending_resolution_logs_cancelled(
         # later test.
         if resolution_pending.wait(60):
             # let the solver park in its sleep first so the interrupt lands in
-            # the idle event loop, as a real ctrl+c during a stall would
-            time.sleep(0.5)
+            # the idle event loop, as a real ctrl+c during a stall would; send
+            # nothing if eval() has ended meanwhile
+            if eval_returned.wait(0.5):
+                return
             # one SIGINT only: a second one is a hard interrupt that can stop
             # the cancelled log's write
             os.kill(os.getpid(), signal.SIGINT)
@@ -750,6 +752,8 @@ def test_external_interrupt_with_pending_resolution_logs_cancelled(
         )
     except KeyboardInterrupt:
         pass
+    finally:
+        eval_returned.set()
     sigint_thread.join(timeout=5)
 
     log_files = list_eval_logs(str(tmp_path))
