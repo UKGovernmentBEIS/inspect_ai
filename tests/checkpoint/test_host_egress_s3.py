@@ -16,12 +16,22 @@ from typing import BinaryIO
 
 import anyio
 import pytest
+from test_helpers.utils import skip_if_no_docker
 
 from inspect_ai import Task, eval_async
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai.solver import Generate, Solver, TaskState, solver
-from inspect_ai.util import CheckpointConfig, checkpointer
+from inspect_ai.util import (
+    ArchiveSnapshots,
+    CheckpointConfig,
+    SandboxSnapshotConfig,
+    checkpointer,
+    sandbox,
+)
 from inspect_ai.util._checkpoint._host_egress import MANIFEST_FILENAME, host_egress
+from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
+    checkpoint_file_id,
+)
 from inspect_ai.util._checkpoint._layout.schemas import Checkpoint, SnapshotDetails
 from inspect_ai.util._checkpoint._resume_copy import copy_payload_files
 from inspect_ai.util._restic import (
@@ -198,6 +208,7 @@ async def test_resume_pruned_checkpoints(
         pytest.param({2: "cancel"}, id="cancelled-upload"),
         pytest.param({4: "index"}, id="last-before-resume"),
         pytest.param({2: "index", 3: "index"}, id="two-in-a-row"),
+        pytest.param({3: "lost", 4: "checkpoint"}, id="lost-reply-then-failed-retry"),
     ],
 )
 async def test_resume_after_failed_checkpoint_upload(
@@ -209,6 +220,8 @@ async def test_resume_after_failed_checkpoint_upload(
     """A tolerated upload failure leaves the sample resumable.
 
     The sample resumes from the latest checkpoint whose upload completed.
+    A "lost" upload reaches the destination but raises, so the fire is
+    tolerated and the next fire reuses its id.
     """
     monkeypatch.setattr(
         "inspect_ai.util._checkpoint._layout.staging_dir.inspect_cache_dir",
@@ -222,8 +235,10 @@ async def test_resume_after_failed_checkpoint_upload(
     async def flaky_write(
         self: AsyncFilesystem, filename: str, source: BinaryIO
     ) -> str | None:
-        pattern = "/ckpt-" if failure == "checkpoint" else "/index/"
+        pattern = "/ckpt-" if failure in ("checkpoint", "lost") else "/index/"
         if failure is not None and pattern in filename:
+            if failure == "lost":
+                await write(self, filename, source)
             if failure == "cancel":
                 scope.cancel()
                 await anyio.lowlevel.checkpoint()
@@ -262,6 +277,75 @@ async def test_resume_after_failed_checkpoint_upload(
     assert log.status == "success", log.error
     latest_uploaded = max(n for n in range(1, fires + 1) if n not in failures)
     assert resumed == [0, latest_uploaded]
+
+
+@skip_if_no_docker
+@pytest.mark.slow
+async def test_archive_resume_after_lost_checkpoint_reply(
+    tmp_path: Path, mock_s3: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reused checkpoint id leaves the sandbox archive consistent.
+
+    Fire 2's checkpoint file reaches the destination but its upload
+    raises; fire 3 reuses id 2, ships its archive and fails at its
+    checkpoint file. The resume restores checkpoint 1, host and sandbox.
+    """
+    monkeypatch.setattr(
+        "inspect_ai.util._checkpoint._layout.staging_dir.inspect_cache_dir",
+        lambda subdir: tmp_path / subdir,
+    )
+    failure: str | None = None
+    write = AsyncFilesystem.write_file_streaming
+
+    async def flaky_write(
+        self: AsyncFilesystem, filename: str, source: BinaryIO
+    ) -> str | None:
+        if failure is not None and checkpoint_file_id(filename.rsplit("/", 1)[-1]):
+            if failure == "lost":
+                await write(self, filename, source)
+            raise OSError(f"{filename} upload failed")
+        return await write(self, filename, source)
+
+    monkeypatch.setattr(AsyncFilesystem, "write_file_streaming", flaky_write)
+    resumed: list[tuple[int, str]] = []
+
+    @solver
+    def checkpoint_then_retry() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            nonlocal failure
+            async with checkpointer() as cp:
+                fire = cp.track("fire", lambda: fire, 0)
+                marker = await sandbox().exec(["sh", "-c", "cat /data/fire || true"])
+                resumed.append((fire, marker.stdout.strip()))
+                if fire == 0:
+                    for fire, failure in [(1, None), (2, "lost"), (3, "failed")]:
+                        await sandbox().exec(
+                            ["sh", "-c", f"mkdir -p /data && echo {fire} > /data/fire"]
+                        )
+                        await cp.checkpoint()
+                    failure = None
+                    raise RuntimeError("retry after the checkpoints")
+            return state
+
+        return solve
+
+    task = Task(
+        solver=checkpoint_then_retry(),
+        sandbox="docker",
+        checkpoint=CheckpointConfig(
+            checkpoints_location=f"{S3_BUCKET}/archive",
+            sandbox_paths={
+                "default": SandboxSnapshotConfig(
+                    paths=["/data"], strategy=ArchiveSnapshots()
+                )
+            },
+        ),
+    )
+    (log,) = await eval_async(
+        task, model="mockllm/model", retry_on_error=1, log_dir=str(tmp_path / "logs")
+    )
+    assert log.status == "success", log.error
+    assert resumed == [(0, ""), (1, "1")]
 
 
 async def test_prune_after_upload_retry(

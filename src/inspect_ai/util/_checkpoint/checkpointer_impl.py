@@ -35,6 +35,7 @@ from pydantic import BaseModel, JsonValue, TypeAdapter
 from inspect_ai._sentinel._stats import restore_sentinel_stats
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.appdirs import inspect_cache_dir
+from inspect_ai._util.asyncfiles import get_async_filesystem
 from inspect_ai._util.file import local_path, write_text_atomic
 from inspect_ai._util.json import to_json_str_safe
 from inspect_ai._util.trace import trace_action
@@ -330,6 +331,9 @@ class _EnteredCheckpointer:
         # Reset to 0 on any successful fire. Fresh (0) per session, so a
         # resumed attempt starts with a clean tolerance budget.
         self._consecutive_failures = 0
+        # Id of the last fire whose checkpoint file was discarded; the next
+        # fire reuses it.
+        self._discarded_checkpoint_id: int | None = None
         # Build the concrete trigger for this session. The user's
         # config carries a frozen-dataclass spec (immutable, safely
         # shared across many samples); per-session mutable state lives
@@ -630,6 +634,15 @@ class _EnteredCheckpointer:
                     # checkpoint file is shipped last in the safe order — its
                     # arrival at the destination is the remote commit point.
                     if self._sample_staging_dir is not None:
+                        if self._discarded_checkpoint_id == next_checkpoint_id:
+                            # The discarded fire may have reached the
+                            # destination; its file must not pair with this
+                            # fire's snapshots there.
+                            with contextlib.suppress(FileNotFoundError):
+                                await get_async_filesystem().delete_file(
+                                    f"{self._sample_checkpoints_dir}/"
+                                    f"{checkpoint_file_name(next_checkpoint_id)}"
+                                )
                         await host_egress(
                             staging_dir=self._sample_staging_dir,
                             destination_dir=self._sample_checkpoints_dir,
@@ -639,6 +652,7 @@ class _EnteredCheckpointer:
                     # must not count as committed: the next fire reuses the id
                     # (see `_validate_resume_state`), and a later egress must
                     # not ship this file.
+                    self._discarded_checkpoint_id = next_checkpoint_id
                     Path(
                         local_path(self._sample_root),
                         checkpoint_file_name(next_checkpoint_id),
