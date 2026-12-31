@@ -65,7 +65,8 @@ def view(
             not a loopback address. On a loopback host with `authorization`
             (how the VS Code extension runs the viewer), it does so by default
             only when a trusted host or origin is given; `True` or `False`
-            overrides that default there.
+            overrides that default there. `False` anywhere else raises
+            `ViewerNetworkPolicyError`.
     """
     init_dotenv()
     init_logger(log_level)

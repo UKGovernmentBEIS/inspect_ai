@@ -367,8 +367,8 @@ def _same_remote_store(
 def url_store_options(fs_class: Any, url: str) -> dict[str, Any]:
     """The filesystem options `fs_class` reads from `url`, such as an Azure account.
 
-    Host and account names are folded as DNS compares them (no case, no
-    trailing dot), so two spellings of one name are equal.
+    Every text value is folded as DNS compares host and account names (no
+    case, no trailing dot), so two spellings of one name are equal.
     """
     options: dict[str, Any] = fs_class._get_kwargs_from_urls(url)  # noqa: SLF001  # dec-17-2026 baseline
     return {name: store_option_value(value) for name, value in options.items()}

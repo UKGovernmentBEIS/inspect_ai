@@ -42,34 +42,54 @@ def start_or_group_options(options: dict[str, Any]) -> dict[str, Any]:
     `inspect view --log-dir shared --restrict-log-dir start` would serve the
     default log directory with the settings given for another. An option on
     the subcommand's own command line wins; otherwise one given on the
-    command line before it applies.
+    command line before it applies. An option that can be repeated (such as
+    `--trusted-origin` or `--env`) keeps every value given: those before the
+    subcommand, then its own.
     """
     ctx = click.get_current_context()
-    return {
-        name: (
-            ctx.parent.params[name]
-            if ctx.parent is not None
-            and not _on_command_line(ctx, name)
-            and _on_command_line(ctx.parent, name)
-            else value
-        )
-        for name, value in options.items()
-    }
+    parent = ctx.parent
+    if parent is None:
+        return options
+    resolved = dict(options)
+    for param in ctx.command.params:
+        name = param.name
+        if name not in options or not _on_command_line(parent, name):
+            continue
+        if not _on_command_line(ctx, name):
+            resolved[name] = parent.params[name]
+        elif param.multiple:
+            resolved[name] = (*parent.params[name], *options[name])
+    return resolved
 
 
-def flag_or_environment(name: str, value: bool | None) -> bool | None:
+def flag_or_environment(
+    name: str, value: bool | None, env_option: tuple[str, ...] | None
+) -> bool | None:
     """A flag's command-line value, else its environment variable as it is now.
 
     Click read the variable before `--env` was applied, so a value given with
-    `--env` is only seen by reading it again.
+    `--env` is only seen by reading it again. `env_option` is the `--env`
+    values: an empty value given there is an error, not the default. With no
+    value in the variable, the value Click resolved stands.
     """
     ctx = click.get_current_context()
     if _on_command_line(ctx, name) or _on_command_line(ctx.parent, name):
         return value
-    raw = os.environ.get(_FLAG_ENVIRONMENT[name])
-    if not raw:
-        return None
+    variable = _FLAG_ENVIRONMENT[name]
+    raw = os.environ.get(variable)
     param = next(param for param in ctx.command.params if param.name == name)
+    if not raw:
+        if raw == "" and any(
+            arg.partition("=")[0].replace("-", "_") == variable
+            for arg in env_option or ()
+        ):
+            raise click.BadParameter(
+                f"--env {variable}= gives no value. Use true or false, or leave "
+                "the variable out.",
+                ctx=ctx,
+                param=param,
+            )
+        return value
     converted: bool = click.BOOL.convert(raw, param, ctx)
     return converted
 
@@ -115,7 +135,7 @@ def start_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         type=bool,
         default=None,
         is_flag=True,
-        help="Restrict requests to paths inside the log directory. Always on without request authorization or when binding beyond loopback. On loopback with authorization, on by default only when a trusted host or origin is given; this option overrides that default there.",
+        help="Restrict requests to paths inside the log directory. Always on without request authorization or when binding beyond loopback, where --no-restrict-log-dir is an error. On loopback with authorization, on by default only when a trusted host or origin is given; this option overrides that default there.",
         envvar="INSPECT_VIEW_RESTRICT_LOG_DIR",
     )
     @click.option(
@@ -142,6 +162,9 @@ def view_command(ctx: click.Context, **kwargs: Unpack[CommonOptions]) -> None:
     """Inspect log viewer.
 
     Learn more about using the log viewer at https://inspect.aisi.org.uk/log-viewer.html.
+
+    Options given before 'start' apply to it. An option given in both places
+    takes the value after 'start'; a repeatable option keeps every value.
     """
     if ctx.invoked_subcommand is None:
         ctx.invoke(start, **kwargs)
@@ -153,6 +176,14 @@ def view_command(ctx: click.Context, **kwargs: Unpack[CommonOptions]) -> None:
             f"--trust-content/--no-trust-content does not apply to "
             f"'inspect view {ctx.invoked_subcommand}'. Set "
             "ViewerConfig(trust_content=False) in the task so each log records it."
+        )
+    elif (
+        ctx.invoked_subcommand != "start"
+        and ctx.get_parameter_source("restrict_log_dir") == ParameterSource.COMMANDLINE
+    ):
+        raise click.UsageError(
+            "--restrict-log-dir/--no-restrict-log-dir does not apply to "
+            f"'inspect view {ctx.invoked_subcommand}', which serves no requests."
         )
     else:
         pass
@@ -214,12 +245,12 @@ def start(
             authorization=authorization,
             unsafe_allow_unauthenticated=options["unsafe_allow_unauthenticated"],
             restrict_to_log_dir=flag_or_environment(
-                "restrict_log_dir", options["restrict_log_dir"]
+                "restrict_log_dir", options["restrict_log_dir"], common["env"]
             ),
             log_level=common["log_level"],
             show_shards=options["show_shards"],
             trust_content=flag_or_environment(
-                "trust_content", options["trust_content"]
+                "trust_content", options["trust_content"], common["env"]
             ),
         )
     except ViewerNetworkPolicyError as ex:

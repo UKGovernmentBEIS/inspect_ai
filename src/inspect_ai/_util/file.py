@@ -588,6 +588,32 @@ def local_path(filename: str) -> str:
     return filename
 
 
+def is_filesystem_chain(url: str) -> bool:
+    """Whether fsspec reads `url` as a chain of filesystems (`simplecache::s3://...`).
+
+    A `::` can also just be part of a file name (`suite::case.eval`). fsspec
+    takes a piece between `::` for a filesystem when it is a protocol name or
+    a single lowercase word; a URL after the first piece is one too.
+    """
+    pieces = url.split("::")
+    if len(pieces) == 1:
+        return False
+    protocols = set(fsspec.available_protocols())
+    return any(
+        piece in protocols or re.fullmatch("[a-z]*", piece) is not None
+        for piece in pieces
+    ) or any("://" in piece for piece in pieces[1:])
+
+
+def fsspec_config_options(protocol: str) -> dict[str, Any]:
+    """The arguments fsspec's own configuration supplies for `protocol`.
+
+    fsspec reads them from `FSSPEC_<PROTOCOL>_<NAME>` variables and its config
+    files, and uses them for any argument the caller does not give.
+    """
+    return dict(fsspec.config.conf.get(protocol, {}))
+
+
 def default_fs_options(file: str) -> dict[str, Any]:
     scheme = urlparse(file).scheme
     if _refuse_http_redirects.get() and _is_chained_http_url(file):

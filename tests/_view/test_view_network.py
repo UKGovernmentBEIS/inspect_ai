@@ -1,15 +1,18 @@
 import base64
+import ftplib
 import importlib
 import inspect
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import quote
 
 import pytest
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends, FastAPI, Request
+from starlette.applications import Starlette
+from starlette.routing import Mount
 from starlette.testclient import TestClient
 from starlette.types import ASGIApp
 
@@ -20,6 +23,7 @@ from inspect_ai._view._csp import (
     ContentSecurityPolicyError,
     read_content_security_policy,
 )
+from inspect_ai._view.common import LogFilesResponse
 from inspect_ai._view.fastapi_server import (
     VIEW_REQUEST_HEADER,
     VIEW_REQUEST_HEADER_VALUE,
@@ -773,12 +777,11 @@ def test_log_dir_restriction_resolution(
     requested: bool | None,
     restricted: bool,
 ) -> None:
-    loopback = bind_host in ("127.0.0.1", "localhost", "::1")
     policy = _policy(
         bind_host=bind_host,
-        # a wildcard bind needs a trusted origin; on loopback one would
+        # only a wildcard bind needs a trusted origin; on loopback one would
         # itself turn the restriction on (tested below)
-        trusted_origins=() if loopback else (_PROXY_ORIGIN,),
+        trusted_origins=(_PROXY_ORIGIN,) if bind_host == "0.0.0.0" else (),
         authorization=authorization,
         unsafe_allow_unauthenticated=unsafe,
         restrict_to_log_dir=requested,
@@ -972,6 +975,7 @@ def test_authorized_loopback_requests_reach_other_directories_by_default(
     assert download.status_code == 200
     assert download.content == b"outside"
     assert listing.status_code == 200
+    assert "outside.eval" in listing.text
 
 
 def test_authorized_loopback_requests_are_restricted_when_asked(
@@ -1008,9 +1012,33 @@ def _restricted_app(tmp_path: Path) -> tuple[ASGIApp, Path, Path]:
     return app, log_dir, _outside_dir(tmp_path)
 
 
-def test_scout_search_is_restricted_to_the_log_dir(tmp_path: Path) -> None:
-    pytest.importorskip("inspect_scout")
-    app, _, outside_dir = _restricted_app(tmp_path)
+class _ScoutStore:
+    """Stands in for Scout's search stores, which live in the user's data dir."""
+
+    def __enter__(self) -> "_ScoutStore":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        pass
+
+    def get(self, key: str) -> str:
+        return '{"value": "found"}'
+
+    def list_by_prefix(self, prefix: str) -> list[tuple[str, str]]:
+        return []
+
+
+@pytest.fixture
+def scout_stores(monkeypatch: pytest.MonkeyPatch) -> None:
+    search = pytest.importorskip("inspect_scout._view._api_v2_search")
+    monkeypatch.setattr(search, "_search_result_store", _ScoutStore)
+    monkeypatch.setattr(search, "_search_input_store", _ScoutStore)
+
+
+def test_scout_search_is_restricted_to_the_log_dir(
+    scout_stores: None, tmp_path: Path
+) -> None:
+    app, log_dir, outside_dir = _restricted_app(tmp_path)
     headers = {"Authorization": "secret"}
     mutating = {**headers, VIEW_REQUEST_HEADER: VIEW_REQUEST_HEADER_VALUE}
 
@@ -1020,27 +1048,142 @@ def test_scout_search_is_restricted_to_the_log_dir(tmp_path: Path) -> None:
             json={"type": "grep", "query": "outside"},
             headers=mutating,
         )
-        saved = client.get(
-            f"/api/scout/transcripts/{_b64(outside_dir)}/any/searches/any",
-            headers=headers,
-        )
-        undecodable = client.get(
-            "/api/scout/transcripts/!!!/any/searches/any", headers=headers
+        statuses = {
+            name: client.get(f"/api/scout{path}", headers=headers).status_code
+            for name, path in {
+                "inside": f"/transcripts/{_b64(log_dir)}/any/searches/any",
+                "inside, as listed": (
+                    f"/transcripts/{_b64(log_dir.as_uri())}/any/searches/any"
+                ),
+                "outside": f"/transcripts/{_b64(outside_dir)}/any/searches/any",
+                # not base64, and base64 of bytes that are not text
+                "undecodable": "/transcripts/a/any/searches/any",
+                "not text": "/transcripts/_w/any/searches/any",
+                # other people reach a proxied viewer, and this list is not
+                # kept per directory
+                "search history": "/searches?type=grep",
+            }.items()
+        }
+
+    assert search.status_code == 403
+    assert statuses == {
+        "inside": 200,
+        "inside, as listed": 200,
+        "outside": 403,
+        "undecodable": 403,
+        "not text": 403,
+        "search history": 403,
+    }
+
+
+def test_scout_search_history_is_served_to_a_local_only_viewer(
+    scout_stores: None, tmp_path: Path
+) -> None:
+    app, _ = _app(tmp_path, _policy())
+    outside_dir = _outside_dir(tmp_path)
+
+    with TestClient(app, base_url="http://localhost:7575") as client:
+        history = client.get("/api/scout/searches?type=grep")
+        outside = client.get(
+            f"/api/scout/transcripts/{_b64(outside_dir)}/any/searches/any"
         )
 
-    assert (search.status_code, saved.status_code, undecodable.status_code) == (
-        403,
-        403,
-        403,
+    assert history.status_code == 200
+    assert outside.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        # reached through a trusted origin, though bound to loopback
+        {"trusted_origins": (_PROXY_ORIGIN,), "authorization": "secret"},
+        # reachable from other machines, with no authorization
+        {
+            "bind_host": "0.0.0.0",
+            "trusted_hosts": ("viewer.example:7575",),
+            "unsafe_allow_unauthenticated": True,
+        },
+    ],
+    ids=["authorized on loopback", "unauthenticated beyond loopback"],
+)
+def test_restricted_viewer_refuses_scout_search_history_unless_it_is_local_only(
+    scout_stores: None, tmp_path: Path, policy: dict[str, Any]
+) -> None:
+    app, _ = _app(tmp_path, _policy(**policy))
+    headers = {"Authorization": policy.get("authorization", "")}
+    origin = (
+        _PROXY_ORIGIN if "trusted_origins" in policy else "http://viewer.example:7575"
     )
+
+    with TestClient(app, base_url=origin) as client:
+        history = client.get("/api/scout/searches?type=grep", headers=headers)
+        log_dir = client.get("/api/log-dir", headers=headers)
+
+    assert log_dir.status_code == 200
+    assert history.status_code == 403
+
+
+def test_scout_search_history_is_recognized_when_the_app_is_mounted_with_a_parameter(
+    scout_stores: None, tmp_path: Path
+) -> None:
+    api = fastapi_server.view_server_app(
+        access_policy=fastapi_server.OnlyDirAccessPolicy(str(tmp_path)),
+        default_dir=str(tmp_path),
+    )
+    outer = Starlette(routes=[Mount("/tenants/{tenant}", app=api)])
+
+    with TestClient(outer) as client:
+        history = client.get("/tenants/one/scout/searches?type=grep")
+        outside = client.get(
+            f"/tenants/one/scout/transcripts/{_b64(tmp_path.parent)}/any/searches/any"
+        )
+
+    assert history.status_code == 200
+    assert outside.status_code == 403
+
+
+@pytest.mark.parametrize("name", ["plain", "my logs", "Über", "a+b"])
+def test_scout_directory_is_also_checked_by_its_file_uri(
+    tmp_path: Path, name: str
+) -> None:
+    directory = tmp_path / name
+    directory.mkdir()
+    # the name a listing gives the directory
+    listed = filesystem(str(directory)).path_as_uri(str(directory))
+
+    class ListedNamesOnly:
+        """An embedder's policy that knows the directory by its listed name."""
+
+        async def can_read(self, request: Request, file: str) -> bool:
+            return file == listed
+
+        can_list = can_delete = can_write = can_read
+
+    api = FastAPI()
+    check = fastapi_server._scout_dir_access(ListedNamesOnly(), "/scout", True)
+    api.include_router(
+        _fake_scout_router(), prefix="/scout", dependencies=[Depends(check)]
+    )
+
+    with TestClient(api) as client:
+        inside = client.get(f"/scout/transcripts/{_b64(directory)}/id/searches/sid")
+        outside = client.get(f"/scout/transcripts/{_b64(tmp_path)}/id/searches/sid")
+
+        chain = client.get(
+            f"/scout/transcripts/{_b64(f'{directory}::memory')}/id/searches/sid"
+        )
+
+    assert inside.status_code == 200
+    assert outside.status_code == 403
+    assert chain.status_code == 403
 
 
 def _fake_scout_router() -> APIRouter:
     router = APIRouter()
 
-    @router.get("/searches")
-    async def searches() -> str:
-        return "searches"
+    @router.get("/recent")
+    async def recent() -> str:
+        return "recent"
 
     @router.get("/transcripts/{dir}/{id}/searches/{search_id}")
     async def saved(dir: str, id: str, search_id: str) -> str:
@@ -1064,7 +1207,7 @@ def test_scout_routes_are_checked_by_the_directory_they_name(
         statuses = {
             name: client.get(f"/api/scout{path}", headers=headers).status_code
             for name, path in {
-                "no directory": "/searches",
+                "no directory": "/recent",
                 "inside": f"/transcripts/{_b64(log_dir)}/id/searches/sid",
                 "outside": f"/transcripts/{_b64(outside_dir)}/id/searches/sid",
                 # a route this viewer cannot check is refused, not served
@@ -1073,7 +1216,7 @@ def test_scout_routes_are_checked_by_the_directory_they_name(
         }
 
     assert statuses == {
-        "no directory": 200,
+        "no directory": 403,
         "inside": 200,
         "outside": 403,
         "unknown shape": 403,
@@ -1132,8 +1275,9 @@ def test_refused_request_creates_no_filesystem(
 def _escapes_kept(location: str) -> str:
     """`location` as a URL path segment that reaches the access check as written.
 
-    The server decodes a requested path three times before the check, so the
-    percent-escapes in `location` need three more layers to survive.
+    Between this test's client and the route handler a requested path is
+    decoded three times before the check, so the percent-escapes in
+    `location` need three more layers to survive.
     """
     return quote(quote(quote(location, safe=""), safe=""), safe="")
 
@@ -1178,22 +1322,54 @@ def test_path_that_decodes_to_another_file_in_the_log_dir_is_served(
         )
 
     assert response.status_code == 200
+    assert response.content == b"decoded"
 
 
 _AZURE_DIR = "abfss://container@account.dfs.core.windows.net/logs"
 
 
+def _fsspec_config() -> dict[str, Any]:
+    """The configuration fsspec reads for itself, which a machine may have set."""
+    conf: dict[str, Any] = importlib.import_module("fsspec.config").conf
+    return conf
+
+
 @pytest.fixture
-def no_azure_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    pytest.importorskip("adlfs")
+def no_azure_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    adlfs = pytest.importorskip("adlfs")
     for name in list(os.environ):
         if name.startswith("AZURE_"):
             monkeypatch.delenv(name)
+    for protocol in adlfs.AzureBlobFileSystem.protocol:
+        monkeypatch.delitem(_fsspec_config(), protocol, raising=False)
+    # filesystems are cached by their arguments, not by the environment
+    adlfs.AzureBlobFileSystem.clear_instance_cache()
+    yield
+    adlfs.AzureBlobFileSystem.clear_instance_cache()
 
 
+_AZURE_CONNECTION_STRING = (
+    "DefaultEndpointsProtocol=https;AccountName=account;AccountKey=a2V5;"
+    "EndpointSuffix=core.windows.net"
+)
+
+
+@pytest.mark.parametrize(
+    "environment",
+    [
+        {},
+        {"AZURE_STORAGE_ACCOUNT_NAME": "account"},
+        {"AZURE_STORAGE_CONNECTION_STRING": _AZURE_CONNECTION_STRING},
+    ],
+    ids=["url only", "account in environment", "connection string"],
+)
 def test_azure_requests_are_restricted_to_the_log_dirs_account(
-    no_azure_environment: None, monkeypatch: pytest.MonkeyPatch
+    no_azure_environment: None,
+    monkeypatch: pytest.MonkeyPatch,
+    environment: dict[str, str],
 ) -> None:
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
     policy = fastapi_server.OnlyDirAccessPolicy(_AZURE_DIR)
 
     def allowed(location: str) -> bool:
@@ -1202,16 +1378,223 @@ def test_azure_requests_are_restricted_to_the_log_dirs_account(
     assert allowed(f"{_AZURE_DIR}/a.eval")
     assert allowed("abfs://container@account.dfs.core.windows.net/logs/a.eval")
     assert allowed("abfss://container@ACCOUNT.dfs.core.windows.net/logs/a.eval")
+    # names listed from the directory carry no account: they are the log
+    # directory's own
+    assert allowed("abfs://container/logs")
+    assert allowed("abfs://container/logs/a.eval")
+    assert allowed("az://container/logs/a.eval")
     assert not allowed("abfss://container@other.dfs.core.windows.net/logs/a.eval")
     assert not allowed("abfss://other@account.dfs.core.windows.net/logs/a.eval")
-    # a listed name carries no account: it is the directory's only when the
-    # environment supplies that account
-    assert not allowed("abfs://container/logs/a.eval")
-    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", "account")
-    assert allowed("abfs://container/logs/a.eval")
+    assert not allowed("abfs://other/logs/a.eval")
+    assert not allowed("abfs://container/logs2/a.eval")
+
+
+def test_azure_name_without_an_account_is_refused_once_the_environment_names_another(
+    no_azure_environment: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy = fastapi_server.OnlyDirAccessPolicy(_AZURE_DIR)
+    # such a name would now be opened on the environment's account
     monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", "other")
-    assert not allowed("abfs://container/logs/a.eval")
-    assert allowed(f"{_AZURE_DIR}/a.eval")
+
+    assert not policy._validate_log_dir("abfs://container/logs/a.eval")
+    assert policy._validate_log_dir(f"{_AZURE_DIR}/a.eval")
+
+
+def test_azure_name_without_an_account_is_refused_when_fsspec_is_configured_with_another(
+    no_azure_environment: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy = fastapi_server.OnlyDirAccessPolicy(_AZURE_DIR)
+    # fsspec would open such a name on the account its configuration gives
+    monkeypatch.setitem(_fsspec_config(), "abfs", {"account_name": "other"})
+
+    assert not policy._validate_log_dir("abfs://container/logs/a.eval")
+    assert policy._validate_log_dir(f"{_AZURE_DIR}/a.eval")
+
+
+def test_ftp_requests_are_restricted_to_the_log_dirs_host_and_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # constructing the log directory's filesystem connects to the server
+    monkeypatch.setattr(ftplib.FTP, "connect", lambda *args, **kwargs: "")
+    monkeypatch.setattr(ftplib.FTP, "login", lambda *args, **kwargs: "")
+    monkeypatch.delitem(_fsspec_config(), "ftp", raising=False)
+    policy = fastapi_server.OnlyDirAccessPolicy("ftp://host:2121/logs")
+
+    assert policy._validate_log_dir("ftp://host:2121/logs/a.eval")
+    assert policy._validate_log_dir("ftp://HOST:2121/logs/a.eval")
+    # with no port named, the filesystem would connect to its default one
+    assert not policy._validate_log_dir("ftp://host/logs/a.eval")
+    assert not policy._validate_log_dir("ftp://host:21/logs/a.eval")
+    assert not policy._validate_log_dir("ftp://other:2121/logs/a.eval")
+
+    default_port = fastapi_server.OnlyDirAccessPolicy("ftp://host/logs")
+    assert default_port._validate_log_dir("ftp://host/logs/a.eval")
+    assert default_port._validate_log_dir("ftp://host:21/logs/a.eval")
+    assert not default_port._validate_log_dir("ftp://host:2121/logs/a.eval")
+
+
+@pytest.mark.parametrize("parent", ["%2e%2e", "%2E.", ".%2e", "%252e%252e"])
+def test_remote_path_whose_escapes_hide_a_parent_segment_is_refused(
+    parent: str,
+) -> None:
+    policy = fastapi_server.OnlyDirAccessPolicy("https://example.com/logs")
+
+    assert policy._validate_log_dir("https://example.com/logs/a%20b.eval")
+    assert policy._validate_log_dir("https://example.com/logs/sub/", opened=False)
+    assert not policy._validate_log_dir(
+        f"https://example.com/logs/{parent}/other/a.eval"
+    )
+    assert not policy._validate_log_dir(
+        f"https://example.com/logs/{parent}/other", opened=False
+    )
+
+
+def test_log_named_with_a_double_colon_is_served(tmp_path: Path) -> None:
+    app, log_dir, _ = _restricted_app(tmp_path)
+    (log_dir / "suite::case.eval").write_bytes(b"inside")
+    location = f"{log_dir.as_uri()}/suite::case.eval"
+
+    with TestClient(app, base_url=_PROXY_ORIGIN) as client:
+        response = client.get(
+            f"/api/log-download/{quote(location, safe='')}",
+            headers={"Authorization": "secret"},
+        )
+
+    assert (response.status_code, response.content) == (200, b"inside")
+
+
+def test_name_with_a_double_colon_is_also_checked_up_to_it(tmp_path: Path) -> None:
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (tmp_path / "outside.json").write_text("{}")
+    (log_dir / "suite").symlink_to(tmp_path / "outside.json")
+    policy = fastapi_server.OnlyDirAccessPolicy(str(log_dir))
+
+    assert policy._validate_log_dir(f"{log_dir.as_uri()}/other::case.json")
+    # a reader that stops at the `::` would open the link's target
+    assert not policy._validate_log_dir(f"{log_dir.as_uri()}/suite::case.json")
+    assert not policy._validate_log_dir(f"{log_dir}/suite::case.json")
+
+
+@pytest.mark.parametrize(
+    "chain",
+    [
+        "simplecache::{dir}/a.eval",
+        "{dir}/a.eval::s3://bucket/key",
+        "{dir}/a.eval::memory",
+        "{dir}/a.eval::cached",
+    ],
+)
+def test_name_fsspec_reads_as_a_chain_of_filesystems_is_refused(
+    tmp_path: Path, chain: str
+) -> None:
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    policy = fastapi_server.OnlyDirAccessPolicy(str(log_dir))
+
+    assert policy._validate_log_dir(f"{log_dir.as_uri()}/suite::case.eval")
+    assert not policy._validate_log_dir(chain.format(dir=log_dir.as_uri()))
+
+
+def test_home_relative_name_is_checked_as_the_readers_open_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    (home / "logs").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.chdir(tmp_path)
+    policy = fastapi_server.OnlyDirAccessPolicy(str(home / "logs"))
+
+    assert policy._validate_log_dir(f"{home}/logs/a.eval")
+    # the filesystem expands `~`; a reader would open `./~/logs/a.eval`
+    assert not policy._validate_log_dir("~/logs/a.eval")
+
+
+def test_local_scheme_readers_do_not_strip_is_not_opened(tmp_path: Path) -> None:
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    policy = fastapi_server.OnlyDirAccessPolicy(str(log_dir))
+
+    assert policy._validate_log_dir(f"{log_dir.as_uri()}/a.eval")
+    # `local://` names the same filesystem, but the readers that take a
+    # `file://` URL apart would open this one as a relative path
+    assert not policy._validate_log_dir(f"local://{log_dir}/a.eval")
+
+
+def test_policy_allows_the_name_the_filesystem_reports_for_the_log_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("s3fs")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret")
+    given = "s3:///bucket/logs"
+    fs = filesystem(given)
+    policy = fastapi_server.OnlyDirAccessPolicy(
+        fs.dir_location(given), listed_as="s3://bucket/logs"
+    )
+
+    for location in [
+        given,
+        f"{given}/a.eval",
+        "s3://bucket/logs",
+        "s3://bucket/logs/a.eval",
+    ]:
+        assert policy._validate_log_dir(location), location
+        assert policy._validate_log_dir(location, opened=False), location
+    for location in ["s3://bucket/logs2/a.eval", "s3://bucket", "s3:///other/logs"]:
+        assert not policy._validate_log_dir(location), location
+
+
+def test_azure_dir_named_without_an_account_takes_it_from_the_environment(
+    no_azure_environment: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", "account")
+    policy = fastapi_server.OnlyDirAccessPolicy("az://container/logs")
+
+    assert policy._validate_log_dir("abfs://container/logs/a.eval")
+    assert policy._validate_log_dir(f"{_AZURE_DIR}/a.eval")
+    assert not policy._validate_log_dir(
+        "abfss://container@other.dfs.core.windows.net/logs/a.eval"
+    )
+
+
+def test_restricted_azure_viewer_lists_its_log_dir_by_the_listed_name(
+    no_azure_environment: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    listed: list[str] = []
+
+    async def list_files(log_dir: str, **kwargs: Any) -> LogFilesResponse:
+        listed.append(log_dir)
+        return LogFilesResponse(response_type="full", files=[])
+
+    monkeypatch.setattr(fastapi_server, "get_log_files", list_files)
+    app = standalone_view_app(
+        # the name listings use, and the URL the viewer was started with
+        log_dir="abfs://container/logs",
+        access_dir=_AZURE_DIR,
+        network_policy=_policy(
+            bind_host="0.0.0.0",
+            trusted_origins=(_PROXY_ORIGIN,),
+            authorization="secret",
+        ),
+        fs_options={"account_name": "account"},
+        dist_dir=_dist_with_policy(tmp_path, None),
+    )
+    headers = {"Authorization": "secret"}
+
+    with TestClient(app, base_url=_PROXY_ORIGIN) as client:
+        default = client.get("/api/log-files", headers=headers)
+        log_dir = client.get("/api/log-dir", headers=headers)
+        other_account = client.get(
+            "/api/log-files",
+            params={"log_dir": "abfss://container@other.dfs.core.windows.net/logs"},
+            headers=headers,
+        )
+
+    assert (default.status_code, log_dir.status_code) == (200, 200)
+    assert other_account.status_code == 403
+    assert listed == ["abfs://container/logs"]
 
 
 def test_restricted_viewer_starts_on_an_azure_dir_whose_url_names_the_account(
@@ -1306,3 +1689,110 @@ def test_new_view_parameters_follow_the_existing_ones() -> None:
         "trust_content",
         "restrict_to_log_dir",
     ]
+
+
+def _served_log_dir(directory: Path) -> str:
+    """The log directory as `view_server()` hands it to the app."""
+    return filesystem(str(directory)).info(str(directory)).name
+
+
+_AS_WRITTEN = ["plain", "with space", "percent%sign", "Über", "a+b", "a&b=c"]
+# `local_path()` reads these as an escape, a fragment and a query
+_REINTERPRETED = ["escape%41dir", "hash#dir", "query?dir"]
+
+
+@pytest.mark.parametrize("name", _AS_WRITTEN + _REINTERPRETED)
+@pytest.mark.parametrize("restricted_by", ["no authorization", "proxy"])
+def test_viewer_lists_a_log_dir_whatever_its_name(
+    tmp_path: Path, name: str, restricted_by: str
+) -> None:
+    directory = tmp_path / name / "logs"
+    directory.mkdir(parents=True)
+    (directory / "a.eval").write_bytes(b"inside")
+    (tmp_path / "dist").mkdir()
+    (tmp_path / "dist" / "index.html").write_text("viewer")
+    proxied = restricted_by == "proxy"
+    app = standalone_view_app(
+        log_dir=_served_log_dir(directory),
+        network_policy=(
+            _policy(
+                bind_host="0.0.0.0",
+                trusted_origins=(_PROXY_ORIGIN,),
+                authorization="secret",
+            )
+            if proxied
+            else _policy()
+        ),
+        dist_dir=tmp_path / "dist",
+    )
+    headers = {"Authorization": "secret"} if proxied else {}
+    base_url = _PROXY_ORIGIN if proxied else "http://localhost:7575"
+
+    with TestClient(app, base_url=base_url) as client:
+        files = client.get("/api/log-files", headers=headers)
+        listing = client.get("/api/logs", headers=headers)
+        log_dir = client.get("/api/log-dir", headers=headers)
+        names = [entry["name"] for entry in files.json()["files"]]
+        download = client.get(
+            f"/api/log-download/{quote(names[0], safe='')}", headers=headers
+        )
+
+    assert (files.status_code, listing.status_code, log_dir.status_code) == (
+        200,
+        200,
+        200,
+    )
+    assert names == [f"{_served_log_dir(directory)}/a.eval"]
+    if name in _AS_WRITTEN:
+        assert (download.status_code, download.content) == (200, b"inside")
+    else:
+        # as before this change: the readers would open another path
+        assert download.status_code == 403
+
+
+@pytest.mark.parametrize("name", _AS_WRITTEN + _REINTERPRETED)
+def test_policy_allows_the_names_a_local_log_dir_is_listed_by(
+    tmp_path: Path, name: str
+) -> None:
+    directory = tmp_path / name
+    directory.mkdir()
+    served = _served_log_dir(directory)
+    policy = fastapi_server.OnlyDirAccessPolicy(served)
+
+    for listed in [served, str(directory), f"{served}/sub", f"{directory}/sub"]:
+        assert policy._validate_log_dir(listed, opened=False), listed
+    if name in _AS_WRITTEN:
+        for opened in [f"{served}/a.eval", f"{directory}/sub/a.eval"]:
+            assert policy._validate_log_dir(opened), opened
+    assert not policy._validate_log_dir(f"{tmp_path}/other", opened=False)
+    assert not policy._validate_log_dir(f"{served}x/a.eval")
+
+
+def test_policy_allows_the_names_an_s3_log_dir_is_listed_by(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("s3fs")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret")
+    fs = filesystem("s3://bucket/logs/")
+    # the policy's directory, and the name listings give it
+    policy = fastapi_server.OnlyDirAccessPolicy(fs.dir_location("s3://bucket/logs/"))
+    listed = fs.dir_as_uri("s3://bucket/logs/")
+
+    assert listed == "s3://bucket/logs"
+    for location in [listed, f"{listed}/a.eval", f"{listed}/sub/a.eval"]:
+        assert policy._validate_log_dir(location), location
+        assert policy._validate_log_dir(location, opened=False), location
+    for location in ["s3://bucket/logs2/a.eval", "s3://other/logs/a.eval"]:
+        assert not policy._validate_log_dir(location), location
+
+
+def test_policy_allows_a_log_dir_that_names_one_log_file(tmp_path: Path) -> None:
+    log = tmp_path / "one.json"
+    log.write_text("{}")
+    served = _served_log_dir(log)
+    policy = fastapi_server.OnlyDirAccessPolicy(served)
+
+    assert policy._validate_log_dir(served)
+    assert policy._validate_log_dir(served, opened=False)
+    assert not policy._validate_log_dir(f"{tmp_path.as_uri()}/other.json")

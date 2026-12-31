@@ -65,8 +65,8 @@ def resolve_viewer_network_policy(
     `restrict_to_log_dir` says whether requests may only name paths inside the
     viewer's log directory. The viewer always restricts access to its log
     directory without request authorization or on a bind beyond loopback,
-    where every client an authenticating proxy admits holds the authorization
-    value. On loopback with authorization, it restricts access by default only
+    where every client an authenticating proxy admits makes requests with the
+    authorization value. On loopback with authorization, it restricts access by default only
     when a trusted host or origin is given: the VS Code extension starts the
     viewer without one and opens logs wherever the user asks. `True` or
     `False` overrides that default on authorized loopback; `False` is refused
@@ -170,6 +170,16 @@ def serves_only_log_dir(policy: ViewerNetworkPolicy) -> bool:
         or not policy.authorization
         or not _is_loopback_host(policy.bind_host)
     )
+
+
+def local_only(policy: ViewerNetworkPolicy) -> bool:
+    """Whether the viewer is bound to loopback with no request authorization.
+
+    That is `inspect view` as run on a person's own machine. With
+    authorization the viewer may be behind a proxy that admits other people,
+    and beyond loopback other machines reach it.
+    """
+    return _is_loopback_host(policy.bind_host) and not policy.authorization
 
 
 def unsafe_network_warning(policy: ViewerNetworkPolicy) -> str | None:

@@ -1,3 +1,4 @@
+import os
 from typing import Any
 
 import click
@@ -7,7 +8,6 @@ from click.testing import CliRunner
 import inspect_ai._cli.view as view_cli
 from inspect_ai._util import dotenv
 from inspect_ai._view.network import ViewerNetworkPolicyError
-from inspect_ai.util import _display as display_module
 
 
 def test_view_network_options_are_forwarded(monkeypatch: Any) -> None:
@@ -92,6 +92,8 @@ def captured_trust(monkeypatch: Any) -> dict[str, dict[str, Any]]:
         )
     monkeypatch.setattr(view_cli, "process_common_options", lambda _options: None)
     monkeypatch.delenv("INSPECT_VIEW_TRUST_CONTENT", raising=False)
+    # the command removes this one from the environment once read
+    monkeypatch.delenv("INSPECT_VIEW_AUTHORIZATION_TOKEN", raising=False)
     return calls
 
 
@@ -234,19 +236,30 @@ def test_view_restrict_log_dir_before_start(
 
 
 @pytest.fixture
-def captured_view(monkeypatch: Any) -> dict[str, Any]:
-    """Capture what `inspect view` hands to the viewer, with the real common options."""
+def captured_view(monkeypatch: Any, fresh_display: None) -> dict[str, Any]:
+    """Capture what `inspect view` hands to the viewer, with the real common options.
+
+    Those options set the process display, which `fresh_display` restores.
+    """
     call: dict[str, Any] = {}
     monkeypatch.setattr(view_cli, "view", lambda **kwargs: call.update(kwargs))
     # `--env` writes to the process environment; undo it after the test
     monkeypatch.setattr(dotenv, "_cli_env", {})
-    for name in ["INSPECT_VIEW_RESTRICT_LOG_DIR", "INSPECT_VIEW_TRUST_CONTENT"]:
+    for name in [
+        "INSPECT_VIEW_RESTRICT_LOG_DIR",
+        "INSPECT_VIEW_TRUST_CONTENT",
+        # the command removes this one from the environment once read
+        "INSPECT_VIEW_AUTHORIZATION_TOKEN",
+        # more `--env` values, which would be written to the environment
+        "INSPECT_EVAL_ENV",
+        # settings the common options act on or rewrite
+        "INSPECT_DEBUG",
+        "INSPECT_TRACEBACK_LOCALS",
+        "INSPECT_NO_ANSI",
+    ]:
         # set first so that the variable is removed again after the test
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
-    # the common options also set the process display type
-    for name in ["_display_type", "_process_display_type"]:
-        monkeypatch.setattr(display_module, name, getattr(display_module, name))
     return call
 
 
@@ -345,3 +358,70 @@ def test_view_start_options_win_over_those_before_it(
     assert captured_view["log_dir"] == "other-logs"
     assert captured_view["port"] == 8002
     assert captured_view["trusted_hosts"] == ("proxy.example",)
+
+
+def test_view_env_option_rejects_an_empty_flag_value(
+    captured_view: dict[str, Any], monkeypatch: Any
+) -> None:
+    # an empty value given on purpose is not "use the default"
+    monkeypatch.setenv("INSPECT_VIEW_RESTRICT_LOG_DIR", "true")
+    result = CliRunner().invoke(
+        view_cli.view_command, ["--env", "INSPECT_VIEW_RESTRICT_LOG_DIR="]
+    )
+    assert result.exit_code == 2
+    assert "gives no value" in result.output
+    assert captured_view == {}
+
+
+@pytest.mark.parametrize(
+    "option, values",
+    [
+        ("--trusted-origin", ["https://a.example", "https://b.example"]),
+        ("--trusted-host", ["a.example", "b.example"]),
+    ],
+)
+def test_view_repeatable_option_before_and_after_start_keeps_every_value(
+    captured_view: dict[str, Any], option: str, values: list[str]
+) -> None:
+    result = CliRunner().invoke(
+        view_cli.view_command, [option, values[0], "start", option, values[1]]
+    )
+    assert result.exit_code == 0, result.output
+    name = option.removeprefix("--").replace("-", "_") + "s"
+    assert captured_view[name] == tuple(values)
+
+
+def test_view_env_before_and_after_start_keeps_every_value(
+    captured_view: dict[str, Any], monkeypatch: Any
+) -> None:
+    for name in ["VIEW_TEST_BEFORE", "VIEW_TEST_AFTER"]:
+        monkeypatch.setenv(name, "")
+    result = CliRunner().invoke(
+        view_cli.view_command,
+        ["--env", "VIEW_TEST_BEFORE=a", "start", "--env", "VIEW_TEST_AFTER=b"],
+    )
+    assert result.exit_code == 0, result.output
+    assert os.environ["VIEW_TEST_BEFORE"] == "a"
+    assert os.environ["VIEW_TEST_AFTER"] == "b"
+
+
+def test_view_repeatable_option_is_repeated_in_one_place(
+    captured_view: dict[str, Any],
+) -> None:
+    result = CliRunner().invoke(
+        view_cli.view_command,
+        ["--trusted-host", "a.example", "--trusted-host", "b.example", "start"],
+    )
+    assert result.exit_code == 0, result.output
+    assert captured_view["trusted_hosts"] == ("a.example", "b.example")
+
+
+@pytest.mark.parametrize("flag", ["--restrict-log-dir", "--no-restrict-log-dir"])
+@pytest.mark.parametrize("command", [["bundle", "--output-dir", "out"], ["embed"]])
+def test_view_restrict_log_dir_rejected_for_bundle_and_embed(
+    captured_trust: dict[str, dict[str, Any]], command: list[str], flag: str
+) -> None:
+    result = CliRunner().invoke(view_cli.view_command, [flag] + command)
+    assert result.exit_code == 2
+    assert "does not apply" in result.output
+    assert captured_trust == {}

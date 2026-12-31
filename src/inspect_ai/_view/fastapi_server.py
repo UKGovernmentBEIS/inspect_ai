@@ -1,4 +1,5 @@
 import base64
+import inspect
 import json
 import logging
 import os
@@ -39,6 +40,8 @@ from inspect_ai._util.file import (
     HTTPRedirectError,
     default_fs_options,
     filesystem,
+    fsspec_config_options,
+    is_filesystem_chain,
     local_path,
     refuse_http_redirects,
     url_protocol,
@@ -84,6 +87,7 @@ from .network import (
     HostValidationMiddleware,
     SecurityHeadersMiddleware,
     ViewerNetworkPolicy,
+    local_only,
     resolve_viewer_network_policy,
     serves_only_log_dir,
     unsafe_network_warning,
@@ -168,6 +172,7 @@ def view_server_app(
     allow_direct_urls: bool = True,
     show_shards: bool = False,
     trust_content: bool | None = None,
+    scout_search_history: bool = True,
 ) -> "FastAPI":
     """Create the view server's JSON API.
 
@@ -185,6 +190,10 @@ def view_server_app(
         show_shards: List shard logs that a merged log already covers.
         trust_content: Reported in `/app-config`. False makes the viewer show
             every log's content as plain text; None defers to each log.
+        scout_search_history: With an `access_policy`, serve Scout's list of
+            recent search inputs, which no policy can check: the list is the
+            server user's own and is not kept per directory. Scout's other
+            routes are always checked against the policy.
     """
     app = FastAPI()
     app.add_middleware(RefuseHttpRedirectsMiddleware)
@@ -696,7 +705,11 @@ def view_server_app(
             scout_router,
             prefix="/scout",
             dependencies=(
-                [Depends(_scout_dir_access(access_policy))]
+                [
+                    Depends(
+                        _scout_dir_access(access_policy, "/scout", scout_search_history)
+                    )
+                ]
                 if access_policy is not None
                 else None
             ),
@@ -820,28 +833,40 @@ class _InspectStaticFiles(StaticFiles):
 
 
 class _StoreSettings(NamedTuple):
-    """The filesystem settings a URL is opened with."""
+    """The filesystem settings that say which store a URL is on."""
 
-    from_url: frozenset[str]
-    """Names of the settings the URL itself gives."""
-    values: dict[str, Any]
+    from_url: dict[str, Any]
+    """Settings the URL itself states (an Azure account, an FTP host)."""
+    defaults: dict[str, Any]
+    """Settings the environment supplies for the URL's protocol."""
 
-    def get(self, name: str) -> Any:
-        return self.values.get(name)
+
+# The Scout route that lists recent search inputs. It names no directory, and
+# its list is the server user's own, kept outside any log directory.
+_SCOUT_SEARCH_HISTORY_ROUTE = "/searches"
 
 
 def _scout_dir_access(
-    access_policy: AccessPolicy,
+    access_policy: AccessPolicy, prefix: str, search_history: bool
 ) -> Callable[[Request], Awaitable[None]]:
     """A dependency that applies `access_policy` to Scout's search routes.
 
     Those routes name the directory they search in a base64url `dir` path
-    segment. A route with path segments but no `dir` is refused, so a route
-    this does not know how to check is not served unchecked.
+    segment, which must be readable under the policy (a search returns log
+    content). A route that names no directory in that way cannot be checked
+    and is refused. The one exception is the list of recent search inputs,
+    served when `search_history` is set.
     """
 
     async def check(request: Request) -> None:
-        if not request.path_params:
+        # The matched route says which one this is: the app can be mounted
+        # under a path with parameters of its own. Its path has the router's
+        # prefix or not, depending on the FastAPI version.
+        route_path = getattr(request.scope.get("route"), "path", None)
+        if search_history and route_path in (
+            _SCOUT_SEARCH_HISTORY_ROUTE,
+            f"{prefix}{_SCOUT_SEARCH_HISTORY_ROUTE}",
+        ):
             return
         encoded = request.path_params.get("dir")
         try:
@@ -850,8 +875,19 @@ def _scout_dir_access(
             dir = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)).decode()
         except ValueError:
             raise HTTPException(status_code=HTTP_403_FORBIDDEN) from None
-        if not await access_policy.can_read(request, dir):
-            raise HTTPException(status_code=HTTP_403_FORBIDDEN)
+        # The viewer names a local directory to Scout by its path, and a
+        # policy may know it by the `file://` URI that listings give.
+        names = [dir]
+        if (
+            url_protocol(dir) is None
+            and os.path.isabs(dir)
+            and not is_filesystem_chain(dir)
+        ):
+            names.append(filesystem("file://").path_as_uri(dir))
+        for name in names:
+            if await access_policy.can_read(request, name):
+                return
+        raise HTTPException(status_code=HTTP_403_FORBIDDEN)
 
     return check
 
@@ -864,9 +900,13 @@ class OnlyDirAccessPolicy(AccessPolicy):
     request cannot make a backend connect anywhere. (A directory given as an
     fsspec chain, with `::`, is the exception: its paths are resolved through
     fsspec as before.)
+
+    `listed_as` is the name the filesystem reports for the directory, when
+    that is not `dir` itself (`s3:///bucket/logs` is listed as
+    `s3://bucket/logs`). Paths inside either name are inside the directory.
     """
 
-    def __init__(self, dir: str) -> None:
+    def __init__(self, dir: str, listed_as: str | None = None) -> None:
         super().__init__()
         self.dir = dir
         self._fs = filesystem(dir)
@@ -874,6 +914,18 @@ class OnlyDirAccessPolicy(AccessPolicy):
         protocol = self._fs.fs.protocol
         self._protocols = (protocol,) if isinstance(protocol, str) else tuple(protocol)
         self._dir_uri = self._canonical_uri(dir)
+        self._dir_uris = {self._dir_uri}
+        if listed_as is not None:
+            self._dir_uris.add(self._canonical_uri(listed_as))
+        # What the filesystem uses for a setting that nothing else gives (the
+        # FTP port, say).
+        self._class_defaults = {
+            name: store_option_value(parameter.default)
+            for name, parameter in inspect.signature(
+                type(self._fs.fs).__init__
+            ).parameters.items()
+            if parameter.default is not inspect.Parameter.empty
+        }
 
     def _canonical_uri(self, path: str) -> str:
         fs = filesystem(path) if self._chained else self._fs
@@ -888,35 +940,56 @@ class OnlyDirAccessPolicy(AccessPolicy):
     def _on_dir_filesystem(self, file: str) -> bool:
         """Whether `file` names the filesystem the directory is on.
 
-        The protocol must be one of that filesystem's, and the settings the
-        URL selects its store with (an Azure account, an FTP host) must be the
-        directory's. Two URLs can differ in those and still have the same
-        canonical URI.
+        The protocol must be one of that filesystem's. A setting the URL
+        selects its store with (an Azure account, an FTP host) must be the
+        directory's: two URLs can differ in one and still have the same
+        canonical URI. A URL that leaves a setting out, as the names listed
+        from an Azure directory leave out the account, is on the directory's
+        store unless the environment, fsspec's configuration or the
+        filesystem's own default supplies a different value for it.
         """
         if self._chained:
             return True
-        if "::" in file:
+        if is_filesystem_chain(file):
             return False
         if (url_protocol(file) or "file") not in self._protocols:
             return False
         dir_settings = self._store_settings(self.dir)
         file_settings = self._store_settings(file)
-        return all(
-            dir_settings.get(name) == file_settings.get(name)
-            for name in dir_settings.from_url | file_settings.from_url
-        )
+        for name in dir_settings.from_url.keys() | file_settings.from_url.keys():
+            dir_value = self._setting(dir_settings, name)
+            file_value = self._setting(file_settings, name)
+            if file_value is not None and file_value != dir_value:
+                return False
+        return True
 
-    def _store_settings(self, path: str) -> "_StoreSettings":
-        from_url = url_store_options(type(self._fs.fs), path)
-        defaults = {
-            name: store_option_value(value)
-            for name, value in default_fs_options(path).items()
-        }
+    def _setting(self, settings: _StoreSettings, name: str) -> Any:
+        for source in (settings.from_url, settings.defaults):
+            if name in source:
+                return source[name]
+        return self._class_defaults.get(name)
+
+    def _store_settings(self, path: str) -> _StoreSettings:
+        # fsspec fills in a filesystem's arguments from its own configuration
+        # (`FSSPEC_<PROTOCOL>_<NAME>` variables and config files) where the
+        # caller gives none.
+        defaults: dict[str, Any] = {}
+        for protocol in self._protocols:
+            defaults.update(fsspec_config_options(protocol))
+        defaults.update(default_fs_options(path))
         return _StoreSettings(
-            from_url=frozenset(from_url), values={**defaults, **from_url}
+            from_url=url_store_options(type(self._fs.fs), path),
+            defaults={
+                name: store_option_value(value) for name, value in defaults.items()
+            },
         )
 
-    def _validate_log_dir(self, file: str) -> bool:
+    def _validate_log_dir(self, file: str, *, opened: bool = True) -> bool:
+        """Whether `file` is inside the directory.
+
+        `opened` says the path will be opened as a file, not listed as a
+        directory. See `_resolves_within_dir()`.
+        """
         # This guard is load-bearing: canonicalization below does not resolve
         # ".." segments, so a traversal like `dir/../../etc` would otherwise
         # pass the directory-boundary prefix check.
@@ -930,31 +1003,51 @@ class OnlyDirAccessPolicy(AccessPolicy):
         except Exception:
             # Access validation must fail closed for malformed filesystem URIs.
             return False
-        if not (file_uri == self._dir_uri or file_uri.startswith(f"{self._dir_uri}/")):
+        if not any(
+            file_uri == dir_uri or file_uri.startswith(f"{dir_uri}/")
+            for dir_uri in self._dir_uris
+        ):
             return False
 
-        return self._resolves_within_dir(file)
+        if not self._resolves_within_dir(file, opened):
+            return False
+        # Some readers open a name with `::` in it up to the `::`, so that
+        # shorter name must be one the viewer may open too.
+        if opened and "::" in file and not self._chained:
+            return self._validate_log_dir(file.split("::", 1)[0])
+        return True
 
-    def _resolves_within_dir(self, file: str) -> bool:
+    def _resolves_within_dir(self, file: str, opened: bool) -> bool:
         # The check above compares paths as written. A symlink inside the
         # directory can point anywhere, so for a local directory also require
         # that the path stays inside the directory once symlinks are resolved.
         try:
             if not self._fs.is_local():
-                return True
-            # Some readers open a `file://` path as written and others open
-            # its percent-decoded form (`local_path()`), so both must stay
-            # inside the directory.
-            opened = {self._fs.fs._strip_protocol(file)}
-            if url_protocol(file) == "file":
-                opened.add(local_path(file))
+                # A store may decode percent-escapes in the path it is asked
+                # for (a web server does), so one that hides a ".." segment
+                # is refused like a visible one.
+                decoded = file
+                while (once := urllib.parse.unquote(decoded)) != decoded:
+                    decoded = once
+                return ".." not in decoded
+            paths = {self._fs.fs._strip_protocol(file)}
+            # The filesystem resolves a name its own way (it strips the
+            # scheme and expands `~`), and that is the path listings use.
+            # Other readers open `local_path()` of the name: for `file://`
+            # that decodes percent-escapes and stops at `#` or `?`, and
+            # anything else is opened as written. A path that is opened must
+            # be inside the directory in both forms. A listing only uses the
+            # first, so a directory whose own name has such characters can
+            # be listed.
+            if opened:
+                paths.add(local_path(file))
             real_dir = os.path.normcase(
                 os.path.realpath(self._fs.fs._strip_protocol(self.dir))
             )
             return all(
                 os.path.commonpath([os.path.normcase(os.path.realpath(path)), real_dir])
                 == real_dir
-                for path in opened
+                for path in paths
             )
         except Exception:
             # fail closed (e.g. paths on different drives, symlink loops)
@@ -967,7 +1060,7 @@ class OnlyDirAccessPolicy(AccessPolicy):
         return self._validate_log_dir(file)
 
     async def can_list(self, request: Request, dir: str) -> bool:
-        return self._validate_log_dir(dir)
+        return self._validate_log_dir(dir, opened=False)
 
     async def can_write(self, request: Request, file: str) -> bool:
         return self._validate_log_dir(file)
@@ -1006,7 +1099,7 @@ def standalone_view_app(
     api = view_server_app(
         mapping_policy=None,
         access_policy=(
-            OnlyDirAccessPolicy(access_dir or log_dir)
+            OnlyDirAccessPolicy(access_dir or log_dir, listed_as=log_dir)
             if serves_only_log_dir(network_policy)
             else None
         ),
@@ -1017,6 +1110,7 @@ def standalone_view_app(
         allow_direct_urls=allow_direct_urls,
         show_shards=show_shards,
         trust_content=trust_content,
+        scout_search_history=local_only(network_policy),
     )
 
     @api.get("/dist")
