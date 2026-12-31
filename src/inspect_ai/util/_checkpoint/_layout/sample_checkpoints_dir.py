@@ -177,8 +177,12 @@ async def scan_latest_committed(
     return None
 
 
-async def scan_committed_checkpoints(sample_checkpoints_dir: str) -> list[Checkpoint]:
+async def scan_committed_checkpoints(
+    sample_checkpoints_dir: str, below: int | None = None
+) -> list[Checkpoint]:
     """Return every checkpoint whose file parses cleanly, in ascending id order.
+
+    With ``below``, only files with a smaller id are read.
 
     Same commit-point contract as :func:`scan_latest_committed_checkpoint`
     (a torn-write file is silently skipped); the last element is that
@@ -191,7 +195,7 @@ async def scan_committed_checkpoints(sample_checkpoints_dir: str) -> list[Checkp
     """
     ids = await _list_checkpoint_ids(sample_checkpoints_dir)
     committed: list[Checkpoint] = []
-    for n in sorted(ids):
+    for n in sorted(i for i in ids if below is None or i < below):
         read = await _read_checkpoint_file(sample_checkpoints_dir, n)
         if read is not None:
             committed.append(read.checkpoint)
@@ -204,6 +208,7 @@ async def _read_checkpoint_file(
     """Read ``ckpt-NNNNN.json``; ``None`` if its contents don't validate.
 
     The checkpoint is parsed from the same bytes its digest is taken of.
+    A file whose content id is not its name's id raises ``RuntimeError``.
 
     Only a parse/validation failure is the torn-write case the commit
     point contract skips. An I/O error (a throttled or reset remote GET)
@@ -219,6 +224,11 @@ async def _read_checkpoint_file(
         checkpoint = Checkpoint.model_validate_json(raw)
     except ValidationError:
         return None
+    if checkpoint.checkpoint_id != n:
+        raise RuntimeError(
+            f"checkpoint file id mismatch for {checkpoint_file_name(n)}: "
+            f"filename id {n}, content id {checkpoint.checkpoint_id}"
+        )
     return CommittedCheckpoint(checkpoint, checkpoint_digest(raw))
 
 
@@ -296,8 +306,12 @@ async def write_checkpoint_file(
     *,
     sample_checkpoints_dir: str,
     checkpoint: Checkpoint,
+    data: bytes | None = None,
 ) -> str:
     """Write ``ckpt-NNNNN.json`` for this checkpoint. Returns the path.
+
+    ``data`` is :func:`checkpoint_file_bytes` of ``checkpoint`` when the
+    caller has already serialized it (to hash those bytes).
 
     Non-atomic on purpose. Per ``checkpointing-working.md`` §4d, the
     commit point is "checkpoint file that parses": resume globs
@@ -307,7 +321,9 @@ async def write_checkpoint_file(
     the file starts.
     """
     path = f"{sample_checkpoints_dir}/{checkpoint_file_name(checkpoint.checkpoint_id)}"
-    await get_async_filesystem().write_file(path, checkpoint_file_bytes(checkpoint))
+    await get_async_filesystem().write_file(
+        path, data if data is not None else checkpoint_file_bytes(checkpoint)
+    )
     return path
 
 

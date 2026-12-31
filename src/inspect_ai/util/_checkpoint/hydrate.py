@@ -78,7 +78,6 @@ from ._layout import host_context
 from ._layout._paths import sample_dir_segment
 from ._layout.eval_checkpoints_dir import eval_checkpoints_dir
 from ._layout.sample_checkpoints_dir import (
-    checkpoint_file_id,
     ensure_restic_config,
     ensure_sample_checkpoints_dir,
     scan_committed_checkpoints,
@@ -371,11 +370,9 @@ async def hydrate(
     if resume_checkpoint:
         latest_checkpoint = resume_checkpoint.checkpoint.checkpoint
         latest_committed_id = latest_checkpoint.checkpoint_id
-        committed_checkpoints = [
-            checkpoint
-            for checkpoint in await scan_committed_checkpoints(sample_root)
-            if checkpoint.checkpoint_id < latest_committed_id
-        ] + [latest_checkpoint]
+        committed_checkpoints = await scan_committed_checkpoints(
+            sample_root, below=latest_committed_id
+        ) + [latest_checkpoint]
 
     # Phase 2: host + sandboxes in parallel. Host work runs alongside
     # the per-sandbox fan-out; each sandbox's work is independent of
@@ -543,7 +540,7 @@ async def _hydrate_host(
             parent_span_id,
         )
     )
-    result = _push_host_state(result, sample_root, checkpoint.checkpoint_id)
+    result = _push_host_state(result, checkpoint.checkpoint_id)
     return result
 
 
@@ -705,7 +702,6 @@ def _load_host_state(
 
 def _push_host_state(
     result: _HostHydrationResult,
-    sample_root: str,
     latest_committed_id: int | None,
 ) -> _HostHydrationResult:
     """Push restored host state into loop-owned Transcript and Store."""
@@ -726,7 +722,7 @@ def _push_host_state(
     for key, value in result.store.items():
         state.store.set(key, value)
 
-    _validate_resume_state(result.condensed_events, sample_root, latest_committed_id)
+    _validate_resume_state(result.condensed_events, latest_committed_id)
     return result
 
 
@@ -917,7 +913,6 @@ def _checkpoint_parent_span_id(events: list[Event]) -> str | None:
 
 def _validate_resume_state(
     events: list[Event],
-    sample_root: str,
     latest_committed_id: int | None,
 ) -> None:
     """Sanity-check the loaded events for the expected resume shape.
@@ -947,25 +942,6 @@ def _validate_resume_state(
 
     Runs by default while the checkpoint code stabilizes.
     """
-    sample_dir = Path(local_path(sample_root))
-    checkpoint_ids: list[int] = []
-    for checkpoint_file in sample_dir.glob("ckpt-*.json"):
-        filename_id = checkpoint_file_id(checkpoint_file.name)
-        if filename_id is None:
-            continue
-
-        try:
-            checkpoint = Checkpoint.model_validate_json(checkpoint_file.read_bytes())
-        except (ValueError, OSError):
-            continue
-        if checkpoint.checkpoint_id != filename_id:
-            raise RuntimeError(
-                f"[hydrate.validate] checkpoint file id mismatch for "
-                f"{checkpoint_file.name}: filename id {filename_id}, "
-                f"content id {checkpoint.checkpoint_id}"
-            )
-        checkpoint_ids.append(filename_id)
-
     # Walk events: collect checkpoint + prior_run span_begins,
     # CheckpointEvents, and all span_ends (span_end has no type attr —
     # pair by id).
@@ -1081,11 +1057,6 @@ def _validate_resume_state(
         )
 
     expected_checkpoint_ids = list(range(1, expected_span_count + 1))
-    if expected_span_count > 0 and expected_span_count not in checkpoint_ids:
-        raise RuntimeError(
-            f"[hydrate.validate] latest committed checkpoint file "
-            f"ckpt-{expected_span_count:05d}.json is missing or unparseable"
-        )
 
     if expected_span_count != len(checkpoint_events):
         raise RuntimeError(

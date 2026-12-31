@@ -36,7 +36,9 @@ def check_resume(
        "mismatch" if no entry has its id and digest. "rollback" if a
        confirmed entry comes after it: also when storage lost that
        checkpoint, since no record tells a lost file from a deleted one.
-       "unknown" if records the checker cannot read could decide it.
+       "unknown" if records the checker cannot read could decide it. A
+       confirmed entry after the last match gives "rollback" even with
+       unreadable records between them.
     """
     matches = [
         index
@@ -47,10 +49,10 @@ def check_resume(
     if not matches:
         return "unknown" if None in lineage else "mismatch"
     later = lineage[matches[-1] + 1 :]
-    if None in later:
-        return "unknown"
     if any(entry.confirmed for entry in later if entry is not None):
         return "rollback"
+    if None in later:
+        return "unknown"
     return None
 
 

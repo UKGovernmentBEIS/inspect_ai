@@ -295,6 +295,48 @@ async def test_scan_committed_checkpoints_skips_torn_files_in_order(
     assert await scan_committed_checkpoints(str(tmp_path / "missing")) == []
 
 
+async def test_scan_committed_checkpoints_below_reads_only_lower_ids(
+    tmp_path: Path,
+) -> None:
+    sample_dir = await ensure_sample_checkpoints_dir(
+        str(tmp_path / "foo.checkpoints"), "s", 0
+    )
+    for checkpoint_id in (1, 2):
+        await write_checkpoint_file(
+            sample_checkpoints_dir=sample_dir,
+            checkpoint=_checkpoint(
+                checkpoint_id=checkpoint_id,
+                trigger="turn",
+                turn=checkpoint_id,
+                host=_info(f"snap-{checkpoint_id}"),
+            ),
+        )
+    # unreadable, so a read of it would raise
+    (Path(sample_dir) / "ckpt-00003.json").mkdir()
+
+    committed = await scan_committed_checkpoints(sample_dir, below=3)
+
+    assert [c.checkpoint_id for c in committed] == [1, 2]
+
+
+async def test_scan_rejects_checkpoint_file_whose_content_id_is_not_its_name(
+    tmp_path: Path,
+) -> None:
+    sample_dir = await ensure_sample_checkpoints_dir(
+        str(tmp_path / "foo.checkpoints"), "s", 0
+    )
+    (Path(sample_dir) / "ckpt-00002.json").write_text(
+        _checkpoint(
+            checkpoint_id=3, trigger="turn", turn=3, host=_info("snap-3")
+        ).model_dump_json()
+    )
+
+    with pytest.raises(RuntimeError, match="checkpoint file id mismatch"):
+        await scan_latest_committed_checkpoint(sample_dir)
+    with pytest.raises(RuntimeError, match="checkpoint file id mismatch"):
+        await scan_committed_checkpoints(sample_dir)
+
+
 @pytest.mark.parametrize("error_type", [OSError, FileNotFoundError])
 async def test_scan_committed_checkpoints_propagates_read_errors(
     tmp_path: Path,

@@ -177,6 +177,8 @@ class SampleRecordWriter:
         self._marks = buffer_db.sample_row_marks(ref.sample_id, ref.epoch)
         self._seq = 0
         self._checkpoints = 0
+        # the checkpoint this attempt's resume record names, once stored
+        self._resumed: tuple[int, str] | None = None
         # puts not yet confirmed, by sequence number
         self._unconfirmed: dict[int, anyio.Event] = {}
         self._failure: Exception | None = None
@@ -312,6 +314,8 @@ class SampleRecordWriter:
         A sample this eval's ``TaskLogger`` wrote or restored is checked
         against those checkpoints first (``CheckpointLineage``). A checkpoint
         that fails stays out of the lineage, so each retry stops again.
+        The same checkpoint selected again in the attempt (the agent enters
+        the checkpointer again after a failed hydrate) is not written again.
 
         Raises:
            TamperEvidentStoreError: The checkpoint fails the check (kept as a
@@ -319,6 +323,8 @@ class SampleRecordWriter:
               or the write failed.
         """
         self._raise_if_failed()
+        if self._resumed == (checkpoint_id, digest):
+            return
         problem = self._eval.lineage.check(self._sample, checkpoint_id, digest)
         await self._put_kept(
             RESUME,
@@ -337,6 +343,7 @@ class SampleRecordWriter:
                 f"{_RESUME_PROBLEMS[problem]}."
             )
             raise self._failure
+        self._resumed = (checkpoint_id, digest)
         self._eval.lineage.restored(self._sample, checkpoint_id, digest)
 
     async def close(self, scores: dict[str, SampleScore]) -> None:

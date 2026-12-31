@@ -73,7 +73,8 @@ version 1 records and their `.eval` file
   or archive SHA-256, and restic checks that a snapshot hashes to its id,
   so the digest covers the whole checkpoint.
 - `ResumeRecord` (`resume`): the checkpoint id and digest that a resume
-  restores, written before anything is restored.
+  selected, written before anything is restored. It does not show that the
+  restore succeeded.
 - `EvalClosingRecord`: the eval's status, stats and results, every sample
   attempt the eval started (`samples`), and `logged`, the
   `<sample-id>.<epoch>` of each sample in its `.eval` file when the eval
@@ -157,8 +158,11 @@ returns the parsed checkpoint and the digest of the bytes read). That one
 read gives the `ResumeRecord`, the scoring mode, the host restore (by the
 full snapshot id; `restore_repo` refuses `latest` and prefixes), each
 sandbox restore (a sandbox the file does not list is refused) and the
-synthesized trailing `CheckpointEvent`. `hydrate()` writes the record
-before Phase 1.
+synthesized trailing `CheckpointEvent`, the resume validation and the
+first span name. The orphan scan reads only the files with lower ids.
+`hydrate()` writes the record before Phase 1. When the agent enters
+`checkpointer()` again in the same attempt after a failed hydrate, the same
+id and digest write no second record.
 
 Same-process check: `CheckpointLineage`, on the `TaskLogger` and kept
 across `reinit()`, holds what this logger wrote (confirmed by its
@@ -174,8 +178,9 @@ stops again.
 `check_resume` (`log/_tamper_evident/_lineage.py`) is the one rule, used by
 the eval host and the checker: no entry with the restored id and digest is
 `mismatch`; a confirmed entry after the last match is `rollback` (storage
-that lost the file gives the same answer; no record tells the two apart);
-an unreadable eval in the way is `unknown`.
+that lost the file gives the same answer; no record tells the two apart),
+also with an unreadable eval between them; otherwise an unreadable eval
+after the last match is `unknown`.
 
 ### Start
 

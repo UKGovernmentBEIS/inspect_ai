@@ -1061,9 +1061,7 @@ def test_wrap_prior_run_keeps_checkpoints_in_wrap_while_subagent_span_open(
     wraps.append((f"checkpoint restore {len(wraps) + 1}", wrap_children))
     assert _resumed_tree_shape(wrapped) == [("current", wraps)]
 
-    sample_root = tmp_path / "sample"
-    _write_checkpoint_files(sample_root, closes_in + 1)
-    _validate_resume_state(wrapped, str(sample_root), closes_in + 1)
+    _validate_resume_state(wrapped, closes_in + 1)
 
 
 async def test_resume_with_span_open_at_latest_checkpoint_keeps_checkpoint_event_in_wrap(
@@ -1109,7 +1107,7 @@ async def test_resume_with_span_open_at_latest_checkpoint_keeps_checkpoint_event
         "inspect_ai.util._checkpoint.hydrate.sample_state",
         return_value=SimpleNamespace(store=Store()),
     ):
-        _push_host_state(host, str(sample_root), 1)
+        _push_host_state(host, 1)
 
     assert _resumed_tree_shape(host.condensed_events) == [
         (
@@ -1193,7 +1191,7 @@ async def test_resume_fire_inside_span_keeps_latest_marker_in_firing_span(
         "inspect_ai.util._checkpoint.hydrate.sample_state",
         return_value=SimpleNamespace(store=Store()),
     ):
-        _push_host_state(host, str(sample_root), 2)
+        _push_host_state(host, 2)
 
     # restored: both markers keep their live placement; fire 2's `turn` span
     # was still open when its host context was written
@@ -1222,51 +1220,9 @@ async def test_resume_fire_inside_span_keeps_latest_marker_in_firing_span(
 def test_validate_resume_state_accepts_wrapped_checkpoint_shape(tmp_path: Path) -> None:
     from inspect_ai.util._checkpoint.hydrate import _validate_resume_state
 
-    sample_root = tmp_path / "sample"
-    _write_checkpoint_files(sample_root, 2)
     events = _checkpoint_resume_events(2)
 
-    _validate_resume_state(events, str(sample_root), 2)
-
-
-def test_validate_resume_state_allows_torn_interior_checkpoint_file(
-    tmp_path: Path,
-) -> None:
-    from inspect_ai.util._checkpoint.hydrate import _validate_resume_state
-
-    sample_root = tmp_path / "sample"
-    _write_checkpoint_files(sample_root, 3)
-    (sample_root / "ckpt-00002.json").write_text("{")
-    events = _checkpoint_resume_events(3)
-
-    _validate_resume_state(events, str(sample_root), 3)
-
-
-def test_validate_resume_state_allows_non_utf8_torn_checkpoint_file(
-    tmp_path: Path,
-) -> None:
-    from inspect_ai.util._checkpoint.hydrate import _validate_resume_state
-
-    sample_root = tmp_path / "sample"
-    _write_checkpoint_files(sample_root, 3)
-    (sample_root / "ckpt-00002.json").write_bytes(b'{"checkpoint_id": 2, "x": "\xe2')
-    events = _checkpoint_resume_events(3)
-
-    _validate_resume_state(events, str(sample_root), 3)
-
-
-def test_validate_resume_state_allows_unreadable_interior_checkpoint_entry(
-    tmp_path: Path,
-) -> None:
-    from inspect_ai.util._checkpoint.hydrate import _validate_resume_state
-
-    sample_root = tmp_path / "sample"
-    _write_checkpoint_files(sample_root, 3)
-    (sample_root / "ckpt-00002.json").unlink()
-    (sample_root / "ckpt-00002.json").mkdir()
-    events = _checkpoint_resume_events(3)
-
-    _validate_resume_state(events, str(sample_root), 3)
+    _validate_resume_state(events, 2)
 
 
 def test_warn_if_sample_dir_renamed_fires_once_per_process(
@@ -1300,26 +1256,6 @@ def test_warn_if_sample_dir_renamed_fires_once_per_process(
     assert hydrate_mod._sample_dir_rename_warned is True
 
 
-def test_validate_resume_state_ignores_names_outside_checkpoint_file_form(
-    tmp_path: Path,
-) -> None:
-    """Validation lists ``ckpt-*.json`` with the same regex as the scanner.
-
-    A stray ``ckpt-1.json`` (parseable by ``int`` but not the zero-padded
-    form the writer emits) is ignored, even when its content id disagrees
-    with its name, rather than tripping the file-id mismatch check on a
-    file ``scan_latest_committed_checkpoint`` never counts.
-    """
-    from inspect_ai.util._checkpoint.hydrate import _validate_resume_state
-
-    sample_root = tmp_path / "sample"
-    _write_checkpoint_files(sample_root, 2)
-    (sample_root / "ckpt-1.json").write_text(_make_checkpoint(7).model_dump_json())
-    events = _checkpoint_resume_events(2)
-
-    _validate_resume_state(events, str(sample_root), 2)
-
-
 def test_validate_resume_state_accepts_failed_fire_retry_span(
     tmp_path: Path,
 ) -> None:
@@ -1331,11 +1267,9 @@ def test_validate_resume_state_accepts_failed_fire_retry_span(
     """
     from inspect_ai.util._checkpoint.hydrate import _validate_resume_state
 
-    sample_root = tmp_path / "sample"
-    _write_checkpoint_files(sample_root, 3)
     events = _checkpoint_resume_events_with_failed_fires(3, failed_at=2)
 
-    _validate_resume_state(events, str(sample_root), 3)
+    _validate_resume_state(events, 3)
 
 
 def test_validate_resume_state_accepts_multiple_consecutive_failed_fires(
@@ -1347,11 +1281,9 @@ def test_validate_resume_state_accepts_multiple_consecutive_failed_fires(
     """
     from inspect_ai.util._checkpoint.hydrate import _validate_resume_state
 
-    sample_root = tmp_path / "sample"
-    _write_checkpoint_files(sample_root, 3)
     events = _checkpoint_resume_events_with_failed_fires(3, failed_at=3, n_failures=3)
 
-    _validate_resume_state(events, str(sample_root), 3)
+    _validate_resume_state(events, 3)
 
 
 def test_validate_resume_state_rejects_nonsequential_checkpoint_events(
@@ -1368,8 +1300,6 @@ def test_validate_resume_state_rejects_nonsequential_checkpoint_events(
     """
     from inspect_ai.util._checkpoint.hydrate import _validate_resume_state
 
-    sample_root = tmp_path / "sample"
-    _write_checkpoint_files(sample_root, 2)
     events = _checkpoint_resume_events(2)
     for event in events:
         if isinstance(event, CheckpointEvent) and event.checkpoint_id == 2:
@@ -1377,14 +1307,12 @@ def test_validate_resume_state_rejects_nonsequential_checkpoint_events(
             break
 
     with pytest.raises(RuntimeError, match="CheckpointEvents not sequential"):
-        _validate_resume_state(events, str(sample_root), 2)
+        _validate_resume_state(events, 2)
 
 
 def test_validate_resume_state_rejects_missing_prior_run_wrap(tmp_path: Path) -> None:
     from inspect_ai.util._checkpoint.hydrate import _validate_resume_state
 
-    sample_root = tmp_path / "sample"
-    _write_checkpoint_files(sample_root, 2)
     events = _checkpoint_resume_events(2)
     unwrapped = [
         event
@@ -1393,7 +1321,7 @@ def test_validate_resume_state_rejects_missing_prior_run_wrap(tmp_path: Path) ->
     ]
 
     with pytest.raises(RuntimeError, match="no prior_run wrap"):
-        _validate_resume_state(unwrapped, str(sample_root), 2)
+        _validate_resume_state(unwrapped, 2)
 
 
 def test_validate_resume_state_rejects_nonsequential_checkpoint_names(
@@ -1401,8 +1329,6 @@ def test_validate_resume_state_rejects_nonsequential_checkpoint_names(
 ) -> None:
     from inspect_ai.util._checkpoint.hydrate import _validate_resume_state
 
-    sample_root = tmp_path / "sample"
-    _write_checkpoint_files(sample_root, 2)
     events = _checkpoint_resume_events(2)
     for event in events:
         if (
@@ -1414,35 +1340,7 @@ def test_validate_resume_state_rejects_nonsequential_checkpoint_names(
             break
 
     with pytest.raises(RuntimeError, match="checkpoint span names not sequential"):
-        _validate_resume_state(events, str(sample_root), 2)
-
-
-def test_validate_resume_state_rejects_unparseable_latest_committed_file(
-    tmp_path: Path,
-) -> None:
-    from inspect_ai.util._checkpoint.hydrate import _validate_resume_state
-
-    sample_root = tmp_path / "sample"
-    _write_checkpoint_files(sample_root, 1)
-    (sample_root / "ckpt-00002.json").write_text("{")
-    events = _checkpoint_resume_events(2)
-
-    with pytest.raises(RuntimeError, match="ckpt-00002.json is missing or unparseable"):
-        _validate_resume_state(events, str(sample_root), 2)
-
-
-def test_validate_resume_state_rejects_checkpoint_content_id_mismatch(
-    tmp_path: Path,
-) -> None:
-    from inspect_ai.util._checkpoint.hydrate import _validate_resume_state
-
-    sample_root = tmp_path / "sample"
-    _write_checkpoint_files(sample_root, 2)
-    (sample_root / "ckpt-00002.json").write_text(_make_checkpoint(3).model_dump_json())
-    events = _checkpoint_resume_events(2)
-
-    with pytest.raises(RuntimeError, match="checkpoint file id mismatch"):
-        _validate_resume_state(events, str(sample_root), 2)
+        _validate_resume_state(events, 2)
 
 
 def test_validate_resume_state_rejects_latest_committed_count_mismatch(
@@ -1450,12 +1348,10 @@ def test_validate_resume_state_rejects_latest_committed_count_mismatch(
 ) -> None:
     from inspect_ai.util._checkpoint.hydrate import _validate_resume_state
 
-    sample_root = tmp_path / "sample"
-    _write_checkpoint_files(sample_root, 2)
     events = _checkpoint_resume_events(2)
 
     with pytest.raises(RuntimeError, match="expected 1 committed checkpoints"):
-        _validate_resume_state(events, str(sample_root), 1)
+        _validate_resume_state(events, 1)
 
 
 def test_validate_resume_state_rejects_commit_without_span(tmp_path: Path) -> None:
@@ -1466,8 +1362,6 @@ def test_validate_resume_state_rejects_commit_without_span(tmp_path: Path) -> No
     from inspect_ai.event._span import SpanBeginEvent, SpanEndEvent
     from inspect_ai.util._checkpoint.hydrate import _validate_resume_state
 
-    sample_root = tmp_path / "sample"
-    _write_checkpoint_files(sample_root, 2)
     events = _checkpoint_resume_events(2)
     # Drop the `checkpoint 2` span_begin AND its paired span_end, keeping the
     # CheckpointEvent 2 — a commit with no matching span.
@@ -1490,7 +1384,7 @@ def test_validate_resume_state_rejects_commit_without_span(tmp_path: Path) -> No
     with pytest.raises(
         RuntimeError, match="has no preceding 'checkpoint 2' span_begin"
     ):
-        _validate_resume_state(events, str(sample_root), 2)
+        _validate_resume_state(events, 2)
 
 
 # --- tracing (inspect trace anomalies / dump --filter checkpoint) ---------
@@ -3572,7 +3466,7 @@ async def test_resume_delivers_restored_events_with_attachments_resolved(
         "inspect_ai.util._checkpoint.hydrate.sample_state",
         return_value=SimpleNamespace(store=Store()),
     ):
-        _push_host_state(host, str(sample_root), 1)
+        _push_host_state(host, 1)
 
     subscribed = "".join(event.model_dump_json(exclude={"call"}) for event in delivered)
     assert "attachment://" not in subscribed
@@ -3722,7 +3616,7 @@ async def test_resume_keeps_literal_reference_text(tmp_path: Path) -> None:
             "inspect_ai.util._checkpoint.hydrate.sample_state",
             return_value=SimpleNamespace(store=Store()),
         ):
-            _push_host_state(host, str(sample_root), 1)
+            _push_host_state(host, 1)
 
         # the next checkpoint is seeded from the restored events
         hydration = _fake_hydration(str(sample_root), str(tmp_path / "resumed-state"))

@@ -320,6 +320,13 @@ class _EnteredCheckpointer:
         self._restic_password = hydration.restic_password
         self._sandbox_sessions = hydration.sandbox_sessions
         self._resume_checkpoint = resume_checkpoint
+        # The latest checkpoint id committed for this sample, once known,
+        # so naming the next span needs no checkpoint file read.
+        self._committed_id: int | None = (
+            resume_checkpoint.checkpoint.checkpoint.checkpoint_id
+            if resume_checkpoint is not None
+            else None
+        )
         self._restored = restored
         self._agent_state: dict[str, Any] = (
             hydration.host.agent_state if hydration.host.agent_state is not None else {}
@@ -414,7 +421,11 @@ class _EnteredCheckpointer:
         # `checkpoint 1`; on resume of an attempt with M prior commits,
         # opens `checkpoint M+1`. A sample that ends without firing
         # leaves an unclosed span at whatever id was about to fire next.
-        next_id = await _scan_next_checkpoint_id(self._sample_root)
+        next_id = (
+            self._committed_id + 1
+            if self._committed_id is not None
+            else await _scan_next_checkpoint_id(self._sample_root)
+        )
         return f"checkpoint {next_id}"
 
     def track(
@@ -627,18 +638,21 @@ class _EnteredCheckpointer:
 
                 # the tamper-evident record comes before the commit, so no
                 # committed checkpoint lacks one
+                checkpoint_bytes = checkpoint_file_bytes(checkpoint)
                 store_writer = store_record_writer()
                 if store_writer is not None:
                     await store_writer.checkpoint(
                         checkpoint.checkpoint_id,
-                        checkpoint_digest(checkpoint_file_bytes(checkpoint)),
+                        checkpoint_digest(checkpoint_bytes),
                         checkpoint.host.snapshot_id,
                     )
 
                 await write_checkpoint_file(
                     sample_checkpoints_dir=self._sample_root,
                     checkpoint=checkpoint,
+                    data=checkpoint_bytes,
                 )
+                self._committed_id = checkpoint.checkpoint_id
 
                 # Remote destination: ship the new staging-dir files (restic
                 # repo additions + checkpoint file) to the destination. The

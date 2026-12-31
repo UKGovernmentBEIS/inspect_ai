@@ -87,7 +87,15 @@ from inspect_ai.agent import (
     sandbox_agent_bridge,
 )
 from inspect_ai.dataset import Sample
-from inspect_ai.event import InfoEvent, LoggerEvent, ModelEvent, ScoreEvent, ToolEvent
+from inspect_ai.event import (
+    InfoEvent,
+    LoggerEvent,
+    ModelEvent,
+    ScoreEvent,
+    SpanBeginEvent,
+    ToolEvent,
+)
+from inspect_ai.event._checkpoint import CheckpointEvent
 from inspect_ai.hooks import (
     Hooks,
     RunStart,
@@ -5920,19 +5928,44 @@ def test_checkpoint_edited_before_eval_retry_is_finding(
     edit: CheckpointEdit,
     kind: str,
 ) -> None:
-    """A checkpoint changed between an eval and its eval_retry: the retry runs, the checker finds it.
+    """A checkpoint changed between an eval and its eval_retry: the retry resumes from it, the checker finds it.
 
     The retry's TaskLogger never wrote or restored s0, so the first resume
-    is recorded, not checked.
+    is recorded, not checked. A file that names the previous checkpoint's
+    host snapshot restores events that the resume validation rejects.
     """
     log = retried_task_run(evalhost_env, tmp_path, failures, 1, checkpoints=2)
     _edit_latest_checkpoint(_sample_dir(log), edit)
-    eval_retry(
+    resumed_id, resumed = max(_checkpoint_files(_sample_dir(log)).items())
+    retry = eval_retry(
         log,
         log_dir=str(tmp_path),
         display="none",
         tamper_evident_store=evalhost_env.url,
-    )
+    )[0]
+
+    resume = _resume_record(evalhost_env, retry.eval.eval_id)
+    assert (resume.checkpoint_id, resume.digest) == (resumed_id, _digest(resumed))
+    assert retry.samples is not None
+    (s0,) = [s for s in retry.samples if s.id == "s0"]
+    if edit == "state":
+        assert retry.status == "error"
+        assert s0.error is not None
+        assert "CheckpointEvents not sequential" in s0.error.message
+    else:
+        assert retry.status == "success", retry.error
+        assert s0.error is None
+        (wrap,) = [
+            e
+            for e in s0.events
+            if isinstance(e, SpanBeginEvent) and e.type == "prior_run"
+        ]
+        restored = [
+            e.checkpoint_id
+            for e in s0.events
+            if isinstance(e, CheckpointEvent) and e.span_id == wrap.id
+        ]
+        assert restored == list(range(1, resumed_id + 1))
 
     report = tamper_check(evalhost_env, tmp_path)
     assert _kinds(report) == [kind], report
@@ -5972,6 +6005,74 @@ def test_checkpoint_rollback_stops_in_process_resume(
     assert entered == [(1, 0)]
     report = tamper_check(evalhost_env, tmp_path)
     assert _kinds(report) == ["checkpoint_rollback"], report
+
+
+@solver
+def reenter_after_failed_hydrate(entered: list[str]) -> Solver:
+    """Commit a checkpoint and fail; the retry enters the checkpointer again after its hydrate fails once."""
+    attempts = 0
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        nonlocal attempts
+        attempts += 1
+        for _ in range(2):
+            try:
+                async with checkpointer() as cp:
+                    entered.append(cp.attempt)
+                    await cp.checkpoint()
+                    if attempts == 1:
+                        raise RuntimeError("attempt fails")
+                return state
+            except OSError:
+                entered.append("hydrate failed")
+        raise AssertionError("hydrate did not recover")
+
+    return solve
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("fail_resume_put", [False, True])
+def test_checkpoint_reentry_after_failed_hydrate_records_resume_once(
+    evalhost_env: MotoStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    refuse_puts: Callable[[Refuse], list[str]],
+    fail_resume_put: bool,
+) -> None:
+    """A hydrate that fails once, then a second checkpointer entry in the same attempt.
+
+    The second entry selects the same checkpoint and does not write the
+    `resume` record again. A refused first put still stops the eval.
+    """
+    import inspect_ai.util._checkpoint.hydrate as hydrate_module
+
+    inherit = hydrate_module._inherit_restic_config
+    tries = 0
+
+    async def fail_once(*args: Any, **kwargs: Any) -> Any:
+        nonlocal tries
+        tries += 1
+        if tries == 1:
+            raise OSError("transient checkpoint config read")
+        return await inherit(*args, **kwargs)
+
+    monkeypatch.setattr(hydrate_module, "_inherit_restic_config", fail_once)
+    if fail_resume_put:
+        refuse_puts(lambda _, parts: parts[1:] == ["s0.1", "2", RESUME])
+    entered: list[str] = []
+    log = _run_checkpoints(
+        evalhost_env, tmp_path, _checkpoint_task(reenter_after_failed_hydrate(entered))
+    )
+    report = tamper_check(evalhost_env, tmp_path)
+    assert report.findings == [], report
+    if fail_resume_put:
+        assert log.status == "error"
+        assert log.error and "refused" in log.error.message, log.error
+        assert entered == ["initial"]
+    else:
+        assert log.status == "success", log.error
+        assert entered == ["initial", "hydrate failed", "resume"]
+        assert _resume_record(evalhost_env, log.eval.eval_id, 2).checkpoint_id == 1
 
 
 @pytest.mark.slow
@@ -6276,6 +6377,9 @@ _B_UNCONFIRMED = LineageEntry(2, "b", False)
         ([], (1, "a"), "mismatch"),
         ([None, _A], (1, "a"), None),
         ([_A, None], (1, "a"), "unknown"),
+        ([_A, None, _B_UNCONFIRMED], (1, "a"), "unknown"),
+        # a confirmed later checkpoint is a rollback whatever lies between
+        ([_A, None, _B], (1, "a"), "rollback"),
         ([None], (1, "a"), "unknown"),
         # a restore repeated by a later resume matches its last entry
         ([_A, _B, _B], (2, "b"), None),
