@@ -2,6 +2,7 @@
 
 import contextlib
 import importlib
+import importlib.util
 import logging
 import os
 import re
@@ -247,6 +248,18 @@ def _save_to_cache(dataset: Any, cache_dir: str) -> None:
         shutil.rmtree(staging, ignore_errors=True)
 
 
+def _is_hub_dataset(path: str) -> bool:
+    """Whether `load_dataset()` looks for this path on the Hugging Face Hub.
+
+    It first looks for a file format ("json", "csv"), then for a local directory
+    (or a script, before datasets 4).
+    """
+    is_format = path.isidentifier() and importlib.util.find_spec(
+        f"datasets.packaged_modules.{path}"
+    )
+    return not (is_format or os.path.isdir(path) or path.endswith(".py"))
+
+
 def hf_dataset(
     path: str,
     split: str,
@@ -298,7 +311,9 @@ def hf_dataset(
       cached: By default, datasets are read once from HuggingFace
         Hub and then cached for future reads. Pass `cached=False` to force
         re-reading the dataset from Hugging Face. Ignored when the `revision`
-        option is specified.
+        option is specified. Inspect only caches datasets from the Hub. For a
+        format such as "json" or a local directory, `datasets` checks the files
+        for changes on each load.
       retry: Retry transient Hugging Face errors (rate limits, timeouts,
         Hub-unreachable cache misses) with exponential backoff. Pass
         `False` to disable.
@@ -331,8 +346,11 @@ def hf_dataset(
     dataset_cache_dir = os.path.join(
         datasets_cache_dir, f"{safe_filename(path)}-{dataset_hash}"
     )
+    # The arguments identify a Hub dataset, but not a local file: it can be
+    # edited, or be another file in another directory. `datasets` checks for that.
+    use_cache = _is_hub_dataset(path)
     dataset: Any = None
-    if cached and revision is None:
+    if use_cache and cached and revision is None:
         try:
             with _cache_lock(dataset_cache_dir):
                 if os.path.exists(dataset_cache_dir):
@@ -357,7 +375,8 @@ def hf_dataset(
             )
 
         dataset = _call_with_hf_retry(_load) if retry else _load()
-        _save_to_cache(dataset, dataset_cache_dir)
+        if use_cache:
+            _save_to_cache(dataset, dataset_cache_dir)
 
     # Assigning auto ids once shuffling is involved needs care: an id must
     # track its *record* (mirroring csv/json), not the record's shuffled

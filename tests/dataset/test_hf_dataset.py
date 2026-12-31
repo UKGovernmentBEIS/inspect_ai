@@ -1221,3 +1221,123 @@ def test_hf_dataset_refresh_while_opening_shards_does_not_mix_versions(
     assert errors == []
     assert during == old
     assert load() == [f"new{i}" for i in range(10)]
+
+
+def _write_questions(path: Path, *questions: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [json.dumps({"input": question, "target": "a"}) for question in questions]
+    path.write_text("\n".join(rows), encoding="utf-8")
+
+
+@pytest.fixture
+def real_datasets(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> Any:
+    """The real `datasets` package, offline, with empty caches."""
+    datasets = pytest.importorskip("datasets")
+    # a short path, as `datasets` nests deeply and Windows limits the length
+    caches = tmp_path_factory.mktemp("hf")
+    monkeypatch.setattr(datasets.config, "HF_DATASETS_CACHE", caches / "hub")
+    for flag in ("HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE"):  # name varies by version
+        monkeypatch.setattr(datasets.config, flag, True, raising=False)
+    monkeypatch.setattr(
+        "inspect_ai.dataset._sources.hf.inspect_cache_dir",
+        lambda *_a, **_k: str(caches / "inspect"),
+    )
+    return datasets
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        {"path": "json", "data_files": "questions.jsonl"},
+        {"path": "json", "data_files": {"train": ["questions.jsonl"]}},
+        {"path": "json", "data_files": "*.jsonl"},
+        {"path": "json", "data_dir": "."},
+        {"path": "json"},
+        {"path": "../data"},
+    ],
+    ids=["file", "mapping", "glob", "data_dir", "format", "folder"],
+)
+def test_hf_dataset_reads_current_local_files(
+    source: dict[str, Any],
+    real_datasets: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.dataset import hf_dataset
+
+    def load() -> list[Any]:
+        return [sample.input for sample in hf_dataset(split="train", **source)]
+
+    # the same relative path names a different file in each project
+    capitals = tmp_path / "capitals" / "data" / "questions.jsonl"
+    sums = tmp_path / "sums" / "data" / "questions.jsonl"
+    for questions in (capitals, sums):
+        _write_questions(questions, str(questions))
+        monkeypatch.chdir(questions.parent)
+        assert load() == [str(questions)]
+
+    # an edit is picked up
+    _write_questions(sums, "edited", "added")
+    os.utime(sums, (0, 0))
+    assert load() == ["edited", "added"]
+
+
+@pytest.mark.parametrize(
+    ("source", "cached"),
+    [
+        ({"path": "org/ds"}, True),
+        ({"path": "org/ds", "data_files": "train.json"}, True),
+        ({"path": "gsm8k", "data_dir": "main"}, True),
+        ({"path": "a_file"}, True),  # shares its name with a local file
+        ({"path": "."}, False),
+        ({"path": "script.py"}, False),
+        ({"path": "json"}, False),
+        ({"path": "json", "data_files": "a.json"}, False),
+        ({"path": "csv", "data_files": "https://example.com/a.csv"}, False),
+    ],
+)
+def test_hf_dataset_caches_only_hub_datasets(
+    source: dict[str, Any],
+    cached: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Local data isn't saved, or read from an entry an older version saved for it."""
+    from inspect_ai.dataset import hf_dataset
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "a_file").touch()
+    monkeypatch.chdir(project)
+
+    current = [{"input": "current", "target": "a"}]
+    saved = [{"input": "saved", "target": "a"}]
+    _install_fake_datasets_full(
+        monkeypatch,
+        tmp_path / "cache",
+        lambda *_a, **_k: _FakeHFDataset(current),
+        lambda *_a, **_k: _FakeHFDataset(saved),
+    )
+    monkeypatch.setattr(
+        "importlib.util.find_spec",
+        lambda name: (
+            name.removeprefix("datasets.packaged_modules.") in ("json", "csv") or None
+        ),
+    )
+
+    def load() -> list[Any]:
+        return [s.input for s in hf_dataset(split="train", retry=False, **source)]
+
+    assert load() == ["current"]
+    entries = [path for path in tmp_path.glob("cache/*") if path.is_dir()]
+    assert len(entries) == (1 if cached else 0)
+
+    # an older version saved local data as well
+    with monkeypatch.context() as older:
+        older.setattr(
+            "inspect_ai.dataset._sources.hf._is_hub_dataset", lambda _path: True
+        )
+        load()
+    assert load() == (["saved"] if cached else ["current"])
