@@ -1,5 +1,6 @@
 """Public API for eval log recovery."""
 
+import contextlib
 import logging
 import os
 from dataclasses import dataclass
@@ -434,6 +435,15 @@ async def recover_eval_log_async(
     # re-read so lazy sample data points to the correct location.
     if final_output is not None:
         fs = filesystem(final_output)
+        # Read the recovered log back before it replaces the crashed one: a
+        # log the reader refuses (e.g. for a member size limit) must not
+        # cost the crashed log, which the read below would find out too late.
+        try:
+            await read_eval_log_async(write_output, header_only=True, format="eval")
+        except Exception:
+            with contextlib.suppress(FileNotFoundError):
+                fs.rm(write_output)
+            raise
         fs.rm(final_output)
         fs.mv(write_output, final_output)
         recovered_log = await read_eval_log_async(final_output)

@@ -29,6 +29,7 @@ from inspect_ai.log import (
     EvalSampleReductions,
     EvalSampleScore,
     EvalSpec,
+    EvalStats,
     read_eval_log,
     read_eval_log_sample_summaries,
     write_eval_log,
@@ -36,6 +37,8 @@ from inspect_ai.log import (
 from inspect_ai.log._recorders.eval import (
     MAX_HEADER_SIZE_ENV,
     MAX_SUMMARY_SIZE_ENV,
+    EvalRecorder,
+    LazyList,
     LogStart,
     _read_all_summaries,
     _read_summary_member_json,
@@ -326,9 +329,9 @@ async def test_member_read_in_several_requests_is_bounded(
 
 def _write_understated_member(path: Path, member: str) -> Path:
     """A log whose `member` declares 2 bytes and expands to 8 MiB."""
-    prefix = b"{}" if member == "header.json" else b"[]"
+    prefix = b"[]" if member in ("reductions.json", *_SUMMARY_MEMBERS) else b"{}"
     with ZipFile(path, "w", compression=ZIP_DEFLATED, compresslevel=9) as zip:
-        if member != "header.json":
+        if member not in ("header.json", "_journal/start.json"):
             zip.writestr("_journal/start.json", _START_JSON)
         zip.writestr(member, prefix + b" " * (8 * MIB))
     _understate_size(path, member, prefix)
@@ -361,6 +364,7 @@ def _refusal(read: Callable[[], object], env: str) -> tuple[ValueError, int]:
         ("summaries.json", MAX_SUMMARY_SIZE_ENV),
         ("_journal/summaries/1.json", MAX_SUMMARY_SIZE_ENV),
         ("header.json", MAX_HEADER_SIZE_ENV),
+        ("_journal/start.json", MAX_HEADER_SIZE_ENV),
     ],
 )
 @pytest.mark.parametrize("source", ["path", "stream"])
@@ -418,3 +422,35 @@ def test_writing_a_log_is_not_refused_for_its_own_reductions(
     written = read_eval_log(str(log_file), header_only=True)
     assert written.status == "success"
     assert written.reductions is not None and len(written.reductions) == 1
+
+
+@pytest.mark.parametrize("header_only", [True, False])
+async def test_finishing_a_log_is_not_refused_for_its_own_reductions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, header_only: bool
+) -> None:
+    # finishing succeeds whatever the limit. A header-only result holds the
+    # reductions that were written. A full result loads samples and reductions
+    # from the file on first access, which is a read like any other.
+    monkeypatch.setenv(MAX_SUMMARY_SIZE_ENV, "16")
+    source = _log("success", reductions=True)
+    recorder = EvalRecorder(str(tmp_path))
+    await recorder.log_init(source.eval, str(tmp_path / "log.eval"))
+    await recorder.log_start(source.eval, source.plan)
+
+    log = await recorder.log_finish(
+        source.eval,
+        "success",
+        EvalStats(),
+        source.results,
+        source.reductions,
+        header_only=header_only,
+    )
+
+    assert log.status == "success"
+    assert log.reductions is not None
+    # (under trio a full result is read eagerly from the writer's own file)
+    if isinstance(log.reductions, LazyList):
+        with pytest.raises(ValueError, match=MAX_SUMMARY_SIZE_ENV):
+            len(log.reductions)
+        monkeypatch.delenv(MAX_SUMMARY_SIZE_ENV)
+    assert [r.scorer for r in log.reductions] == ["scorer"]

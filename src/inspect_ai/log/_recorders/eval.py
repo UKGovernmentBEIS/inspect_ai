@@ -1667,7 +1667,9 @@ class ZipLogFile:
                     lazy_data.samples_list = samples_lazy
                     eval_log.samples = samples_lazy  # type: ignore[assignment]
 
-                    # Only attach lazy reductions if reductions were actually written
+                    # Only attach lazy reductions if reductions were actually
+                    # written. A lazy load reads the log from its location, as
+                    # any reader does, so it applies the member size limits.
                     has_reductions = (
                         self._zip is not None
                         and REDUCTIONS_JSON in self._zip.namelist()
