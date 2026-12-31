@@ -114,7 +114,7 @@ class _AcpDisconnectFilter(logging.Filter):
         # — a future upstream change to use ``logger.error`` without
         # ``exc_info`` should not crash the filter.
         exc_info = record.exc_info
-        if exc_info is None or exc_info[1] is None:
+        if not exc_info or exc_info[1] is None:
             return True
         return not isinstance(exc_info[1], NORMAL_DISCONNECT_EXC)
 

@@ -149,6 +149,13 @@ uppercase); that is how the 0.3.279 publish failed.
 build jobs run `check-viewer-dist` and `build-dist` from the tag, so the tag
 is checked, built and verified with its own rules.
 
+The publish jobs find the build's files by artifact name. So each `build` job
+(in `release.yml` and `publish.yml`) records the SHA-256 digest of every file
+it uploads as a job output, in a step of the workflow rather than of
+`build-dist`, and `publish-dist` fails unless the downloaded `dist` holds
+exactly those files with those digests: none missing, none extra, none
+changed.
+
 Both registries build in a job without `id-token`, so the dependencies and
 build tools never run where they could publish. The PyPI `build` job builds
 and uploads the sdist and wheel, and runs no npm code: the viewer build that
@@ -158,6 +165,15 @@ workspace, runs the viewer's checks and `prepublishOnly`, and uploads the
 packed tarball. Each publish job only checks the downloaded files against the
 release tag and uploads them; neither builds anything or installs the
 project's dependencies. A tarball publish runs no npm lifecycle scripts.
+The npm publish job refuses an artifact that holds anything besides one
+regular `.tgz` file, copies that file to a fixed path of its own, and checks
+and publishes the copy. It also refuses a tarball with a member outside `package/`,
+a `..` component, a duplicate member or a second `package.json`, and a
+manifest that sets `publishConfig` or `tag`. Before publishing, it runs the
+same `npm publish` with `--dry-run --json` and stops unless npm reports the
+checked name and version. Both runs pass the npm registry as `--registry` and
+as `--@meridianlabs:registry`, which takes precedence over a scoped registry
+in `publishConfig`.
 
 Trusted publishers: PyPI matches the workflow file that runs the publishing
 job, so `release.yml` and `publish.yml` each need a PyPI publisher. npm matches
@@ -196,7 +212,13 @@ the version for both jobs.
 `build-dist` at the tag, which at a commit from before the check does not
 compare commits. So its `viewer` job also records the commit it read the tag
 at, in a step of the workflow, and `build`'s `Check release tag` step fails
-unless its checkout is at that commit. `publish.yml` and
+unless its checkout is at that commit. `build` passes that commit on as its
+`commit` output. The PyPI release script and the npm build use that commit:
+`publish-pypi` checks it out for the release script it runs, and
+`npm-publish.yml`'s `build` job, which `release.yml` calls with the commit
+and the tag, checks it out and packs the tag's version. Both fail if the
+commit is missing. On a release event or a dispatch the npm build checks out
+the run's own commit, like `publish.yml`. `publish.yml` and
 `release-pr-checks.yml` need no such step: their checkouts are of the run's
 own commit, which `actions/checkout` pins, and their workflow and `build-dist`
 come from that commit too.

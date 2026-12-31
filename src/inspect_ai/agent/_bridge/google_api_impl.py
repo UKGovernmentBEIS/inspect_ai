@@ -290,6 +290,7 @@ def generate_config_from_google(generation_config: Any) -> GenerateConfig:
     config.stop_seqs = generation_config.get(
         "stopSequences", generation_config.get("stop_sequences")
     )
+    config.seed = generation_config.get("seed")
 
     # The provider sends all of these, but nothing read them off the request,
     # so a client setting any of them silently got the model default.
@@ -382,10 +383,14 @@ def tools_from_google_tools(
             for func_decl in function_declarations:
                 # Parameters can be in "parameters" or "parametersJsonSchema"
                 parameters = func_decl.get(
-                    "parameters", func_decl.get("parametersJsonSchema", {})
+                    "parameters", func_decl.get("parametersJsonSchema")
                 )
                 # Convert Google SDK enum types to strings before validation
                 parameters = _convert_google_enums(parameters)
+                if parameters is None:
+                    # The Google SDK's name for "parametersJsonSchema". Not converted:
+                    # a Python function's enum default in it is case-sensitive.
+                    parameters = func_decl.get("parameters_json_schema")
                 tools.append(
                     ToolInfo(
                         name=func_decl.get("name", ""),
@@ -1258,7 +1263,8 @@ def gemini_usage_metadata(usage: ModelUsage | None) -> dict[str, int]:
     # arithmetic sees an impossible response.
     reasoning = usage.reasoning_tokens or 0
     metadata = {
-        "promptTokenCount": usage.input_tokens,
+        # Gemini's prompt total includes cache reads, `input_tokens` doesn't
+        "promptTokenCount": usage.input_tokens + (usage.input_tokens_cache_read or 0),
         "candidatesTokenCount": max(usage.output_tokens - reasoning, 0),
         "totalTokenCount": usage.total_tokens,
     }
@@ -1269,6 +1275,8 @@ def gemini_usage_metadata(usage: ModelUsage | None) -> dict[str, int]:
     # "not reported" stay distinguishable.
     if usage.reasoning_tokens is not None:
         metadata["thoughtsTokenCount"] = usage.reasoning_tokens
+    if usage.input_tokens_cache_read is not None:
+        metadata["cachedContentTokenCount"] = usage.input_tokens_cache_read
     return metadata
 
 

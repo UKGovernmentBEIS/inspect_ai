@@ -33,7 +33,17 @@ from inspect_ai.util._subprocess import ExecResult
 
 
 @pytest.fixture(autouse=True)
-def _async_fs() -> Generator[None, None, None]:
+def _async_fs(request: pytest.FixtureRequest) -> Generator[None, None, None]:
+    """The shared ``AsyncFilesystem``, for tests that do not use S3.
+
+    Nothing closes it, so a test that uses S3 (``mock_s3``) opens and closes
+    its own. Otherwise its ``async with`` reuses this one, and the S3 client's
+    aiohttp sessions are left to the garbage collector, whose "Unclosed client
+    session" log records can land in a later test's transcript.
+    """
+    if "mock_s3" in request.fixturenames:
+        yield
+        return
     fs = asyncfiles.AsyncFilesystem()
     token = asyncfiles._current_async_fs.set(fs)
     try:

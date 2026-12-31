@@ -5,7 +5,7 @@ import multiprocessing as mp
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from copy import deepcopy
 from dataclasses import dataclass
-from functools import lru_cache, partial
+from functools import partial
 from itertools import chain
 from typing import (
     TYPE_CHECKING,
@@ -19,7 +19,6 @@ from typing import (
 )
 
 from inspect_ai._util._async import run_coroutine, tg_collect
-from inspect_ai._util.hash import mm3_hash
 from inspect_ai._util.platform import running_in_notebook
 from inspect_ai.analysis._dataframe.progress import import_progress, no_progress
 from inspect_ai.event._event import Event
@@ -498,8 +497,9 @@ def _read_samples_df_serial(
 def sample_messages_from_events(
     events: list[Event], filter: Callable[[ChatMessage], bool] | None
 ) -> list[ChatMessage]:
-    # don't yield the same event twice
-    ids: set[str] = set()
+    # don't yield the same message twice: messages with an id are the same when
+    # their ids are, others when their text is (tagged so the two never match)
+    keys: set[tuple[str, str]] = set()
 
     # we need to look at the full input to every model event and add
     # messages we haven't seen before
@@ -510,10 +510,14 @@ def sample_messages_from_events(
                 [event.output.message] if not event.output.empty else []
             )
             for message in event_messages:
-                id = message.id or message_hash(message_as_str(message))
-                if id not in ids:
+                key = (
+                    ("id", message.id)
+                    if message.id
+                    else ("text", message_as_str(message))
+                )
+                if key not in keys:
                     messages.append(message)
-                    ids.add(id)
+                    keys.add(key)
 
     # remove duplicated assistant messages (can happen in agent bridge or any other
     # time that the message list is fully re-constituted)
@@ -539,11 +543,6 @@ def duplicate_assistant_message_reducer(
     else:
         messages.append(message)
         return messages
-
-
-@lru_cache(maxsize=100)
-def message_hash(message: str) -> str:
-    return mm3_hash(message)
 
 
 def reorder_samples_df_columns(
@@ -733,7 +732,7 @@ def _convert_to_large_string(df: "pd.DataFrame") -> "pd.DataFrame":
                 # Check the size of this column's string data
                 col_array = df[col].array
                 if hasattr(col_array, "_pa_array"):
-                    arrow_array = col_array._pa_array  # type: ignore[attr-defined]
+                    arrow_array = col_array._pa_array  # type: ignore[attr-defined]  # noqa: SLF001  # dec-17-2026 baseline
                     # Get the total size of string data in this column
                     total_size = arrow_array.nbytes
                     # Only convert if this column is large enough to potentially cause issues

@@ -51,6 +51,7 @@ from typing import Any, NoReturn
 
 from shortuuid import uuid
 
+from inspect_ai._control.discovery import unavailable_reason
 from inspect_ai._util.appdirs import inspect_data_dir
 from inspect_ai._util.error import PrerequisiteError
 
@@ -105,6 +106,8 @@ def exec_detached(ctl_server: bool | str | None) -> NoReturn:
             "goes through `inspect ctl`): remove --ctl-server=false or drop "
             "--detach."
         )
+    if reason := unavailable_reason():
+        raise PrerequisiteError(f"--detach cannot be used. {reason}")
 
     output_file = _allocate_output_file()
     argv = [sys.executable, "-m", "inspect_ai._cli.main", *_child_args(sys.argv[1:])]

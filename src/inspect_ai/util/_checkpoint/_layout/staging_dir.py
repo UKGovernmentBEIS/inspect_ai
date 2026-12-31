@@ -16,6 +16,7 @@ staging dir when remote, the sample checkpoints dir when local.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import stat
@@ -26,8 +27,7 @@ import anyio.to_thread
 
 from inspect_ai._util.appdirs import inspect_cache_dir
 from inspect_ai._util.asyncfiles import is_s3_filename
-from inspect_ai._util.file import local_path
-from inspect_ai._util.log_layout import log_basename
+from inspect_ai._util.file import basename, local_path
 from inspect_ai._util.nofollow import UnsafePathError, ensure_dir, is_link
 
 from ._paths import sample_dir_segment
@@ -46,7 +46,9 @@ def is_remote_destination(checkpoints_path: str) -> bool:
     return is_s3_filename(checkpoints_path)
 
 
-def sample_staging_dir(log_location: str, sample_id: int | str, epoch: int) -> str:
+def sample_staging_dir(
+    eval_checkpoints_dir: str, sample_id: int | str, epoch: int
+) -> str:
     """Return the per-sample staging dir path (no FS side effects).
 
     Same dir-name derivation as ``sample_checkpoints_dir`` (via
@@ -55,11 +57,11 @@ def sample_staging_dir(log_location: str, sample_id: int | str, epoch: int) -> s
     suffix is spelled here rather than through ``sample_dir_name`` because
     ``sample_checkpoints_dir`` imports this module (an import cycle).
     """
-    return f"{_eval_staging_dir(log_location)}/{sample_dir_segment(sample_id)}__{epoch}"
+    return f"{_eval_staging_dir(eval_checkpoints_dir)}/{sample_dir_segment(sample_id)}__{epoch}"
 
 
 async def ensure_sample_staging_dir(
-    log_location: str, sample_id: int | str, epoch: int
+    eval_checkpoints_dir: str, sample_id: int | str, epoch: int
 ) -> str:
     """Create (idempotent) and return the sample staging dir path.
 
@@ -69,28 +71,29 @@ async def ensure_sample_staging_dir(
     ``UnsafePathError``. Its ancestors are the user's own cache dir and
     are not checked.
     """
-    sample_dir = sample_staging_dir(log_location, sample_id, epoch)
+    sample_dir = sample_staging_dir(eval_checkpoints_dir, sample_id, epoch)
     await anyio.to_thread.run_sync(partial(ensure_dir, sample_dir, private=True))
     return sample_dir
 
 
 async def clear_sample_staging_dir(
-    log_location: str, sample_id: int | str, epoch: int
+    eval_checkpoints_dir: str, sample_id: int | str, epoch: int
 ) -> None:
     """Delete the sample staging dir if it exists.
 
     Staging is a cache of the destination, never the committed state:
-    it is cleared before a resume repopulates it from the destination
-    (so restore and resume detection see the same checkpoint), and when
-    a sample that ran here is re-run from scratch. Sample-level
-    ``retry_on_error`` resumes also repopulate it from the destination;
-    uncommitted staging data must not become the resumed state.
+    it is cleared at sample teardown, before a resume repopulates it
+    from the destination (so restore and resume detection see the
+    same checkpoint), and when a sample that ran here is re-run from
+    scratch. Sample-level ``retry_on_error`` resumes also repopulate
+    it from the destination; uncommitted staging data must not become
+    the resumed state.
 
     A link or a non-directory at the staging path raises
     ``UnsafePathError`` rather than being left in place.
     """
     await anyio.to_thread.run_sync(
-        _remove_dir_tree, sample_staging_dir(log_location, sample_id, epoch)
+        _remove_dir_tree, sample_staging_dir(eval_checkpoints_dir, sample_id, epoch)
     )
 
 
@@ -103,7 +106,7 @@ def _remove_dir_tree(path: str) -> None:
         raise UnsafePathError(
             f"Refusing to clear {path}: it is a link or not a directory."
         )
-    shutil.rmtree(path, ignore_errors=True)
+    shutil.rmtree(path)
 
 
 def restic_dir(sample_root: str) -> str:
@@ -130,8 +133,22 @@ def context_dir(sample_root: str) -> str:
     return f"{sample_root}/context"
 
 
-def _eval_staging_dir(log_location: str) -> str:
-    return str(inspect_cache_dir("checkpoints") / log_basename(log_location))
+def _eval_staging_dir(eval_checkpoints_dir: str) -> str:
+    # Keyed by the resolved eval checkpoints dir — the destination —
+    # not the log location: a `checkpoints_location` override can send
+    # two evals of the same log to different buckets, and their staging
+    # must not share a path (one eval's teardown would remove the
+    # other's live staging). The destination already derives from
+    # `log_basename`, so a log and its `-recovered` copy, which share a
+    # destination, share staging as before. The hash distinguishes
+    # destinations; the basename stays for recognizability.
+    digest = hashlib.sha256(
+        eval_checkpoints_dir.encode("utf-8", "surrogateescape")
+    ).hexdigest()[:12]
+    base = basename(eval_checkpoints_dir)
+    if base.endswith(".checkpoints"):
+        base = base[: -len(".checkpoints")]
+    return str(inspect_cache_dir("checkpoints") / f"{base}-{digest}")
 
 
 async def ensure_context_dir(sample_root: str, *, private: bool) -> str:

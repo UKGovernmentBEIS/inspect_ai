@@ -30,6 +30,7 @@ from inspect_ai.model._providers.groq import (
     GroqStreamError,
     _groq_model_usage,
     chat_tool_choice,
+    chat_tools,
     groq_chat_message,
     groq_completion_from_stream,
 )
@@ -40,7 +41,7 @@ from inspect_ai.model._stream import (
     StreamToolCallEvent,
     model_stream_observer,
 )
-from inspect_ai.tool import ToolCallError, ToolFunction
+from inspect_ai.tool import ToolCallError, ToolFunction, ToolInfo
 from inspect_ai.util import json_schema
 
 
@@ -1070,3 +1071,37 @@ async def test_groq_stream_keeps_cached_and_reasoning_tokens() -> None:
 
     assert completion.usage is not None
     assert _groq_model_usage(completion.usage) == _DETAILED_USAGE
+
+
+def test_groq_function_tools_leave_out_tool_options() -> None:
+    """A bridged tool's provider options are not sent as part of its function."""
+    from inspect_ai.agent._bridge.anthropic_api_impl import tools_from_anthropic_tools
+
+    [tool] = tools_from_anthropic_tools(
+        [
+            cast(
+                Any,
+                {
+                    "name": "get_vpop",
+                    "description": "Get a vpop.",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"options": {"type": "string"}},
+                    },
+                    "defer_loading": True,
+                },
+            )
+        ],
+        None,
+        None,
+        None,
+        False,
+    )
+    assert isinstance(tool, ToolInfo) and tool.options
+
+    [param] = chat_tools([tool])
+    assert param["type"] == "function"
+    assert set(param["function"]) == {"name", "description", "parameters"}
+    assert param["function"]["parameters"]["properties"] == {
+        "options": {"type": "string"}
+    }

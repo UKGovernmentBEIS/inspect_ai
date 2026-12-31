@@ -792,6 +792,7 @@ _CLIENT_NEUTRAL_CONFIG_FIELDS = frozenset(
         "reasoning_history",
         # Inspect's own retries, timeouts and concurrency, never sent
         "max_retries",
+        "max_transient_retries",
         "timeout",
         "attempt_timeout",
         "stream_idle_timeout",
@@ -1245,6 +1246,25 @@ def withhold_client_request_settings(
             "set it with GenerateConfig extra_body or a provider model arg",
         )
     if not config.extra_body:
+        config.extra_body = None
+
+
+def drop_client_extra_body_for_google(model: Model, config: GenerateConfig) -> None:
+    """Drop foreign dialect `extra_body` fields before calling a Google model.
+
+    Non-Google bridge dialects copy dialect-specific client fields (such as
+    `metadata` or `prompt_cache_key`) into `config.extra_body`. Because the
+    Google provider forwards `extra_body` into `GenerateContentRequest`, those
+    fields fail with HTTP 400. Clearing them before `resolve_generate_config()`
+    preserves any `extra_body` configured by the eval.
+    """
+    if config.extra_body is None:
+        return
+    try:
+        from inspect_ai.model._providers.google import GoogleGenAIAPI
+    except Exception:
+        return
+    if isinstance(model.api, GoogleGenAIAPI):
         config.extra_body = None
 
 

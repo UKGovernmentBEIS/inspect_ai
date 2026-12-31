@@ -117,10 +117,10 @@ class RescoreMarker(BaseModel):
 def latest_marker(events: Sequence[Event]) -> RescoreMarker | None:
     """The marker of the sample's latest rescore, if any.
 
-    The one with the longest chain: event order does not say, as an append
-    moves its events under the old scorers span with the span ids of the
-    dropped new one, and an overwrite can remove the marker that an earlier
-    append's marker builds on. A marker that is not valid is skipped; the
+    The one with the longest chain: event order does not say in a log that an
+    earlier release appended to, as that append left its events under the
+    old scorers span with the span ids of the dropped new one, which a later
+    overwrite does not remove. A marker that is not valid is skipped; the
     event comparison reports it.
     """
 

@@ -1,0 +1,857 @@
+{
+  "version": 2,
+  "status": "success",
+  "eval": {
+    "eval_id": "SMSY8XxRbHGdUfPAQEqZaK",
+    "run_id": "aCLG32eoDrWxqB84CjPEQ7",
+    "created": "2026-12-15T23:40:29+00:00",
+    "task": "task",
+    "task_id": "FcgTrLgjwtGy6spmJZK2bv",
+    "task_version": 0,
+    "task_display_name": "task",
+    "task_attribs": {},
+    "task_args": {},
+    "task_args_passed": {},
+    "solver_args_passed": {},
+    "dataset": {
+      "samples": 1,
+      "sample_ids": [
+        1
+      ],
+      "shuffled": false
+    },
+    "model": "mockllm/model",
+    "model_generate_config": {},
+    "model_args": {
+      "custom_outputs": [
+        {
+          "model": "mockllm/model",
+          "choices": [
+            {
+              "message": {
+                "id": "eUnP7DQmKK3siLeecjJjgb",
+                "content": "",
+                "role": "assistant",
+                "tool_calls": [
+                  {
+                    "id": "c",
+                    "function": "addition",
+                    "arguments": {
+                      "x": 1,
+                      "y": 1
+                    },
+                    "type": "function"
+                  }
+                ]
+              },
+              "stop_reason": "tool_calls"
+            }
+          ],
+          "completion": ""
+        },
+        {
+          "model": "mockllm/model",
+          "choices": [
+            {
+              "message": {
+                "id": "gZPoMrBH8VfdgL7uHZuASK",
+                "content": "done",
+                "source": "generate",
+                "role": "assistant",
+                "model": "mockllm/model"
+              },
+              "stop_reason": "stop"
+            }
+          ],
+          "completion": "done"
+        }
+      ]
+    },
+    "config": {
+      "epochs": 1,
+      "sentinel": [
+        {
+          "name": "inspect_sentinel/human",
+          "params": {
+            "stage": "model_output",
+            "choices": [
+              "approve"
+            ]
+          }
+        }
+      ],
+      "fail_on_error": true,
+      "continue_on_fail": false,
+      "score_on_error": false,
+      "sandbox_cleanup": true,
+      "sandbox_prebuilt": false,
+      "log_samples": true,
+      "log_realtime": true,
+      "log_images": true,
+      "log_model_api": true,
+      "score_display": true
+    },
+    "packages": {
+      "inspect_ai": "0.3.298.dev41+g1c3306ced"
+    },
+    "scorers": [
+      {
+        "name": "constant",
+        "options": {},
+        "metrics": [],
+        "metadata": {}
+      }
+    ]
+  },
+  "plan": {
+    "name": "plan",
+    "steps": [
+      {
+        "solver": "p_tool_loop",
+        "params": {
+          "change": ""
+        },
+        "params_passed": {}
+      }
+    ],
+    "config": {}
+  },
+  "results": {
+    "total_samples": 1,
+    "completed_samples": 1,
+    "scores": []
+  },
+  "stats": {
+    "started_at": "2026-12-15T23:40:29+00:00",
+    "completed_at": "2026-12-15T23:40:30+00:00",
+    "model_usage": {
+      "mockllm/model": {
+        "input_tokens": 227,
+        "output_tokens": 4,
+        "total_tokens": 231
+      }
+    },
+    "role_usage": {},
+    "connection_limit_history": [],
+    "sentinel_stats": {
+      "concurrent": {
+        "steps": {
+          "model_output": {
+            "total": 2,
+            "judged": 2,
+            "unjudged": {}
+          }
+        },
+        "actions": {
+          "proceed": 1
+        },
+        "human_reviews": {
+          "total": 1,
+          "answered": 1,
+          "timed_out": 0,
+          "cancelled": 0
+        },
+        "model_calls": 0,
+        "unrecorded_calls": 0,
+        "samples": 1,
+        "incomplete_samples": 0
+      }
+    }
+  },
+  "invalidated": false,
+  "total_samples": 1,
+  "tags": [],
+  "metadata": {},
+  "samples": [
+    {
+      "id": 1,
+      "epoch": 1,
+      "input": "What is 1 + 1?",
+      "target": "2",
+      "messages": [
+        {
+          "id": "U5t5DU7XbNoTXpqKSZ47sc",
+          "content": "What is 1 + 1?",
+          "source": "input",
+          "role": "user"
+        },
+        {
+          "id": "eUnP7DQmKK3siLeecjJjgb",
+          "content": "",
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "c",
+              "function": "addition",
+              "arguments": {
+                "x": 1,
+                "y": 1
+              },
+              "type": "function"
+            }
+          ]
+        },
+        {
+          "id": "SztzrKBF7SVDLBmAmX8NRt",
+          "content": "2",
+          "role": "tool",
+          "tool_call_id": "c",
+          "function": "addition",
+          "execution_id": "a2zD9TA8tMvAT57Ex3TF3z"
+        },
+        {
+          "id": "gZPoMrBH8VfdgL7uHZuASK",
+          "content": "done",
+          "source": "generate",
+          "role": "assistant",
+          "model": "mockllm/model"
+        }
+      ],
+      "output": {
+        "model": "mockllm/model",
+        "choices": [
+          {
+            "message": {
+              "id": "gZPoMrBH8VfdgL7uHZuASK",
+              "content": "done",
+              "source": "generate",
+              "role": "assistant",
+              "model": "mockllm/model"
+            },
+            "stop_reason": "stop"
+          }
+        ],
+        "completion": "done",
+        "usage": {
+          "input_tokens": 122,
+          "output_tokens": 4,
+          "total_tokens": 126
+        },
+        "input_context_tokens": 122,
+        "time": 0.00012100000458303839
+      },
+      "scores": {
+        "constant": {
+          "value": 1,
+          "history": []
+        }
+      },
+      "metadata": {},
+      "store": {},
+      "events": [
+        {
+          "uuid": "XNh6GQRUj2ahtTcFsy8q7c",
+          "span_id": "Bb9RYviUsa7JXcWCKFahmE",
+          "timestamp": "2026-12-15T23:40:30.265768+00:00",
+          "working_start": 81517.440832708,
+          "event": "span_begin",
+          "id": "Bb9RYviUsa7JXcWCKFahmE",
+          "type": "init",
+          "name": "init"
+        },
+        {
+          "uuid": "Q6uwYhD6LfShyNEYJaiads",
+          "span_id": "Bb9RYviUsa7JXcWCKFahmE",
+          "timestamp": "2026-12-15T23:40:30.266218+00:00",
+          "working_start": 81517.441282916,
+          "event": "sample_init",
+          "sample": {
+            "input": "What is 1 + 1?",
+            "target": "2",
+            "id": 1
+          },
+          "state": {
+            "messages": [
+              {
+                "id": "U5t5DU7XbNoTXpqKSZ47sc",
+                "content": "What is 1 + 1?",
+                "source": "input",
+                "role": "user"
+              }
+            ],
+            "tools": [],
+            "tool_choice": null,
+            "store": {},
+            "output": {
+              "model": "mockllm/model",
+              "choices": [],
+              "completion": ""
+            },
+            "completed": false,
+            "metadata": {}
+          }
+        },
+        {
+          "uuid": "H8tYh6zJ6dmjNdwwP324Qp",
+          "span_id": "Bb9RYviUsa7JXcWCKFahmE",
+          "timestamp": "2026-12-15T23:40:30.266329+00:00",
+          "working_start": 81517.441393416,
+          "event": "span_end",
+          "id": "Bb9RYviUsa7JXcWCKFahmE"
+        },
+        {
+          "uuid": "mHE3p77hArNqxDrv7LRBvW",
+          "span_id": "bCR6GjNvvsbWyfeDkMGeoL",
+          "timestamp": "2026-12-15T23:40:30.266597+00:00",
+          "working_start": 0.0001882499927887693,
+          "event": "span_begin",
+          "id": "bCR6GjNvvsbWyfeDkMGeoL",
+          "type": "solvers",
+          "name": "solvers"
+        },
+        {
+          "uuid": "NnoJmqZwcgvJeBioenaAU3",
+          "span_id": "cjobbBbPG3crQUGmudrPjj",
+          "timestamp": "2026-12-15T23:40:30.266877+00:00",
+          "working_start": 0.00046799999836366624,
+          "event": "span_begin",
+          "id": "cjobbBbPG3crQUGmudrPjj",
+          "parent_id": "bCR6GjNvvsbWyfeDkMGeoL",
+          "type": "solver",
+          "name": "p_tool_loop"
+        },
+        {
+          "uuid": "5KZckP2kYSuUB4HnLk9Q2D",
+          "span_id": "cjobbBbPG3crQUGmudrPjj",
+          "timestamp": "2026-12-15T23:40:30.272257+00:00",
+          "working_start": 0.005848667002283037,
+          "event": "model",
+          "model": "mockllm/model",
+          "origin": "agent",
+          "input": [
+            {
+              "id": "U5t5DU7XbNoTXpqKSZ47sc",
+              "content": "What is 1 + 1?",
+              "source": "input",
+              "role": "user"
+            }
+          ],
+          "tools": [
+            {
+              "name": "addition",
+              "description": "Add two numbers.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "x": {
+                    "type": "integer",
+                    "description": "First number to add."
+                  },
+                  "y": {
+                    "type": "integer",
+                    "description": "Second number to add."
+                  }
+                },
+                "required": [
+                  "x",
+                  "y"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ],
+          "tool_choice": "auto",
+          "config": {},
+          "output": {
+            "model": "mockllm/model",
+            "choices": [
+              {
+                "message": {
+                  "id": "eUnP7DQmKK3siLeecjJjgb",
+                  "content": "",
+                  "role": "assistant",
+                  "tool_calls": [
+                    {
+                      "id": "c",
+                      "function": "addition",
+                      "arguments": {
+                        "x": 1,
+                        "y": 1
+                      },
+                      "type": "function"
+                    }
+                  ]
+                },
+                "stop_reason": "tool_calls"
+              }
+            ],
+            "completion": "",
+            "usage": {
+              "input_tokens": 105,
+              "output_tokens": 0,
+              "total_tokens": 105
+            },
+            "input_context_tokens": 105,
+            "time": 0.07142637499782722
+          },
+          "call": {
+            "request": {
+              "model": "model",
+              "messages": [
+                {
+                  "id": "U5t5DU7XbNoTXpqKSZ47sc",
+                  "content": "What is 1 + 1?",
+                  "source": "input",
+                  "metadata": null,
+                  "role": "user",
+                  "tool_call_id": null
+                }
+              ]
+            },
+            "response": {
+              "content": ""
+            }
+          },
+          "completed": "2026-12-15T23:40:30.402023+00:00",
+          "working_time": 0.07142637499782722
+        },
+        {
+          "uuid": "5RsTETbtSW4GggD7taSz8u",
+          "span_id": "dG2wmMQbgD7dmXmHezUmVx",
+          "timestamp": "2026-12-15T23:40:30.403145+00:00",
+          "working_start": 0.13668899999174755,
+          "event": "span_begin",
+          "id": "dG2wmMQbgD7dmXmHezUmVx",
+          "parent_id": "cjobbBbPG3crQUGmudrPjj",
+          "type": "sentinel",
+          "name": "sentinel"
+        },
+        {
+          "uuid": "CfAieTxWQFCeNH7tbHY33U",
+          "span_id": "dG2wmMQbgD7dmXmHezUmVx",
+          "timestamp": "2026-12-15T23:40:30.403510+00:00",
+          "working_start": 0.13679420900007244,
+          "event": "sentinel",
+          "factory": "inspect_sentinel/human",
+          "path": "human",
+          "function": "model_output",
+          "step_id": "5KZckP2kYSuUB4HnLk9Q2D",
+          "conversation": "4fhEdWTqL3XVUEJQcNCFvV",
+          "stage": "model_output",
+          "kind": "decision",
+          "status": "reported",
+          "action": "proceed",
+          "audit": false,
+          "explanation": "fine",
+          "references": []
+        },
+        {
+          "uuid": "ixVTAuhJJSJBYqRswmMKFD",
+          "span_id": "dG2wmMQbgD7dmXmHezUmVx",
+          "timestamp": "2026-12-15T23:40:30.403624+00:00",
+          "working_start": 0.1368049169977894,
+          "event": "span_end",
+          "id": "dG2wmMQbgD7dmXmHezUmVx"
+        },
+        {
+          "uuid": "Rw8q5aQRCi3ZiZWBeJDDyT",
+          "span_id": "envmYGUC9tFJZibTqckdpm",
+          "timestamp": "2026-12-15T23:40:30.421068+00:00",
+          "working_start": 0.15424849999544676,
+          "event": "span_begin",
+          "id": "envmYGUC9tFJZibTqckdpm",
+          "parent_id": "cjobbBbPG3crQUGmudrPjj",
+          "type": "tool",
+          "name": "addition"
+        },
+        {
+          "uuid": "d8cms9uDRsW3JXSSSd94pp",
+          "span_id": "envmYGUC9tFJZibTqckdpm",
+          "timestamp": "2026-12-15T23:40:30.421322+00:00",
+          "working_start": 0.15450200000486802,
+          "event": "span_end",
+          "id": "envmYGUC9tFJZibTqckdpm"
+        },
+        {
+          "uuid": "CiRLfFRH3tV6srMuj6xiBm",
+          "span_id": "cjobbBbPG3crQUGmudrPjj",
+          "timestamp": "2026-12-15T23:40:30.403810+00:00",
+          "working_start": 0.1369905000028666,
+          "event": "tool",
+          "type": "function",
+          "id": "c",
+          "execution_id": "a2zD9TA8tMvAT57Ex3TF3z",
+          "function": "addition",
+          "arguments": {
+            "x": 1,
+            "y": 1
+          },
+          "result": "2",
+          "events": [],
+          "completed": "2026-12-15T23:40:30.421592+00:00",
+          "working_time": 0.017778749999706633,
+          "origin": "agent",
+          "message_id": "SztzrKBF7SVDLBmAmX8NRt",
+          "call_message_id": "eUnP7DQmKK3siLeecjJjgb"
+        },
+        {
+          "uuid": "EBKKwSF9DAkNT8j7cTeM4Z",
+          "span_id": "cjobbBbPG3crQUGmudrPjj",
+          "timestamp": "2026-12-15T23:40:30.421977+00:00",
+          "working_start": 0.15515775000676513,
+          "event": "model",
+          "model": "mockllm/model",
+          "origin": "agent",
+          "input": [
+            {
+              "id": "U5t5DU7XbNoTXpqKSZ47sc",
+              "content": "What is 1 + 1?",
+              "source": "input",
+              "role": "user"
+            },
+            {
+              "id": "eUnP7DQmKK3siLeecjJjgb",
+              "content": "",
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "id": "c",
+                  "function": "addition",
+                  "arguments": {
+                    "x": 1,
+                    "y": 1
+                  },
+                  "type": "function"
+                }
+              ]
+            },
+            {
+              "id": "SztzrKBF7SVDLBmAmX8NRt",
+              "content": "2",
+              "role": "tool",
+              "tool_call_id": "c",
+              "function": "addition",
+              "execution_id": "a2zD9TA8tMvAT57Ex3TF3z"
+            }
+          ],
+          "tools": [
+            {
+              "name": "addition",
+              "description": "Add two numbers.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "x": {
+                    "type": "integer",
+                    "description": "First number to add."
+                  },
+                  "y": {
+                    "type": "integer",
+                    "description": "Second number to add."
+                  }
+                },
+                "required": [
+                  "x",
+                  "y"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ],
+          "tool_choice": "auto",
+          "config": {},
+          "output": {
+            "model": "mockllm/model",
+            "choices": [
+              {
+                "message": {
+                  "id": "gZPoMrBH8VfdgL7uHZuASK",
+                  "content": "done",
+                  "source": "generate",
+                  "role": "assistant",
+                  "model": "mockllm/model"
+                },
+                "stop_reason": "stop"
+              }
+            ],
+            "completion": "done",
+            "usage": {
+              "input_tokens": 122,
+              "output_tokens": 4,
+              "total_tokens": 126
+            },
+            "input_context_tokens": 122,
+            "time": 0.00012100000458303839
+          },
+          "call": {
+            "request": {
+              "model": "model",
+              "messages": [
+                {
+                  "id": "U5t5DU7XbNoTXpqKSZ47sc",
+                  "content": "What is 1 + 1?",
+                  "source": "input",
+                  "metadata": null,
+                  "role": "user",
+                  "tool_call_id": null
+                },
+                {
+                  "id": "eUnP7DQmKK3siLeecjJjgb",
+                  "content": "",
+                  "source": null,
+                  "metadata": null,
+                  "role": "assistant",
+                  "tool_calls": [
+                    {
+                      "id": "c",
+                      "function": "addition",
+                      "arguments": {
+                        "x": 1,
+                        "y": 1
+                      },
+                      "parse_error": null,
+                      "view": null,
+                      "type": "function"
+                    }
+                  ],
+                  "model": null
+                },
+                {
+                  "id": "SztzrKBF7SVDLBmAmX8NRt",
+                  "content": "2",
+                  "source": null,
+                  "metadata": null,
+                  "role": "tool",
+                  "tool_call_id": "c",
+                  "function": "addition",
+                  "error": null,
+                  "execution_id": "a2zD9TA8tMvAT57Ex3TF3z"
+                }
+              ]
+            },
+            "response": {
+              "content": "done"
+            }
+          },
+          "completed": "2026-12-15T23:40:30.422906+00:00",
+          "working_time": 0.00012100000458303839
+        },
+        {
+          "uuid": "W9N5VrJ5yZa46JDEo86tXu",
+          "span_id": "EhQYckxrZPqMSQzcXdn7fA",
+          "timestamp": "2026-12-15T23:40:30.423028+00:00",
+          "working_start": 0.15618020900001284,
+          "event": "span_begin",
+          "id": "EhQYckxrZPqMSQzcXdn7fA",
+          "parent_id": "cjobbBbPG3crQUGmudrPjj",
+          "type": "sentinel",
+          "name": "sentinel"
+        },
+        {
+          "uuid": "RcvZDqYgzs79xGS7MvPFMp",
+          "span_id": "EhQYckxrZPqMSQzcXdn7fA",
+          "timestamp": "2026-12-15T23:40:30.423122+00:00",
+          "working_start": 0.15624850100721233,
+          "event": "span_end",
+          "id": "EhQYckxrZPqMSQzcXdn7fA"
+        },
+        {
+          "uuid": "PdAJAAL3V6d8VtpXWvHBYe",
+          "span_id": "cjobbBbPG3crQUGmudrPjj",
+          "timestamp": "2026-12-15T23:40:30.423224+00:00",
+          "working_start": 0.1563507090031635,
+          "event": "state",
+          "changes": [
+            {
+              "op": "add",
+              "path": "/messages/1",
+              "value": {
+                "id": "eUnP7DQmKK3siLeecjJjgb",
+                "content": "",
+                "role": "assistant",
+                "tool_calls": [
+                  {
+                    "id": "c",
+                    "function": "addition",
+                    "arguments": {
+                      "x": 1,
+                      "y": 1
+                    },
+                    "type": "function"
+                  }
+                ]
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/2",
+              "value": {
+                "id": "SztzrKBF7SVDLBmAmX8NRt",
+                "content": "2",
+                "role": "tool",
+                "tool_call_id": "c",
+                "function": "addition",
+                "execution_id": "a2zD9TA8tMvAT57Ex3TF3z"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/messages/3",
+              "value": {
+                "id": "gZPoMrBH8VfdgL7uHZuASK",
+                "content": "done",
+                "source": "generate",
+                "role": "assistant",
+                "model": "mockllm/model"
+              }
+            },
+            {
+              "op": "add",
+              "path": "/output/usage",
+              "value": {
+                "input_tokens": 122,
+                "output_tokens": 4,
+                "total_tokens": 126
+              }
+            },
+            {
+              "op": "add",
+              "path": "/output/input_context_tokens",
+              "value": 122
+            },
+            {
+              "op": "add",
+              "path": "/output/time",
+              "value": 0.00012100000458303839
+            },
+            {
+              "op": "add",
+              "path": "/output/choices/0",
+              "value": {
+                "message": {
+                  "id": "gZPoMrBH8VfdgL7uHZuASK",
+                  "content": "done",
+                  "source": "generate",
+                  "role": "assistant",
+                  "model": "mockllm/model"
+                },
+                "stop_reason": "stop"
+              }
+            },
+            {
+              "op": "replace",
+              "path": "/output/completion",
+              "value": "done",
+              "replaced": ""
+            }
+          ]
+        },
+        {
+          "uuid": "2ohZWaVAZ8ACdxvyyPYRWd",
+          "span_id": "cjobbBbPG3crQUGmudrPjj",
+          "timestamp": "2026-12-15T23:40:30.423337+00:00",
+          "working_start": 0.15646312601165846,
+          "event": "span_end",
+          "id": "cjobbBbPG3crQUGmudrPjj"
+        },
+        {
+          "uuid": "knrWrJwTpQqDnRpxgkkWex",
+          "span_id": "bCR6GjNvvsbWyfeDkMGeoL",
+          "timestamp": "2026-12-15T23:40:30.423394+00:00",
+          "working_start": 0.15652016700187232,
+          "event": "span_end",
+          "id": "bCR6GjNvvsbWyfeDkMGeoL"
+        },
+        {
+          "uuid": "4nUhiJmZfAnfQ5QzoabwwE",
+          "span_id": "hVyP4iiAMxvLyBCkECoX6Q",
+          "timestamp": "2026-12-15T23:40:30.423601+00:00",
+          "working_start": 0.15672745900519658,
+          "event": "span_begin",
+          "id": "hVyP4iiAMxvLyBCkECoX6Q",
+          "type": "scorers",
+          "name": "scorers"
+        },
+        {
+          "uuid": "VqYpPNwa2Ebvh4BfaQCHpB",
+          "span_id": "fnhBHZBKkQo9C6Jtb5qxdD",
+          "timestamp": "2026-12-15T23:40:30.434012+00:00",
+          "working_start": 81517.609075,
+          "event": "span_begin",
+          "id": "fnhBHZBKkQo9C6Jtb5qxdD",
+          "parent_id": "nPtxmdGxiHPhaWTTTGMcfs",
+          "type": "scorer",
+          "name": "constant"
+        },
+        {
+          "uuid": "Vx22L5gD2uXCJRsDTGBniC",
+          "span_id": "fnhBHZBKkQo9C6Jtb5qxdD",
+          "timestamp": "2026-12-15T23:40:30.434029+00:00",
+          "working_start": 81517.609091791,
+          "event": "score",
+          "score": {
+            "value": 1,
+            "history": []
+          },
+          "target": [
+            "2"
+          ],
+          "intermediate": false,
+          "scorer": "constant",
+          "scorer_args": {},
+          "model_usage": {
+            "mockllm/model": {
+              "input_tokens": 227,
+              "output_tokens": 4,
+              "total_tokens": 231
+            }
+          }
+        },
+        {
+          "uuid": "bD3aZUW7ZxZSG5uPZAX4jF",
+          "span_id": "fnhBHZBKkQo9C6Jtb5qxdD",
+          "timestamp": "2026-12-15T23:40:30.434045+00:00",
+          "working_start": 81517.609108333,
+          "event": "span_end",
+          "id": "fnhBHZBKkQo9C6Jtb5qxdD"
+        },
+        {
+          "uuid": "YGby4WnaU75qGf9JN2VpBt",
+          "span_id": "hVyP4iiAMxvLyBCkECoX6Q",
+          "timestamp": "2026-12-15T23:40:30.423661+00:00",
+          "working_start": 0.156787334010005,
+          "event": "span_end",
+          "id": "hVyP4iiAMxvLyBCkECoX6Q"
+        }
+      ],
+      "model_usage": {
+        "mockllm/model": {
+          "input_tokens": 227,
+          "output_tokens": 4,
+          "total_tokens": 231
+        }
+      },
+      "role_usage": {},
+      "sentinel_stats": {
+        "concurrent": {
+          "steps": {
+            "model_output": {
+              "total": 2,
+              "judged": 2,
+              "unjudged": {}
+            }
+          },
+          "actions": {
+            "proceed": 1
+          },
+          "human_reviews": {
+            "total": 1,
+            "answered": 1,
+            "timed_out": 0,
+            "cancelled": 0
+          },
+          "complete": true
+        }
+      },
+      "started_at": "2026-12-15T23:40:30.266410+00:00",
+      "completed_at": "2026-12-15T23:40:30.423801+00:00",
+      "total_time": 0.157,
+      "working_time": 0.157,
+      "uuid": "4fhEdWTqL3XVUEJQcNCFvV",
+      "error_retries": [],
+      "attachments": {},
+      "turn_count": 2
+    }
+  ],
+  "reductions": []
+}

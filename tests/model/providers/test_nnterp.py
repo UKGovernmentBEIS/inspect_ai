@@ -1,3 +1,4 @@
+import contextlib
 import importlib
 import sys
 from types import ModuleType
@@ -153,3 +154,110 @@ async def test_nnterp_api_with_hidden_states() -> None:
     # Each token should have hidden states for each layer
     first_token_hidden_states = hidden_states[0]
     assert len(first_token_hidden_states) > 0  # Should have multiple layers
+
+
+def _load_nnterp_provider(monkeypatch: pytest.MonkeyPatch, captured: dict):
+    class FakeStandardizedTransformer:
+        def __init__(self, *args, **kwargs) -> None:
+            captured.update(kwargs)
+            self.tokenizer = MagicMock()
+
+    fake_nnterp = ModuleType("nnterp")
+    setattr(fake_nnterp, "StandardizedTransformer", FakeStandardizedTransformer)
+    monkeypatch.setitem(sys.modules, "nnterp", fake_nnterp)
+
+    fake_torch = ModuleType("torch")
+    setattr(fake_torch, "float16", object())
+    setattr(fake_torch, "Tensor", object)
+    setattr(fake_torch, "inference_mode", contextlib.nullcontext)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    module_name = "inspect_ai.model._providers.nnterp"
+    previous_module = sys.modules.pop(module_name, None)
+    try:
+        return importlib.import_module(module_name)
+    finally:
+        sys.modules.pop(module_name, None)
+        if previous_module is not None:
+            sys.modules[module_name] = previous_module
+
+
+def test_nnterp_collects_do_sample_model_arg(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict = {}
+    provider_module = _load_nnterp_provider(monkeypatch, captured)
+
+    api = provider_module.NNterpAPI(model_name="private/model", do_sample=False)
+
+    assert api.do_sample is False
+    # do_sample is a generation option, not a constructor argument
+    assert "do_sample" not in captured
+
+
+def test_nnterp_do_sample_defaults_to_true(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict = {}
+    provider_module = _load_nnterp_provider(monkeypatch, captured)
+
+    api = provider_module.NNterpAPI(model_name="private/model")
+
+    assert api.do_sample is True
+    assert "do_sample" not in captured
+
+
+@pytest.mark.anyio
+async def test_nnterp_generate_uses_do_sample(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict = {}
+    provider_module = _load_nnterp_provider(monkeypatch, captured)
+
+    api = provider_module.NNterpAPI(model_name="private/model", do_sample=False)
+
+    class FakeTensor:
+        def __init__(self, shape: tuple[int, int]) -> None:
+            self.shape = shape
+
+        def size(self, dim: int) -> int:
+            return self.shape[dim]
+
+        def __getitem__(self, key) -> "FakeTensor":
+            return FakeTensor(self.shape)
+
+    class FakeTracer:
+        def __init__(self) -> None:
+            self.result = self
+
+        def __enter__(self) -> "FakeTracer":
+            return self
+
+        def __exit__(self, *exc) -> None:
+            return None
+
+        def save(self) -> FakeTensor:
+            return FakeTensor((1, 5))
+
+        def invoke(self, **kwargs) -> "FakeTracer":
+            return self
+
+    generate_kwargs: dict = {}
+
+    class FakeModel:
+        def generate(self, **kwargs):
+            generate_kwargs.update(kwargs)
+            return FakeTracer()
+
+    api.model = FakeModel()
+    api.tokenizer = MagicMock()
+    api.tokenizer.return_value = {
+        "input_ids": FakeTensor((1, 2)),
+        "attention_mask": FakeTensor((1, 2)),
+    }
+    api.tokenizer.decode.return_value = "hi"
+    monkeypatch.setattr(api, "_apply_chat_template", lambda messages: "chat")
+
+    await api.generate(
+        input=[ChatMessageUser(content="Hello")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(temperature=0.0),
+    )
+
+    assert generate_kwargs["do_sample"] is False
+    assert generate_kwargs["temperature"] == 0.0

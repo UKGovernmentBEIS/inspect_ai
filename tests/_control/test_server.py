@@ -1696,6 +1696,31 @@ def test_control_server_disabled_binds_nothing(
     asyncio.run(run())
 
 
+def test_control_server_without_unix_sockets(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Without Unix sockets the eval runs unmonitored and the warning says why."""
+    import logging
+
+    from inspect_ai._control import discovery
+    from inspect_ai._control.server import control_server
+
+    monkeypatch.setattr(discovery, "inspect_data_dir", lambda subdir=None: tmp_path)
+    monkeypatch.setattr(discovery, "has_unix_sockets", lambda: False)
+
+    async def run() -> None:
+        async with control_server(run_id="run-no-unix") as srv:
+            assert srv is None
+
+    with caplog.at_level(logging.WARNING, logger="inspect_ai._control.server"):
+        asyncio.run(run())
+
+    assert "not available on native Windows" in caplog.text
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_release_before_park_skips_it() -> None:
     """A release received while the eval is still running means "exit when done".
 

@@ -1045,6 +1045,25 @@ def test_eval_detach_rejects_ctl_server_false(
     assert "--detach requires the control server" in result.stderr
 
 
+def test_detach_without_unix_sockets_is_refused_before_spawning(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A platform that can't bind the control server never starts the eval."""
+    from inspect_ai._cli import detach
+    from inspect_ai._control import discovery
+    from inspect_ai._util.error import PrerequisiteError
+
+    def _spawn(*args: object, **kwargs: object) -> None:
+        raise AssertionError("spawned a detached eval")
+
+    monkeypatch.setattr(discovery, "has_unix_sockets", lambda: False)
+    monkeypatch.setattr(detach, "inspect_data_dir", lambda subdir=None: tmp_path)
+    monkeypatch.setattr(subprocess, "Popen", _spawn)
+
+    with pytest.raises(PrerequisiteError, match="not available on native Windows"):
+        detach.exec_detached(None)
+
+
 def _wait_for_pid_exit(pid: int, timeout: float) -> bool:
     """Poll until ``pid`` no longer exists; True when it exited in time.
 

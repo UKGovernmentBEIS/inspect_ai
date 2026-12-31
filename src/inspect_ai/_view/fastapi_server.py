@@ -31,6 +31,7 @@ from inspect_ai._display.core.active import display
 from inspect_ai._eval.evalset import EvalSet, read_eval_set_info
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.asyncfiles import AsyncFilesystem, bind_async_filesystem
+from inspect_ai._util.atomic_write import LinkRefusedError
 from inspect_ai._util.constants import DEFAULT_SERVER_HOST, DEFAULT_VIEW_PORT
 from inspect_ai._util.error import WriteConflictError
 from inspect_ai._util.file import (
@@ -300,6 +301,9 @@ def view_server_app(
             raise HTTPException(status_code=400, detail=str(ex))
         except WriteConflictError as ex:
             raise HTTPException(status_code=412, detail=str(ex))
+        except LinkRefusedError:
+            # the error names the server's path for the log; the detail does not
+            raise HTTPException(status_code=400, detail="This log is a symbolic link.")
         headers = {"ETag": new_etag} if new_etag is not None else {}
         return Response(
             content=contents, media_type="application/json", headers=headers
@@ -623,11 +627,8 @@ def view_server_app(
         file = urllib.parse.unquote(log)
         await _validate_read(request, file)
 
-        # NOTE: sync on the event loop. The sample buffer can be filestore-backed
-        # (fsspec) and must not be wrapped in to_thread — see the fsspec/to_thread
-        # warning in AGENTS.md.
         buffer = sample_buffer(await _map_file(request, file))
-        sample_data = buffer.get_sample_data(
+        sample_data = await buffer.get_sample_data_async(
             id=id,
             epoch=epoch,
             after_event_id=last_event_id,

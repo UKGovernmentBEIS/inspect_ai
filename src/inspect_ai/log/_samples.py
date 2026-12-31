@@ -57,7 +57,10 @@ from shortuuid import uuid
 from inspect_ai._util.working import sample_wait
 from inspect_ai.dataset._dataset import Sample
 from inspect_ai.util._checkpoint.checkpointer import CheckpointerSetup, ResumeCheckpoint
-from inspect_ai.util._checkpoint.checkpointer_factory import create_checkpointer
+from inspect_ai.util._checkpoint.checkpointer_factory import (
+    cleanup_checkpointer_staging,
+    create_checkpointer,
+)
 from inspect_ai.util._checkpoint.config import ResolvedCheckpointConfig
 from inspect_ai.util._limit import LimitExceededError
 from inspect_ai.util._sandbox import SandboxConnection, SandboxEnvironment
@@ -628,6 +631,12 @@ async def active_sample(
                             exc_info=True,
                         )
             active.checkpointer.close()
+            # Shielded like `on_complete` above: a cancellation
+            # landing here must not skip staging removal and leave
+            # GBs on local disk, so teardown waits for the deletion
+            # (off the event loop) even under Ctrl-C.
+            with anyio.CancelScope(shield=True):
+                await cleanup_checkpointer_staging(active.checkpointer)
             active.complete()
             # Roll this attempt's refusal / HTTP-retry counts onto the eval as the
             # sample leaves the live list, so the control channel's "so far" total

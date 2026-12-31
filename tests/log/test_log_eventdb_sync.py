@@ -129,6 +129,20 @@ def test_sync_one_sample(
     assert msgs == ["first event", "second event"]
 
 
+async def test_database_get_sample_data_async(
+    db_and_filestore: tuple[SampleBufferDatabase, SampleBufferFilestore],
+) -> None:
+    db, _ = db_and_filestore
+    db.start_sample(EvalSampleSummary(id="s1", epoch=1, input="in", target="out"))
+    db.log_events([SampleEvent(id="s1", epoch=1, event=InfoEvent(data="first"))])
+    data = await db.get_sample_data_async("s1", 1)
+    assert data == db.get_sample_data("s1", 1)
+    assert data is not None and len(data.events) == 1
+    assert await db.get_sample_data_async(
+        "s1", 1, after_event_id=data.events[0].id
+    ) == SampleData(events=[], attachments=[])
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX shared directory semantics")
 def test_shared_buffer_replaces_hardlinked_segment(tmp_path: Path) -> None:
     log = tmp_path / "shared logs #1 %20" / "run.eval"

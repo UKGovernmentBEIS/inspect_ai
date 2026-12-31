@@ -43,7 +43,7 @@ from inspect_ai.solver import generate
 # the import block, where they don't read as out-of-order (E402).
 try:
     from inspect_scout import Result, Transcript, scanner
-    from inspect_scout._recorder.buffer import RecorderBuffer
+    from inspect_scout._recorder.buffer import RecorderBuffer, _sanitize_component
     from inspect_scout._scancontext import _spec_scanners
 except ImportError:
     pytest.skip("inspect_scout is not installed", allow_module_level=True)
@@ -155,7 +155,10 @@ def _scan_dir(log_dir: Path) -> Path:
 
 
 def _buffer_stems(scan_dir: Path, scanner_name: str) -> set[str]:
-    sdir = RecorderBuffer.buffer_dir(str(scan_dir)) / f"scanner={scanner_name}"
+    sdir = (
+        RecorderBuffer.buffer_dir(str(scan_dir))
+        / f"scanner={_sanitize_component(scanner_name)}"
+    )
     if not sdir.exists():
         return set()
     return {p.stem for p in sdir.glob("*.parquet")}
