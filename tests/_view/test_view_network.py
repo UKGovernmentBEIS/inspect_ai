@@ -1,3 +1,4 @@
+import dataclasses
 import importlib
 import inspect
 import json
@@ -961,6 +962,36 @@ def test_authorized_requests_beyond_loopback_are_restricted_to_the_log_dir(
     assert inside.status_code == 200
     assert inside.content == b"inside"
     assert listing.status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("bind_host", "authorization", "base_url"),
+    [
+        ("0.0.0.0", "secret", _PROXY_ORIGIN),
+        ("127.0.0.1", "", "http://127.0.0.1:7575"),
+    ],
+)
+def test_app_restricts_a_policy_built_directly_to_lift_the_restriction(
+    tmp_path: Path, bind_host: str, authorization: str, base_url: str
+) -> None:
+    resolved = _policy(
+        bind_host=bind_host,
+        trusted_origins=(_PROXY_ORIGIN,),
+        authorization=authorization or None,
+    )
+    policy = dataclasses.replace(
+        resolved, authorization=authorization, restrict_to_log_dir=False
+    )
+    app, _ = _app(tmp_path, policy)
+    outside_dir = _outside_dir(tmp_path)
+    headers = {"Authorization": authorization} if authorization else {}
+
+    with TestClient(app, base_url=base_url) as client:
+        download = client.get(
+            f"/api/log-download/{outside_dir / 'outside.eval'}", headers=headers
+        )
+
+    assert download.status_code == 403
 
 
 def test_authorized_loopback_requests_reach_other_directories_by_default(

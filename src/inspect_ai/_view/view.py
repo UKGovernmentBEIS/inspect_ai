@@ -65,7 +65,7 @@ def view(
             address. With `authorization` on a loopback host (how the VS Code
             extension runs the viewer) it applies by default only when a
             trusted origin or host is given; `True` or `False` overrides
-            that default there.
+            that default there. `False` anywhere else is an error.
     """
     init_dotenv()
     init_logger(log_level)
