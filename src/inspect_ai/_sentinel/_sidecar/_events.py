@@ -12,6 +12,8 @@ from ._endpoint import Sidecar
 from ._received import ReceivedCall
 
 if TYPE_CHECKING:
+    from inspect_ai.model._model import Model
+
     from ._lookup import Looked
 
 logger = getLogger(__name__)
@@ -27,22 +29,43 @@ def record_sidecar_reports(
     Each report in its judgment is an event: one per monitor and protocol report, with the times the sidecar measured, or, from a sidecar that sends only what Inspect acts on, one per step's decision. Each stage the call reached that the sidecar didn't judge is an `unjudged` event at the empty path, with the sidecar's reason, whether or not the call has a judgment. Each question a step asked a person is a typed record in `remote.human_reviews`: on the step's root event, or its last where the sidecar sent no root record, or on the `unjudged` event of a step that wasn't judged. `log_reviews` logs its whole record.
 
     Each step is tied to Inspect's own ids, as an in-process sentinel's: a tool stage's to the call's id, and both generate stages to the generate's id, the `uuid` of its first `ModelEvent`.
-    """
-    from inspect_ai.log._transcript import transcript
 
+    Where the provider's code made more than one request in the call's send, what the sidecar said of each earlier request is written first, in order (`ReceivedCall.earlier`), each question once.
+    """
     received.reported = True
-    conversation = current_conversation()
-    judgment = looked.judgment
+    carried: set[str] = set()
+    earlier, received.earlier = received.earlier, []
+    for request in earlier:
+        _write_reports(
+            received, request.request_id, request.looked, sidecar, generate_id, carried
+        )
     request_id = received.request_id
     cancelled = received.cancelled
     if (
         cancelled is not None
-        and judgment is None
+        and looked.judgment is None
         and (looked is cancelled.looked or request_id == cancelled.request_id)
     ):
         # what the call came to: the answer Inspect acted on came before it
         # cancelled the call, with a stage still open
         request_id, looked = cancelled
+    _write_reports(received, request_id, looked, sidecar, generate_id, carried)
+
+
+def _write_reports(
+    received: ReceivedCall,
+    request_id: str | None,
+    looked: "Looked",
+    sidecar: Sidecar,
+    generate_id: str,
+    carried: set[str],
+) -> None:
+    # the events of one answer of the sidecar's about a request of the call;
+    # `carried` holds the questions an event already carries
+    from inspect_ai.log._transcript import transcript
+
+    conversation = current_conversation()
+    judgment = looked.judgment
     call: dict[str, Any] = {
         "proxy_url": sidecar.proxy_url,
         "request_id": request_id,
@@ -57,7 +80,6 @@ def record_sidecar_reports(
         for step in (judgment.steps if judgment is not None else [])
         for id in step.reviews or []
     }
-    carried: set[str] = set()
 
     def typed_reviews(ids: list[str]) -> list[dict[str, Any]] | None:
         # each question once, though an answer lists it twice
@@ -248,6 +270,51 @@ def record_refusal_reports(
         record_sidecar_reports(received, received.looked, sidecar, generate_id)
 
 
+def count_billed_usage_then_record(
+    model: "Model",
+    received: ReceivedCall,
+    sidecar: Sidecar | None,
+    generate_id: str,
+    *,
+    record: bool,
+    record_past_limit: bool,
+) -> None:
+    """Count the usage of a call whose request ended on an error, and write what the sidecar said of the call into the transcript where the caller asks for it.
+
+    The usage is what the provider reported for the requests of the call that it answered, and what the sidecar reported for a reply it refused. It counts whether or not the call failed. The count comes first. Where `record` is set, the reports are written after it. Where the usage takes the sample past a limit and `record_past_limit` is set, the reports are written before the limit ends the sample.
+
+    Args:
+        model: The model called.
+        received: The call.
+        sidecar: The sidecar the call went through, or None, where there are no reports to write.
+        generate_id: The id the reports' events are tied to.
+        record: Whether the reports are written here, as for a call that ends on its error. They aren't for a refusal the agent is handed, whose reports are written as its turn is acted on.
+        record_past_limit: Whether the reports are written where the usage takes the sample past a limit, which ends the sample before any turn is acted on.
+
+    Raises:
+        LimitExceededError: If the usage takes the sample past a token or cost limit.
+    """
+    from inspect_ai.model._model import record_and_check_model_usage
+    from inspect_ai.util._limit import LimitExceededError
+
+    from ._act import refused_usage
+
+    def record_reports() -> None:
+        if sidecar is not None:
+            record_refusal_reports(received, sidecar, generate_id)
+
+    billed = refused_usage(received)
+    if billed is not None:
+        try:
+            record_and_check_model_usage(model, billed, role=model.role)
+        except LimitExceededError:
+            if record_past_limit:
+                record_reports()
+            raise
+    if record:
+        record_reports()
+
+
 def record_cancelled_call(
     received: ReceivedCall, sidecar: Sidecar, generate_id: str
 ) -> None:
@@ -263,6 +330,30 @@ def record_cancelled_call(
             logger.warning(
                 f"What the sentinel sidecar at {sidecar.proxy_url} said of a cancelled call couldn't be logged ({type(ex).__name__})."
             )
+
+
+def record_earlier_requests(
+    received: ReceivedCall, sidecar: Sidecar, generate_id: str
+) -> None:
+    """Write what the sidecar said of the call's earlier requests, for a call that ended before its reports were written, as one that fails because the sidecar changed a reply the provider's code went on to continue."""
+    earlier, received.earlier = received.earlier, []
+    carried: set[str] = set()
+    # Written as the call ends on the error that ended it, which one in
+    # writing the log never replaces.
+    try:
+        for request in earlier:
+            _write_reports(
+                received,
+                request.request_id,
+                request.looked,
+                sidecar,
+                generate_id,
+                carried,
+            )
+    except Exception as ex:
+        logger.warning(
+            f"What the sentinel sidecar at {sidecar.proxy_url} said of a call's earlier requests couldn't be logged ({type(ex).__name__})."
+        )
 
 
 async def record_reports_past_limit(

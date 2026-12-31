@@ -13,7 +13,7 @@ Below we'll describe various ways to specify and provide options to models in In
 
 ## Selecting a Model
 
-To select a model for an evaluation, pass it's name on the command line or use the `model` argument of the `eval()` function:
+To select a model for an evaluation, pass its name on the command line or use the `model` argument of the `eval()` function:
 
 ``` bash
 inspect eval arc.py --model openai/gpt-6-luna

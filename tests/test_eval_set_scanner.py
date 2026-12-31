@@ -105,6 +105,10 @@ def picky_scanner():
     return scan
 
 
+# Matches samples without an error. inspect-scout 0.7.4 stores a missing error
+# as NULL, where earlier versions stored "".
+_NO_ERROR_FILTER = "error IS NULL OR error = ''"
+
 # File path used by `flaky_scanner` to track which transcripts it has seen.
 # Module-level state would not survive scout's `load_scanner_file` re-import,
 # so we use the filesystem instead. Tests reset the file before each run.
@@ -1243,7 +1247,7 @@ def test_eval_set_resume_scans_when_finalize_did_not_run_cleanly() -> None:
     the gate open and run 2 catches id 3's missing row.
 
     Setup (5 samples, ids 1..5, `max_samples=1`, scan filter
-    `"error = ''"` so the scanner skips eval-errored transcripts):
+    `_NO_ERROR_FILTER` so the scanner skips eval-errored transcripts):
     - Solver fails first attempt for ids 4, 5 (so they're not yet
       properly run after run 1; resume re-runs them).
     - Scanner errors on sample id "2".
@@ -1291,7 +1295,7 @@ def test_eval_set_resume_scans_when_finalize_did_not_run_cleanly() -> None:
 
     config = ScannerConfig(
         scanners=[id2_only_scanner()],
-        filter="error = ''",
+        filter=_NO_ERROR_FILTER,
     )
 
     with tempfile.TemporaryDirectory() as log_dir:
@@ -1471,7 +1475,7 @@ def test_eval_set_resume_scans_when_intermediate_run_crashed_after_clean_finaliz
 
     config = ScannerConfig(
         scanners=[echo_scanner()],
-        filter="error = ''",
+        filter=_NO_ERROR_FILTER,
     )
 
     with tempfile.TemporaryDirectory() as log_dir:
@@ -1851,10 +1855,9 @@ def test_scanjob_config_filter_skips_unmatched_samples() -> None:
 
     Setup — 4 samples (ids 1..4), solver fails first attempt for 3, 4
     so they end up logged with `transcript.error` set. Pass the scanner
-    via `ScanJobConfig` with `filter="error = ''"` (scout's convention:
-    successful samples have empty-string error, errored samples have
-    the message string). Only the eval-successful samples (1, 2) should
-    be scanned — samples 3, 4 are skipped before the scanner runs.
+    via `ScanJobConfig` with `filter=_NO_ERROR_FILTER`. Only the
+    eval-successful samples (1, 2) should be scanned — samples 3, 4 are
+    skipped before the scanner runs.
     """
     from inspect_ai import ScannerConfig
 
@@ -1869,7 +1872,7 @@ def test_scanjob_config_filter_skips_unmatched_samples() -> None:
 
     config = ScannerConfig(
         scanners=[echo_scanner()],
-        filter="error = ''",
+        filter=_NO_ERROR_FILTER,
     )
 
     with tempfile.TemporaryDirectory() as log_dir:
@@ -2971,9 +2974,9 @@ def test_scout_scan_resume_reruns_failed_scans() -> None:
 
     Uses `flaky_scanner` which errors on its first call per transcript
     and succeeds afterwards. The resume re-runs every transcript and
-    they all succeed, so the scan ends `complete=True`. The summary
-    accumulates totals across both runs (scout's behavior — it's a
-    running tally of every scanner invocation).
+    they all succeed, so the scan ends `complete=True`. inspect-scout
+    0.7.4 drops a retried transcript's failed attempt from the summary;
+    earlier versions keep it, so only `scans - errors` is the same on both.
     """
     from inspect_scout import scan_resume
 
@@ -3011,9 +3014,7 @@ def test_scout_scan_resume_reruns_failed_scans() -> None:
 
         summary_2 = _read_summary(scan_dir)
         ss_2 = summary_2["scanners"]["flaky_scanner"]
-        # totals accumulate: original n errors + n successful retries
-        assert ss_2["scans"] == 2 * n
-        assert ss_2["errors"] == n
+        assert ss_2["scans"] - ss_2["errors"] == n
         assert ss_2["results"] == n
         assert summary_2["complete"] is True
 
@@ -4307,14 +4308,14 @@ def test_filter_unknown_column_raises() -> None:
 
 
 def test_filter_error_column_regression() -> None:
-    """`error = ''` and `error != ''` (existing behavior) still works."""
+    """Filters on `error` separate successful and errored samples."""
     from inspect_ai._eval.task.scan import _sample_matches_filters
 
     spec = _make_eval_spec()
     success = _make_eval_sample(error=None)
     failed = _make_eval_sample(error="boom")
-    assert _sample_matches_filters(success, ["error = ''"], eval_spec=spec)
-    assert not _sample_matches_filters(failed, ["error = ''"], eval_spec=spec)
+    assert _sample_matches_filters(success, [_NO_ERROR_FILTER], eval_spec=spec)
+    assert not _sample_matches_filters(failed, [_NO_ERROR_FILTER], eval_spec=spec)
     assert _sample_matches_filters(failed, ["error != ''"], eval_spec=spec)
     assert not _sample_matches_filters(success, ["error != ''"], eval_spec=spec)
 
@@ -4354,7 +4355,7 @@ def test_filter_safe_against_malicious_score_name() -> None:
     # evaluate correctly — proves the malicious name doesn't break the
     # CREATE TABLE / INSERT pipeline
     assert _sample_matches_filters(sample, ["epoch = 1"], eval_spec=spec)
-    assert _sample_matches_filters(sample, ["error = ''"], eval_spec=spec)
+    assert _sample_matches_filters(sample, [_NO_ERROR_FILTER], eval_spec=spec)
 
     """Calling without eval_spec leaves eval-level columns NULL but
     sample-level filters (error, score, etc.) still work."""

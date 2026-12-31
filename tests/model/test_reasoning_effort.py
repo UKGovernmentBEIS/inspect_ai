@@ -8,7 +8,8 @@ Covers:
   produce a `budget_tokens` / `thinking_budget` via the fixed-table translation.
 - Clamp tests: Groq/Ollama/SageMaker/SambaNova/Together should map extended
   effort values (`minimal`/`xhigh`/`max`) down to the `low`/`medium`/`high` tier;
-  Perplexity's Agent API takes every effort value as given.
+  Ollama passes `none` through (turns thinking off); Perplexity's Agent API
+  takes every effort value as given.
 - Fireworks is model-conditional (superset schema): `minimal`->`low` on all
   models; `none` is dropped and `xhigh`/`max` clamped to `high` only for gpt-oss and
   MiniMax M2 (which reject them), while other models (deepseek/glm/kimi and MiniMax
@@ -176,7 +177,14 @@ def test_anthropic_reasoning_effort_supported_on_claude_5():
 
 
 def _google_api(model_name: str) -> GoogleGenAIAPI:
-    return GoogleGenAIAPI(model_name=model_name, base_url=None, api_key="test-key")
+    vertex = model_name.startswith("vertex/")
+    return GoogleGenAIAPI(
+        model_name=model_name,
+        base_url=None,
+        api_key="test-key",
+        project="test-project" if vertex else None,
+        location="us-central1" if vertex else None,
+    )
 
 
 @pytest.mark.parametrize(
@@ -222,6 +230,7 @@ def test_google_gemini_2_5_reasoning_tokens_wins_over_effort():
         ("gemini-4-hydrogen", ThinkingLevel.LOW),
         ("gemini-4-neon", ThinkingLevel.LOW),
         ("gemini-helium", ThinkingLevel.MINIMAL),
+        ("gemini-4-helium", ThinkingLevel.MINIMAL),
     ],
 )
 def test_google_gemini_3_minimal_effort(
@@ -332,7 +341,12 @@ def test_google_gemini_3_uses_thinking_level_not_bridge():
     ]
     + [
         (model_name, effort, level)
-        for model_name in ["gemini-4-hydrogen", "gemini-4-neon", "gemini-helium"]
+        for model_name in [
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-helium",
+            "gemini-4-helium",
+        ]
         for effort, level in [
             ("low", ThinkingLevel.LOW),
             ("medium", ThinkingLevel.MEDIUM),
@@ -379,6 +393,11 @@ def test_google_gemini_4_thinking_level(
             "vertex/projects/my-project/locations/us-central1/publishers/google/models/gemini-helium",
             True,
         ),
+        ("gemini-4-helium", True),
+        (
+            "vertex/projects/my-project/locations/us-central1/publishers/google/models/gemini-4-helium",
+            True,
+        ),
         ("gemini-3.8-flash", False),
         ("gemini-3.1-pro-preview", True),
         ("gemini-4-pro", True),
@@ -392,14 +411,7 @@ def test_google_reasoning_effort_none(
 ) -> None:
     """`none` disables thinking except on Pro models, Hydrogen, Neon and Helium, which warn instead."""
     monkeypatch.setattr("inspect_ai._util.logger._warned", [])
-    vertex = model_name.startswith("vertex/")
-    api = GoogleGenAIAPI(
-        model_name=model_name,
-        base_url=None,
-        api_key="test-key",
-        project="test-project" if vertex else None,
-        location="us-central1" if vertex else None,
-    )
+    api = _google_api(model_name)
     with caplog.at_level(logging.WARNING):
         thinking_config = api.chat_thinking_config(
             GenerateConfig(reasoning_effort="none")
@@ -411,6 +423,53 @@ def test_google_reasoning_effort_none(
     else:
         assert thinking_config.thinking_budget == 0
         assert "Thinking cannot be disabled" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "config",
+    [GenerateConfig(reasoning_effort="none"), GenerateConfig(reasoning_tokens=0)],
+)
+@pytest.mark.parametrize(
+    "model_name,expected_budget,expected_level",
+    [
+        ("gemini-3.5-flash-lite", None, ThinkingLevel.MINIMAL),
+        (
+            "vertex/projects/my-project/locations/us-central1/publishers/google/models/gemini-3.5-flash-lite",
+            None,
+            ThinkingLevel.MINIMAL,
+        ),
+        ("gemini-3.5-flash", 0, None),
+        ("gemini-3.1-flash-lite", 0, None),
+        (
+            "vertex/projects/gemini-3.5-flash-lite/locations/us-central1/publishers/google/models/gemini-3.5-flash",
+            0,
+            None,
+        ),
+    ],
+)
+def test_google_disable_thinking_flash(
+    model_name: str,
+    config: GenerateConfig,
+    expected_budget: int | None,
+    expected_level: ThinkingLevel | None,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gemini 3.5 Flash-Lite rejects a zero thinking budget."""
+    monkeypatch.setattr("inspect_ai._util.logger._warned", [])
+    api = _google_api(model_name)
+    with caplog.at_level(logging.WARNING):
+        thinking_config = api.chat_thinking_config(config)
+        api.chat_thinking_config(config)
+    assert thinking_config is not None
+    assert thinking_config.include_thoughts is False
+    assert thinking_config.thinking_budget == expected_budget
+    assert thinking_config.thinking_level == expected_level
+    if expected_level is ThinkingLevel.MINIMAL:
+        assert len(caplog.records) == 1
+        assert "minimal" in caplog.text.lower()
+    else:
+        assert caplog.records == []
 
 
 # -- Groq / Ollama / SageMaker / SambaNova / Together clamping --
@@ -462,12 +521,12 @@ def test_ollama_clamps_extended_effort_values(effort, expected):
     assert params["extra_body"]["reasoning"] == {"effort": expected}
 
 
-def test_ollama_effort_none_omitted():
+def test_ollama_effort_none_sent():
     from inspect_ai.model._providers.ollama import OllamaAPI
 
     api = OllamaAPI(model_name="qwen3:8b")
     params = api.completion_params(GenerateConfig(reasoning_effort="none"), tools=False)
-    assert "extra_body" not in params or "reasoning" not in params.get("extra_body", {})
+    assert params["extra_body"]["reasoning"] == {"effort": "none"}
 
 
 @pytest.mark.parametrize(

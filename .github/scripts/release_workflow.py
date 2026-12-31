@@ -23,7 +23,8 @@
                    branch's current head commit. Safe to repeat: workflows
                    that already ran (or are running) on that commit are
                    skipped, and every workflow is attempted even if an
-                   earlier dispatch fails.
+                   earlier dispatch fails. Does nothing if the branch does
+                   not exist (the release PR merged).
   breaking-changes-heading
                    Renames Release Please's "### ⚠ BREAKING CHANGES"
                    heading to "### Breaking Changes" in the open release PR's
@@ -294,12 +295,28 @@ def dispatch_checks(
 ) -> list[str]:
     """Dispatch workflows with no run on the branch head; return those dispatched.
 
+    Dispatches nothing if the branch does not exist.
+
     Raises:
-        ReleaseError: If any lookup or dispatch failed (after trying all).
+        CalledProcessError: If the branch could not be read.
+        ReleaseError: If any run lookup or dispatch failed (after trying all).
     """
-    sha = run_(
-        ["gh", "api", f"repos/{repo}/branches/{branch}", "--jq", ".commit.sha"]
-    ).strip()
+    try:
+        output = run_(
+            ["gh", "api", f"repos/{repo}/branches/{branch}"]
+            + ["--jq", ".name, .commit.sha"]
+        )
+        # Not split(): a branch name can contain Unicode spaces.
+        name, sha = output.rstrip("\n").split("\n")
+    except subprocess.CalledProcessError as e:
+        # A missing repository is "Not Found (HTTP 404)" and still fails.
+        if "Branch not found (HTTP 404)" not in (e.stderr or ""):
+            raise
+        name = sha = ""
+    # GitHub answers a lookup of a renamed branch with the branch's new name.
+    if name != branch:
+        print(f"No branch {branch}; no checks to dispatch")
+        return []
     dispatched: list[str] = []
     failed: list[str] = []
     for workflow in workflows:

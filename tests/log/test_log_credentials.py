@@ -770,3 +770,65 @@ def test_saved_mcp_config_recognition(
     assert redacted_mcp_server_names({"servers": [config]}) == ["vault"]
     for field, value in (("type", "stdio"), ("name", None), ("url", None)):
         assert redacted_mcp_server_names(config | {field: value}) == []
+
+
+def test_generate_config_for_log_redacts_webhook_config_uris() -> None:
+    from inspect_ai.model._generate_config import generate_config_for_log
+    from inspect_ai.model._model_config import ModelConfig
+
+    raw_uri = (
+        "https://user:HOOK-PASS@hooks.example.invalid/cb?token=HOOK-SECRET&env=prod"
+    )
+    clean_uri = "https://hooks.example.invalid/cb?env=prod"
+    config = GenerateConfig(
+        extra_body={
+            "webhook_config": {"uris": [raw_uri, clean_uri], "events": ["completed"]},
+            "labels": {"run": "1"},
+        }
+    )
+
+    logged = generate_config_for_log(config)
+    assert logged is not config
+    assert logged.extra_body is not None
+    redacted_uris = logged.extra_body["webhook_config"]["uris"]
+    assert "HOOK-PASS" not in redacted_uris[0]
+    assert "HOOK-SECRET" not in redacted_uris[0]
+    assert "env=prod" in redacted_uris[0]
+    assert redacted_uris[1] == clean_uri
+    assert logged.extra_body["webhook_config"]["events"] == ["completed"]
+    assert logged.extra_body["labels"] == {"run": "1"}
+    # Original config stays intact for the outgoing request.
+    assert config.extra_body is not None
+    assert config.extra_body["webhook_config"]["uris"] == [raw_uri, clean_uri]
+
+    # Serializing through GenerateConfigForLog strips the credentials as well.
+    serialized = ModelConfig(
+        model="google/gemini-helium", config=config
+    ).model_dump_json()
+    assert "HOOK-PASS" not in serialized
+    assert "HOOK-SECRET" not in serialized
+
+    # Tuple uris stay tuples; configs without credentials return unchanged.
+    tuple_cfg = GenerateConfig(extra_body={"webhook_config": {"uris": (raw_uri,)}})
+    tuple_logged = generate_config_for_log(tuple_cfg)
+    assert tuple_logged.extra_body is not None
+    assert isinstance(tuple_logged.extra_body["webhook_config"]["uris"], tuple)
+    assert "HOOK-SECRET" not in tuple_logged.extra_body["webhook_config"]["uris"][0]
+
+    clean_cfg = GenerateConfig(extra_body={"webhook_config": {"uris": [clean_uri]}})
+    assert generate_config_for_log(clean_cfg) is clean_cfg
+
+    # Pydantic BaseModel webhook_config (accepted by provider JSON normalization).
+    from pydantic import BaseModel
+
+    class _WebhookConfig(BaseModel):
+        uris: list[str]
+
+    model_webhook = _WebhookConfig(uris=[raw_uri, clean_uri])
+    model_cfg = GenerateConfig(extra_body={"webhook_config": model_webhook})
+    model_serialized = ModelConfig(
+        model="google/gemini-helium", config=model_cfg
+    ).model_dump_json()
+    assert "HOOK-PASS" not in model_serialized
+    assert "HOOK-SECRET" not in model_serialized
+    assert model_webhook.uris == [raw_uri, clean_uri]
