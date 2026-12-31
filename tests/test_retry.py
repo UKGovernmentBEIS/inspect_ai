@@ -1813,6 +1813,43 @@ def test_eval_retry_reruns_invalidated_sample_of_finalized_recovery() -> None:
             buffer.cleanup()
 
 
+def test_eval_retry_stops_when_the_crashed_log_is_refused_for_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A crashed log refused for a member size limit is not retried without it.
+
+    Recovery cannot read the log's flushed samples, so going on would run
+    them again and report success.
+    """
+    from inspect_ai._eval.evalset import _recover_crashed_log
+    from inspect_ai.log import list_eval_logs
+    from inspect_ai.log._recorders.eval import (
+        MAX_SUMMARY_SIZE_ENV,
+        EvalLogMemberTooLarge,
+    )
+
+    with tempfile.TemporaryDirectory() as log_dir:
+        started_log, buffer = _setup_crashed_retry_log(log_dir, flushed_sample_1=True)
+        try:
+            [log_info] = list_eval_logs(log_dir)
+            header = read_eval_log(started_log.location, header_only=True)
+            monkeypatch.setenv(MAX_SUMMARY_SIZE_ENV, "16")
+            before = sorted(os.listdir(log_dir))
+
+            with pytest.raises(EvalLogMemberTooLarge, match=MAX_SUMMARY_SIZE_ENV):
+                eval_retry(
+                    started_log.location, log_dir=log_dir, incomplete_action="error"
+                )
+            # the eval set path stops the same way
+            with pytest.raises(EvalLogMemberTooLarge, match=MAX_SUMMARY_SIZE_ENV):
+                _recover_crashed_log(header, log_info, incomplete_action="error")
+
+            # nothing ran: no retry log and no recovered log
+            assert sorted(os.listdir(log_dir)) == before
+        finally:
+            buffer.cleanup()
+
+
 def test_eval_retry_incomplete_max_inert_under_retry(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

@@ -17,11 +17,18 @@ from inspect_ai.log._file import (
     EvalLogInfo,
     list_eval_logs_async,
     read_eval_log_async,
+    read_written_eval_log_async,
 )
 from inspect_ai.log._log import EvalLog, EvalSample, EvalSampleSummary
 from inspect_ai.log._metric import LogMetrics, resolve_log_metrics
 from inspect_ai.log._recorders.buffer.filestore import SampleBufferFilestore
-from inspect_ai.log._recorders.eval import _sample_filename
+from inspect_ai.log._recorders.eval import (
+    EvalLogMemberTooLarge,
+    _max_header_size,
+    _max_summary_size,
+    _sample_filename,
+    written_reductions,
+)
 
 from ._buffer import (
     BufferRecoveryData,
@@ -280,8 +287,15 @@ async def recover_eval_log_async(
         )
 
     # Step 1: Read the crashed .eval file metadata
+    # (an invalid size limit setting is reported as itself, not as a log
+    # with nothing to recover)
+    _max_header_size()
+    _max_summary_size()
     try:
         crashed = await read_crashed_eval_log(log)
+    except EvalLogMemberTooLarge:
+        # not "nothing to recover": the caller must not go on without it
+        raise
     except ValueError as ex:
         raise RecoveryNotAvailable(f"Log is not recoverable: {log}: {ex}") from ex
 
@@ -435,18 +449,23 @@ async def recover_eval_log_async(
     # re-read so lazy sample data points to the correct location.
     if final_output is not None:
         fs = filesystem(final_output)
-        # Read the recovered log back before it replaces the crashed one: a
-        # log the reader refuses (e.g. for a member size limit) must not
-        # cost the crashed log, which the read below would find out too late.
+        # The reductions are the ones just written, so they are carried over
+        # and not read back (a read applies the summary size limit, and
+        # nothing may fail here once the crashed log is gone). The header is
+        # read back before the crashed log is replaced, since that read can
+        # still refuse it.
+        reductions = written_reductions(recovered_log)
         try:
-            await read_eval_log_async(write_output, header_only=True, format="eval")
+            await read_written_eval_log_async(write_output, header_only=True)
         except Exception:
             with contextlib.suppress(FileNotFoundError):
                 fs.rm(write_output)
             raise
         fs.rm(final_output)
         fs.mv(write_output, final_output)
-        recovered_log = await read_eval_log_async(final_output)
+        recovered_log = await read_written_eval_log_async(final_output)
+        if recovered_log.results is not None:
+            recovered_log.reductions = reductions
 
     # Cleanup buffer DB (only after successful write)
     remove_buffer = cleanup is True or (
@@ -600,6 +619,12 @@ async def _recoverable_eval_logs_async(
             crashed = await read_crashed_eval_log(location)
             flushed = len(crashed.sample_entries)
             total = expected_samples(crashed.eval)
+        except EvalLogMemberTooLarge as ex:
+            # listed, since its buffer is recoverable, but its counts are
+            # unknown rather than zero
+            logger.warning(f"Unable to count the samples of {location}: {ex}")
+            flushed = 0
+            total = 0
         except Exception:
             flushed = 0
             total = 0

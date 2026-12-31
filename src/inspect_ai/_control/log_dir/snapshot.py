@@ -41,6 +41,7 @@ from inspect_ai.log._recorders.eval import (
     START_JSON,
     LogStart,
     _journal_path,
+    _max_header_size,
     _read_all_summaries_async,
     _read_header_member_json,
     _read_journal_summaries,
@@ -534,6 +535,9 @@ async def _plan_from(
         and prior is not None
         and not prior.finished
         and prior.header_crc == start_entry.crc32
+        # (a start member that now declares a size over the limit is read,
+        # and so refused, as an uncached read refuses it)
+        and start_entry.uncompressed_size <= _max_header_size()
     ):
         return replace(prior, central_directory=cd, version=version)
     if header_entry is not None:

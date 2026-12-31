@@ -13,13 +13,15 @@ import tracemalloc
 import zlib
 from collections.abc import Callable
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 import pytest
 
+from inspect_ai import Task, eval
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai._util.compression import DecompressedSizeError
+from inspect_ai.dataset import Sample
 from inspect_ai.log import (
     EvalConfig,
     EvalDataset,
@@ -34,11 +36,12 @@ from inspect_ai.log import (
     read_eval_log_sample_summaries,
     write_eval_log,
 )
+from inspect_ai.log._file import read_eval_log_async, read_written_eval_log
 from inspect_ai.log._recorders.eval import (
     MAX_HEADER_SIZE_ENV,
     MAX_SUMMARY_SIZE_ENV,
+    EvalLogMemberTooLarge,
     EvalRecorder,
-    LazyList,
     LogStart,
     _read_all_summaries,
     _read_summary_member_json,
@@ -46,6 +49,7 @@ from inspect_ai.log._recorders.eval import (
 from inspect_ai.log._recover._read import (
     _read_journal_summaries as read_recovery_summaries,
 )
+from inspect_ai.scorer import match
 
 MIB = 1024 * 1024
 
@@ -428,9 +432,8 @@ def test_writing_a_log_is_not_refused_for_its_own_reductions(
 async def test_finishing_a_log_is_not_refused_for_its_own_reductions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, header_only: bool
 ) -> None:
-    # finishing succeeds whatever the limit. A header-only result holds the
-    # reductions that were written. A full result loads samples and reductions
-    # from the file on first access, which is a read like any other.
+    # the log a writer returns holds the reductions it wrote, whatever the
+    # limit; reading the file is still refused
     monkeypatch.setenv(MAX_SUMMARY_SIZE_ENV, "16")
     source = _log("success", reductions=True)
     recorder = EvalRecorder(str(tmp_path))
@@ -448,9 +451,129 @@ async def test_finishing_a_log_is_not_refused_for_its_own_reductions(
 
     assert log.status == "success"
     assert log.reductions is not None
-    # (under trio a full result is read eagerly from the writer's own file)
-    if isinstance(log.reductions, LazyList):
-        with pytest.raises(ValueError, match=MAX_SUMMARY_SIZE_ENV):
-            len(log.reductions)
-        monkeypatch.delenv(MAX_SUMMARY_SIZE_ENV)
     assert [r.scorer for r in log.reductions] == ["scorer"]
+    if not header_only:
+        assert log.samples == []
+    with pytest.raises(EvalLogMemberTooLarge, match=MAX_SUMMARY_SIZE_ENV):
+        await read_eval_log_async(str(tmp_path / "log.eval"), header_only=True)
+
+
+def test_eval_result_loads_its_samples_and_reductions_whatever_the_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(MAX_SUMMARY_SIZE_ENV, "16")
+
+    [log] = eval(
+        Task(dataset=[Sample(input="q", target="a")], scorer=match()),
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+    )
+
+    assert log.status == "success"
+    assert log.samples is not None and len(log.samples) == 1
+    assert log.reductions is not None and len(log.reductions) == 1
+    # an explicit read of the path keeps the limit: the file there may no
+    # longer be the one this process wrote
+    with pytest.raises(EvalLogMemberTooLarge, match="reductions.json"):
+        read_eval_log(log.location)
+
+
+def test_reading_a_written_log_back_does_not_read_its_reductions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the reader behind the lazy lists skips the member; it does not read it
+    # without a limit, so it is no way around the limit for another log
+    log_file = _write_log(tmp_path / "big.eval", "reductions.json", 8)
+    with ZipFile(log_file, "a") as zip:
+        zip.writestr(
+            "header.json",
+            _log("success", reductions=True).model_dump_json(exclude={"reductions"}),
+        )
+    monkeypatch.setenv(MAX_SUMMARY_SIZE_ENV, str(MIB))
+
+    tracemalloc.start()
+    try:
+        log = read_written_eval_log(str(log_file))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert log.reductions is None
+    assert peak < 4 * MIB
+
+
+@pytest.mark.parametrize("env", [MAX_SUMMARY_SIZE_ENV, MAX_HEADER_SIZE_ENV])
+def test_refusal_is_a_distinct_error_type(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env: str
+) -> None:
+    member = "reductions.json" if env == MAX_SUMMARY_SIZE_ENV else "header.json"
+    monkeypatch.setenv(env, str(MIB))
+    log_file = _write_understated_member(tmp_path / "bomb.eval", member)
+
+    with pytest.raises(EvalLogMemberTooLarge, match=env) as ex:
+        read_eval_log(str(log_file), header_only=True)
+    assert isinstance(ex.value, ValueError)
+
+
+@pytest.mark.parametrize("member", ["reductions.json", "header.json"])
+def test_member_whose_local_header_names_another_file_is_refused(
+    tmp_path: Path, member: str
+) -> None:
+    # as ZipFile.open() refuses it: the directory's name for a member must be
+    # the name in the member's own header
+    log_file = tmp_path / "renamed.eval"
+    with ZipFile(log_file, "w") as zip:
+        zip.writestr("_journal/start.json", _START_JSON)
+        zip.writestr(member, b"[]" if member == "reductions.json" else b"{}")
+    raw = bytearray(log_file.read_bytes())
+    with ZipFile(log_file) as zip:
+        offset = zip.getinfo(member).header_offset + 30
+    other = member.replace("json", "jsox").encode()
+    raw[offset : offset + len(other)] = other
+    log_file.write_bytes(bytes(raw))
+
+    with open(log_file, "rb") as f, pytest.raises(BadZipFile, match="differ"):
+        read_eval_log(f, header_only=True)
+
+
+def _central_header_offset(raw: bytes | bytearray, member: str) -> int:
+    return raw.rindex(b"PK\x01\x02", 0, raw.rindex(member.encode()))
+
+
+@pytest.mark.parametrize(
+    "flag,error", [(0x1, RuntimeError), (0x20, NotImplementedError)]
+)
+def test_encrypted_or_patched_member_is_refused(
+    tmp_path: Path, flag: int, error: type[Exception]
+) -> None:
+    # as ZipFile.open() refuses them
+    log_file = _write_log(tmp_path / "flagged.eval", "reductions.json", 0)
+    raw = bytearray(log_file.read_bytes())
+    central = _central_header_offset(raw, "reductions.json")
+    (flags,) = struct.unpack_from("<H", raw, central + 8)
+    struct.pack_into("<H", raw, central + 8, flags | flag)
+    log_file.write_bytes(bytes(raw))
+
+    with open(log_file, "rb") as f, pytest.raises(error):
+        read_eval_log(f, header_only=True)
+
+
+@pytest.mark.skipif(
+    not hasattr(ZipInfo, "_end_offset"),
+    reason="this Python's zipfile does not record where the next member starts",
+)
+def test_member_that_overlaps_the_next_one_is_refused(tmp_path: Path) -> None:
+    log_file = tmp_path / "overlap.eval"
+    with ZipFile(log_file, "w", compression=ZIP_STORED) as zip:
+        zip.writestr("_journal/start.json", _START_JSON)
+        zip.writestr("reductions.json", b"[" + b" " * 256 + b"]")
+        zip.writestr("zz.json", b"{}")
+    raw = bytearray(log_file.read_bytes())
+    with ZipFile(log_file) as zip:
+        inside = zip.getinfo("reductions.json").header_offset + 64
+    # the directory now says the next member starts inside reductions.json
+    struct.pack_into("<L", raw, _central_header_offset(raw, "zz.json") + 42, inside)
+    log_file.write_bytes(bytes(raw))
+
+    with open(log_file, "rb") as f, pytest.raises(BadZipFile, match="Overlapped"):
+        read_eval_log(f, header_only=True)

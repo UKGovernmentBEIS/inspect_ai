@@ -412,7 +412,15 @@ class EvalRecorder(FileRecorder):
         location: str,
         header_only: bool = False,
         exclude_fields: set[str] | None = None,
+        *,
+        read_reductions: bool = True,
     ) -> EvalLog:
+        """Read a log.
+
+        `read_reductions=False` leaves `reductions.json` unread (the log's
+        `reductions` are then `None`). It is for a writer that already holds
+        the reductions it wrote and reads the rest of its log back.
+        """
         async with AsyncFilesystem() as async_fs:
             # if the log is not stored in the local filesystem then download it
             # first, and then read it from a temp file (eliminates the possiblity
@@ -443,7 +451,12 @@ class EvalRecorder(FileRecorder):
                 reader = AsyncZipReader(async_fs, read_location)
                 cd = await reader.entries()
                 log = await _read_log(
-                    reader, cd.entries, location, header_only, exclude_fields
+                    reader,
+                    cd.entries,
+                    location,
+                    header_only,
+                    exclude_fields,
+                    read_reductions=read_reductions,
                 )
 
                 if etag is not None:
@@ -1662,14 +1675,14 @@ class ZipLogFile:
                 if not header_only:
                     # Attach lazy lists that load samples/reductions on first access.
                     # The lazy load inspects zip contents and only populates what exists.
-                    lazy_data = _LazyLogData(self._file)
+                    lazy_data = _LazyLogData(self._file, eval_log.reductions or [])
                     samples_lazy: LazyList[EvalSample] = LazyList(lazy_data)
                     lazy_data.samples_list = samples_lazy
                     eval_log.samples = samples_lazy  # type: ignore[assignment]
 
                     # Only attach lazy reductions if reductions were actually
-                    # written. A lazy load reads the log from its location, as
-                    # any reader does, so it applies the member size limits.
+                    # written. They fill from the ones read above, not from
+                    # the file: see _LazyLogData.
                     has_reductions = (
                         self._zip is not None
                         and REDUCTIONS_JSON in self._zip.namelist()
@@ -2075,12 +2088,14 @@ async def _read_log(
     location: str,
     header_only: bool = False,
     exclude_fields: set[str] | None = None,
+    *,
+    read_reductions: bool = True,
 ) -> EvalLog:
     entry_names = {e.filename for e in entries}
 
     eval_log = await _read_header_async(reader, entry_names, location)
 
-    if REDUCTIONS_JSON in entry_names:
+    if read_reductions and REDUCTIONS_JSON in entry_names:
         data = await _read_summary_member_json(reader, REDUCTIONS_JSON)
         reductions = [
             EvalSampleReductions.model_validate(
@@ -2228,15 +2243,25 @@ def _max_summary_size() -> int:
     return _max_member_size(MAX_SUMMARY_SIZE_ENV, DEFAULT_MAX_SUMMARY_SIZE)
 
 
-def _header_too_large_error(member: str, max_size: int) -> ValueError:
-    return ValueError(
+class EvalLogMemberTooLarge(ValueError):
+    """A log member is over its decompressed size limit, so the log was not read.
+
+    A distinct type so that code which treats other read failures as "nothing
+    here" (automatic recovery before a retry, say) can let this one through:
+    acting as if a refused log were absent or empty would be a silent change
+    of result.
+    """
+
+
+def _header_too_large_error(member: str, max_size: int) -> EvalLogMemberTooLarge:
+    return EvalLogMemberTooLarge(
         f"'{member}' in this log is larger than the {max_size:,} byte limit for "
         f"log headers, so the log was not read. If you trust this log, raise "
         f"the limit with the {MAX_HEADER_SIZE_ENV} environment variable (in bytes)."
     )
 
 
-def _summary_too_large_error(member: str, max_size: int) -> ValueError:
+def _summary_too_large_error(member: str, max_size: int) -> EvalLogMemberTooLarge:
     """The error for a member over the summary limit.
 
     Callers raise it after leaving the `except` block that caught the
@@ -2244,7 +2269,7 @@ def _summary_too_large_error(member: str, max_size: int) -> ValueError:
     as its context, and with it the traceback frames that hold the data
     decompressed so far (up to the limit) for as long as the error is kept.
     """
-    return ValueError(
+    return EvalLogMemberTooLarge(
         f"'{member}' in this log is larger than the {max_size:,} byte limit for "
         f"log summaries and reductions, so the log was not read. If you trust "
         f"this log, raise the limit with the {MAX_SUMMARY_SIZE_ENV} environment "
@@ -2561,10 +2586,21 @@ U = TypeVar("U")
 
 
 class _LazyLogData:
-    """Shared state for coordinated lazy loading of samples and reductions."""
+    """Shared state for coordinated lazy loading of samples and reductions.
 
-    def __init__(self, location: str) -> None:
+    Samples are read from the log at `location` on first access. Reductions
+    are not: the writer read them back from its own file when it closed, and
+    they are kept here, so a log that was written successfully never fails on
+    its own reductions. The read of the samples therefore leaves the
+    reductions member unread. It is otherwise a read like any other (the file
+    at `location` may have been replaced since), with the header size limit.
+    """
+
+    def __init__(
+        self, location: str, reductions: list[EvalSampleReductions] | None = None
+    ) -> None:
         self.location = location
+        self.reductions = reductions or []
         self.loaded = False
         self.samples_list: LazyList[EvalSample] | None = None
         self.reductions_list: LazyList[EvalSampleReductions] | None = None
@@ -2572,9 +2608,9 @@ class _LazyLogData:
     def load(self) -> None:
         if self.loaded:
             return
-        from .._file import read_eval_log
+        from .._file import read_written_eval_log
 
-        log = read_eval_log(self.location, header_only=False)
+        log = read_written_eval_log(self.location)
         # The synchronous reader can re-enter asyncio. Another access may
         # have loaded (and edited) these lists while this read was pending.
         if self.loaded:
@@ -2582,8 +2618,18 @@ class _LazyLogData:
         if self.samples_list is not None:
             list.extend(self.samples_list, log.samples or [])
         if self.reductions_list is not None:
-            list.extend(self.reductions_list, log.reductions or [])
+            list.extend(self.reductions_list, self.reductions)
         self.loaded = True
+
+
+def written_reductions(log: EvalLog) -> list[EvalSampleReductions] | None:
+    """The reductions of a log returned by its writer, without reading its file."""
+    reductions = log.reductions
+    if isinstance(reductions, LazyList):
+        lazy_data = reductions._lazy_data
+        if lazy_data is not None and not lazy_data.loaded:
+            return list(lazy_data.reductions)
+    return None if reductions is None else list(reductions)
 
 
 class LazyList(list[T], Generic[T]):

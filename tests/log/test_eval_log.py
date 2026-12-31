@@ -60,6 +60,7 @@ from inspect_ai.log._file import (
     read_eval_log_sample,
     read_eval_log_sample_summaries_async,
     read_eval_log_samples,
+    read_written_eval_log_async,
     write_eval_log,
     write_eval_log_async,
 )
@@ -1494,7 +1495,7 @@ async def test_lazy_list_mutation_during_first_read(
         if not read_started.is_set():
             read_started.set()
             await append_finished.wait()
-        return await read_eval_log_async(*args, **kwargs)
+        return await read_written_eval_log_async(*args, **kwargs)
 
     async def read_length() -> None:
         len(lazy)
@@ -1506,8 +1507,10 @@ async def test_lazy_list_mutation_during_first_read(
         finally:
             append_finished.set()
 
+    # the lazy lists read their log back with this reader
     with patch(
-        "inspect_ai.log._file.read_eval_log_async", read_with_overlapping_append
+        "inspect_ai.log._file.read_written_eval_log_async",
+        read_with_overlapping_append,
     ):
         await tg_collect([read_length, append_sample])
 

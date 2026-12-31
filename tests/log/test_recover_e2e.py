@@ -28,9 +28,11 @@ from inspect_ai.log._log import (
     EvalConfig,
     EvalDataset,
     EvalLog,
+    EvalMetricDefinition,
     EvalPlan,
     EvalSample,
     EvalSampleSummary,
+    EvalScorer,
     EvalSpec,
 )
 from inspect_ai.log._recorders.buffer.database import (
@@ -477,11 +479,10 @@ async def test_e2e_recovery_overwrite() -> None:
                 buffer.cleanup()
 
 
-async def test_e2e_recovery_overwrite_keeps_the_crashed_log_when_the_recovered_log_is_refused(
-    monkeypatch: pytest.MonkeyPatch,
+def _lower_limit_once_written(
+    monkeypatch: pytest.MonkeyPatch, env: str, value: str
 ) -> None:
-    """A recovered log the reader refuses does not replace the crashed log."""
-    from inspect_ai.log._recorders.eval import MAX_HEADER_SIZE_ENV
+    """Set a member size limit as soon as recovery has written its log."""
     from inspect_ai.log._recover import _api
     from inspect_ai.log._recover._write import (
         write_recovered_eval_log as original_write,
@@ -489,42 +490,123 @@ async def test_e2e_recovery_overwrite_keeps_the_crashed_log_when_the_recovered_l
 
     async def write_then_lower_limit(*args: Any, **kwargs: Any) -> EvalLog:
         log = await original_write(*args, **kwargs)
-        monkeypatch.setenv(MAX_HEADER_SIZE_ENV, "1")
+        monkeypatch.setenv(env, value)
         return log
 
     monkeypatch.setattr(_api, "write_recovered_eval_log", write_then_lower_limit)
 
+
+async def _crashed_scored_log(eval_path: str, db_dir: str) -> SampleBufferDatabase:
+    """A crashed log with one flushed, scored sample and one in its buffer."""
+    eval_spec = _make_eval_spec(num_samples=2)
+    eval_spec.config.epochs = 1
+    eval_spec.scorers = [
+        EvalScorer(
+            name="match",
+            metrics=[EvalMetricDefinition(name="inspect_ai/accuracy")],
+            score_name="accuracy",
+        )
+    ]
+    zip_log = ZipLogFile(eval_path)
+    await zip_log.init(log_start=None, summary_counter=0, summaries=[])
+    await zip_log.start(
+        LogStart(version=LOG_SCHEMA_VERSION, eval=eval_spec, plan=EvalPlan())
+    )
+    await zip_log.buffer_sample(_make_realistic_sample(1, epoch=1))
+    await zip_log.write_buffered_samples()
+    await zip_log.flush()
+
+    buffer = SampleBufferDatabase(eval_path, create=True, db_dir=Path(db_dir))
+    now = datetime.now(timezone.utc).isoformat()
+    buffer.start_sample(
+        EvalSampleSummary(id=2, epoch=1, input="Q2", target="4", started_at=now)
+    )
+    buffer.complete_sample(
+        EvalSampleSummary(
+            id=2,
+            epoch=1,
+            input="Q2",
+            target="4",
+            scores={"accuracy": Score(value="C", answer="4")},
+            started_at=now,
+            completed_at=now,
+        ),
+        sample_metadata=None,
+    )
+    _simulate_crashed_buffer(buffer)
+    return buffer
+
+
+async def test_e2e_recovery_overwrite_is_not_refused_for_its_own_reductions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Overwrite recovery finishes whatever the summary limit is by then.
+
+    The reductions are the ones recovery computed, so they are returned and
+    the buffer is cleaned up; reading the recovered log is still refused.
+    """
+    from zipfile import ZipFile
+
+    from inspect_ai.log._recorders.eval import (
+        MAX_SUMMARY_SIZE_ENV,
+        EvalLogMemberTooLarge,
+    )
+
+    _lower_limit_once_written(monkeypatch, MAX_SUMMARY_SIZE_ENV, "16")
+
+    async with AsyncFilesystem():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            eval_path = os.path.join(temp_dir, "scored.eval")
+            buffer = await _crashed_scored_log(
+                eval_path, os.path.join(temp_dir, "bufferdb")
+            )
+            try:
+                log = await recover_eval_log_async(
+                    eval_path,
+                    overwrite=True,
+                    cleanup=True,
+                    _db_dir=os.path.join(temp_dir, "bufferdb"),
+                )
+
+                assert log.location == eval_path
+                assert log.samples is not None and len(log.samples) == 2
+                assert log.results is not None
+                assert log.reductions is not None and len(log.reductions) == 1
+                assert len(log.reductions[0].samples) == 2
+
+                # the destination is the recovered log, and nothing is left over
+                with ZipFile(eval_path) as zip:
+                    assert zip.getinfo("reductions.json").file_size > 16
+                assert not os.path.exists(eval_path.replace(".eval", "-recovered.eval"))
+                assert not buffer.db_path.exists()
+                with pytest.raises(EvalLogMemberTooLarge):
+                    await read_eval_log_async(eval_path, header_only=True)
+                monkeypatch.delenv(MAX_SUMMARY_SIZE_ENV)
+                written = await read_eval_log_async(eval_path, header_only=True)
+                assert written.reductions == log.reductions
+            finally:
+                buffer.cleanup()
+
+
+async def test_e2e_recovery_overwrite_keeps_the_crashed_log_when_the_recovered_log_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A recovered log whose header the reader refuses does not replace the crashed log."""
+    from inspect_ai.log._recorders.eval import (
+        MAX_HEADER_SIZE_ENV,
+        EvalLogMemberTooLarge,
+    )
+
+    _lower_limit_once_written(monkeypatch, MAX_HEADER_SIZE_ENV, "1")
+
     async with AsyncFilesystem():
         with tempfile.TemporaryDirectory() as temp_dir:
             eval_path = os.path.join(temp_dir, "refused.eval")
-            log_start = LogStart(
-                version=LOG_SCHEMA_VERSION,
-                eval=_make_eval_spec(num_samples=2),
-                plan=EvalPlan(),
-            )
-            zip_log = ZipLogFile(eval_path)
-            await zip_log.init(log_start=None, summary_counter=0, summaries=[])
-            await zip_log.start(log_start)
-            await zip_log.buffer_sample(_make_realistic_sample(1, epoch=1))
-            await zip_log.write_buffered_samples()
-            await zip_log.flush()
-            crashed_bytes = Path(eval_path).read_bytes()
-
             db_dir = os.path.join(temp_dir, "bufferdb")
-            buffer = SampleBufferDatabase(eval_path, create=True, db_dir=Path(db_dir))
+            buffer = await _crashed_scored_log(eval_path, db_dir)
+            crashed_bytes = Path(eval_path).read_bytes()
             try:
-                buffer.start_sample(
-                    EvalSampleSummary(
-                        id=2,
-                        epoch=1,
-                        input="Q2",
-                        target="4",
-                        started_at=datetime.now(timezone.utc).isoformat(),
-                    )
-                )
-                _simulate_crashed_buffer(buffer)
-
-                with pytest.raises(ValueError, match=MAX_HEADER_SIZE_ENV):
+                with pytest.raises(EvalLogMemberTooLarge, match=MAX_HEADER_SIZE_ENV):
                     await recover_eval_log_async(
                         eval_path, overwrite=True, cleanup=True, _db_dir=db_dir
                     )
@@ -534,6 +616,38 @@ async def test_e2e_recovery_overwrite_keeps_the_crashed_log_when_the_recovered_l
                 assert Path(eval_path).read_bytes() == crashed_bytes
                 assert buffer.db_path.exists()
                 assert not os.path.exists(eval_path.replace(".eval", "-recovered.eval"))
+            finally:
+                buffer.cleanup()
+
+
+async def test_recovery_reports_a_crashed_log_refused_for_size_as_such(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A size refusal is not reported as "nothing to recover"."""
+    from inspect_ai.log._recorders.eval import (
+        MAX_SUMMARY_SIZE_ENV,
+        EvalLogMemberTooLarge,
+    )
+
+    async with AsyncFilesystem():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            eval_path = os.path.join(temp_dir, "refused.eval")
+            db_dir = os.path.join(temp_dir, "bufferdb")
+            buffer = await _crashed_scored_log(eval_path, db_dir)
+            crashed_bytes = Path(eval_path).read_bytes()
+            try:
+                monkeypatch.setenv(MAX_SUMMARY_SIZE_ENV, "16")
+                with pytest.raises(EvalLogMemberTooLarge, match=MAX_SUMMARY_SIZE_ENV):
+                    await recover_eval_log_async(eval_path, _db_dir=db_dir)
+
+                assert Path(eval_path).read_bytes() == crashed_bytes
+                assert os.listdir(temp_dir).count("refused-recovered.eval") == 0
+                assert buffer.db_path.exists()
+
+                # nor is an invalid setting
+                monkeypatch.setenv(MAX_SUMMARY_SIZE_ENV, "0")
+                with pytest.raises(ValueError, match="must be a positive"):
+                    await recover_eval_log_async(eval_path, _db_dir=db_dir)
             finally:
                 buffer.cleanup()
 
