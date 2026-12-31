@@ -250,6 +250,12 @@
   author: "[Platinum](https://www.platinum.dev)"
   categories: ["Sandboxes"]
 
+- name: "[ChronoVM Sandbox](https://chronovm.com/docs/inspect-ai)"
+  description: |
+    Runs each Inspect sample in its own ChronoVM bare-metal Linux KVM microVM with configurable CPU, memory, and template options. Install `chronovm`.
+  author: "[ChronoVM](https://chronovm.com)"
+  categories: ["Sandboxes"]
+
 - name: "[Policy Sandbox](https://github.com/Dedulus/inspect-policy-sandbox)"
   description: |
     Sandbox wrapper that allows fine grained control
