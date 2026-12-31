@@ -254,9 +254,9 @@ def test_sample_source_cancelled_before_completion_log_keeps_total_samples(
     # one SIGINT only: a second one is a hard interrupt that can stop the
     # cancelled log's write
     def send_sigint() -> None:
-        both_parked.wait(60)
-        time.sleep(0.5)
-        os.kill(os.getpid(), signal.SIGINT)
+        if both_parked.wait(60):
+            time.sleep(0.5)
+            os.kill(os.getpid(), signal.SIGINT)
 
     sigint_thread = threading.Thread(target=send_sigint, daemon=True)
     sigint_thread.start()

@@ -724,14 +724,15 @@ def test_external_interrupt_with_pending_resolution_logs_cancelled(
         # head start races eval startup, and on a slow runner the SIGINT can
         # land before the log exists (so nothing is written). The timeout is
         # a hang guard for a solver that never runs — the test then fails on
-        # its assertions rather than stalling.
-        resolution_pending.wait(60)
-        # let the solver park in its sleep first so the interrupt lands in
-        # the idle event loop, as a real ctrl+c during a stall would
-        time.sleep(0.5)
-        # one SIGINT only: a second one is a hard interrupt that can stop the
-        # cancelled log's write
-        os.kill(os.getpid(), signal.SIGINT)
+        # its assertions rather than stalling, and no SIGINT is sent into a
+        # later test.
+        if resolution_pending.wait(60):
+            # let the solver park in its sleep first so the interrupt lands in
+            # the idle event loop, as a real ctrl+c during a stall would
+            time.sleep(0.5)
+            # one SIGINT only: a second one is a hard interrupt that can stop
+            # the cancelled log's write
+            os.kill(os.getpid(), signal.SIGINT)
 
     sigint_thread = threading.Thread(target=send_sigint, daemon=True)
     sigint_thread.start()
