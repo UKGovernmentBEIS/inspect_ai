@@ -736,9 +736,8 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         Of OpenAI's hosted tools, only web search has been verified through
         the proxy. The others (code interpreter, computer use, remote MCP,
         tool search) are sent as function tools, as on Chat Completions.
-        `computer()` is always marked as sent verbatim: the Responses code
-        requires `store=True` for any `computer()` tool, even one sent as a
-        function tool (for models without native computer use).
+        `computer()` is marked as sent verbatim for every model, also one
+        without native computer use, where it is a function tool already.
         """
         options = tool.options or {}
         if (
