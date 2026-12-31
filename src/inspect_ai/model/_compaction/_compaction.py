@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from logging import getLogger
 from typing import Any, NamedTuple, Sequence
 
@@ -7,6 +8,7 @@ import anyio
 from pydantic import BaseModel, Field
 
 from inspect_ai._util.error import exception_message
+from inspect_ai._util.logger import warn_once
 from inspect_ai.tool import Tool, ToolDef, ToolInfo, ToolSource
 from inspect_ai.util._checkpoint import Checkpointer
 from inspect_ai.util._checkpoint.checkpointer_noop import _NoopCheckpointer
@@ -134,13 +136,6 @@ def compaction(
     tool_tokens: int | None = None
     prefix_tokens: int | None = None
 
-    # thresholds are resolved on first use rather than here: a fractional
-    # threshold depends on the model's context window, and providers that read
-    # it from the server (e.g. vllm) only register it during their first
-    # generate(), which happens after the agent creates this handler.
-    threshold: int | None = None
-    memory_warning_threshold: int = 0
-
     async def record_output_fn(input: list[ChatMessage], output: ModelOutput) -> None:
         """Record output from generate call to calibrate token baseline."""
         input_tokens = output_input_context_tokens(output)
@@ -162,13 +157,20 @@ def compaction(
 
         # derived caches we lazily resolve (not part of checkpointed state)
         nonlocal tool_tokens, tools_info, prefix_tokens
-        nonlocal threshold, memory_warning_threshold
 
         async with _lock:
-            # one time resolution of the threshold (see declaration above)
-            if threshold is None:
-                threshold = _resolve_threshold(target_model, strategy.threshold)
-                memory_warning_threshold = int(0.9 * threshold)
+            # The first compact_input precedes generate(). Recompute a fractional
+            # threshold if a later probe succeeds or the server restarts.
+            if (
+                isinstance(strategy.threshold, float)
+                and strategy.threshold <= 1
+                and "INSPECT_DISABLE_MODEL_API" not in os.environ
+            ):
+                config = target_model._resolve_config(None)
+                target_model._refuse_redacted_credentials(config)
+                await target_model.api._prepare_context_window()
+            threshold = _resolve_threshold(target_model, strategy.threshold)
+            memory_warning_threshold = int(0.9 * threshold)
 
             # one time resolution of tool_tokens and prefix_tokens
             # (must be done here b/c calls are async)
@@ -510,8 +512,9 @@ def _resolve_threshold(model: Model, threshold: int | float) -> int:
         # Look up the model's input token capacity
         context_window = get_model_input_tokens(model)
         if context_window is None:
-            logger.warning(
-                f"Unable to determine context window for {model} (falling back to default of {DEFAULT_CONTEXT_WINDOW})"
+            warn_once(
+                logger,
+                f"Unable to determine context window for {model} (falling back to default of {DEFAULT_CONTEXT_WINDOW})",
             )
             context_window = DEFAULT_CONTEXT_WINDOW
 
