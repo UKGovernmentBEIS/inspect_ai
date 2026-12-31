@@ -1,9 +1,8 @@
 """Conversion functions for Google GenAI models."""
 
-import base64
 import json
-from logging import getLogger
-from typing import TYPE_CHECKING, Any, Literal, Sequence, Union
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Sequence, Union
 
 from pydantic_core import to_jsonable_python
 from shortuuid import uuid
@@ -11,15 +10,7 @@ from shortuuid import uuid
 from inspect_ai._util.content import (
     Content as InspectContent,
 )
-from inspect_ai._util.content import (
-    ContentAudio,
-    ContentDocument,
-    ContentImage,
-    ContentReasoning,
-    ContentText,
-    ContentVideo,
-)
-from inspect_ai._util.images import as_data_uri
+from inspect_ai._util.content import ContentReasoning, ContentToolUse
 from inspect_ai.model._chat_message import (
     ChatMessage,
     ChatMessageAssistant,
@@ -27,14 +18,23 @@ from inspect_ai.model._chat_message import (
     ChatMessageTool,
     ChatMessageUser,
 )
+from inspect_ai.model._google_parts import (
+    FileMediaPart,
+    InlineMediaPart,
+    InspectParts,
+    TextPart,
+    google_part,
+    join_streamed_turns,
+    mark_turn_gemini_only,
+    parts_to_inspect_content,
+)
 from inspect_ai.model._model_output import ModelOutput
+from inspect_ai.model._providers._google_reasoning import gemini_anchor_call_id
 from inspect_ai.model._providers.providers import validate_google_client
-from inspect_ai.tool import ToolCall, ToolCallError
+from inspect_ai.tool import ToolCallError
 
 if TYPE_CHECKING:
     from google.genai.types import Content, ContentDict, GenerateContentResponse, Part
-
-logger = getLogger(__name__)
 
 
 async def messages_from_google(
@@ -63,11 +63,12 @@ async def messages_from_google(
         messages.append(ChatMessageSystem(content=system_instruction))
 
     # Convert each Content to ChatMessage (may produce multiple messages per Content)
-    for content in contents:
-        # Convert dict to Content if needed
-        if isinstance(content, dict):
-            content = Content.model_validate(content)
-
+    for content in join_streamed_turns(
+        [
+            Content.model_validate(content) if isinstance(content, dict) else content
+            for content in contents
+        ]
+    ):
         message_list = await chat_message_from_google_content(content, model)
         messages.extend(message_list)  # Flatten: extend instead of append
 
@@ -132,8 +133,7 @@ async def chat_message_from_google_content(
     """
     if content.role == "model":
         # Assistant message
-        message_content = await content_from_google_parts(content.parts or [])
-        tool_calls = await tool_calls_from_google_parts(content.parts or [])
+        message_content, tool_calls = _model_turn(content.parts or [])
 
         return [
             ChatMessageAssistant(
@@ -161,9 +161,17 @@ async def chat_message_from_google_content(
                 # Add tool message
                 messages.append(await tool_message_from_parts([part]))
             else:
-                # Accumulate non-function-response content
-                part_content = await content_from_google_parts([part])
-                pending_content.extend(part_content)
+                # Accumulate the content a user message can have. A part that the
+                # user sends back from the model can have a signature or be a thought
+                read = google_part(part)
+                if isinstance(read, TextPart) and read.thought:
+                    continue
+                if isinstance(read, TextPart | InlineMediaPart):
+                    read = replace(read, thought_signature=None, thought=False)
+                if isinstance(read, TextPart | InlineMediaPart | FileMediaPart):
+                    pending_content.extend(
+                        parts_to_inspect_content([read], allow_file_data=True).content
+                    )
 
         # Flush remaining content as user message
         if pending_content:
@@ -174,184 +182,31 @@ async def chat_message_from_google_content(
         raise ValueError(f"Unknown role in Google Content: {content.role}")
 
 
-async def content_from_google_parts(
-    parts: "list[Part]",
-) -> list[InspectContent]:
-    """Convert Google Parts to Inspect Content list.
+def _model_turn(parts: "list[Part]") -> InspectParts:
+    """A model turn's content and tool calls.
 
-    Args:
-        parts: List of Google Part objects.
-
-    Returns:
-        List of Inspect Content objects.
+    Its calls keep their reasoning anchors only where they matter to replay:
+    in a turn with a signature or a server tool call. A call without a name is
+    skipped.
     """
-    content: list[InspectContent] = []
-    working_reasoning_block: ContentReasoning | None = None
-
-    for part in parts:
-        # Skip function_call and function_response (handled separately)
-        if part.function_call is not None or part.function_response is not None:
-            continue
-
-        # Handle text content
-        if part.text is not None:
-            if part.thought:
-                # Unencrypted reasoning block
-                working_reasoning_block = ContentReasoning(
-                    reasoning=part.text,
-                    redacted=False,
-                )
-                content.append(working_reasoning_block)
-            elif part.thought_signature is not None:
-                # Text with encrypted signature
-                if working_reasoning_block is not None:
-                    # Attach signature to previous reasoning block
-                    working_reasoning_block.summary = working_reasoning_block.reasoning
-                    working_reasoning_block.reasoning = base64.b64encode(
-                        part.thought_signature
-                    ).decode()
-                    working_reasoning_block.redacted = True
-                    working_reasoning_block = None
-                else:
-                    # Standalone encrypted reasoning
-                    content.append(
-                        ContentReasoning(
-                            reasoning=base64.b64encode(part.thought_signature).decode(),
-                            redacted=True,
-                        )
-                    )
-                # Add the text content
-                content.append(ContentText(text=part.text))
-            else:
-                # Regular text
-                content.append(ContentText(text=part.text))
-                working_reasoning_block = None
-
-        # Handle thought_signature without text
-        elif part.thought_signature is not None:
-            if working_reasoning_block is not None:
-                # Attach to previous reasoning block
-                working_reasoning_block.summary = working_reasoning_block.reasoning
-                working_reasoning_block.reasoning = base64.b64encode(
-                    part.thought_signature
-                ).decode()
-                working_reasoning_block.redacted = True
-                working_reasoning_block = None
-            else:
-                # Standalone encrypted reasoning
-                content.append(
-                    ContentReasoning(
-                        reasoning=base64.b64encode(part.thought_signature).decode(),
-                        redacted=True,
-                    )
-                )
-
-        # Handle inline data (images and audio)
-        elif part.inline_data and part.inline_data.data:
-            inline_mime_type = part.inline_data.mime_type or ""
-            if inline_mime_type.startswith("image/"):
-                content.append(
-                    ContentImage(
-                        image=as_data_uri(
-                            inline_mime_type,
-                            base64.b64encode(part.inline_data.data).decode(),
-                        )
-                    )
-                )
-                working_reasoning_block = None
-            elif inline_mime_type.startswith("audio/"):
-                # Mirror the streaming converter in _providers/google.py, which
-                # only has a format to represent wav and mp3 inline audio.
-                inline_audio_format: Literal["mp3", "wav"] | None = None
-                if "wav" in inline_mime_type:
-                    inline_audio_format = "wav"
-                elif "mp3" in inline_mime_type or "mpeg" in inline_mime_type:
-                    inline_audio_format = "mp3"
-                if inline_audio_format is None:
-                    logger.warning(
-                        f"Unsupported audio MIME type '{inline_mime_type}', "
-                        f"skipping audio content."
-                    )
-                else:
-                    content.append(
-                        ContentAudio(
-                            audio=as_data_uri(
-                                inline_mime_type,
-                                base64.b64encode(part.inline_data.data).decode(),
-                            ),
-                            format=inline_audio_format,
-                        )
-                    )
-                    working_reasoning_block = None
-            elif inline_mime_type:
-                logger.warning(
-                    f"Unsupported inline_data MIME type '{inline_mime_type}', "
-                    f"skipping inline content."
-                )
-            else:
-                # Bytes without a MIME type stay skipped rather than being
-                # assumed to be PNG.
-                logger.warning(
-                    "inline_data without a MIME type, skipping inline content."
-                )
-
-        # Handle file data (audio, video, documents)
-        elif part.file_data is not None:
-            mime_type = part.file_data.mime_type
-            uri = part.file_data.file_uri
-
-            if uri:
-                if mime_type and "audio" in mime_type:
-                    # Extract format from mime type (e.g., "audio/mp3" -> "mp3")
-                    audio_format: Literal["mp3", "wav"] = "mp3"  # default
-                    if "wav" in mime_type:
-                        audio_format = "wav"
-                    content.append(ContentAudio(audio=uri, format=audio_format))
-                elif mime_type and "video" in mime_type:
-                    # Extract format from mime type (e.g., "video/mp4" -> "mp4")
-                    video_format: Literal["mp4", "mpeg", "mov"] = "mp4"  # default
-                    if "mpeg" in mime_type:
-                        video_format = "mpeg"
-                    elif "mov" in mime_type or "quicktime" in mime_type:
-                        video_format = "mov"
-                    content.append(ContentVideo(video=uri, format=video_format))
-                else:
-                    # Assume document
-                    content.append(
-                        ContentDocument(
-                            document=uri,
-                            mime_type=mime_type or "application/octet-stream",
-                        )
-                    )
-
-            working_reasoning_block = None
-
-    return content
-
-
-async def tool_calls_from_google_parts(parts: "list[Part]") -> list[ToolCall] | None:
-    """Extract ToolCall list from Google Parts.
-
-    Args:
-        parts: List of Google Part objects.
-
-    Returns:
-        List of ToolCall objects, or None if no tool calls found.
-    """
-    tool_calls: list[ToolCall] = []
-
-    for part in parts:
-        if part.function_call is not None and part.function_call.name:
-            tool_calls.append(
-                ToolCall(
-                    id=f"{part.function_call.name}_{uuid()}",
-                    function=part.function_call.name,
-                    arguments=part.function_call.args or {},
-                    type="function",
-                )
-            )
-
-    return tool_calls if tool_calls else None
+    turn = parts_to_inspect_content(
+        [
+            google_part(part)
+            for part in parts
+            if part.function_call is None or part.function_call.name
+        ],
+        allow_file_data=True,
+    )
+    mark_turn_gemini_only(turn.content, unsigned_media=False)
+    if any(
+        isinstance(c, ContentToolUse)
+        or (isinstance(c, ContentReasoning) and c.redacted and c.reasoning)
+        for c in turn.content
+    ):
+        return turn
+    return turn._replace(
+        content=[c for c in turn.content if gemini_anchor_call_id(c) is None]
+    )
 
 
 async def tool_message_from_parts(parts: "list[Part]") -> ChatMessageTool:
@@ -397,7 +252,7 @@ async def tool_message_from_parts(parts: "list[Part]") -> ChatMessageTool:
             return ChatMessageTool(
                 function=function_name,
                 content=text,
-                tool_call_id=f"{function_name}_{uuid()}",
+                tool_call_id=part.function_response.id or f"{function_name}_{uuid()}",
                 error=error,
             )
 

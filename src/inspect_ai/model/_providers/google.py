@@ -5,12 +5,14 @@ import hashlib
 import json
 import os
 import ssl
+from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, suppress
 from copy import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from io import BytesIO
+from itertools import groupby
 from logging import getLogger
 from typing import Any, Literal, NamedTuple, cast
 from urllib.parse import urlsplit
@@ -61,10 +63,8 @@ from google.genai.types import (
     ToolCodeExecution,
     ToolConfig,
     ToolListUnion,
-    ToolType,
 )
 from pydantic import BaseModel, JsonValue
-from shortuuid import uuid
 from typing_extensions import override
 
 from inspect_ai._sentinel._sidecar._act import judged_before_next_request
@@ -118,6 +118,21 @@ from inspect_ai.model import (
 )
 from inspect_ai.model._chat_message import ChatMessageSystem
 from inspect_ai.model._generate_config import has_image_output, normalized_batch_config
+from inspect_ai.model._google_parts import (
+    FunctionCallPart,
+    GooglePart,
+    NoContentPart,
+    google_part,
+    is_final_media,
+    is_gemini_thought,
+    is_media_signature,
+    is_signed_as_sent,
+    is_unsigned_final,
+    mark_unsigned_finals,
+    parts_to_inspect_content,
+    place_signatures,
+    server_tool_parts,
+)
 from inspect_ai.model._model import RetryDecision
 from inspect_ai.model._model_call import ModelCall
 from inspect_ai.model._model_output import (
@@ -144,17 +159,11 @@ from inspect_ai.model._providers._google_computer_use import (
     gemini_replay_action_name,
     gemini_replay_args,
     maybe_computer_use_tool,
-    tool_call_from_gemini_computer_action,
-)
-from inspect_ai.model._providers._google_computer_use_name import (
-    GEMINI_COMPUTER_ACTIONS,
 )
 from inspect_ai.model._providers._google_reasoning import (
-    GEMINI_COMPUTER_ACTION_KEY,
-    GEMINI_COMPUTER_ARGS_KEY,
     GEMINI_FUNCTION_CALL_ID_KEY,
-    GEMINI_FUNCTION_KEY,
     gemini_3_plus,
+    gemini_anchor_call_id,
     gemini_anchor_fits,
     gemini_anchors_with_functions,
     gemini_computer_calls,
@@ -346,11 +355,6 @@ _MAX_INLINE_DOCUMENT_BYTES = 20 * 1024 * 1024
 # relative to other content blocks (visible thought, server tool calls).
 _GEMINI_FUNCTION_CALL_ID_KEY = GEMINI_FUNCTION_CALL_ID_KEY
 
-# Server-side tool_call types that we round-trip as ContentToolUse(tool_type="web_search").
-# Anything outside this set is warned-and-skipped by server_tool_use_from_tool_call.
-_SUPPORTED_SERVER_TOOL_TYPES: frozenset[ToolType] = frozenset(
-    {ToolType.GOOGLE_SEARCH_WEB, ToolType.GOOGLE_SEARCH_IMAGE}
-)
 DEFAULT_SAFETY_SETTINGS: list[SafetySettingDict] = [
     {
         "category": HarmCategory.HARM_CATEGORY_CIVIC_INTEGRITY,
@@ -2839,6 +2843,9 @@ async def content(
         # under its id, and one naming an id several calls or anchors share
         # gives it no signature, as the signatures can't be told apart by call
         emitted_tool_calls: set[int] = set()
+        calls_by_id: dict[str, deque[ToolCall]] = defaultdict(deque)
+        for tool_call in message.tool_calls or []:
+            calls_by_id[tool_call.id].append(tool_call)
         shared_ids = gemini_shared_call_ids(message)
         sent_calls = gemini_computer_calls(message)
 
@@ -2880,6 +2887,9 @@ async def content(
                     "Reasoning block must have a reasoning signature to set thought_signature."
                 )
 
+        signed_media = isinstance(message.content, list) and any(
+            map(is_media_signature, message.content)
+        )
         if isinstance(message.content, str):
             content_parts.append(Part(text=message.content or NO_CONTENT))
         else:
@@ -2887,12 +2897,10 @@ async def content(
             # signature before other content is that content's; without anchors
             # (older logs) it goes on the first tool call
             signatures_in_place = message.tool_calls is None or any(
-                isinstance(c, ContentReasoning)
-                and isinstance(c.internal, dict)
-                and _GEMINI_FUNCTION_CALL_ID_KEY in c.internal
+                gemini_anchor_call_id(c) is not None or is_media_signature(c)
                 for c in message.content
             )
-            for i, content in enumerate(message.content):
+            for content in place_signatures(message.content):
                 if isinstance(content, ContentReasoning):
                     if emulate_reasoning:
                         # Gemini position anchors are protocol state (a function_call
@@ -2916,24 +2924,17 @@ async def content(
                                 else None
                             )
                             if isinstance(function_call_id, str):
-                                tool_call = next(
-                                    (
-                                        tool_call
-                                        for tool_call in message.tool_calls or []
-                                        if tool_call.id == function_call_id
-                                        and id(tool_call) not in emitted_tool_calls
-                                    ),
-                                    None,
-                                )
+                                calls = calls_by_id[function_call_id]
                                 # an anchor's signature and position are its
                                 # call's: with no call to its function under
                                 # its id, they go on no part, and no signature
                                 # before it is pending
-                                if tool_call is None or not gemini_anchor_fits(
-                                    content, tool_call
+                                if not calls or not gemini_anchor_fits(
+                                    content, calls[0]
                                 ):
                                     working_reasoning_block = None
                                     continue
+                                tool_call = calls.popleft()
                                 part = part_from_tool_call(tool_call)
                                 if content.reasoning and tool_call.id not in shared_ids:
                                     apply_reasoning_signature(part, content)
@@ -2948,7 +2949,10 @@ async def content(
                                 emitted_tool_calls.add(id(tool_call))
                                 working_reasoning_block = None
                                 continue
-                            working_reasoning_block = content
+                            # a filter can empty a signature, which leaves none
+                            working_reasoning_block = (
+                                content if content.reasoning else None
+                            )
                         else:
                             # unencrypted reasoning (for older models or debugging)
                             content_parts.append(
@@ -2959,6 +2963,11 @@ async def content(
                     # server side tool use
                     if isinstance(content, ContentToolUse):
                         parts_to_append = parts_from_server_tool_use(content)
+                        if client.vertexai:
+                            parts_to_append = [
+                                _without_developer_api_fields(part)
+                                for part in parts_to_append
+                            ]
 
                     # an empty text that carries a signature (as Gemini sends
                     # one) is replayed as it came, not as placeholder text
@@ -2974,8 +2983,32 @@ async def content(
                     # other content
                     else:
                         parts_to_append = [await content_part(client, content)]
+                        if is_gemini_thought(content):
+                            parts_to_append[0].thought = True
+
+                    if signatures_in_place and is_signed_as_sent(content):
+                        # a signature before it is of text that a filter removed
+                        working_reasoning_block = None
 
                     if not parts_to_append:
+                        continue
+
+                    pending = working_reasoning_block if signatures_in_place else None
+                    if is_unsigned_final(content) or (
+                        is_final_media(content)
+                        and (
+                            (pending is None or not is_media_signature(pending))
+                            if signed_media
+                            else (pending is None and isinstance(content, ContentImage))
+                        )
+                    ):
+                        # Gemini 3's image models reject it unsigned. Gemini doesn't
+                        # sign plots, and a client or filter can add or replace an
+                        # image or remove its signature.
+                        parts_to_append[0].thought_signature = _PLACEHOLDER_SIGNATURE
+                        if signatures_in_place:
+                            working_reasoning_block = None
+                        content_parts.extend(parts_to_append)
                         continue
 
                     # If previously there was a reasoning block, we need to set the "thought_signature"
@@ -3003,6 +3036,7 @@ async def content(
             content_parts = _replay_server_tool_responses_after_unsigned_calls(
                 content_parts
             )
+            _sign_text_before_signed_image(content_parts)
 
         # Now handle tool calls
         if message.tool_calls is not None:
@@ -3014,7 +3048,8 @@ async def content(
             #
             # If a working_reasoning_block is in flight (visible thought-text
             # consolidation), its signature goes on the first call; the rest
-            # stay unsigned, as Gemini sends parallel calls.
+            # stay unsigned, as Gemini sends parallel calls. In a turn with signed
+            # media, that signature is of a text a filter removed.
             for tool_call in message.tool_calls:
                 if id(tool_call) in emitted_tool_calls:
                     continue
@@ -3022,11 +3057,13 @@ async def content(
                 part = part_from_tool_call(tool_call)
 
                 # handle reasoning block if available
-                if working_reasoning_block is not None:
+                if working_reasoning_block is not None and not signed_media:
                     apply_reasoning_signature(part, working_reasoning_block)
                     working_reasoning_block = None
 
                 content_parts.append(part)
+
+        _sign_calls_beside_signed_image(content_parts)
         return Content(role="model", parts=content_parts)
 
     elif isinstance(message, ChatMessageTool):
@@ -3073,6 +3110,44 @@ async def content(
         return Content(role="user", parts=parts)
 
 
+# Google's placeholder for a part the model didn't write
+# https://docs.cloud.google.com/vertex-ai/generative-ai/docs/thought-signatures
+_PLACEHOLDER_SIGNATURE = b"skip_thought_signature_validator"
+
+
+def _sign_text_before_signed_image(parts: list[Part]) -> None:
+    """Sign a turn's first text if it is unsigned and a signed image follows it.
+
+    Gemini rejects the turn if that text is unsigned, such as one a filter added,
+    unless a signed image also comes before it.
+    """
+    answer = [part for part in parts if not part.thought]
+    first = next((i for i, part in enumerate(answer) if part.text is not None), None)
+    if (
+        first is not None
+        and not answer[first].thought_signature
+        and any(part.inline_data and part.thought_signature for part in answer[first:])
+    ):
+        answer[first].thought_signature = _PLACEHOLDER_SIGNATURE
+
+
+def _sign_calls_beside_signed_image(parts: list[Part]) -> None:
+    """Sign each group of neighboring calls that has no signature.
+
+    Gemini rejects such a group in its latest turn. A filter can add the call or
+    remove its signature, and Gemini sometimes leaves one out beside an image. Calls
+    in a turn without an image, or with only drafts, are sent as they are.
+    """
+    if not any(part.inline_data and part.thought_signature for part in parts):
+        return
+    # a signed search signs the function calls made in parallel with it
+    for _, group in groupby(parts, lambda p: bool(p.function_call or p.tool_call)):
+        calls = list(group)
+        first = next((call for call in calls if call.function_call), None)
+        if first is not None and not any(call.thought_signature for call in calls):
+            first.thought_signature = _PLACEHOLDER_SIGNATURE
+
+
 def function_response_body(message: ChatMessageTool) -> dict[str, object]:
     """The `FunctionResponse.response` for a non-computer tool result.
 
@@ -3110,13 +3185,14 @@ async def chat_content_to_part(
     if isinstance(content, ContentImage):
         content_bytes, mime_type = inline_media_data(content.image, "image")
         return Part.from_bytes(mime_type=mime_type, data=content_bytes)
-    elif isinstance(content, ContentDocument):
-        media = _content_media_data(content)
-        if client.vertexai or _document_fits_inline(media.content_bytes):
-            return Part.from_bytes(mime_type=media.mime_type, data=media.content_bytes)
-        file = await _upload_file(client, media.content_bytes, media.mime_type)
-    else:
-        file = await file_for_content(client, content)
+    media = _content_media_data(content)
+    # Vertex AI has no Files API
+    if client.vertexai or (
+        isinstance(content, ContentDocument)
+        and _document_fits_inline(media.content_bytes)
+    ):
+        return Part.from_bytes(mime_type=media.mime_type, data=media.content_bytes)
+    file = await _upload_file(client, media.content_bytes, media.mime_type)
     if file.uri is None:
         raise RuntimeError(f"Failed to get URI for file: {file.display_name}")
     return Part.from_uri(file_uri=file.uri, mime_type=file.mime_type)
@@ -3215,289 +3291,41 @@ def gemini_native_tool_combination_config(tool_choice: ToolChoice) -> ToolConfig
     )
 
 
-def _consolidate_thought_signature(
-    signature: bytes,
-    working_reasoning_block: ContentReasoning | None,
-    content: list[
-        ContentText
-        | ContentReasoning
-        | ContentImage
-        | ContentToolUse
-        | ContentAudio
-        | ContentVideo
-        | ContentData
-        | ContentDocument
-    ],
-) -> ContentReasoning | None:
-    """Consolidate a thought_signature into the working reasoning block or create a new one.
+def _response_part(part: Part) -> GooglePart:
+    """A response's part, as Inspect replays it.
 
-    Returns the updated working_reasoning_block (None after consolidation).
+    A function call has no `safety_decision` in its arguments, and a signature
+    on its own is dropped, as no part is left to send it back on.
     """
-    if working_reasoning_block is None:
-        content.append(
-            ContentReasoning(
-                reasoning=base64.b64encode(signature).decode(),
-                redacted=True,
-            )
-        )
-    else:
-        working_reasoning_block.summary = working_reasoning_block.reasoning
-        working_reasoning_block.reasoning = base64.b64encode(signature).decode()
-        working_reasoning_block.redacted = True
-    return None
+    read = google_part(part)
+    if isinstance(read, NoContentPart):
+        return NoContentPart()
+    if isinstance(read, FunctionCallPart) and "safety_decision" in read.args:
+        args = {k: v for k, v in read.args.items() if k != "safety_decision"}
+        return replace(read, args=args)
+    return read
 
 
 def completion_choice_from_candidate(
     model: str, candidate: Candidate, computer_use: bool = False
 ) -> ChatCompletionChoice:
-    # content we'll return
-    content: list[
-        ContentText
-        | ContentReasoning
-        | ContentImage
-        | ContentToolUse
-        | ContentAudio
-        | ContentVideo
-        | ContentData
-        | ContentDocument
-    ] = []
-
-    # google distributes reasoning text and thought_signature across multiple
-    # content parts -- we need to consolidate this into a single ContentReasoning
-    # to match our schema (we'll unroll it back into parts on replay)
-    working_reasoning_block: ContentReasoning | None = None
-    function_call_ids: dict[int, str] = {}
-
     # content can be None when the finish_reason is SAFETY
     # content.parts can be None when the finish_reason is MALFORMED_FUNCTION_CALL
-    if candidate.content is not None and candidate.content.parts is not None:
-        # traverse parts
-        parts = candidate.content.parts
-        for i, part in enumerate(parts):
-            if part.tool_response is not None:
-                continue  # We pickup tool responses with part.tool_call
-
-            if part.function_call is not None:
-                # Anchor every function_call (signed AND unsigned) so replay
-                # preserves the exact original part ordering. Empty-string
-                # reasoning marks the anchor as position-only with no signature
-                # of its own.
-                #
-                # Empirically (gemini-3.1-pro-preview): unsigned function_calls
-                # are accepted by the verifier when emitted at their ORIGINAL
-                # position (matching Google's documented "first parallel call
-                # only" rule); reordering an unsigned function_call to a
-                # different position produces a 400 "missing thought_signature".
-                # That is what anchor-all guards against — the anchor pins the
-                # position so the unsigned sibling is replayed where the model
-                # emitted it, never with a borrowed signature, which Gemini
-                # rejects. A server tool's response comes after the unsigned
-                # calls of its step; replay restores that order.
-                if part.function_call.name:
-                    function_call_id = part.function_call.id or (
-                        f"{part.function_call.name}_{uuid()}"
-                    )
-                    function_call_ids[i] = function_call_id
-                    signature_b64 = (
-                        base64.b64encode(part.thought_signature).decode()
-                        if part.thought_signature is not None
-                        else ""
-                    )
-                    internal: dict[str, JsonValue] = {
-                        _GEMINI_FUNCTION_CALL_ID_KEY: function_call_id,
-                        GEMINI_FUNCTION_KEY: part.function_call.name,
-                    }
-                    if (
-                        computer_use
-                        and part.function_call.name in GEMINI_COMPUTER_ACTIONS
-                    ):
-                        internal[GEMINI_FUNCTION_KEY] = "computer"
-                        # the Inspect call can't tell some actions apart
-                        # (`go_back`, `search`), so the anchor keeps the one sent
-                        internal[GEMINI_COMPUTER_ACTION_KEY] = part.function_call.name
-                        # and its arguments, with fields the Inspect call drops
-                        # (`intent`), for replay (`gemini_replay_args`); as for
-                        # other calls read from a response, not `safety_decision`
-                        internal[GEMINI_COMPUTER_ARGS_KEY] = {
-                            key: value
-                            for key, value in (part.function_call.args or {}).items()
-                            if key != "safety_decision"
-                        }
-                    content.append(
-                        ContentReasoning(
-                            reasoning=signature_b64,
-                            redacted=True,
-                            internal=internal,
-                        )
-                    )
-                    working_reasoning_block = None
-                continue
-
-            if part.tool_call is not None:
-                tool_response_part = next(
-                    (
-                        candidate_part
-                        for candidate_part in parts[i + 1 :]
-                        if candidate_part.tool_response is not None
-                        and candidate_part.tool_response.id == part.tool_call.id
-                    ),
-                    None,
-                )
-                server_tool_use = server_tool_use_from_tool_call(
-                    part, tool_response_part
-                )
-                if server_tool_use is not None:
-                    content.append(server_tool_use)
-                    working_reasoning_block = None
-                continue
-
-            if part.text is None and part.executable_code is None:
-                # Handle inline_data parts (images, audio)
-                if part.inline_data is not None:
-                    # Process thought_signature before appending media content
-                    # so that the ContentReasoning precedes the media in the list
-                    # (on replay, the signature is applied to the next part)
-                    if part.thought_signature is not None:
-                        working_reasoning_block = _consolidate_thought_signature(
-                            part.thought_signature, working_reasoning_block, content
-                        )
-                    blob = part.inline_data
-                    if blob.data is not None:
-                        b64 = base64.b64encode(blob.data).decode()
-                        data_uri = f"data:{blob.mime_type};base64,{b64}"
-                        mime = blob.mime_type or ""
-                        if mime.startswith("image/"):
-                            content.append(ContentImage(image=data_uri))
-                        elif mime.startswith("audio/"):
-                            if "wav" in mime:
-                                fmt: Literal["wav", "mp3"] = "wav"
-                            elif "mp3" in mime or "mpeg" in mime:
-                                fmt = "mp3"
-                            else:
-                                logger.warning(
-                                    f"Unsupported audio MIME type '{mime}', "
-                                    f"skipping audio content."
-                                )
-                                continue
-                            content.append(ContentAudio(audio=data_uri, format=fmt))
-                    else:
-                        logger.warning(
-                            f"Received inline_data part with mime_type "
-                            f"'{blob.mime_type}' but data was None — "
-                            f"content dropped (intermittent API issue)."
-                        )
-                continue  # Skip other non-text/non-executable_code parts
-
-            if part.code_execution_result is not None:
-                continue  # We pickup code execution results with part.executable_code
-
-            if part.text is not None and part.thought is True:
-                # we'll create and append a reasoning block, saving a reference
-                # to it so that we can ammend it with a thought signature if/when
-                # one arrives later in the stream (note that multiple reasoning
-                # parts without a signature can occur)
-                working_reasoning_block = ContentReasoning(
-                    reasoning=part.text,
-                    redacted=False,
-                )
-                content.append(working_reasoning_block)
-            else:
-                # executable_code is its own branch: the originating Parts (and
-                # their thought_signature, in mixed mode) are serialized into
-                # ContentToolUse.internal["gemini_parts"] so replay can re-attach
-                # the signature directly to the executable_code part. Mirrors
-                # how function_call anchors are handled, and avoids overwriting
-                # any preceding visible thought-text via _consolidate_thought_signature.
-                if part.executable_code is not None:
-                    # lookahead for execution result Part (carries its own signature)
-                    result_part = (
-                        parts[i + 1]
-                        if i + 1 < len(parts)
-                        and parts[i + 1].code_execution_result is not None
-                        else None
-                    )
-                    content.append(
-                        server_tool_use_from_executable_code(part, result_part)
-                    )
-                    working_reasoning_block = None
-                    continue
-
-                # Check if this block has an associated thought_signature and
-                # whether it corresponds to the previous ContentReasoning block.
-                if part.thought_signature is not None:
-                    working_reasoning_block = _consolidate_thought_signature(
-                        part.thought_signature, working_reasoning_block, content
-                    )
-
-                if part.text is not None:
-                    content.append(ContentText(text=part.text))
-                    # a signature after this text is not the earlier reasoning's
-                    working_reasoning_block = None
+    parts = (candidate.content.parts if candidate.content else None) or []
+    for part in parts:
+        if part.function_call is not None and (
+            part.function_call.name is None or part.function_call.args is None
+        ):
+            raise ValueError(f"Incomplete function call: {part.function_call}")
+    content, tool_calls = parts_to_inspect_content(
+        [_response_part(part) for part in parts], computer_use=computer_use
+    )
+    mark_unsigned_finals(content)
 
     # distribute citations to individual ContentText parts with adjusted indexes
     citations = get_candidate_citations(candidate)
     if citations:
         distribute_citations_to_text_parts(content, citations)
-
-    # now tool calls
-    tool_calls: list[ToolCall] = []
-    if candidate.content is not None and candidate.content.parts is not None:
-        for i, part in enumerate(candidate.content.parts):
-            if part.function_call:
-                if (
-                    part.function_call is None
-                    or part.function_call.name is None
-                    or part.function_call.args is None
-                ):
-                    raise ValueError(f"Incomplete function call: {part.function_call}")
-
-                # If the part has a thought_signature, try and associate it with the previous working block
-                if part.thought_signature and i not in function_call_ids:
-                    function_call_reasoning = ContentReasoning(
-                        reasoning=base64.b64encode(part.thought_signature).decode(),
-                        redacted=True,
-                    )
-                    if working_reasoning_block is None:
-                        # We make the assumption that tool calls don't have independent reasoning
-                        # blocks unless they are preceded by a reasoning block.
-                        content.append(function_call_reasoning)
-                    elif not working_reasoning_block.redacted:
-                        # Preserve visible thought text as a thought part on replay.
-                        # The function_call signature still needs to be returned
-                        # with the function_call part itself, so store it as a
-                        # separate redacted reasoning carrier.
-                        content.append(function_call_reasoning)
-                        working_reasoning_block = None
-                    else:
-                        # attach the thought_signature to the previous reasoning block
-                        working_reasoning_block.summary = (
-                            working_reasoning_block.reasoning
-                        )
-                        working_reasoning_block.reasoning = base64.b64encode(
-                            part.thought_signature
-                        ).decode()
-                        working_reasoning_block.redacted = True
-                        working_reasoning_block = None
-
-                if computer_use and part.function_call.name in GEMINI_COMPUTER_ACTIONS:
-                    tool_calls.append(
-                        tool_call_from_gemini_computer_action(
-                            part.function_call, function_call_ids.get(i)
-                        )
-                    )
-                else:
-                    if part.function_call.args:
-                        part.function_call.args.pop("safety_decision", None)
-                    function_call_id = function_call_ids.get(i) or (
-                        part.function_call.id or f"{part.function_call.name}_{uuid()}"
-                    )
-                    tool_calls.append(
-                        ToolCall(
-                            id=function_call_id,
-                            function=part.function_call.name,
-                            arguments=part.function_call.args,
-                        )
-                    )
 
     # stop reason
     stop_reason = finish_reason_to_stop_reason(
@@ -3674,78 +3502,6 @@ def usage_metadata_to_model_usage(
     )
 
 
-def server_tool_use_from_executable_code(
-    executable_code_part: Part, result_part: Part | None
-) -> ContentToolUse:
-    executable_code = executable_code_part.executable_code
-    assert executable_code is not None
-    result = result_part.code_execution_result if result_part is not None else None
-
-    # parse out output and error
-    if result is not None:
-        result_output = result.output or ""
-        if result.outcome is not None and result.outcome != Outcome.OUTCOME_OK:
-            result_error: str | None = result.outcome
-        else:
-            result_error = None
-    else:
-        result_output = ""
-        result_error = None
-
-    # serialize the originating Parts so we can replay them verbatim — this
-    # preserves any thought_signature carried on either part, which Gemini 3
-    # mixed-mode requires on the next turn (mirrors the web_search path).
-    internal_parts = [
-        executable_code_part.model_dump(exclude_none=True, by_alias=True, mode="json")
-    ]
-    if result_part is not None:
-        internal_parts.append(
-            result_part.model_dump(exclude_none=True, by_alias=True, mode="json")
-        )
-
-    return ContentToolUse(
-        tool_type="code_execution",
-        id="",
-        name=executable_code.language or Language.LANGUAGE_UNSPECIFIED,
-        arguments=executable_code.code or "",
-        result=result_output,
-        error=result_error,
-        internal={"gemini_parts": cast(JsonValue, internal_parts)},
-    )
-
-
-def server_tool_use_from_tool_call(
-    tool_call_part: Part, tool_response_part: Part | None
-) -> ContentToolUse | None:
-    """Convert a Gemini server-side tool call into Inspect content."""
-    assert tool_call_part.tool_call is not None
-    tool_call = tool_call_part.tool_call
-    tool_response = (
-        tool_response_part.tool_response if tool_response_part is not None else None
-    )
-    internal_parts = [
-        tool_call_part.model_dump(exclude_none=True, by_alias=True, mode="json")
-    ]
-    if tool_response_part is not None:
-        internal_parts.append(
-            tool_response_part.model_dump(exclude_none=True, by_alias=True, mode="json")
-        )
-    if tool_call.tool_type not in _SUPPORTED_SERVER_TOOL_TYPES:
-        warn_once(
-            logger,
-            f"Skipping unsupported Google server-side tool call type: {tool_call.tool_type!r}.",
-        )
-        return None
-    return ContentToolUse(
-        tool_type="web_search",
-        id=tool_call.id or "",
-        name=tool_call.tool_type.value,
-        arguments=json.dumps(tool_call.args or {}),
-        result=json.dumps(tool_response.response if tool_response else {}),
-        internal={"gemini_parts": cast(JsonValue, internal_parts)},
-    )
-
-
 def _replay_server_tool_responses_after_unsigned_calls(parts: list[Part]) -> list[Part]:
     """Move each server tool response after the unsigned function calls that follow it.
 
@@ -3777,15 +3533,17 @@ def _replay_server_tool_responses_after_unsigned_calls(parts: list[Part]) -> lis
     return replayed
 
 
+def _saved_gemini_parts(tool: ContentToolUse) -> list[Part] | None:
+    """The parts Gemini sent for a server tool use, if saved (`server_tool_parts`)."""
+    parts = server_tool_parts(tool)
+    return None if parts is None else [Part.model_validate(part) for part in parts]
+
+
 def parts_from_server_tool_use(tool: ContentToolUse) -> list[Part]:
     """Reconstruct Gemini request parts from server-side tool use."""
+    gemini_request_parts = _saved_gemini_parts(tool)
     if tool.tool_type == "web_search":
-        if (
-            isinstance(tool.internal, dict)
-            and (gemini_parts := tool.internal.get("gemini_parts")) is not None
-            and isinstance(gemini_parts, list)
-        ):
-            gemini_request_parts = [Part.model_validate(part) for part in gemini_parts]
+        if gemini_request_parts is not None:
             missing_signature = any(
                 part.tool_call is not None and part.thought_signature is None
                 for part in gemini_request_parts
@@ -3804,12 +3562,8 @@ def parts_from_server_tool_use(tool: ContentToolUse) -> list[Part]:
     # Prefer the verbatim parts captured at response time — they preserve any
     # thought_signature carried on executable_code / code_execution_result,
     # which Gemini 3 mixed-mode requires on the next turn.
-    if (
-        isinstance(tool.internal, dict)
-        and (gemini_parts := tool.internal.get("gemini_parts")) is not None
-        and isinstance(gemini_parts, list)
-    ):
-        return [Part.model_validate(part) for part in gemini_parts]
+    if gemini_request_parts is not None:
+        return gemini_request_parts
 
     # Cross-replay support for `code_execution` captured via the Interactions API.
     if (
@@ -3883,6 +3637,16 @@ def parts_from_server_tool_use(tool: ContentToolUse) -> list[Part]:
             )
         )
     return code_execution_parts
+
+
+def _without_developer_api_fields(part: Part) -> Part:
+    """The part without the fields that google-genai refuses to send to Vertex AI."""
+    return Part.model_validate(
+        part.model_dump(
+            exclude={"part_metadata": True, "tool_call": {"tool_name"}},
+            exclude_none=True,
+        )
+    )
 
 
 def finish_reason_to_stop_reason(finish_reason: FinishReason) -> StopReason:
@@ -4072,9 +3836,8 @@ def _files_cache_key(client: Client, content_bytes: bytes, mime_type: str) -> st
 def _document_fits_inline(content_bytes: bytes) -> bool:
     """Whether a document's base64-encoded bytes are within the inline threshold.
 
-    Documents that fit are sent inline: Vertex AI has no Files API, and a
-    generateContent proxy need not expose one either. Larger documents are
-    uploaded through the Files API, which only the Gemini Developer API has.
+    Documents that fit are sent inline, as a generateContent proxy need not
+    expose the Files API. Larger ones are uploaded through it.
     """
     encoded_bytes = 4 * ((len(content_bytes) + 2) // 3)
     return encoded_bytes <= _MAX_INLINE_DOCUMENT_BYTES
@@ -4115,13 +3878,6 @@ def _content_media_data(
         ),
     )
     return _MediaData(content_bytes, mime_type)
-
-
-async def file_for_content(
-    client: Client, content: ContentAudio | ContentVideo | ContentDocument
-) -> File:
-    media = _content_media_data(content)
-    return await _upload_file(client, media.content_bytes, media.mime_type)
 
 
 async def _upload_file(client: Client, content_bytes: bytes, mime_type: str) -> File:

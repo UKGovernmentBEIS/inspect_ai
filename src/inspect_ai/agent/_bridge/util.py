@@ -78,6 +78,7 @@ from inspect_ai.model._generate_config import (
     ResponseSchema,
     active_generate_config,
 )
+from inspect_ai.model._google_parts import is_media_signature
 from inspect_ai.model._message_ids import (
     canonical_tool_arguments,
     content_hash,
@@ -673,9 +674,10 @@ def gemini_first_call_signature(
     anchor without a signature (an unsigned call), an anchor for another
     function (`gemini_anchor_fits`), an ID several calls or anchors share
     (`gemini_shared_call_ids`) or no anchor naming it means the call is
-    unsigned: a signature that came with
-    another part (a signed text part) is never a call's. A message without
-    anchors (logged before them, or rebuilt from a scaffold's history) gives
+    unsigned: a signature that came with another part (a signed text part) is
+    never a call's. A call without an anchor beside an image that Gemini signed
+    is unsigned too. Another message without anchors (logged before them, or
+    rebuilt from a scaffold's history) gives
     its last signature to its first call. None for no call or no signature.
     """
     calls = message.tool_calls or []
@@ -686,7 +688,10 @@ def gemini_first_call_signature(
         if isinstance(message.content, str)
         else gemini_anchors_with_functions(message) or message.content
     )
-    if not any(_anchor_call_id(part) is not None for part in content):
+    if not any(
+        _anchor_call_id(part) is not None or is_media_signature(part)
+        for part in content
+    ):
         return next(
             (
                 part

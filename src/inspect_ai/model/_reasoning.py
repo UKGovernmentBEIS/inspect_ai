@@ -4,7 +4,7 @@ import json
 import re
 from array import array
 from logging import getLogger
-from typing import Iterator, Literal, NamedTuple
+from typing import Callable, Iterator, Literal, NamedTuple
 
 from pydantic import JsonValue
 
@@ -105,15 +105,22 @@ class ReasoningCapsule(NamedTuple):
     internal: JsonValue | None = None
 
 
-def parse_content_with_reasoning(content: str) -> tuple[str, ReasoningCapsule | None]:
+def parse_content_with_reasoning(
+    content: str, accept: Callable[[ReasoningCapsule], bool] | None = None
+) -> tuple[str, ReasoningCapsule | None]:
     """
     Looks for and extracts <think/> tags into reasoning text.
+
+    A tag that `accept` returns False for is text.
 
     Returns a tuple:
     - The first element is the input content with the <think> tag and its contents fully removed.
     - The second element is a ReasoningCapsule named tuple (or None if no <think> tag is found).
     """
-    block = next(_think_blocks(content), None)
+    block = next(
+        (b for b in _think_blocks(content) if accept is None or accept(b.capsule)),
+        None,
+    )
     if block is None:
         return content, None
     return (content[: block.start] + content[block.end :]).strip(), block.capsule

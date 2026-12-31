@@ -4,7 +4,6 @@ from typing_extensions import override
 
 from inspect_ai._util.content import (
     Content,
-    ContentReasoning,
     ContentText,
     ContentToolUse,
 )
@@ -14,6 +13,7 @@ from inspect_ai.model._chat_message import (
     ChatMessageTool,
     ChatMessageUser,
 )
+from inspect_ai.model._google_parts import without_reasoning
 from inspect_ai.model._message_ids import edited_message
 from inspect_ai.model._model import Model
 from inspect_ai.model._trim import strip_citations
@@ -258,37 +258,13 @@ def is_result_cleared(content: ContentToolUse) -> bool:
 
 
 def _clear_reasoning(msg: ChatMessageAssistant) -> ChatMessageAssistant:
-    """Remove ContentReasoning from message content.
-
-    Provider-specific replay anchors are preserved: the Google provider uses
-    ``ContentReasoning(redacted=True, internal={"gemini_function_call_id": ...})``
-    as a positional anchor that links a function_call to the thought_signature
-    Gemini's verifier requires on the next turn. Stripping the anchor would
-    orphan the matching tool call and break replay with 400 INVALID_ARGUMENT.
-    """
+    """Remove reasoning from message content, except signatures Gemini needs back."""
     if isinstance(msg.content, str):
         return msg  # No reasoning in string content
-    new_content = [
-        c
-        for c in msg.content
-        if not isinstance(c, ContentReasoning) or _is_replay_anchor(c)
-    ]
+    new_content = without_reasoning(msg.content)
     if not new_content:
         return edited_message(msg, content="")
     return edited_message(msg, content=new_content)
-
-
-def _is_replay_anchor(content: ContentReasoning) -> bool:
-    """True if a reasoning block carries provider-specific replay-critical state.
-
-    Provider-specific keys this recognizes:
-    - ``gemini_function_call_id`` (Google): redacted reasoning that anchors a
-      function_call to its thought_signature for next-turn replay.
-    """
-    return (
-        isinstance(content.internal, dict)
-        and "gemini_function_call_id" in content.internal
-    )
 
 
 def _find_tool_message(

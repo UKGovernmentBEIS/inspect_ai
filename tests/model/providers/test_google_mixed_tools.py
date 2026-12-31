@@ -815,9 +815,8 @@ async def test_gemini_visible_thought_followed_by_signed_function_call_preserves
 
     A visible thought-text followed by a signed function_call must round-trip
     with both the visible text AND the function_call signature intact. Previous
-    behavior overwrote the visible text onto a redacted ContentReasoning via
-    _consolidate_thought_signature, then dropped it on replay, which Gemini's
-    next-turn validator rejected.
+    behavior overwrote the visible text onto a redacted ContentReasoning, then
+    dropped it on replay, which Gemini's next-turn validator rejected.
     """
     candidate = Candidate(
         finish_reason=FinishReason.STOP,

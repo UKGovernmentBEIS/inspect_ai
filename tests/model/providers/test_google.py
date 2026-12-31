@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import threading
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, NamedTuple
@@ -56,10 +57,12 @@ from inspect_ai._util.content import (
     Content as InspectContent,
 )
 from inspect_ai._util.content import (
+    ContentAudio,
     ContentDocument,
     ContentImage,
     ContentReasoning,
     ContentText,
+    ContentVideo,
 )
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.kvstore import KVStore
@@ -2236,7 +2239,7 @@ _SIGNED_IMAGE = Part(
 # signed non-text parts as a stream delivers them, each after other output
 _SIGNED_NON_TEXT_PARTS = {
     "image-after-thinking": [_thought("thinking"), _SIGNED_IMAGE],
-    "image-after-text": [Part(text="here:"), _SIGNED_IMAGE],
+    "image-after-text": [Part(text="here:", thought_signature=b"T"), _SIGNED_IMAGE],
     "code-execution": [
         Part(text="here:"),
         Part(
@@ -2299,6 +2302,24 @@ async def test_streamed_signed_non_text_parts_are_kept(case: str) -> None:
         p for p in streamed_parts if p.thought_signature
     ]
     assert streamed_parts == await replayed(plain)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("streaming", [False, True], ids=["plain", "streamed"])
+async def test_draft_image_replays_as_a_thought(streaming: bool) -> None:
+    """Gemini rejects a turn whose thought image comes back as an unsigned image."""
+    draft = Part(inline_data=Blob(mime_type="image/png", data=b"draft"), thought=True)
+    parts = [_thought("hmm"), draft, _SIGNED_IMAGE]
+    if streaming:
+        last = _chunk([parts[-1]], FinishReason.STOP)
+        output, _, _ = await _generate_streamed(
+            [[*(_chunk([part]) for part in parts[:-1]), last]]
+        )
+    else:
+        output, _, _ = await _generate_with_legs([_leg(parts, FinishReason.STOP)])
+
+    stored = ModelOutput.model_validate_json(output.model_dump_json())
+    assert (await content(MagicMock(), stored.message)).parts == parts
 
 
 @pytest.mark.anyio
@@ -5083,7 +5104,7 @@ def google_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _GoogleFile
     # documents within the inline request cap are sent inline; force the
     # Files API path these tests cover
     monkeypatch.setattr(google_provider, "_MAX_INLINE_DOCUMENT_BYTES", 0)
-    client = Client(api_key="test-key")
+    client = Client(vertexai=False, api_key="test-key")
     fake = _FakeFiles()
     monkeypatch.setattr(client, "_files", fake)
     return _GoogleFiles(client, fake, db_path)
@@ -5095,12 +5116,42 @@ def _document(mime_type: str, data: bytes = b"a,b\n1,2\n") -> ContentDocument:
     )
 
 
+def _signed_blob(mime_type: str) -> Part:
+    blob = Blob(mime_type=mime_type, data=b"RIFF")
+    return Part(inline_data=blob, thought_signature=b"media")
+
+
+_NAMED_SEARCH = [
+    Part(
+        tool_call=GeminiToolCall(
+            id="s",
+            tool_type=ToolType.GOOGLE_SEARCH_WEB,
+            args={"q": "x"},
+            # older versions of google-genai don't have it
+            **(
+                {"tool_name": "google_search"}
+                if "tool_name" in GeminiToolCall.model_fields
+                else {}
+            ),
+        ),
+        thought_signature=b"search",
+        part_metadata={"source": "x"},
+    ),
+    Part(
+        tool_response=ToolResponse(
+            id="s", tool_type=ToolType.GOOGLE_SEARCH_WEB, response={"r": "x"}
+        ),
+        thought_signature=b"result",
+    ),
+]
+
+
 def _vertex_client() -> Client:
     return Client(vertexai=True, project="test-project", location="us-central1")
 
 
 def _no_upload_cache(*args: Any, **kwargs: Any) -> Any:
-    pytest.fail("inline documents must not use the upload cache")
+    pytest.fail("inline media must not use the upload cache")
 
 
 async def test_google_document_inline_on_vertex(
@@ -5182,6 +5233,126 @@ async def test_google_vertex_message_document_is_inline() -> None:
     assert contents[0].parts is not None
     assert contents[0].parts[0].text == "What is the title of this document?"
     assert contents[0].parts[1].inline_data is not None
+
+
+@pytest.mark.parametrize("operation", ["generate", "count_tokens"])
+@pytest.mark.parametrize(
+    "parts",
+    [
+        [_signed_blob("audio/wav")],
+        [_signed_blob("audio/mp3")],
+        [_signed_blob("audio/mpeg")],
+        [
+            Part(
+                executable_code=ExecutableCode(
+                    id="x", code="1", language=Language.PYTHON
+                ),
+                part_metadata={"source": "x"},
+            ),
+            Part(
+                code_execution_result=CodeExecutionResult(
+                    id="x", outcome=Outcome.OUTCOME_OK, output="1"
+                ),
+                part_metadata={"source": "x"},
+            ),
+        ],
+        _NAMED_SEARCH,
+    ],
+    ids=["wav", "mp3", "mpeg", "code with metadata", "named search"],
+)
+async def test_an_imported_turn_is_sent_on_vertex(
+    parts: list[Part], operation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The SDK has no Files API there, and refuses `part_metadata` and `tool_name`.
+
+    Before 3.7, it refuses searches too.
+    """
+    refused = parts == _NAMED_SEARCH and "tool_name" not in GeminiToolCall.model_fields
+    monkeypatch.setenv("VERTEX_API_KEY", "test-key")
+    caption = Part(text="Here:", thought_signature=b"text")
+    turn = Content(role="model", parts=[caption, *parts])
+    requests: list[dict[str, Any]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        reply = {"role": "model", "parts": [{"text": "ok"}]}
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": reply, "finishReason": "STOP"}],
+                "totalTokens": 7,
+            },
+        )
+
+    api = GoogleGenAIAPI(
+        model_name="vertex/gemini-3.5-flash",
+        base_url=None,
+        api_key=None,
+        streaming=False,
+    )
+    http_options = api._http_options
+    messages = [*await messages_from_google([turn]), ChatMessageUser(content="Next")]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with patch.object(
+            api,
+            "_http_options",
+            side_effect=lambda config=None: http_options(config).model_copy(
+                update={"httpx_async_client": client}
+            ),
+        ):
+            with (
+                pytest.raises(ValueError, match="tool_call parameter")
+                if refused
+                else nullcontext()
+            ):
+                if operation == "generate":
+                    await api.generate(messages, [], "none", GenerateConfig())
+                else:
+                    assert await api.count_tokens(messages) == 7
+    if refused:
+        assert requests == []
+        return
+    [request] = requests
+    sent = [Part.model_validate(part) for part in request["contents"][0]["parts"]]
+    rejected: Any = {"part_metadata": True, "tool_call": {"tool_name"}}
+    expected = [Part.model_validate(p.model_dump(exclude=rejected)) for p in parts]
+    assert sent == [caption, *expected]
+
+
+async def test_the_developer_api_gets_the_fields_vertex_rejects() -> None:
+    turn = Content(role="model", parts=_NAMED_SEARCH)
+    contents = await as_chat_messages(
+        Client(vertexai=False, api_key="test-key"), await messages_from_google([turn])
+    )
+    assert contents == [turn]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        ContentAudio(audio="data:audio/wav;base64,UklGRg==", format="wav"),
+        ContentVideo(video="data:video/mp4;base64,UklGRg==", format="mp4"),
+    ],
+    ids=["audio", "video"],
+)
+async def test_google_audio_and_video_are_inline_on_vertex(
+    content: ContentAudio | ContentVideo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(google_provider, "inspect_kvstore", _no_upload_cache)
+    part = await chat_content_to_part(_vertex_client(), content)
+    assert part.inline_data is not None
+    assert part.inline_data.data == b"RIFF"
+
+
+async def test_google_audio_is_uploaded_to_the_developer_api(
+    google_files: _GoogleFiles, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, fake, _ = google_files
+    monkeypatch.setattr(google_provider, "_MAX_INLINE_DOCUMENT_BYTES", 1000)
+    audio = ContentAudio(audio="data:audio/wav;base64,UklGRg==", format="wav")
+    part = await chat_content_to_part(client, audio)
+    assert part.file_data is not None
+    assert fake.uploads == ["audio/wav"]
 
 
 async def test_google_files_cache_keys_on_mime_type(

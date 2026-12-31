@@ -175,6 +175,12 @@ from ._generate_config import (
     refuse_batch_transient_retries,
     set_active_generate_config,
 )
+from ._google_parts import (
+    is_call_position,
+    is_reasoning,
+    without_gemini_only_content,
+    without_reasoning,
+)
 from ._message_ids import content_hash, edited_message, with_edited_id
 from ._model_call import ModelCall, as_error_response
 from ._model_data.model_data import ModelCost, ModelInfo
@@ -1701,6 +1707,10 @@ class Model:
                (e.g., reasoning parameters that affect token allocation).
         """
         if not isinstance(input, str):
+            replayable = self._replayable_input(input)
+            if input and not replayable:
+                return 0
+            input = replayable
             _validate_model_input_media(input)
 
         config = self._resolve_config(config)
@@ -1867,6 +1877,7 @@ class Model:
         Raises:
             NotImplementedError: For providers without native compaction support.
         """
+        input = self._replayable_input(input)
         _validate_model_input_media(input)
         config = self._resolve_config(None)
         self._refuse_redacted_credentials(config)
@@ -2027,6 +2038,12 @@ class Model:
             await record_usage(output.usage, elapsed, event)
             return compacted_messages, output.usage
 
+    def _replayable_input(self, input: list[ChatMessage]) -> list[ChatMessage]:
+        """The input without content that only Gemini can take back, unless this is Gemini."""
+        if _is_google(self.api):
+            return input
+        return without_gemini_only_content(input)
+
     async def _prepare_input(
         self,
         input: list[ChatMessage],
@@ -2055,6 +2072,8 @@ class Model:
         base_tools, tool_choice = tools_for_tool_choice(
             self.api, base_tools, tool_choice
         )
+
+        input = self._replayable_input(input)
 
         # handle reasoning history
         input = resolve_reasoning_history(input, config, self.api)
@@ -2208,6 +2227,8 @@ class Model:
                 config=config,
                 cache=cache_mode,
             )
+            # in place, as a hook changes it
+            input[:] = self._replayable_input(input)
             _validate_model_input_media(input)
 
             event_tools = (
@@ -3603,6 +3624,10 @@ def resolve_models(
     return [resolve_model(m) for m in model]
 
 
+def _is_google(model_api: ModelAPI) -> bool:
+    return registry_info(model_api).name.split("/", 1)[-1] == "google"
+
+
 def resolve_reasoning_history(
     messages: list[ChatMessage],
     config: GenerateConfig,
@@ -3613,7 +3638,7 @@ def resolve_reasoning_history(
         [
             isinstance(m, ChatMessageAssistant)
             and isinstance(m.content, list)
-            and any([c for c in m.content if isinstance(c, ContentReasoning)])
+            and any(is_reasoning(c) for c in m.content)
             for m in messages
         ]
     )
@@ -3644,20 +3669,23 @@ def resolve_reasoning_history(
                 message.content, list
             ):
                 # is there reasoning in this message?
-                has_reasoning = any(
-                    isinstance(c, ContentReasoning) for c in message.content
-                )
+                reasoning = [c for c in message.content if is_reasoning(c)]
                 # remove it unless we are in "last" mode and haven't yet found last
-                if has_reasoning:
-                    if reasoning_history == "none" or found_last:
-                        filtered = [
-                            content
-                            for content in message.content
-                            if not isinstance(content, ContentReasoning)
-                        ]
-                        if len(filtered) != len(message.content):
+                if reasoning:
+                    only_positions = all(is_call_position(c) for c in reasoning)
+                    if reasoning_history == "none" or found_last or only_positions:
+                        filtered = (
+                            without_reasoning(message.content)
+                            if _is_google(model_api)
+                            else [
+                                content
+                                for content in message.content
+                                if not isinstance(content, ContentReasoning)
+                            ]
+                        )
+                        if filtered != message.content:
                             message = edited_message(message, content=filtered)
-                    found_last = True
+                    found_last = found_last or not only_positions
 
             resolved_messages.append(message)
 
