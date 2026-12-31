@@ -339,13 +339,11 @@ async def hydrate(
     # committed snapshot.
     committed_checkpoints: list[Checkpoint] = []
     latest_checkpoint: Checkpoint | None = None
-    latest_committed_id: int | None = None
     if resume_checkpoint:
         committed_checkpoints = await scan_committed_checkpoints(sample_root)
         # Resume detection parsed a committed checkpoint in this directory.
         assert committed_checkpoints
         latest_checkpoint = committed_checkpoints[-1]
-        latest_committed_id = latest_checkpoint.checkpoint_id
 
     # Phase 2: host + sandboxes in parallel. Host work runs alongside
     # the per-sandbox fan-out; each sandbox's work is independent of
@@ -426,7 +424,7 @@ async def hydrate(
             restic_password=restic_config.restic_password,
             sample_root=sample_root,
             context_dir=sample_context_dir,
-            latest_committed_id=latest_committed_id,
+            latest_checkpoint=latest_checkpoint,
             action=action,
         )
 
@@ -480,7 +478,7 @@ async def _hydrate_host(
     restic_password: str,
     sample_root: str,
     context_dir: str,
-    latest_committed_id: int | None,
+    latest_checkpoint: Checkpoint | None,
     action: str,
 ) -> _HostHydrationResult:
     if resume is None:
@@ -490,16 +488,20 @@ async def _hydrate_host(
 
     # Resume: the repo is already in the sample root (the startup copy
     # put it there; for remote destinations the staging pull above).
-    if latest_committed_id is not None:
-        await drop_orphan_snapshots(
-            host_restic, host_repo, restic_password, latest_committed_id
-        )
+    assert latest_checkpoint is not None  # resume detection found one
+    latest_committed_id = latest_checkpoint.checkpoint_id
+    await drop_orphan_snapshots(
+        host_restic, host_repo, restic_password, latest_committed_id
+    )
     with trace_action(logger, action, "host restore"):
+        # The committed snapshot, not restic's newest: a failed fire's
+        # snapshot can carry the same `ckpt-NNNNN` tag.
         await restore_repo(
             host_restic,
             host_repo,
             restic_password,
             context_dir,
+            snapshot_id=latest_checkpoint.host.snapshot_id,
             max_files=_HOST_CONTEXT_MAX_FILES,
             max_bytes=_HOST_CONTEXT_MAX_BYTES,
         )

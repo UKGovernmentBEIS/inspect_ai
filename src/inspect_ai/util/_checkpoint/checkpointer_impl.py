@@ -35,8 +35,7 @@ from pydantic import BaseModel, JsonValue, TypeAdapter
 from inspect_ai._sentinel._stats import restore_sentinel_stats
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.appdirs import inspect_cache_dir
-from inspect_ai._util.asyncfiles import get_async_filesystem
-from inspect_ai._util.file import local_path, write_text_atomic
+from inspect_ai._util.file import write_text_atomic
 from inspect_ai._util.json import to_json_str_safe
 from inspect_ai._util.trace import trace_action
 from inspect_ai.event._checkpoint import CheckpointEvent
@@ -76,7 +75,6 @@ from ._layout.host_context import (
     STORE,
 )
 from ._layout.sample_checkpoints_dir import (
-    checkpoint_file_name,
     scan_latest_committed_id,
     write_checkpoint_file,
 )
@@ -331,9 +329,8 @@ class _EnteredCheckpointer:
         # Reset to 0 on any successful fire. Fresh (0) per session, so a
         # resumed attempt starts with a clean tolerance budget.
         self._consecutive_failures = 0
-        # Id of the last fire whose checkpoint file was discarded; the next
-        # fire reuses it.
-        self._discarded_checkpoint_id: int | None = None
+        # Id the next fire writes; see `_checkpoint_id`.
+        self._next_checkpoint_id: int | None = None
         # Build the concrete trigger for this session. The user's
         # config carries a frozen-dataclass spec (immutable, safely
         # shared across many samples); per-session mutable state lives
@@ -417,8 +414,7 @@ class _EnteredCheckpointer:
         # `checkpoint 1`; on resume of an attempt with M prior commits,
         # opens `checkpoint M+1`. A sample that ends without firing
         # leaves an unclosed span at whatever id was about to fire next.
-        next_id = await _scan_next_checkpoint_id(self._sample_root)
-        return f"checkpoint {next_id}"
+        return f"checkpoint {await self._checkpoint_id()}"
 
     def track(
         self,
@@ -546,10 +542,7 @@ class _EnteredCheckpointer:
         # the per-checkpoint file.
         cycle_start = time.monotonic()
 
-        # Checkpoint file numbering continues from the latest committed
-        # checkpoint. Torn checkpoint files are intentionally ignored so
-        # the next successful fire can replace them.
-        next_checkpoint_id = await _scan_next_checkpoint_id(self._sample_root)
+        next_checkpoint_id = await self._checkpoint_id()
 
         # Wrap the whole fire in a trace action so an in-progress fire is
         # observable live (`inspect trace anomalies` Running Actions) and a
@@ -623,41 +616,21 @@ class _EnteredCheckpointer:
                     sandboxes=sandbox_infos,
                 )
 
-                try:
-                    await write_checkpoint_file(
-                        sample_checkpoints_dir=self._sample_root,
-                        checkpoint=checkpoint,
-                    )
+                await write_checkpoint_file(
+                    sample_checkpoints_dir=self._sample_root,
+                    checkpoint=checkpoint,
+                )
 
-                    # Remote destination: ship the new staging-dir files (restic
-                    # repo additions + checkpoint file) to the destination. The
-                    # checkpoint file is shipped last in the safe order — its
-                    # arrival at the destination is the remote commit point.
-                    if self._sample_staging_dir is not None:
-                        if self._discarded_checkpoint_id == next_checkpoint_id:
-                            # The discarded fire may have reached the
-                            # destination; its file must not pair with this
-                            # fire's snapshots there.
-                            with contextlib.suppress(FileNotFoundError):
-                                await get_async_filesystem().delete_file(
-                                    f"{self._sample_checkpoints_dir}/"
-                                    f"{checkpoint_file_name(next_checkpoint_id)}"
-                                )
-                        await host_egress(
-                            staging_dir=self._sample_staging_dir,
-                            destination_dir=self._sample_checkpoints_dir,
-                        )
-                except BaseException:
-                    # No CheckpointEvent is emitted for this id, so its file
-                    # must not count as committed: the next fire reuses the id
-                    # (see `_validate_resume_state`), and a later egress must
-                    # not ship this file.
-                    self._discarded_checkpoint_id = next_checkpoint_id
-                    Path(
-                        local_path(self._sample_root),
-                        checkpoint_file_name(next_checkpoint_id),
-                    ).unlink(missing_ok=True)
-                    raise
+                # Remote destination: ship the new staging-dir files (restic
+                # repo additions + checkpoint file) to the destination. The
+                # checkpoint file is shipped last in the safe order — its
+                # arrival at the destination is the remote commit point.
+                if self._sample_staging_dir is not None:
+                    await host_egress(
+                        staging_dir=self._sample_staging_dir,
+                        destination_dir=self._sample_checkpoints_dir,
+                    )
+                self._next_checkpoint_id = next_checkpoint_id + 1
 
                 # Emit the CheckpointEvent now that the checkpoint file is
                 # committed (locally and, when remote, at the destination too).
@@ -676,6 +649,19 @@ class _EnteredCheckpointer:
                 # `span_session()`, e.g. in tests).
                 if not final and self._span_scope.is_open:
                     await self._span_scope.begin_span(await self._next_span_name())
+
+    async def _checkpoint_id(self) -> int:
+        """Id of the next checkpoint: one past the latest committed one.
+
+        Scanned from the sample root once per session, then advanced only
+        when a fire commits. A fire that fails after writing its checkpoint
+        file leaves that file uncommitted (it emitted no ``CheckpointEvent``),
+        so the next fire reuses the id and overwrites the file before any
+        egress ships it again (see ``_validate_resume_state``).
+        """
+        if self._next_checkpoint_id is None:
+            self._next_checkpoint_id = await _scan_next_checkpoint_id(self._sample_root)
+        return self._next_checkpoint_id
 
     async def _write_host_context(
         self,

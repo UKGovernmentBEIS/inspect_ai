@@ -113,17 +113,18 @@ async def restore_repo(
     password: str,
     target: str,
     *,
+    snapshot_id: str = "latest",
     max_files: int,
     max_bytes: int,
 ) -> None:
-    """Restore the latest snapshot's single source directory into ``target``.
+    """Restore snapshot ``snapshot_id``'s single source directory into ``target``.
 
     The repo is untrusted input on resume: it is copied byte-for-byte from
     whatever the resume source holds, and a repo that opens cleanly says
     nothing about who wrote it. So the snapshot is checked before restic
     writes anything and the restored layout is never interpreted. One
-    ``restic ls --json latest`` call yields the snapshot record and its
-    node listing (:func:`_list_latest_snapshot`); the snapshot must record
+    ``restic ls --json <id>`` call yields the snapshot record and its
+    node listing (:func:`_list_snapshot`); the snapshot must record
     exactly one source path, every node must be a ``dir`` or ``file``, no
     path may be listed twice, no file may record a mode bit beyond the
     permission bits, and the entry count / summed sizes must fit
@@ -172,13 +173,13 @@ async def restore_repo(
             a ``--verify`` mismatch.
     """
     target_dir = _prepare_target(target)
-    snapshot, nodes = await _list_latest_snapshot(
-        restic, repo, password, max_nodes=max_files
+    snapshot, nodes = await _list_snapshot(
+        restic, repo, password, snapshot_id, max_nodes=max_files
     )
     paths = snapshot.get("paths") or []
     if len(paths) != 1:
         raise RuntimeError(
-            f"restic restore: expected the latest snapshot in {repo} to record "
+            f"restic restore: expected snapshot {snapshot_id} in {repo} to record "
             f"exactly one source path, found {paths}"
         )
     subfolder = _check_snapshot_nodes(
@@ -335,10 +336,10 @@ def _empty_dir(path: Path) -> None:
             os.unlink(entry.path)
 
 
-async def _list_latest_snapshot(
-    restic: Path, repo: str, password: str, *, max_nodes: int
+async def _list_snapshot(
+    restic: Path, repo: str, password: str, snapshot: str, *, max_nodes: int
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """The latest snapshot's record and node records, from ``restic ls --json latest``.
+    """``snapshot``'s record and node records, from ``restic ls --json <snapshot>``.
 
     The first record ``ls --json`` prints is the snapshot itself (``id``,
     ``paths``, ...), so no separate ``snapshots`` call is needed; each
@@ -357,7 +358,7 @@ async def _list_latest_snapshot(
     """
     try:
         proc = await anyio.run_process(
-            [str(restic), "-r", repo, "ls", "--json", "--", "latest"],
+            [str(restic), "-r", repo, "ls", "--json", "--", snapshot],
             env=restic_env(password),
             check=True,
         )
@@ -365,9 +366,9 @@ async def _list_latest_snapshot(
         stderr = ex.stderr.decode(errors="replace").strip() if ex.stderr else ""
         detail = "no snapshot to restore" if "no snapshot found" in stderr else "failed"
         raise RuntimeError(
-            f"restic restore: listing the latest snapshot in {repo} {detail}: {stderr}"
+            f"restic restore: listing snapshot {snapshot} in {repo} {detail}: {stderr}"
         ) from ex
-    snapshot: dict[str, Any] | None = None
+    found: dict[str, Any] | None = None
     nodes: list[dict[str, Any]] = []
     for raw in io.BytesIO(proc.stdout):
         line = raw.decode().strip()
@@ -376,18 +377,18 @@ async def _list_latest_snapshot(
         record = json.loads(line)
         # restic 0.17+ emits ``message_type``; ``struct_type`` is the pre-0.17 key.
         kind = record.get("message_type", record.get("struct_type"))
-        if kind == "snapshot" and snapshot is None:
-            snapshot = record
+        if kind == "snapshot" and found is None:
+            found = record
         elif kind == "node":
             nodes.append(record)
             if len(nodes) > max_nodes:
                 break
-    if snapshot is None or not isinstance(snapshot.get("id"), str):
+    if found is None or not isinstance(found.get("id"), str):
         raise RuntimeError(
-            f"restic restore: `restic ls --json latest` on {repo} produced no "
+            f"restic restore: `restic ls --json {snapshot}` on {repo} produced no "
             "snapshot record"
         )
-    return snapshot, nodes
+    return found, nodes
 
 
 def _check_snapshot_nodes(
