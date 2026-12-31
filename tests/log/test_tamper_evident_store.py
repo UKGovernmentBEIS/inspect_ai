@@ -5188,6 +5188,84 @@ async def test_requeued_sample_has_no_findings(
     assert report.samples_compared == 2, report
 
 
+async def test_requeued_sample_keeps_events_through_earlier_flush(
+    evalhost_env: MotoStore, tmp_path: Path
+) -> None:
+    """A flush queued by a sample's errored run leaves its requeued run's events.
+
+    With six samples the log buffer is two, so the errored s0 waits in the
+    flush queue until s1 completes, which happens while s0's requeued run is
+    held after its model call.
+    """
+    clear_all_eval_states()
+    init_display_type("none")
+    s0_held = anyio.Event()
+    release = anyio.Event()
+    calls: list[str] = []
+
+    @solver
+    def hold_requeued_run() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            state = await generate(state)
+            calls.append(str(state.sample_id))
+            with anyio.fail_after(60):
+                if state.sample_id == "s0":
+                    if calls.count("s0") == 1:
+                        raise RuntimeError("first run fails")
+                    s0_held.set()
+                    await release.wait()
+                elif state.sample_id == "s1":
+                    await s0_held.wait()
+                else:
+                    await release.wait()
+            return state
+
+        return solve
+
+    task = Task(
+        dataset=[Sample(id=f"s{i}", input="hi") for i in range(6)],
+        solver=hold_requeued_run(),
+    )
+    logs: list[EvalLog] = []
+
+    def state() -> EvalState:
+        (current,) = get_eval_states()
+        return current
+
+    async def wait_for(done: Callable[[], bool]) -> None:
+        with anyio.fail_after(60):
+            while not done():
+                await anyio.sleep(0.01)
+
+    async with anyio.create_task_group() as tg:
+
+        async def run_eval() -> None:
+            logs.extend(
+                await eval_async(
+                    task,
+                    model="mockllm/model",
+                    log_dir=str(tmp_path),
+                    ctl_server=False,
+                    fail_on_error=False,
+                    tamper_evident_store=evalhost_env.url,
+                )
+            )
+
+        tg.start_soon(run_eval)
+        await wait_for(lambda: bool(get_eval_states()) and state().errored == 1)
+        requeued = await requeue_sample(state().eval_id, "s0", 1)
+        assert requeued is not None and requeued["ok"], requeued
+        await wait_for(lambda: state().completed == 1)
+        release.set()
+
+    clear_all_eval_states()
+    (log,) = logs
+    assert log.status == "success", log.error
+    report = await anyio.to_thread.run_sync(tamper_check, evalhost_env, tmp_path)
+    assert report.findings == [], report
+    assert report.samples_compared == 6, report
+
+
 def test_writer_events_stay_out_of_the_sample(
     evalhost_env: MotoStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

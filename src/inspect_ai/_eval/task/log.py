@@ -996,7 +996,7 @@ class TaskLogger:
 
                 async with self._flush_pending_lock:
                     if self._buffer_db is not None:
-                        self._buffer_db.remove_samples(pending)
+                        self._buffer_db.remove_completed_samples(pending)
 
                     # Items appended during the flush are at the tail; drop the flushed prefix.
                     del self.flush_pending[: len(pending)]
