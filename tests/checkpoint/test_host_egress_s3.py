@@ -190,6 +190,80 @@ async def test_resume_pruned_checkpoints(
     assert pruned[2] > 0 and pruned[3] > pruned[2]
 
 
+@pytest.mark.parametrize(
+    "failures",
+    [
+        pytest.param({2: "index"}, id="upload-leaves-files"),
+        pytest.param({2: "checkpoint"}, id="checkpoint-file-upload"),
+        pytest.param({2: "cancel"}, id="cancelled-upload"),
+        pytest.param({4: "index"}, id="last-before-resume"),
+        pytest.param({2: "index", 3: "index"}, id="two-in-a-row"),
+    ],
+)
+async def test_resume_after_failed_checkpoint_upload(
+    tmp_path: Path,
+    mock_s3: None,
+    monkeypatch: pytest.MonkeyPatch,
+    failures: dict[int, str],
+) -> None:
+    """A tolerated upload failure leaves the sample resumable.
+
+    The sample resumes from the latest checkpoint whose upload completed.
+    """
+    monkeypatch.setattr(
+        "inspect_ai.util._checkpoint._layout.staging_dir.inspect_cache_dir",
+        lambda subdir: tmp_path / subdir,
+    )
+    fires = 4
+    failure: str | None = None
+    scope = anyio.CancelScope()
+    write = AsyncFilesystem.write_file_streaming
+
+    async def flaky_write(
+        self: AsyncFilesystem, filename: str, source: BinaryIO
+    ) -> str | None:
+        pattern = "/ckpt-" if failure == "checkpoint" else "/index/"
+        if failure is not None and pattern in filename:
+            if failure == "cancel":
+                scope.cancel()
+                await anyio.lowlevel.checkpoint()
+            raise OSError(f"{filename} upload failed")
+        return await write(self, filename, source)
+
+    monkeypatch.setattr(AsyncFilesystem, "write_file_streaming", flaky_write)
+    resumed: list[int] = []
+
+    @solver
+    def checkpoint_then_retry() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            nonlocal failure, scope
+            async with checkpointer() as cp:
+                fire = cp.track("fire", lambda: fire, 0)
+                resumed.append(fire)
+                if fire == 0:
+                    while fire < fires:
+                        fire += 1
+                        failure = failures.get(fire)
+                        with anyio.CancelScope() as scope:
+                            await cp.checkpoint()
+                        failure = None
+                    raise RuntimeError("retry after the checkpoints")
+            return state
+
+        return solve
+
+    task = Task(
+        solver=checkpoint_then_retry(),
+        checkpoint=CheckpointConfig(checkpoints_location=f"{S3_BUCKET}/failed"),
+    )
+    (log,) = await eval_async(
+        task, model="mockllm/model", retry_on_error=1, log_dir=str(tmp_path / "logs")
+    )
+    assert log.status == "success", log.error
+    latest_uploaded = max(n for n in range(1, fires + 1) if n not in failures)
+    assert resumed == [0, latest_uploaded]
+
+
 async def test_prune_after_upload_retry(
     tmp_path: Path, mock_s3: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -246,6 +320,32 @@ async def test_prune_after_upload_retry(
         )
         assert (target / "unchanged").read_bytes() == b"keep"
         assert (target / "added").read_bytes() == b"new content"
+
+
+async def test_cancelled_prune_records_nothing_shipped(
+    tmp_path: Path, mock_s3: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An egress cancelled after its uploads leaves its files to re-ship."""
+    staging = tmp_path / "staging"
+    _write(staging / "restic" / "host" / "data" / "ab" / "cd", b"pack")
+    _write(staging / "ckpt-00001.json", _checkpoint_bytes(1))
+
+    with anyio.CancelScope() as scope:
+
+        async def cancel_prune(*args: object) -> None:
+            scope.cancel()
+            await anyio.lowlevel.checkpoint()
+
+        monkeypatch.setattr(
+            "inspect_ai.util._checkpoint._host_egress._prune_uploaded_packs",
+            cancel_prune,
+        )
+        async with AsyncFilesystem():
+            await host_egress(
+                staging_dir=str(staging), destination_dir=f"{S3_BUCKET}/cancelled"
+            )
+    assert scope.cancelled_caught
+    assert not (staging / MANIFEST_FILENAME).exists()
 
 
 async def test_prune_only_confirmed_data(

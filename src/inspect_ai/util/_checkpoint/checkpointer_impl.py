@@ -35,7 +35,7 @@ from pydantic import BaseModel, JsonValue, TypeAdapter
 from inspect_ai._sentinel._stats import restore_sentinel_stats
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.appdirs import inspect_cache_dir
-from inspect_ai._util.file import write_text_atomic
+from inspect_ai._util.file import local_path, write_text_atomic
 from inspect_ai._util.json import to_json_str_safe
 from inspect_ai._util.trace import trace_action
 from inspect_ai.event._checkpoint import CheckpointEvent
@@ -75,6 +75,7 @@ from ._layout.host_context import (
     STORE,
 )
 from ._layout.sample_checkpoints_dir import (
+    checkpoint_file_name,
     scan_latest_committed_id,
     write_checkpoint_file,
 )
@@ -618,20 +619,31 @@ class _EnteredCheckpointer:
                     sandboxes=sandbox_infos,
                 )
 
-                await write_checkpoint_file(
-                    sample_checkpoints_dir=self._sample_root,
-                    checkpoint=checkpoint,
-                )
-
-                # Remote destination: ship the new staging-dir files (restic
-                # repo additions + checkpoint file) to the destination. The
-                # checkpoint file is shipped last in the safe order — its
-                # arrival at the destination is the remote commit point.
-                if self._sample_staging_dir is not None:
-                    await host_egress(
-                        staging_dir=self._sample_staging_dir,
-                        destination_dir=self._sample_checkpoints_dir,
+                try:
+                    await write_checkpoint_file(
+                        sample_checkpoints_dir=self._sample_root,
+                        checkpoint=checkpoint,
                     )
+
+                    # Remote destination: ship the new staging-dir files (restic
+                    # repo additions + checkpoint file) to the destination. The
+                    # checkpoint file is shipped last in the safe order — its
+                    # arrival at the destination is the remote commit point.
+                    if self._sample_staging_dir is not None:
+                        await host_egress(
+                            staging_dir=self._sample_staging_dir,
+                            destination_dir=self._sample_checkpoints_dir,
+                        )
+                except BaseException:
+                    # No CheckpointEvent is emitted for this id, so its file
+                    # must not count as committed: the next fire reuses the id
+                    # (see `_validate_resume_state`), and a later egress must
+                    # not ship this file.
+                    Path(
+                        local_path(self._sample_root),
+                        checkpoint_file_name(next_checkpoint_id),
+                    ).unlink(missing_ok=True)
+                    raise
 
                 # Emit the CheckpointEvent now that the checkpoint file is
                 # committed (locally and, when remote, at the destination too).
