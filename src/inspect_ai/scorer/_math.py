@@ -6,7 +6,8 @@ import ast
 import math as stdlib_math
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from decimal import Decimal, localcontext
 from typing import Any, Literal
 
 import anyio
@@ -66,6 +67,12 @@ _PERCENT_SUFFIX = re.compile(
     r"\s*(?:\\?%|\\text\s*\{\s*(?:percent(?:age)?|pct)\s*\}|"
     r"\s+(?:percent(?:age)?|pct))\s*$",
     re.IGNORECASE,
+)
+_RELATION = r"(?:[<>!]?=|[<>≤≥≠]|\\(?:leq?|geq?|neq?|lt|gt)(?![A-Za-z]))"
+_RELATION_TO_NUMBER = re.compile(
+    rf"(?P<relation>(?:(?!{_RELATION}).)+{_RELATION}\s*)"
+    r"(?P<sign>[+-]?)\s*(?P<number>\d+(?:\.\d*)?|\.\d+)(?:\s*\\,)?",
+    re.DOTALL,
 )
 _LATEX_NUMBER = re.compile(r"[+-]?(?:\d+|\d*\.\d+)(?:E[+-]?\d+)?\Z")
 _LATEX_COMMA_NUMBER = re.compile(r"\s*-?\d{1,3}(?:,\d{3})+(?:\.\d+)?\s*\Z")
@@ -869,6 +876,20 @@ def _percentage_base(candidate: str) -> str | None:
     return candidate[: match.start()].rstrip() or None
 
 
+def _percentage_relation_as_decimal(percentage_base: str) -> str | None:
+    """Write "x = 5.6%" as "x = 0.056", so both are graded the same.
+
+    Only for one relation with a plain number on the right, where the percent sign
+    can't belong to anything else.
+    """
+    match = _RELATION_TO_NUMBER.fullmatch(percentage_base)
+    if match is None:
+        return None
+    with localcontext(prec=len(match["number"]) + 2):
+        value = Decimal(match["number"]).scaleb(-2).normalize()
+    return f"{match['relation']}{match['sign']}{value:f}"
+
+
 def _integer_too_large(value: Any) -> bool:
     try:
         return abs(int(value)).bit_length() > _MAX_INTEGER_BITS
@@ -967,12 +988,23 @@ def _parse_candidate(
         expression, expression_policy = _parse_expression(
             percentage_base, sympy, policy
         )
-        if expression is not None:
-            expression = sympy.Mul(
-                expression,
-                sympy.UnevaluatedExpr(sympy.Rational(1, 100)),
-                evaluate=False,
-            )
+        if isinstance(expression, sympy.Rel):
+            # SymPy can't multiply a relation
+            decimal = _percentage_relation_as_decimal(percentage_base)
+            if decimal is not None:
+                # keep the original text, which the score records as the answer
+                return replace(_parse_candidate(decimal, policy), source=candidate)
+            # What the percent sign applies to is unclear, as in "x = 10% + 5%",
+            # so compare the text instead of a guess at its value.
+            text = " ".join(percentage_base.split())
+            expression = sympy.Tuple(sympy.core.symbol.Str(f"{text}%"))
+        elif expression is not None:
+            percent = sympy.UnevaluatedExpr(sympy.Rational(1, 100))
+            if isinstance(expression, (sympy.Expr, sympy.MatrixBase)):
+                expression = sympy.Mul(expression, percent, evaluate=False)
+            else:
+                # SymPy can't multiply a tuple, a set or a chain such as "0 < x < 10%"
+                expression = sympy.Tuple(expression, percent)
 
     if expression is None and (
         _looks_like_prose(candidate) or _is_short_composite_answer(candidate)

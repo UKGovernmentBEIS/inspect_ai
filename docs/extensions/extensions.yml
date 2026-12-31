@@ -561,3 +561,9 @@
     Model API provider (flatkey/<model>) for the text models of Flatkey, an AI infrastructure platform with one API key for image, video and text models. Runs evals on Gemini, DeepSeek, Qwen, Kimi, GLM and MiniMax models. Reads context windows and prices from Flatkey's public price list, so logs show an estimated cost for each sample and cost limits apply to that estimate.
   author: "[Flatkey](https://flatkey.ai)"
   categories: ["Tooling"]
+
+- name: "[Judge Calibration Metrics](https://github.com/hiddenlif/inspect-judge-calibration)"
+  description: |
+    Calibration-aware `@metric` estimators (`inspect-judge-calibration`) for LLM-as-judge evaluations: Rogan-Gladen prevalence correction, calibration-propagated Rogan-Gladen intervals, Prediction-Powered Inference (PPI/PPI++), and clustered bootstrap confidence intervals.
+  author: "[Kalif Shear](https://github.com/hiddenlif)"
+  categories: ["Analysis"]
