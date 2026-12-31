@@ -578,7 +578,7 @@ and removes `strict` from tool schemas on chat. Parallel tool calls work.
 
 1. The Responses API is the default for Grok 4 and later (by family,
    including codenames with `base_model`) when every deployment has the
-   `xai` route and an `api_base` that is unset or an `x.ai` host. It streams
+   `xai` route and an `api_base` that is unset or an `x.ai` or `grok.com` host. It streams
    by default, as on the OpenAI route (§9).
 2. Both rejection wordings are recognized (`_litellm_proxy_reasoning_effort`).
    "Invalid reasoning effort." names no value, so it counts as rejecting the
@@ -1116,7 +1116,7 @@ excluded until verified. Responses to the OpenAI route streams by default
 (#43010 affects Anthropic only).
 
 The same default applies to Grok 4 and later on the `xai` route with an
-unset or `x.ai` `api_base`, whose Responses requests LiteLLM also passes to
+unset, `x.ai` or `grok.com` `api_base`, whose Responses requests LiteLLM also passes to
 the vendor's API unconverted (see "Grok"). A mix of routes gets no default.
 
 Verified live (gpt-5-mini, gpt-5.5, gpt-6-astra): encrypted reasoning

@@ -1115,7 +1115,8 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
 
         `requested`, except for Google models (see `_gemini_effort`) and for
         levels xAI doesn't document for a Grok model: `max` becomes `xhigh`,
-        and on Grok 5, which has `max` but not `xhigh`, `xhigh` becomes `high`.
+        and on Grok 5, documented with `max` but not `xhigh`, `xhigh` becomes
+        `high`.
         """
         if requested is None:
             return None

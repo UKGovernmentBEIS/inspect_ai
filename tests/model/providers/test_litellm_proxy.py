@@ -988,6 +988,8 @@ def _route_provider(
         ([_route_row("xai/grok-4.7")], True),
         ([_route_row("xai/grok-4-1-fast-reasoning")], True),
         ([_route_row("xai/grok-4.7", api_base="https://api.x.ai/v1")], True),
+        ([_route_row("xai/grok-5-beta", api_base="https://api.grok.com/v1")], True),
+        ([_route_row("xai/grok-5-beta", api_base="https://notgrok.com/v1")], False),
         ([_route_row("xai/sherlock-think", base_model="xai/grok-4.7")], True),
         ([_route_row("xai/grok-3-mini")], False),
         ([_route_row("xai/grok-4.7", api_base=VLLM_BASE)], False),

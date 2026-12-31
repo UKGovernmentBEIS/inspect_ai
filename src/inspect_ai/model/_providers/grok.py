@@ -688,7 +688,7 @@ class GrokAPI(ModelAPI):
                 case "high":
                     gconfig["reasoning_effort"] = "high"
                 case "xhigh" | "max" if self.is_grok_5():
-                    # Grok 5 takes low/medium/high/max: `high` is the highest
+                    # Grok 5 documents low/medium/high/max: `high` is the highest
                     # level at or below xhigh, and no xai_sdk release (as of
                     # 1.21) can send max
                     # https://docs.grok.com/developers/grok-5-beta
