@@ -137,8 +137,8 @@ def open_file(
         and filesystem(file).is_local()
     ):
         return fsspec.core.OpenFile(
-            _ConfinedLocalFileSystem(),
-            _ConfinedLocalFileSystem._strip_protocol(file),
+            _ConfinedLocalFiles(),
+            local_file_name(file),
             mode=mode,
             encoding=encoding,
         )
@@ -769,19 +769,16 @@ def _confined_rel(root: str, resolved: str, path: str, only: str | None) -> str:
     return rel.replace(os.sep, "/")
 
 
-class _ConfinedLocalFileSystem(fsspec.implementations.local.LocalFileSystem):  # type: ignore[misc]
-    """Local filesystem whose reads go through `open_local_file()`."""
+class _ConfinedLocalFiles:
+    """The part of a filesystem that `fsspec.core.OpenFile` uses, for reads only."""
 
-    def _open(
-        self,
-        path: str,
-        mode: str = "rb",
-        block_size: int | None = None,
-        **kwargs: Any,
-    ) -> Any:
-        if mode == "rb":
-            return open_local_file(path)
-        return super()._open(path, mode=mode, block_size=block_size, **kwargs)
+    def open(self, path: str, mode: str = "rb") -> BinaryIO:
+        if mode != "rb":
+            raise ValueError(f"Unsupported mode: {mode}")
+        return open_local_file(path)
+
+    def unstrip_protocol(self, path: str) -> str:
+        return f"file://{path}"
 
 
 def _is_chained_http_url(file: str) -> bool:
