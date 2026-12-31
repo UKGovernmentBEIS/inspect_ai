@@ -322,6 +322,23 @@ def test_epochs_carry_their_reducers() -> None:
     assert bare is not None and bare.epochs == 4
 
 
+def test_a_space_after_a_comma_is_not_part_of_the_item() -> None:
+    env = {
+        "INSPECT_EVAL_TAGS": "smoke, nightly",
+        "INSPECT_EVAL_EPOCHS": "4",
+        "INSPECT_EVAL_EPOCHS_REDUCER": "mean, max",
+    }
+    from_cli = _cli_kwargs(env)
+    assert from_cli["tags"] == ["smoke", "nightly"]
+    assert len(from_cli["epochs"].reducer) == 2
+
+    resolved = resolve_eval_env(env)
+    assert resolved is not None
+    assert resolved.tags == ["smoke", "nightly"]
+    assert resolved.epochs is not None and not isinstance(resolved.epochs, int)
+    assert resolved.epochs.reducer == ["mean", "max"]
+
+
 def test_a_sentinel_carries_its_args() -> None:
     """`sentinel` is two variables assembled into one value, as the CLI assembles it."""
     env = {

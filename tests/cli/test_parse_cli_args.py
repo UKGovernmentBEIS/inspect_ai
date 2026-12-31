@@ -90,6 +90,17 @@ def test_shared_parser_task_model_args_preserve_existing_comma_splitting() -> No
     assert res5 == {"target": ["alpha", "beta"]}
 
 
+@pytest.mark.parametrize("preserve_quoted_commas", [False, True])
+def test_space_after_comma_is_not_part_of_the_item(
+    preserve_quoted_commas: bool,
+) -> None:
+    result = parse_cli_args(
+        ["names=math, physics", "separator=' '"],
+        preserve_quoted_commas=preserve_quoted_commas,
+    )
+    assert result == {"names": ["math", "physics"], "separator": " "}
+
+
 def test_quoted_commas_preserved_in_parse_cli_args_with_flag() -> None:
     """Issue #5368: Explicitly quoted YAML/JSON strings must preserve commas when enabled."""
     # Double quoted

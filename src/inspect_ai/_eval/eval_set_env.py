@@ -69,6 +69,7 @@ import click
 import yaml
 
 from inspect_ai._sentinel._config import SentinelConfig, sentinel_with_args
+from inspect_ai._util.config import _split_commas
 from inspect_ai._util.constants import (
     ALL_LOG_LEVELS,
     DEFAULT_BATCH_SIZE,
@@ -244,7 +245,7 @@ def _sample_id(text: str, variable: str) -> list[str] | None:
 
 
 def _comma_separated(text: str, variable: str) -> list[str]:
-    return text.split(",")
+    return [v.strip() for v in text.split(",")]
 
 
 def _metadata(text: str, variable: str) -> dict[str, Any]:
@@ -262,8 +263,7 @@ def _metadata(text: str, variable: str) -> dict[str, Any]:
             continue
         value: Any = yaml.safe_load(raw)
         if isinstance(value, str):
-            parts = value.split(",")
-            value = parts if len(parts) > 1 else parts[0]
+            value = _split_commas(value)
         entries[key.replace("-", "_")] = value
     return entries
 
@@ -550,7 +550,9 @@ def _epochs(
         if _flag(found[1], found[0]):
             return EvalSetOverridesEpochs(epochs=count, reducer=[])
     if (found := _first(environ, ("INSPECT_EVAL_EPOCHS_REDUCER",))) is not None:
-        return EvalSetOverridesEpochs(epochs=count, reducer=found[1].split(","))
+        return EvalSetOverridesEpochs(
+            epochs=count, reducer=_comma_separated(found[1], found[0])
+        )
     return count
 
 

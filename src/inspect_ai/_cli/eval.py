@@ -2612,7 +2612,7 @@ def _stdout_owned_for_json() -> Iterator[TextIO]:
 
 def parse_comma_separated(value: str | None) -> list[str] | None:
     if value is not None:
-        return value.split(",")
+        return [v.strip() for v in value.split(",")]
     else:
         return None
 
