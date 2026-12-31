@@ -3018,6 +3018,80 @@ async def test_google_generate_content_streaming_web_search(
     assert function_call_args["query"] == "latest AI news"
 
 
+# ---------- Anthropic message threads ----------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "thread",
+    [
+        {"type": "continue", "previous_message_id": "msg_1"},
+        {"type": "create", "previous_message_id": "msg_1"},
+        {"type": "resume"},
+    ],
+    ids=["continue", "create with previous", "unknown type"],
+)
+async def test_anthropic_proxy_refuses_to_continue_a_thread(
+    thread: dict[str, Any], stream: bool
+) -> None:
+    """The client gets the 400 that makes the SDK resend the conversation.
+
+    A streamed one too: once its 200 is sent, the SDK does not recover.
+    """
+
+    async def mock_service(method: str, **params: Any) -> dict[str, Any]:
+        raise AssertionError("the host should not be asked")
+
+    async with _proxy_with_service(mock_service) as base_url:
+        async with ClientSession() as session:
+            async with session.post(
+                f"{base_url}/v1/messages",
+                json={
+                    "model": "claude-x",
+                    "max_tokens": 8,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream": stream,
+                    "thread": thread,
+                },
+            ) as response:
+                assert response.status == 400
+                error = (await response.json())["error"]
+
+    assert error["type"] == "invalid_request_error"
+    assert error["details"] == {"error_code": "thread_unsupported_request"}
+    assert "full conversation" in error["message"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "extra",
+    [{}, {"thread": None}, {"thread": {"type": "create"}}],
+    ids=["no thread", "null", "create"],
+)
+async def test_anthropic_proxy_answers_requests_with_the_whole_conversation(
+    proxy_server_anthropic: tuple[AsyncHTTPServer, str],
+    extra: dict[str, Any],
+    stream: bool,
+) -> None:
+    _server, base_url = proxy_server_anthropic
+
+    async with ClientSession() as session:
+        async with session.post(
+            f"{base_url}/v1/messages",
+            json={
+                "model": "claude-x",
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": stream,
+                **extra,
+            },
+        ) as response:
+            assert response.status == 200
+            assert "event: error" not in await response.text()
+
+
 # ---------- Forwarded provider errors ----------
 
 

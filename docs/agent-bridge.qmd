@@ -309,6 +309,8 @@ Some request fields and tool options change billing, storage at the model provid
 
 -   A Responses request with `previous_response_id` is refused with a 400 error (raised as a `BridgePolicyError` from the client call for `agent_bridge()`). The bridge keeps no stored responses, so the agent must send the whole conversation in `input`.
 
+-   An Anthropic request that continues a message thread (`thread` with a `previous_message_id`) is refused with Anthropic's 400 `thread_unsupported_request` error, because the bridge keeps no threads. The Anthropic SDK's `beta.messages.tool_runner()` then resends the full conversation by default, and `beta.messages.thread()` does so with `unsupported_request_behavior="continue_unthreaded"`. An agent that continues a thread itself must send the full conversation without `thread`. A request that only starts a thread is answered.
+
 -   `metadata`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention` and `max_tool_calls` are forwarded.
 
 -   Options the agent sets on a provider tool it declares do not replace the bridge's `web_search` and `code_execution` options. This covers the code interpreter's `container` (OpenAI), and web search filters and allowed or blocked domains (OpenAI and Anthropic). For anything that differs, a warning is logged once per tool.

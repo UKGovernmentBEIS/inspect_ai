@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock
 
 import anyio
 import pytest
+from anthropic import AsyncAnthropic, BadRequestError
 from openai import AsyncOpenAI
 from test_helpers.utils import (
     skip_if_no_anthropic_package,
@@ -1648,6 +1649,66 @@ async def test_in_process_client_gets_policy_error() -> None:
             )
     assert info.value.status_code == 400
     assert captured == []
+
+
+THREAD_REQUESTS = pytest.mark.parametrize(
+    "thread",
+    [
+        {"type": "continue", "previous_message_id": "msg_1"},
+        {"type": "create", "previous_message_id": "msg_1"},
+        {"type": "resume"},
+    ],
+    ids=["continue", "create with previous", "unknown type"],
+)
+
+
+@THREAD_REQUESTS
+async def test_in_process_client_gets_thread_unsupported_error(
+    thread: dict[str, Any],
+) -> None:
+    captured: list[GenerateConfig] = []
+    async with agent_bridge(AgentState(messages=[]), filter=capture_config(captured)):
+        client = AsyncAnthropic(api_key="test-key")
+        with pytest.raises(BadRequestError, match="full conversation") as info:
+            await client.beta.messages.create(
+                model="inspect/mockllm/model",
+                max_tokens=16,
+                messages=[{"role": "user", "content": "hi"}],
+                extra_body={"thread": thread},
+            )
+    body = cast(dict[str, Any], info.value.body)
+    # the SDK's thread helper looks for this code before it resends the history
+    assert body["error"]["details"] == {"error_code": "thread_unsupported_request"}
+    assert captured == []
+
+
+@THREAD_REQUESTS
+async def test_sandbox_refuses_anthropic_thread(thread: dict[str, Any]) -> None:
+    captured: list[GenerateConfig] = []
+    bridge = sandbox_bridge(filter=capture_config(captured))
+    generate = _forward_provider_errors(generate_anthropic(None, None, bridge), bridge)
+
+    result = await generate(anthropic_request(thread=thread))
+
+    error = cast(dict[str, Any], result[PROVIDER_ERROR_KEY])
+    assert error["status"] == 400
+    assert "full conversation" in error["message"]
+    assert captured == []
+
+
+@BOTH_BRIDGES
+@pytest.mark.parametrize("thread", [None, {"type": "create"}], ids=["null", "create"])
+async def test_accepts_anthropic_request_with_whole_conversation(
+    make_bridge: BridgeFactory, thread: dict[str, Any] | None
+) -> None:
+    captured: list[GenerateConfig] = []
+    bridge = make_bridge(filter=capture_config(captured))
+
+    await inspect_anthropic_api_request(
+        anthropic_request(thread=thread), None, None, None, bridge
+    )
+
+    assert len(captured) == 1
 
 
 ADVISOR_TOOL = {

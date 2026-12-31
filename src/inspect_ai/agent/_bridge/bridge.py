@@ -673,6 +673,7 @@ def init_anthropic_request_patch() -> None:
     from anthropic._constants import RAW_RESPONSE_HEADER  # noqa: PLC2701  # the SDK has no public way to detect a .with_raw_response call; without the header check those callers crash
     from anthropic._models import FinalRequestOptions  # noqa: PLC2701  # parameter type of the patched AsyncAPIClient.request; the SDK does not export it publicly
     from anthropic._types import Omit, ResponseT  # noqa: PLC2701  # dec-17-2026 baseline
+    from anthropic.types import Message
     from anthropic.types.beta import BetaMessage
 
     # extract headers
@@ -692,7 +693,7 @@ def init_anthropic_request_patch() -> None:
         options: FinalRequestOptions,
         stream: bool,
         stream_cls: type[_AsyncStreamT] | None,
-        result: BaseModel,
+        result: Message | BetaMessage,
     ) -> Any:
         """Return the bridge result in the shape the Anthropic SDK caller expects.
 
@@ -710,6 +711,7 @@ def init_anthropic_request_patch() -> None:
         """
         raw_response = (request_headers(options) or {}).get(RAW_RESPONSE_HEADER)
         if not raw_response:
+            result._request_id = result._workspace_id = None  # noqa: SLF001  # the SDK documents both as public and sets them on every reply it parses; its tool runner crashes without them
             return result
 
         response = httpx2.Response(

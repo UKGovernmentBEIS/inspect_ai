@@ -12,10 +12,10 @@ the identical failure mode (`'Message' object has no attribute 'parse'`) and is
 covered here too.
 """
 
-from anthropic import AsyncAnthropic
+from anthropic import AsyncAnthropic, beta_async_tool
 from anthropic.types import Message as AnthropicMessage
 from anthropic.types import TextBlock, ToolUseBlock
-from anthropic.types.beta import BetaMessage, BetaTextBlock
+from anthropic.types.beta import BetaCompactionBlock, BetaMessage, BetaTextBlock
 from openai import AsyncOpenAI
 from openai.types.chat import (
     ChatCompletion,
@@ -27,9 +27,20 @@ from test_helpers.utils import skip_if_no_anthropic_package, skip_if_no_openai_p
 from inspect_ai import Task, eval
 from inspect_ai.agent import Agent, AgentState, agent, agent_bridge
 from inspect_ai.dataset import Sample
-from inspect_ai.model import ModelOutput, get_model
+from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageAssistant,
+    GenerateConfig,
+    Model,
+    ModelOutput,
+    get_model,
+)
 from inspect_ai.model._openai import messages_to_openai
+from inspect_ai.model._providers.anthropic import (
+    content_and_tool_calls_from_assistant_content_blocks,
+)
 from inspect_ai.scorer import includes
+from inspect_ai.tool import ToolChoice, ToolInfo
 
 ANSWER = "the answer is 42"
 
@@ -387,3 +398,69 @@ def test_anthropic_bridge_with_streaming_response_parses() -> None:
         anthropic_streaming_response_agent(),
         ModelOutput.from_content("mockllm/model", ANSWER),
     )
+
+
+@skip_if_no_anthropic_package
+async def test_anthropic_tool_runner_sends_whole_conversation() -> None:
+    """The SDK's tool runner finishes, and each model call sees every earlier turn."""
+    calls: list[list[str]] = []
+
+    async def respond(
+        model: Model,
+        messages: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice | None,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        calls.append([message.role for message in messages])
+        if len(calls) == 1:
+            return ModelOutput.for_tool_call("mockllm/model", "add", {"a": 1, "b": 2})
+        return ModelOutput.from_content("mockllm/model", ANSWER)
+
+    @beta_async_tool
+    async def add(a: int, b: int) -> str:
+        """Add two numbers."""
+        return str(a + b)
+
+    async with agent_bridge(AgentState(messages=[]), filter=respond):
+        async with anthropic_bridge_client() as client:
+            final = await client.beta.messages.tool_runner(
+                model="inspect/mockllm/model",
+                max_tokens=1024,
+                messages=[{"role": "user", "content": "What is 1 + 2?"}],
+                tools=[add],
+            ).until_done()
+
+    block = final.content[0]
+    assert block.type == "text" and block.text == ANSWER
+    assert calls == [["user"], ["user", "assistant", "tool"]]
+
+
+@skip_if_no_anthropic_package
+async def test_anthropic_plain_create_keeps_block_types() -> None:
+    """A block the non-beta `Message` does not list keeps its type in the reply."""
+    content, _ = content_and_tool_calls_from_assistant_content_blocks(
+        [
+            {"type": "compaction", "content": "summary"},
+            {"type": "text", "text": ANSWER},
+        ],
+        [],
+    )
+
+    async def respond(*args: object) -> ModelOutput:
+        return ModelOutput.from_message(
+            ChatMessageAssistant(content=content, source="generate")
+        )
+
+    async with agent_bridge(AgentState(messages=[]), filter=respond):
+        async with anthropic_bridge_client() as client:
+            message = await client.messages.create(
+                model="inspect/mockllm/model",
+                max_tokens=1024,
+                messages=[{"role": "user", "content": "hello"}],
+            )
+
+    assert [type(block) for block in message.content] == [
+        BetaCompactionBlock,
+        TextBlock,
+    ]
