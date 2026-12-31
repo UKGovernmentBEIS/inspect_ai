@@ -8,6 +8,7 @@ writes one record per sample once its scorers finish.
 
 import os
 import secrets
+from collections import Counter
 from collections.abc import Iterable, Sequence
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Literal
@@ -64,6 +65,7 @@ class EvalRecordWriter:
         self.eval_id = eval_id
         self.nonce = nonce
         self._attempts: list[SampleAttemptRef] = []
+        self._attempt_counts: Counter[tuple[str | int, int]] = Counter()
 
     @classmethod
     async def start(
@@ -101,10 +103,12 @@ class EvalRecordWriter:
         Attempts are numbered across every run of the sample in the eval, so
         a requeued run follows the earlier runs' attempts.
         """
-        attempt = 1 + sum(
-            1 for a in self._attempts if (a.sample_id, a.epoch) == (sample_id, epoch)
+        self._attempt_counts[(sample_id, epoch)] += 1
+        ref = SampleAttemptRef(
+            sample_id=sample_id,
+            epoch=epoch,
+            attempt=self._attempt_counts[(sample_id, epoch)],
         )
-        ref = SampleAttemptRef(sample_id=sample_id, epoch=epoch, attempt=attempt)
         self._attempts.append(ref)
         return SampleRecordWriter(self, buffer_db, ref)
 
