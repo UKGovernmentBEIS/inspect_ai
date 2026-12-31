@@ -210,7 +210,7 @@ There is also a **Copy Page** button at the top of every page that provides a ma
 
 To learn more about using Inspect see the following documentation sections:
 
--   [Tutorial](tutorial.qmd) includes several annotated examples demonstrating various features an capabilities.
+-   [Tutorial](tutorial.qmd) includes several annotated examples demonstrating various features and capabilities.
 
 -   [Components](tasks.qmd) are the building blocks of an evaluation: tasks, datasets, solvers, and scorers.
 

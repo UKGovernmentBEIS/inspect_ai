@@ -6,7 +6,7 @@ from test_helpers.utils import (
     skip_if_trio,
 )
 
-from inspect_ai.model import GenerateConfig, get_model
+from inspect_ai.model import GenerateConfig, Model, get_model
 
 
 def test_default_generate_config_not_shared_between_models():
@@ -139,3 +139,14 @@ async def test_cache_consistency():
     # Verify the attribute is present on the cached instance
     assert hasattr(model2, "_test_attr")
     assert model2._test_attr == "test_value"
+
+
+@pytest.mark.anyio
+@skip_if_trio
+async def test_model_with_function_arg_is_cached():
+    """Only the token provider of `openai/azure` turns the cache off."""
+
+    def model() -> Model:
+        return get_model("bedrock/model", azure_ad_token_provider=lambda: "token")
+
+    assert model() is model()

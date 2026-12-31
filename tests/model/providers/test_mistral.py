@@ -12,6 +12,8 @@ from test_helpers.utils import (
 
 from inspect_ai._util.content import ContentImage, ContentText
 from inspect_ai.model import (
+    ChatMessage,
+    ChatMessageSystem,
     ChatMessageTool,
     ChatMessageUser,
     GenerateConfig,
@@ -1217,6 +1219,197 @@ async def test_mistral_conversation_output_records_conversation_id() -> None:
 
 
 @skip_if_no_mistral_package
+@pytest.mark.parametrize(
+    ("config_system", "input", "expected"),
+    [
+        pytest.param(
+            "From config.",
+            [ChatMessageUser(content="hello")],
+            "From config.",
+            id="config",
+        ),
+        pytest.param(
+            None,
+            [
+                ChatMessageSystem(content="From input."),
+                ChatMessageUser(content="hello"),
+            ],
+            "From input.",
+            id="input",
+        ),
+        pytest.param(
+            "From config.",
+            [
+                ChatMessageSystem(content="From input."),
+                ChatMessageSystem(content="Also from input."),
+                ChatMessageUser(content="hello"),
+            ],
+            "From config.\n\nFrom input.\n\nAlso from input.",
+            id="config-and-input",
+        ),
+        pytest.param(
+            "",
+            [
+                ChatMessageSystem(content="From input."),
+                ChatMessageUser(content="hello"),
+            ],
+            "From input.",
+            id="empty-config-and-input",
+        ),
+        pytest.param(
+            "Same text.",
+            [ChatMessageSystem(content="Same text."), ChatMessageUser(content="hello")],
+            "Same text.\n\nSame text.",
+            id="config-and-equal-input",
+        ),
+        pytest.param(
+            "\n  From config. \n",
+            [
+                ChatMessageSystem(content="  From input.\n"),
+                ChatMessageUser(content="hello"),
+            ],
+            "\n  From config. \n\n\n  From input.\n",
+            id="surrounding-whitespace",
+        ),
+        pytest.param(
+            "From config.",
+            [
+                ChatMessageUser(content="hello"),
+                ChatMessageSystem(content="After the user message."),
+            ],
+            "From config.\n\nAfter the user message.",
+            id="config-and-later-input",
+        ),
+        pytest.param(None, [ChatMessageUser(content="hello")], None, id="none"),
+    ],
+)
+async def test_mistral_conversation_sends_each_system_message_once(
+    config_system: str | None, input: list[ChatMessage], expected: str | None
+) -> None:
+    """`instructions` has each system message once, and is unset without one."""
+    from unittest import mock
+    from unittest.mock import AsyncMock
+
+    from mistralai.client.models import (
+        ConversationResponse,
+        ConversationUsageInfo,
+        MessageOutputEntry,
+    )
+    from mistralai.client.types import UNSET
+
+    client = _mock_mistral_client()
+    client.beta.conversations.start_async = AsyncMock(
+        return_value=ConversationResponse(
+            conversation_id="conv_response",
+            outputs=[MessageOutputEntry(content="hi")],
+            usage=ConversationUsageInfo(
+                prompt_tokens=1, completion_tokens=1, total_tokens=2
+            ),
+        )
+    )
+
+    # Model.generate() turns config.system_message into a message, so call it
+    # rather than MistralAPI.generate()
+    model = get_model("mistral/mistral-small-latest", api_key="test-key", memoize=False)
+    with mock.patch("inspect_ai.model._providers.mistral.Mistral", return_value=client):
+        await model.generate(input, config=GenerateConfig(system_message=config_system))
+
+    client.beta.conversations.start_async.assert_awaited_once()
+    request = client.beta.conversations.start_async.await_args.kwargs
+    assert request["instructions"] == (UNSET if expected is None else expected)
+    assert len(request["inputs"]) == 1
+
+
+@skip_if_no_mistral_package
+@pytest.mark.parametrize(
+    "outputs,stop_reason",
+    [
+        pytest.param(["call"], "tool_calls", id="function call"),
+        pytest.param(
+            ["call_object_arguments"],
+            "tool_calls",
+            id="function call with object arguments",
+        ),
+        pytest.param(["call", "call"], "tool_calls", id="several function calls"),
+        pytest.param(["text", "call"], "tool_calls", id="text then function call"),
+        pytest.param(["call", "text"], "tool_calls", id="function call then text"),
+        pytest.param(
+            ["web_search", "call"], "tool_calls", id="web search then function call"
+        ),
+        pytest.param(
+            ["call", "code_interpreter"],
+            "tool_calls",
+            id="function call then code execution",
+        ),
+        pytest.param(["text"], "stop", id="text"),
+        pytest.param(["web_search"], "stop", id="web search"),
+        pytest.param(["code_interpreter"], "stop", id="code execution"),
+        pytest.param(["web_search", "text"], "stop", id="web search then text"),
+        pytest.param([], "stop", id="no outputs"),
+    ],
+)
+async def test_mistral_conversation_stop_reason(
+    outputs: list[str], stop_reason: str
+) -> None:
+    """The turn stops for tool calls exactly when the caller has a function to run.
+
+    Tools that Mistral runs itself (web search, code execution) and any text in
+    the same reply make no difference.
+    """
+    from unittest.mock import AsyncMock, patch
+
+    from mistralai.client.models import (
+        ConversationResponse,
+        ConversationUsageInfo,
+        FunctionCallEntry,
+        MessageOutputEntry,
+        ToolExecutionEntry,
+    )
+
+    from inspect_ai.model._providers.mistral import MistralAPI
+
+    def _entry(
+        kind: str, index: int
+    ) -> FunctionCallEntry | MessageOutputEntry | ToolExecutionEntry:
+        if kind in ("call", "call_object_arguments"):
+            return FunctionCallEntry(
+                tool_call_id=f"call_{index}",
+                name="get_time",
+                arguments="{}" if kind == "call" else {},
+            )
+        elif kind == "text":
+            return MessageOutputEntry(content="It is noon.")
+        else:
+            return ToolExecutionEntry(name=kind, arguments="{}")
+
+    api = MistralAPI(model_name="mistral-small-latest", api_key="test-key")
+    client = _mock_mistral_client()
+    client.beta.conversations.start_async = AsyncMock(
+        return_value=ConversationResponse(
+            conversation_id="conv_time",
+            outputs=[_entry(kind, index) for index, kind in enumerate(outputs)],
+            usage=ConversationUsageInfo(
+                prompt_tokens=1, completion_tokens=1, total_tokens=2
+            ),
+        )
+    )
+
+    with patch("inspect_ai.model._providers.mistral.Mistral", return_value=client):
+        output, _ = await api.generate(
+            input=[ChatMessageUser(content="What time is it?")],
+            tools=[ToolInfo(name="get_time", description="Get the current time")],
+            tool_choice="auto",
+            config=GenerateConfig(),
+        )
+
+    assert isinstance(output, ModelOutput)
+    assert len(output.message.tool_calls or []) == sum(
+        kind.startswith("call") for kind in outputs
+    )
+    assert output.stop_reason == stop_reason
+
+
+@skip_if_no_mistral_package
 @pytest.mark.parametrize("conversation_api", [False, True])
 async def test_mistral_converted_status_error_is_a_rejection(
     conversation_api: bool,
@@ -1285,7 +1478,7 @@ async def test_mistral_tool_message_error(
     chat = await mistral_chat_message(message)
     assert chat.content == expected
 
-    _, inputs = await mistral_conversation_inputs([message], GenerateConfig())
+    _, inputs = await mistral_conversation_inputs([message])
     assert len(inputs) == 1
     assert isinstance(inputs[0], FunctionResultEntry)
     assert inputs[0].result == expected

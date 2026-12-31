@@ -345,7 +345,11 @@ async def test_transformer_lens_generate_cancelled_mid_generation(
 async def test_transformer_lens_generate_task_cancelled_mid_generation(
     fake_transformer_lens: Callable[..., None], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Task.cancel() returns before the worker thread finishes; the bridge must stay locked."""
+    """The bridge stays locked until the worker thread of a Task.cancel()-ed call finishes.
+
+    The cancelled task may return before its worker thread finishes (AnyIO
+    before 4.17) or wait for it.
+    """
     fake_transformer_lens("4.0.0")
     tl_model = LoopProbeTransformerBridge()
     model = probe_model(tl_model)
@@ -358,17 +362,17 @@ async def test_transformer_lens_generate_task_cancelled_mid_generation(
             )
             await wait_started(tl_model)
             first.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await first
-            # the first call's worker thread is still inside generate()
-            assert tl_model.active == 1
 
             second = asyncio.create_task(
                 model.generate(input=[ChatMessageUser(content="second")])
             )
             await wait_dispatched(tl_model, waiters, 2)
+            # the first call's worker thread is still inside generate()
+            assert tl_model.active == 1
         finally:
             tl_model.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first
         response = await second
 
     assert response.completion == "world"

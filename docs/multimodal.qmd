@@ -5,7 +5,7 @@ llms-description: How to use images, audio, and video in evaluations.
 
 ## Overview
 
-Many models now support multimodal inputs, including images, audio, video, and PDFs. This article describes how to how to create evaluations that include these data types.
+Many models now support multimodal inputs, including images, audio, video, and PDFs. This article describes how to create evaluations that include these data types.
 
 The following providers currently have support for multimodal inputs:
 
