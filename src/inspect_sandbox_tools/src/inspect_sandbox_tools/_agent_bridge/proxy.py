@@ -865,6 +865,126 @@ async def model_proxy_server(
         for i in range(0, len(text), max_len):
             yield text[i : i + max_len]
 
+    def _event_logprobs(raw_logprobs: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw_logprobs, list) or not raw_logprobs:
+            return []
+        result: list[dict[str, Any]] = []
+        for entry in raw_logprobs:
+            if not isinstance(entry, dict):
+                return []
+            token = entry.get("token")
+            logprob = entry.get("logprob")
+            if (
+                not isinstance(token, str)
+                or not isinstance(logprob, (int, float))
+                or isinstance(logprob, bool)
+            ):
+                return []
+            top_entries = entry.get("top_logprobs")
+            top_logprobs: list[dict[str, Any]] = []
+            if isinstance(top_entries, list):
+                for top in top_entries:
+                    if not isinstance(top, dict):
+                        continue
+                    top_token = top.get("token")
+                    top_lp = top.get("logprob")
+                    if (
+                        isinstance(top_token, str)
+                        and isinstance(top_lp, (int, float))
+                        and not isinstance(top_lp, bool)
+                    ):
+                        top_logprobs.append({"token": top_token, "logprob": top_lp})
+            result.append(
+                {
+                    "token": token,
+                    "logprob": logprob,
+                    "top_logprobs": top_logprobs,
+                }
+            )
+        return result
+
+    def _token_bytes(raw_logprobs: list[Any]) -> list[bytes] | None:
+        token_bytes: list[bytes] = []
+        for entry in raw_logprobs:
+            if not isinstance(entry, dict):
+                return None
+            raw = entry.get("bytes")
+            if not isinstance(raw, list):
+                return None
+            if any(
+                not isinstance(b, int) or isinstance(b, bool) or not 0 <= b <= 255
+                for b in raw
+            ):
+                return None
+            token_bytes.append(bytes(raw))
+        return token_bytes
+
+    def _iter_text_chunks_with_logprobs(
+        text: str, raw_logprobs: Any, max_len: int = 48
+    ) -> tuple[list[tuple[str, list[dict[str, Any]]]], list[dict[str, Any]]]:
+        event_lps = _event_logprobs(raw_logprobs)
+        if not event_lps:
+            return ([(chunk, []) for chunk in _iter_chunks(text, max_len)], [])
+
+        joined = "".join(lp["token"] for lp in event_lps)
+        units: list[tuple[str, list[dict[str, Any]]]] = []
+        matched_len = 0
+
+        if text.startswith(joined):
+            units = [(lp["token"], [lp]) for lp in event_lps]
+            matched_len = len(joined)
+        else:
+            tok_bytes = _token_bytes(raw_logprobs)
+            if tok_bytes is None:
+                return ([(chunk, []) for chunk in _iter_chunks(text, max_len)], [])
+            try:
+                decoded = b"".join(tok_bytes).decode("utf-8")
+            except UnicodeDecodeError:
+                return ([(chunk, []) for chunk in _iter_chunks(text, max_len)], [])
+            if not text.startswith(decoded):
+                return ([(chunk, []) for chunk in _iter_chunks(text, max_len)], [])
+
+            # Group consecutive tokens into minimal valid UTF-8 sequences so a
+            # multi-byte character split across BPE tokens is never torn across deltas.
+            pending_bytes = bytearray()
+            pending_lps: list[dict[str, Any]] = []
+            for tb, lp in zip(tok_bytes, event_lps, strict=True):
+                pending_bytes.extend(tb)
+                pending_lps.append(lp)
+                try:
+                    unit_text = pending_bytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                units.append((unit_text, pending_lps))
+                pending_bytes = bytearray()
+                pending_lps = []
+            if pending_lps:
+                return ([(chunk, []) for chunk in _iter_chunks(text, max_len)], [])
+            matched_len = len(decoded)
+
+        chunks: list[tuple[str, list[dict[str, Any]]]] = []
+        cur_texts: list[str] = []
+        cur_lps: list[dict[str, Any]] = []
+        cur_len = 0
+        for unit_text, unit_lps in units:
+            if cur_lps and cur_len + len(unit_text) > max_len:
+                chunks.append(("".join(cur_texts), cur_lps))
+                cur_texts = []
+                cur_lps = []
+                cur_len = 0
+            cur_texts.append(unit_text)
+            cur_lps.extend(unit_lps)
+            cur_len += len(unit_text)
+        if cur_lps:
+            chunks.append(("".join(cur_texts), cur_lps))
+
+        remainder = text[matched_len:]
+        if remainder:
+            for chunk in _iter_chunks(remainder, max_len):
+                chunks.append((chunk, []))
+
+        return chunks, event_lps
+
     def _json_body(request: dict[str, Any]) -> dict[str, Any]:
         body = request.get("json")
         return body if isinstance(body, dict) else {}
@@ -1028,8 +1148,10 @@ async def model_proxy_server(
                                 seq_num += 1
                                 content_dict = dict(content)
                                 if content_type == "output_text":
-                                    # Clear text for streaming
+                                    # Clear text and logprobs for streaming
                                     content_dict["text"] = ""
+                                    if "logprobs" in content_dict:
+                                        content_dict["logprobs"] = []
                                 elif content_type == "refusal":
                                     content_dict["refusal"] = ""
 
@@ -1049,8 +1171,13 @@ async def model_proxy_server(
                                 # Stream content
                                 if content_type == "output_text":
                                     text = content.get("text", "")
-                                    # Stream text in chunks
-                                    for chunk in _iter_chunks(text):
+                                    text_chunks, done_logprobs = (
+                                        _iter_text_chunks_with_logprobs(
+                                            text, content.get("logprobs")
+                                        )
+                                    )
+                                    # Stream text in chunks aligned to token boundaries
+                                    for chunk, chunk_logprobs in text_chunks:
                                         seq_num += 1
                                         yield _sse_event(
                                             "response.output_text.delta",
@@ -1059,7 +1186,7 @@ async def model_proxy_server(
                                                 "output_index": output_index,
                                                 "content_index": content_index,
                                                 "delta": chunk,
-                                                "logprobs": [],  # Empty for simulated streaming
+                                                "logprobs": chunk_logprobs,
                                                 "sequence_number": seq_num,
                                                 "type": "response.output_text.delta",
                                             },
@@ -1075,7 +1202,7 @@ async def model_proxy_server(
                                             "output_index": output_index,
                                             "content_index": content_index,
                                             "text": text,
-                                            "logprobs": [],
+                                            "logprobs": done_logprobs,
                                             "sequence_number": seq_num,
                                             "type": "response.output_text.done",
                                         },
