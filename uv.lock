@@ -2227,7 +2227,6 @@ dependencies = [
     { name = "agent-client-protocol" },
     { name = "aiobotocore" },
     { name = "anyio" },
-    { name = "beautifulsoup4" },
     { name = "boto3" },
     { name = "click" },
     { name = "debugpy" },
@@ -2318,7 +2317,6 @@ dev = [
     { name = "trio" },
     { name = "trustme" },
     { name = "types-aiobotocore" },
-    { name = "types-beautifulsoup4" },
     { name = "types-boto3" },
     { name = "types-botocore" },
     { name = "types-grpcio" },
@@ -2373,7 +2371,6 @@ requires-dist = [
     { name = "aws-bedrock-token-generator", marker = "extra == 'dev'" },
     { name = "azure-ai-inference", marker = "extra == 'dev'" },
     { name = "azure-identity", marker = "extra == 'dev'" },
-    { name = "beautifulsoup4", specifier = ">=4.10.0" },
     { name = "boto3" },
     { name = "brotli", marker = "extra == 'dev'" },
     { name = "build", marker = "extra == 'dist'" },
@@ -2458,7 +2455,6 @@ requires-dist = [
     { name = "trustme", marker = "extra == 'dev'" },
     { name = "twine", marker = "extra == 'dist'" },
     { name = "types-aiobotocore", marker = "extra == 'dev'" },
-    { name = "types-beautifulsoup4", marker = "extra == 'dev'" },
     { name = "types-boto3", marker = "extra == 'dev'" },
     { name = "types-botocore", marker = "extra == 'dev'" },
     { name = "types-grpcio", marker = "extra == 'dev'" },
@@ -6658,18 +6654,6 @@ wheels = [
 ]
 
 [[package]]
-name = "types-beautifulsoup4"
-version = "4.12.0.20250516"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "types-html5lib" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/6d/d1/32b410f6d65eda94d3dfb0b3d0ca151f12cb1dc4cef731dcf7cbfd8716ff/types_beautifulsoup4-4.12.0.20250516.tar.gz", hash = "sha256:aa19dd73b33b70d6296adf92da8ab8a0c945c507e6fb7d5db553415cc77b417e", size = 16628, upload-time = "2025-05-16T03:09:09.93Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/7c/79/d84de200a80085b32f12c5820d4fd0addcbe7ba6dce8c1c9d8605e833c8e/types_beautifulsoup4-4.12.0.20250516-py3-none-any.whl", hash = "sha256:5923399d4a1ba9cc8f0096fe334cc732e130269541d66261bb42ab039c0376ee", size = 16879, upload-time = "2025-05-16T03:09:09.051Z" },
-]
-
-[[package]]
 name = "types-boto3"
 version = "1.44.15"
 source = { registry = "https://pypi.org/simple" }
@@ -6702,18 +6686,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/e6/0f/61dc0d3fa50011cfae5a3247ff92558e53925ab1bef9792d061c1d91a481/types_grpcio-1.85.0.20261122.tar.gz", hash = "sha256:2541b5f1093b15649ba6621fa8ebfe18de1c0b6d75c5ebd3529c7d0d359efccf", size = 16156, upload-time = "2026-11-22T08:58:14.928Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/00/ad/2fe9e5f0ece134e650838f2c3673e6af64c666ab4f8310326566779c0140/types_grpcio-1.85.0.20261122-py3-none-any.whl", hash = "sha256:8e204a0760dbfa41b0b9066abad584027a032cc5930e13a6a772801771c4b942", size = 16101, upload-time = "2026-11-22T08:58:14.116Z" },
-]
-
-[[package]]
-name = "types-html5lib"
-version = "1.1.11.20260518"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "types-webencodings" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/b8/5a/0c708d1b0d35ad48b6a223c77c4a882fd016b40c25becb082a92e02a9c00/types_html5lib-1.1.11.20260518.tar.gz", hash = "sha256:4f33c087cb1119d65c4c80eca4323c2b501f9eaf8af9616b8b732ed4d8eae8fa", size = 18420, upload-time = "2026-05-18T06:07:23.662Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/4d/d0/b088b9f11eb69637d6826843f06caaff60247156735a25512922d3dc2c13/types_html5lib-1.1.11.20260518-py3-none-any.whl", hash = "sha256:9baa7912224ebb37027c5ccb7e3768e43ea47b1dfdd977e7ddc4b0a4a550584d", size = 24339, upload-time = "2026-05-18T06:07:22.876Z" },
 ]
 
 [[package]]
@@ -6802,15 +6774,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/fe/64/42689150509eb3e6e82b33ee3d89045de1592488842ddf23c56957786d05/types_s3transfer-0.16.0.tar.gz", hash = "sha256:b4636472024c5e2b62278c5b759661efeb52a81851cde5f092f24100b1ecb443", size = 13557, upload-time = "2025-12-08T08:13:09.928Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/98/27/e88220fe6274eccd3bdf95d9382918716d312f6f6cef6a46332d1ee2feff/types_s3transfer-0.16.0-py3-none-any.whl", hash = "sha256:1c0cd111ecf6e21437cb410f5cddb631bfb2263b77ad973e79b9c6d0cb24e0ef", size = 19247, upload-time = "2025-12-08T08:13:08.426Z" },
-]
-
-[[package]]
-name = "types-webencodings"
-version = "0.6.0.20260821"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/2c/69/216bcc56230ea37fcbb78babb08b8fe7cf38208234a7552b021603b0423e/types_webencodings-0.6.0.20260821.tar.gz", hash = "sha256:4247c9850d536e518cda08be989b2b7eebe217fab8f6fbfefc0c43690ffd4da1", size = 7688, upload-time = "2026-08-21T02:52:40.911Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/62/f9/417d08803411411d09827d54639e2ca272a26143c8deb4db5c10feae323b/types_webencodings-0.6.0.20260821-py3-none-any.whl", hash = "sha256:99c27a0135ba89a70d8f4c9a68cbb14f845f13310ef3c1a9d853957a89984c41", size = 8561, upload-time = "2026-08-21T02:52:40.124Z" },
 ]
 
 [[package]]
