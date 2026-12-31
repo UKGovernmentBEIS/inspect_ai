@@ -1207,9 +1207,9 @@ var AnsiDisplayRich_module_default = {
 };
 // ../../packages/react/src/components/AnsiDisplayRich.tsx
 var RichANSIDisplay = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(16);
+	const $ = import_compiler_runtime.c(16);
 	const { output, style, className } = t0;
-	const [showRaw, setShowRaw] = (0, import_react.useState)(false);
+	const [showRaw, setShowRaw] = import_react.useState(false);
 	let t1;
 	if ($[0] !== className || $[1] !== output || $[2] !== showRaw || $[3] !== style) {
 		const ansiOutput = new import_ansi_output.ANSIOutput();
@@ -1268,7 +1268,7 @@ var RichANSIDisplay = (t0) => {
 		const t6 = showRaw ? "Show rendered output" : "Show raw output";
 		let t7;
 		if ($[12] !== showRaw || $[13] !== t5 || $[14] !== t6) {
-			t7 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)(ToolButton, {
+			t7 = /*#__PURE__*/ import_jsx_runtime.jsx(ToolButton, {
 				className: t4,
 				icon: "code",
 				label: "",
@@ -1281,16 +1281,16 @@ var RichANSIDisplay = (t0) => {
 			$[14] = t6;
 			$[15] = t7;
 		} else t7 = $[15];
-		t1 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("div", {
+		t1 = /*#__PURE__*/ import_jsx_runtime.jsxs("div", {
 			className: t2,
 			style: t3,
-			children: [t7, showRaw ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("pre", {
+			children: [t7, showRaw ? /*#__PURE__*/ import_jsx_runtime.jsx("pre", {
 				className: clsx(AnsiDisplay_module_default.ansiDisplay, AnsiDisplay_module_default.ansiDisplayRaw),
 				children: output
-			}) : /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", {
+			}) : /*#__PURE__*/ import_jsx_runtime.jsx("div", {
 				className: clsx(AnsiDisplay_module_default.ansiDisplay),
 				style: backgroundStyle,
-				children: ansiOutput.outputLines.map((line_1, index) => /*#__PURE__*/ (0, import_jsx_runtime.jsx)("div", { children: !line_1.outputRuns.length ? firstOutputIndex !== -1 && index > firstOutputIndex ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("br", {}) : null : line_1.outputRuns.map(_temp2) }, index))
+				children: ansiOutput.outputLines.map((line_1, index) => /*#__PURE__*/ import_jsx_runtime.jsx("div", { children: !line_1.outputRuns.length ? firstOutputIndex !== -1 && index > firstOutputIndex ? /*#__PURE__*/ import_jsx_runtime.jsx("br", {}) : null : line_1.outputRuns.map(_temp2) }, index))
 			})]
 		});
 		$[0] = className;
@@ -1304,7 +1304,7 @@ var RichANSIDisplay = (t0) => {
 var kForeground = 0;
 var kBackground = 1;
 var OutputRun = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(5);
+	const $ = import_compiler_runtime.c(5);
 	const { run } = t0;
 	let t1;
 	if ($[0] !== run) {
@@ -1314,7 +1314,7 @@ var OutputRun = (t0) => {
 	} else t1 = $[1];
 	let t2;
 	if ($[2] !== run.text || $[3] !== t1) {
-		t2 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+		t2 = /*#__PURE__*/ import_jsx_runtime.jsx("span", {
 			style: t1,
 			children: run.text
 		});
@@ -1422,7 +1422,7 @@ function _temp(line_0) {
 	return line_0.outputRuns.length > 0;
 }
 function _temp2(outputRun) {
-	return /*#__PURE__*/ (0, import_jsx_runtime.jsx)(OutputRun, { run: outputRun }, outputRun.id);
+	return /*#__PURE__*/ import_jsx_runtime.jsx(OutputRun, { run: outputRun }, outputRun.id);
 }
 export { RichANSIDisplay as default };
 

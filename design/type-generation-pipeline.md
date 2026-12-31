@@ -48,6 +48,12 @@ subclass (a FastAPI extension point) that overrides `field_is_required` to
 | `field: str = "foo"` | not required | **required** |
 | `field: str \| None` | required | **not required** |
 | `field: str \| None = None` | not required | not required |
+| `field: Any` | required | **not required** |
+
+`Any` admits `None`, so `_is_nullable_schema` treats an `any` core schema as
+Noneable. Without that, an `Any` field defaulting to `None`, such as
+`JSONSchema.default`, is marked required even though it is omitted whenever
+it is `None`.
 
 
 ## OpenAPI → TypeScript

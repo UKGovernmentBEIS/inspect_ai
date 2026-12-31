@@ -14267,9 +14267,9 @@ In order to be iterable, non-array objects must have a [Symbol.iterator]() metho
 							var n = this.adaptor, r = this.length2em(`0.2em`), i = A.measure.strokeWidth, a = 1, o = 0, s = 1, c = A.measure.em2px, l = rn.createSVG(this, a, o, s, i, `black`, {
 								viewBox: [
 									0,
-									-c(a + o),
+									-c(1),
 									c(s),
-									c(a + o)
+									c(1)
 								].join(` `),
 								role: `img`,
 								focusable: !1,
@@ -14712,9 +14712,9 @@ In order to be iterable, non-array objects must have a [Symbol.iterator]() metho
 							var n = this.adaptor, r = this.length2em(`0.2em`), i = A.measure.strokeWidth, a = 1, o = 0, s = 1, c = A.measure.em2px, l = rn.createSVG(this, a, o, s, i, `black`, {
 								viewBox: [
 									0,
-									-c(a + o),
+									-c(1),
 									c(s),
-									c(a + o)
+									c(1)
 								].join(` `),
 								role: `img`,
 								focusable: !1,

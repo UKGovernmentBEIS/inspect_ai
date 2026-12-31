@@ -59,6 +59,16 @@ class DictOrNoneDefaultNone(BaseModel):
     field: dict[str, Any] | None = None
 
 
+class AnyNoDefault(BaseModel):
+    """`Any` admits None, which is omitted on write, so it is never required."""
+
+    field: Any
+
+
+class AnyDefaultNone(BaseModel):
+    field: Any = None
+
+
 ALL_MODELS = [
     StrRequired,
     StrWithDefault,
@@ -68,6 +78,8 @@ ALL_MODELS = [
     IntWithDefault,
     ListOrNoneDefaultNone,
     DictOrNoneDefaultNone,
+    AnyNoDefault,
+    AnyDefaultNone,
 ]
 
 
@@ -148,6 +160,9 @@ EXPECTATIONS: dict[type[BaseModel], Expect] = {
     StrOrNoneDefaultFoo: Expect(required=False, has_default=True, nullable=True),
     ListOrNoneDefaultNone: Expect(required=False, has_default=False, nullable=True),
     DictOrNoneDefaultNone: Expect(required=False, has_default=False, nullable=True),
+    # `Any` admits None but its schema is `{}`, so it has no `anyOf` with null.
+    AnyNoDefault: Expect(required=False, has_default=False, nullable=False),
+    AnyDefaultNone: Expect(required=False, has_default=False, nullable=False),
 }
 
 
