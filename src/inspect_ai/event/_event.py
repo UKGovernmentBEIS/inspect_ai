@@ -15,6 +15,7 @@ from ._info import InfoEvent
 from ._input import InputEvent
 from ._interrupt import InterruptEvent
 from ._logger import LoggerEvent
+from ._message import MessageEvent
 from ._model import ModelEvent
 from ._review import ReviewEvent
 from ._sample_init import SampleInitEvent
@@ -38,6 +39,7 @@ Event: TypeAlias = Union[
     StoreEvent,
     ModelEvent,
     ToolEvent,
+    MessageEvent,
     AnchorEvent,
     ApprovalEvent,
     ReviewEvent,
@@ -73,7 +75,7 @@ DiscriminatedEvent: TypeAlias = Annotated[Event, Field(discriminator="event")]
 """`Event` tagged with a pydantic discriminator for fast validation.
 
 Every member carries a unique ``event`` Literal, so validating against this
-alias is a single keyed lookup instead of pydantic trying all 27 union
+alias is a single keyed lookup instead of pydantic trying all 28 union
 members in turn (and re-running each candidate's validators — including the
 timestamp ``BeforeValidator`` — on every rejected branch).
 

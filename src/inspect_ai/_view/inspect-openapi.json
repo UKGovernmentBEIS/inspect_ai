@@ -3784,6 +3784,7 @@
                       "input": "#/components/schemas/InputEvent",
                       "interrupt": "#/components/schemas/InterruptEvent",
                       "logger": "#/components/schemas/LoggerEvent",
+                      "message": "#/components/schemas/MessageEvent",
                       "model": "#/components/schemas/ModelEvent",
                       "review": "#/components/schemas/ReviewEvent",
                       "sample_init": "#/components/schemas/SampleInitEvent",
@@ -3824,6 +3825,9 @@
                     },
                     {
                       "$ref": "#/components/schemas/ToolEvent"
+                    },
+                    {
+                      "$ref": "#/components/schemas/MessageEvent"
                     },
                     {
                       "$ref": "#/components/schemas/AnchorEvent"
@@ -4041,6 +4045,7 @@
                   "input": "#/components/schemas/InputEvent",
                   "interrupt": "#/components/schemas/InterruptEvent",
                   "logger": "#/components/schemas/LoggerEvent",
+                  "message": "#/components/schemas/MessageEvent",
                   "model": "#/components/schemas/ModelEvent",
                   "review": "#/components/schemas/ReviewEvent",
                   "sample_init": "#/components/schemas/SampleInitEvent",
@@ -4081,6 +4086,9 @@
                 },
                 {
                   "$ref": "#/components/schemas/ToolEvent"
+                },
+                {
+                  "$ref": "#/components/schemas/MessageEvent"
                 },
                 {
                   "$ref": "#/components/schemas/AnchorEvent"
@@ -5931,6 +5939,9 @@
             "$ref": "#/components/schemas/ToolEvent"
           },
           {
+            "$ref": "#/components/schemas/MessageEvent"
+          },
+          {
             "$ref": "#/components/schemas/AnchorEvent"
           },
           {
@@ -7215,7 +7226,7 @@
         "type": "object"
       },
       "JSONSchema": {
-        "description": "JSON Schema for type.",
+        "description": "JSON Schema for type.\n\nKeywords without a field here (e.g. `oneOf`, `const`, `minItems`, `$ref`)\nare kept as extra fields, so a schema validated from a dict keeps them.\n`json_schema_dump()` leaves them out unless asked to include them.",
         "properties": {
           "additionalProperties": {
             "anyOf": [
@@ -8014,6 +8025,95 @@
         "description": "No-op trigger spec.\n\nThe engine's ``tick()`` always returns ``None`` for this spec —\nfires happen only through explicit ``cp.checkpoint()`` calls.",
         "properties": {},
         "title": "Manual",
+        "type": "object"
+      },
+      "MessageEvent": {
+        "description": "A message added to the conversation by neither a model call nor a tool call.\n\nA conversation's messages normally travel with the events that produced\nthem: a `ModelEvent` carries its input and output, and a `ToolEvent`\nnames the message its result became (`ToolEvent.message_id`). This event\nrecords a message that no such event carries, such as a user turn added\nafter the final model call, an error recorded as a message after the\nmodel's final response, or a prompt that was never answered, so that the\nconversation can be rebuilt from the transcript's events alone.",
+        "properties": {
+          "event": {
+            "const": "message",
+            "default": "message",
+            "title": "Event",
+            "type": "string"
+          },
+          "message": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChatMessageSystem"
+              },
+              {
+                "$ref": "#/components/schemas/ChatMessageUser"
+              },
+              {
+                "$ref": "#/components/schemas/ChatMessageAssistant"
+              },
+              {
+                "$ref": "#/components/schemas/ChatMessageTool"
+              }
+            ],
+            "title": "Message"
+          },
+          "metadata": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Metadata"
+          },
+          "pending": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending"
+          },
+          "span_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Span Id"
+          },
+          "timestamp": {
+            "title": "Timestamp",
+            "type": "string"
+          },
+          "uuid": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Uuid"
+          },
+          "working_start": {
+            "title": "Working Start",
+            "type": "number"
+          }
+        },
+        "required": [
+          "timestamp",
+          "working_start",
+          "event",
+          "message"
+        ],
+        "title": "MessageEvent",
         "type": "object"
       },
       "MessagePoolData": {
@@ -13452,7 +13552,7 @@
         "type": "object"
       },
       "ToolInfo": {
-        "description": "Specification of a tool (JSON Schema compatible)\n\nIf you are implementing a ModelAPI, most LLM libraries can\nbe passed this object (dumped to a dict) directly as a function\nspecification. For example, in the OpenAI provider:\n\n```python\nChatCompletionToolParam(\n    type=\"function\",\n    function=tool.model_dump(mode=\"json\", exclude_none=True),\n)\n```\n\nIn some cases the field names don't match up exactly. In that case\ncall `model_dump()` on the `parameters` field. For example, in the\nAnthropic provider:\n\n```python\nToolParam(\n    name=tool.name,\n    description=tool.description,\n    input_schema=tool.parameters.model_dump(mode=\"json\", exclude_none=True),\n)\n```\n\nDump in JSON mode, as shown, so parameter defaults such as an `Enum`\nmember are converted to JSON values.",
+        "description": "Specification of a tool (JSON Schema compatible)\n\nIf you are implementing a ModelAPI, most LLM libraries can\nbe passed this object (dumped to a dict) directly as a function\nspecification. For example, in the OpenAI provider:\n\n```python\nChatCompletionToolParam(\n    type=\"function\",\n    function=tool.model_dump(\n        mode=\"json\", exclude_none=True, exclude={\"options\"}\n    ),\n)\n```\n\nLeave out `options`, as shown: they tell the provider how to send the\ntool and are not part of the function definition.\n\nIn some cases the field names don't match up exactly. In that case\ncall `model_dump()` on the `parameters` field. For example, in the\nAnthropic provider:\n\n```python\nToolParam(\n    name=tool.name,\n    description=tool.description,\n    input_schema=tool.parameters.model_dump(mode=\"json\", exclude_none=True),\n)\n```\n\nDump in JSON mode, as shown, so parameter defaults such as an `Enum`\nmember are converted to JSON values.\n\nA schema declared as a dict (e.g. by an MCP server or an agent bridge\nclient) keeps keywords that `JSONSchema` has no field for, such as `oneOf`\nor `$ref`, as extra fields, and `model_dump()` includes them. The built-in\nproviders send them only to APIs that accept full JSON Schema (Anthropic).",
         "properties": {
           "description": {
             "title": "Description",
@@ -13487,7 +13587,7 @@
         "type": "object"
       },
       "ToolParams": {
-        "description": "Description of tool parameters object in JSON Schema format.",
+        "description": "Description of tool parameters object in JSON Schema format.\n\nLike `JSONSchema`, keywords without a field here (e.g. `$defs`) are kept as\nextra fields.",
         "properties": {
           "additionalProperties": {
             "anyOf": [

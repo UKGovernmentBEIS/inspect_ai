@@ -65,6 +65,7 @@ from ..event._event import (
     Event,
 )
 from ..event._info import InfoEvent
+from ..event._message import MessageEvent
 from ..event._model import ModelEvent
 from ..event._sample_init import SampleInitEvent
 from ..event._state import StateEvent
@@ -1455,6 +1456,8 @@ def walk_event(
         return walk_subtask_event(event, content_fn, context)
     elif isinstance(event, ToolEvent):
         return walk_tool_event(event, content_fn, context)
+    elif isinstance(event, MessageEvent):
+        return walk_message_event(event, content_fn, context)
     elif isinstance(event, InfoEvent):
         return walk_info_event(event, content_fn, context)
     elif isinstance(event, CommunicationEvent):
@@ -1550,6 +1553,14 @@ def walk_media_content(
         return content.model_copy(update=dict(video=content_fn(content.video)))
     else:
         return content.model_copy(update=dict(document=content_fn(content.document)))
+
+
+def walk_message_event(
+    event: MessageEvent, content_fn: Callable[[str], str], context: WalkContext
+) -> MessageEvent:
+    return event.model_copy(
+        update=dict(message=walk_chat_message(event.message, content_fn, context))
+    )
 
 
 def walk_info_event(

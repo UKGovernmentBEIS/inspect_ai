@@ -205,9 +205,21 @@ def messages_source_from_sample(sample: "EvalSample") -> MessagesSource:
 def _project(
     message: "ChatMessage", index: int, *, content: bool, full: bool
 ) -> dict[str, Any]:
-    """Raw serialized message (``full``) or a compact, context-cheap summary.
+    """A message's raw (``full``) or compact (:func:`compact_message`) form, with its index."""
+    if full:
+        out = message.model_dump(mode="json")
+        out["index"] = index
+        return out
 
-    The compact form always carries the message's index / id / role, the
+    return {"index": index, **compact_message(message, content=content)}
+
+
+def compact_message(message: "ChatMessage", *, content: bool) -> dict[str, Any]:
+    """A compact, context-cheap summary of a message.
+
+    Shared with the events projection, which nests it in a ``message`` event.
+
+    The compact form always carries the message's id / role, the
     tool-call function names on assistant messages, and the function / error
     *presence* on tool messages — pure metadata. ``content`` adds the
     truncated free-text fields: the message text (non-text content items
@@ -217,13 +229,7 @@ def _project(
     the effortless default consumer (see "Trust boundary for readers" in
     design/ctl/control-channel.md).
     """
-    if full:
-        out = message.model_dump(mode="json")
-        out["index"] = index
-        return out
-
     projected: dict[str, Any] = {
-        "index": index,
         "id": message.id,
         "role": message.role,
     }

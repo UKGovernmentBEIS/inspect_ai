@@ -86,6 +86,7 @@ HIGH_SIGNAL_EVENT_TYPES = frozenset(
     {
         "model",
         "tool",
+        "message",
         "error",
         "score",
         "approval",
@@ -542,6 +543,11 @@ def _project(event: "Event", *, content: bool, full: bool) -> dict[str, Any]:
             out["arguments"] = _truncate(_to_text(getattr(event, "arguments", None)))
             out["result"] = _truncate(_to_text(getattr(event, "result", None)))
             out["error"] = getattr(tool_error, "message", None) if tool_error else None
+    elif et == "message":
+        # imported here to avoid a circular import (messages.py imports from this module)
+        from inspect_ai._control.messages import compact_message
+
+        out["message"] = compact_message(getattr(event, "message"), content=content)
     elif et == "error":
         # the event type itself is the metadata-tier signal; only the
         # message is content
@@ -586,7 +592,7 @@ def _project(event: "Event", *, content: bool, full: bool) -> dict[str, Any]:
         out["member"] = getattr(event, "member", None)
         if content:
             out["data"] = _truncate(_to_text(getattr(event, "data", None)))
-    if et in ("communication", "swarm"):
+    if et in ("communication", "message", "swarm"):
         out = _escape_surrogates_in(out)
     return out
 
@@ -610,7 +616,7 @@ def _escape_surrogates(text: str) -> str:
 def _escape_surrogates_in(value: Any) -> Any:
     """Escape lone surrogates in every string of a projected value.
 
-    Producers record the strings of communication and swarm events as given
+    Producers record the strings of communication, message and swarm events as given
     (a refused record's text included), so any of them can hold one.
     """
     if isinstance(value, str):
