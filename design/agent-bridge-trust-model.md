@@ -403,9 +403,15 @@ mechanics are found only in the code:
   model's (`_fresh_call_ids` in `ai/agent/_bridge/util.py`).
 - **Agent state.** `bridge.state` is assembled from the traffic by
   heuristics that pick the agent's main conversation thread
-  (`AgentBridge._track_state`), so it can hold a sub-agent's conversation
-  when it is read. Like the history in each request, it is the agent's
-  account of the conversation.
+  (`AgentBridge._track_state`). Where they pick a request labeled
+  `"subagent"` or `"utility"`, `bridge.state` holds the `"root"` request
+  the bridge recorded last instead, if there is one and the program hasn't
+  changed `bridge.state`, so the labels can decide what is scored. A
+  sub-agent's conversation without a label can still be picked. Like the
+  history in each request, it is the agent's account of the conversation.
+  A label the sandbox can influence adds nothing to that: it only selects
+  among conversations the agent sent, whose order and content it already
+  controls, and it grants no host capability.
 
 ## Principals
 

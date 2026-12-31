@@ -7,22 +7,36 @@ as the agent state. See meridianlabs-ai/inspect_ai#140 for the failure
 mode where a longer side call permanently displaced the real conversation.
 """
 
+import gc
+import weakref
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
+import anyio
 import pytest
 from test_helpers.checkpoint import RecordingCheckpointer
 
+from inspect_ai import Task, eval
 from inspect_ai._util.content import ContentText
 from inspect_ai._util.hash import mm3_hash
+from inspect_ai.agent import (
+    Agent,
+    AgentBridgeContext,
+    agent,
+    agent_bridge,
+    set_agent_bridge_context,
+)
 from inspect_ai.agent._agent import AgentState
 from inspect_ai.agent._bridge.anthropic_api import inspect_anthropic_api_request
 from inspect_ai.agent._bridge.completions import inspect_completions_api_request
+from inspect_ai.agent._bridge.google_api import inspect_google_api_request
+from inspect_ai.agent._bridge.responses import inspect_responses_api_request
 from inspect_ai.agent._bridge.types import AgentBridge
 from inspect_ai.agent._bridge.util import (
     default_code_execution_providers,
     internal_web_search_providers,
 )
+from inspect_ai.dataset import Sample
 from inspect_ai.log._condense import attachment_fn
 from inspect_ai.model._chat_message import (
     ChatMessage,
@@ -31,8 +45,10 @@ from inspect_ai.model._chat_message import (
     ChatMessageTool,
     ChatMessageUser,
 )
-from inspect_ai.model._model import Model, get_model
+from inspect_ai.model._model import Model, collect_model_events, get_model
 from inspect_ai.model._model_output import ModelOutput, ModelUsage
+from inspect_ai.scorer import match, score
+from inspect_ai.util import message_limit
 
 TASK = "In the year 2022, what castle did the Doctor spend 4.5 billion years in?"
 
@@ -47,7 +63,7 @@ async def track(
     bridge: AgentBridge, input: list[ChatMessage], completion: str
 ) -> ModelOutput:
     output = ModelOutput.from_content(model="mockllm/model", content=completion)
-    await bridge._track_state(input, output, [])
+    await bridge._track_state(input, output, [], None)
     return output
 
 
@@ -1596,3 +1612,286 @@ async def test_anthropic_handler_tracks_main_thread_end_to_end() -> None:
         "please continue",
         "Castle",
     ]
+
+
+# ---------------------------------------------------------------------------
+# Requests labeled with an agent context
+# ---------------------------------------------------------------------------
+
+HELPER = ["Look it up", "Working", "Go on"]
+
+
+async def labeled_request(
+    bridge: AgentBridge,
+    kind: Literal["root", "subagent", "utility", "unknown"],
+    turns: list[str],
+    reply: str,
+    api: str = "completions",
+) -> list[str]:
+    """Send `turns` (user first) as a `kind` request, and return them with its reply."""
+
+    async def label(*args: Any) -> None:
+        set_agent_bridge_context(AgentBridgeContext(kind))
+
+    bridge.filter = label
+    bridge.model_aliases[BRIDGE_MODEL] = scenario_model([reply])
+    messages = [
+        {"role": "assistant" if i % 2 else "user", "content": text}
+        for i, text in enumerate(turns)
+    ]
+    request: dict[str, Any] = {"model": BRIDGE_MODEL}
+    tools = (internal_web_search_providers(), default_code_execution_providers())
+    if api == "completions":
+        request |= {"messages": messages}
+        await inspect_completions_api_request(request, None, bridge)
+    elif api == "anthropic":
+        request |= {"messages": messages, "max_tokens": 1024}
+        await inspect_anthropic_api_request(request, None, *tools, bridge)
+    elif api == "responses":
+        request |= {"input": messages}
+        await inspect_responses_api_request(request, None, *tools, bridge)
+    else:
+        request["contents"] = [
+            {
+                "role": "model" if i % 2 else "user",
+                "parts": [{"text": text}],
+            }
+            for i, text in enumerate(turns)
+        ]
+        await inspect_google_api_request(request, *tools, bridge)
+    return [*turns, reply]
+
+
+def reported(bridge: AgentBridge) -> tuple[list[str], str]:
+    return [m.text for m in bridge.state.messages], bridge.state.output.completion
+
+
+def resumed(bridge_checkpoint: RecordingCheckpointer) -> AgentBridge:
+    checkpoint = RecordingCheckpointer(bridge_checkpoint.snapshot(), serialized=True)
+    return AgentBridge(AgentState(messages=[]), checkpointer=checkpoint)
+
+
+@pytest.mark.parametrize("api", ["completions", "anthropic", "responses", "google"])
+@pytest.mark.parametrize("kind", ["subagent", "utility"])
+async def test_state_holds_the_latest_root_request_while_a_helper_is_tracked(
+    kind: Literal["subagent", "utility"], api: str
+) -> None:
+    bridge = AgentBridge(AgentState(messages=[]))
+    root = await labeled_request(bridge, "root", [TASK], "Checking", api)
+    helper = await labeled_request(bridge, kind, HELPER, "Report", api)
+    assert reported(bridge) == (root, "Checking")
+
+    root = await labeled_request(bridge, "root", [*root, "Answer now"], "Castle", api)
+    assert reported(bridge) == (root, "Castle")
+
+    await labeled_request(bridge, kind, [*helper, "Continue"], "More", api)
+    assert reported(bridge) == (root, "Castle")
+
+
+@pytest.mark.parametrize(
+    "change", ["assign output", "edit completion", "append message"]
+)
+async def test_root_request_beside_a_helper_leaves_program_changes_alone(
+    change: str,
+) -> None:
+    bridge = AgentBridge(AgentState(messages=[]))
+    root = await labeled_request(bridge, "root", [TASK], "Checking")
+    await labeled_request(bridge, "subagent", HELPER, "Report")
+    if change == "assign output":
+        bridge.state.output = ModelOutput.from_content("mockllm/model", "Mine")
+    elif change == "edit completion":
+        bridge.state.output.completion = "Mine"
+    else:
+        bridge.state.messages.append(ChatMessageUser(content="Mine"))
+    changed = reported(bridge)
+
+    # the main agent asks twice, so neither request is tracked
+    for reply in ("Castle", "Tower"):
+        await labeled_request(bridge, "root", [*root, "Answer now"], reply)
+        assert reported(bridge) == changed
+
+
+async def test_helper_requests_do_not_touch_a_reported_root_request() -> None:
+    bridge = AgentBridge(AgentState(messages=[]))
+    await labeled_request(bridge, "root", [TASK, "a", "b", "c", "d"], "Castle")
+    bridge.state.messages = bridge.state.messages[-2:]
+    # a limit the root request's conversation is over
+    with message_limit(4):
+        helper = await labeled_request(bridge, "subagent", ["Look it up"], "Working")
+        await labeled_request(bridge, "subagent", [*helper, "Go on"], "Report")
+    assert reported(bridge) == (["d", "Castle"], "Castle")
+
+
+@pytest.mark.parametrize("resume", [False, True])
+async def test_helper_message_limit_does_not_apply_to_the_root_request_in_its_place(
+    resume: bool,
+) -> None:
+    checkpoint = RecordingCheckpointer()
+    bridge = AgentBridge(AgentState(messages=[]), checkpointer=checkpoint)
+    turns = [TASK, "a", "b", "c", "d", "e", "f"]
+    await labeled_request(bridge, "root", turns, "Tower")
+    # asked again, so the request is not tracked
+    root = await labeled_request(bridge, "root", turns, "Castle")
+    helper = await labeled_request(bridge, "subagent", ["Look it up"], "Working")
+    if resume:
+        helper = await labeled_request(bridge, "subagent", [*helper, "And?"], "Report")
+        bridge = resumed(checkpoint)
+    with message_limit(len(root) - 1):
+        await labeled_request(bridge, "subagent", [*helper, "Go on"], "Done")
+    assert reported(bridge) == (root, "Castle")
+
+
+async def test_replaced_conversation_is_released_without_labels() -> None:
+    bridge = AgentBridge(AgentState(messages=[]))
+    prompt = ChatMessageUser(content=TASK)
+    await track(bridge, [prompt], "Castle")
+    released = weakref.ref(prompt)
+    del prompt
+    bridge.state.messages = []
+    bridge.state.output = ModelOutput()
+    gc.collect()
+    assert released() is None
+
+
+async def test_the_root_request_that_completes_last_is_reported_beside_a_helper() -> (
+    None
+):
+    bridge = AgentBridge(AgentState(messages=[]))
+    root = await labeled_request(bridge, "root", [TASK], "Checking")
+    await labeled_request(bridge, "subagent", HELPER, "Report")
+    started, answered = anyio.Event(), anyio.Event()
+
+    async def abandoned(*args: Any) -> ModelOutput:
+        set_agent_bridge_context(AgentBridgeContext("root"))
+        started.set()
+        await answered.wait()
+        return ModelOutput.from_content("mockllm/model", "Abandoned")
+
+    bridge.filter = abandoned
+    messages = [{"role": "user", "content": TASK}]
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(
+            inspect_completions_api_request,
+            {"model": BRIDGE_MODEL, "messages": messages},
+            None,
+            bridge,
+        )
+        await started.wait()
+        await labeled_request(bridge, "root", [*root, "Answer now"], "Castle")
+        assert reported(bridge)[1] == "Castle"
+        answered.set()
+    assert reported(bridge) == ([TASK, "Abandoned"], "Abandoned")
+
+
+async def test_requests_a_filter_answers_with_one_output_object_are_reported() -> None:
+    output = ModelOutput.from_content("mockllm/model", "Castle")
+
+    async def canned(*args: Any) -> ModelOutput:
+        return output
+
+    bridge = AgentBridge(AgentState(messages=[]), filter=canned)
+    bridge.model_aliases[BRIDGE_MODEL] = scenario_model([])
+    for turns in ([TASK], [TASK, "Castle", "Sure?"]):
+        messages = [
+            {"role": "assistant" if i % 2 else "user", "content": text}
+            for i, text in enumerate(turns)
+        ]
+        await inspect_completions_api_request(
+            {"model": BRIDGE_MODEL, "messages": messages}, None, bridge
+        )
+        assert reported(bridge) == ([*turns, "Castle"], "Castle")
+
+
+async def test_answer_labeled_utility_is_not_reported() -> None:
+    bridge = AgentBridge(AgentState(messages=[]))
+    root = await labeled_request(bridge, "root", [TASK], "Checking")
+    await labeled_request(bridge, "utility", [*root, "Answer now"], "Castle")
+    assert reported(bridge) == (root, "Checking")
+
+
+@pytest.mark.parametrize("next_request", ["root", "subagent"])
+async def test_labeled_requests_are_reported_the_same_after_a_resume(
+    next_request: Literal["root", "subagent"],
+) -> None:
+    checkpoint = RecordingCheckpointer()
+    bridge = AgentBridge(AgentState(messages=[]), checkpointer=checkpoint)
+    root = await labeled_request(bridge, "root", [TASK], "Checking")
+    helper = await labeled_request(bridge, "subagent", HELPER, "Report")
+
+    bridge = resumed(checkpoint)
+    if next_request == "root":
+        root = await labeled_request(bridge, "root", [*root, "Answer now"], "Castle")
+    else:
+        await labeled_request(bridge, "subagent", [*helper, "Continue"], "More")
+    assert reported(bridge) == (root, root[-1])
+
+
+async def test_root_request_state_does_not_hold_is_kept_in_a_checkpoint() -> None:
+    checkpoint = RecordingCheckpointer()
+    bridge = AgentBridge(AgentState(messages=[]), checkpointer=checkpoint)
+    root = await labeled_request(bridge, "root", [TASK], "Castle")
+    unknown = await labeled_request(bridge, "unknown", HELPER, "Unlabeled")
+    assert reported(bridge) == (unknown, "Unlabeled")
+
+    bridge = resumed(checkpoint)
+    await labeled_request(bridge, "utility", [*unknown, "Write a title"], "Title")
+    assert reported(bridge) == (root, "Castle")
+
+
+async def test_helper_reply_keeps_its_id_in_model_events_after_a_resume() -> None:
+    checkpoint = RecordingCheckpointer()
+    bridge = AgentBridge(AgentState(messages=[]), checkpointer=checkpoint)
+    with collect_model_events() as generations:
+        root = await labeled_request(bridge, "root", [TASK], "Checking")
+        helper = await labeled_request(bridge, "subagent", HELPER, "Report")
+        await labeled_request(bridge, "root", [*root, "Answer now"], "Castle")
+
+        bridge = resumed(checkpoint)
+        await labeled_request(bridge, "subagent", [*helper, "Continue"], "More")
+    report = generations[1].event.output.message
+    [resent] = [m for m in generations[3].event.input if m.text == "Report"]
+    assert resent.id == report.id
+
+
+async def test_program_output_survives_a_resume_and_a_root_request() -> None:
+    checkpoint = RecordingCheckpointer()
+    bridge = AgentBridge(AgentState(messages=[]), checkpointer=checkpoint)
+    root = await labeled_request(bridge, "root", [TASK], "Checking")
+    await labeled_request(bridge, "subagent", HELPER, "Report")
+    bridge.state.output = ModelOutput.from_content("mockllm/model", "Mine")
+
+    bridge = resumed(checkpoint)
+    await labeled_request(bridge, "root", [*root, "Answer now"], "Castle")
+    assert reported(bridge) == (root, "Mine")
+
+
+def test_scores_grade_the_main_agent_beside_a_longer_helper() -> None:
+    @agent
+    def delegating() -> Agent:
+        async def execute(state: AgentState) -> AgentState:
+            async with agent_bridge(state) as bridge:
+                root = await labeled_request(bridge, "root", [TASK], "Checking")
+                helper = await labeled_request(bridge, "subagent", HELPER, "Working")
+                await labeled_request(bridge, "subagent", [*helper, "And?"], "Tower")
+                await labeled_request(bridge, "root", [*root, "Tower"], "Castle")
+                await score(bridge.state)
+            return state
+
+        return execute
+
+    task = Task(
+        dataset=[Sample(input=TASK, target="Castle")],
+        solver=delegating(),
+        scorer=match(),
+    )
+    [log] = eval(task, model="mockllm/model")
+    assert log.status == "success"
+    assert log.samples and log.samples[0].scores
+    [while_open] = [
+        event.score
+        for event in log.samples[0].events
+        if event.event == "score" and event.intermediate
+    ]
+    assert (while_open.value, while_open.answer) == ("C", "Castle")
+    final = log.samples[0].scores["match"]
+    assert (final.value, final.answer) == ("C", "Castle")

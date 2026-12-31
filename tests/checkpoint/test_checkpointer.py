@@ -3212,7 +3212,7 @@ async def test_final_checkpoint_of_a_resumed_bridge_without_a_generation_keeps_i
     answer = ChatMessageAssistant(content="Unique main answer.")
     recording = RecordingCheckpointer()
     bridge = AgentBridge(AgentState(messages=[task]), checkpointer=recording)
-    await bridge._track_state([task], ModelOutput.from_message(answer), [])
+    await bridge._track_state([task], ModelOutput.from_message(answer), [], None)
     written = tmp_path / "written"
     written.mkdir()
 

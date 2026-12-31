@@ -746,7 +746,7 @@ async def test_response_filter_runs_after_compaction_baseline_update() -> None:
 
     bridge.response_filter = replacing_filter
 
-    output, _ = await bridge_generate(
+    output, _, _ = await bridge_generate(
         bridge,
         model,
         [ChatMessageUser(content="hello")],
@@ -1834,7 +1834,7 @@ async def test_response_filter_keeps_provider_owned_content_it_can_render(
     bridge = AgentBridge(AgentState(messages=[]))
     bridge.response_filter = _provider_owned_keep(keep)
 
-    output, _ = await bridge_generate(
+    output, _, _ = await bridge_generate(
         bridge,
         model,
         [ChatMessageUser(content="hi")],
@@ -1964,7 +1964,7 @@ async def test_response_filter_replacement_drops_pending_server_work(
         case "in_process":
             bridge = AgentBridge(AgentState(messages=[]))
             bridge.response_filter = response_filter
-            output, _ = await bridge_generate(
+            output, _, _ = await bridge_generate(
                 bridge,
                 model,
                 [ChatMessageUser(content="hi")],
@@ -2479,7 +2479,7 @@ async def test_modified_arguments_keep_pending_server_work(path: BridgePath) -> 
     match path:
         case "in_process":
             bridge = AgentBridge(AgentState(messages=[]), approval=approval)
-            output, _ = await bridge_generate(
+            output, _, _ = await bridge_generate(
                 bridge,
                 model,
                 [ChatMessageUser(content="hi")],
@@ -2551,7 +2551,7 @@ async def test_unchanged_scaffold_copy_of_a_pending_turn_keeps_its_work() -> Non
     provider_output = await _pending_container_output()
     task = ChatMessageUser(content="hi")
     bridge = AgentBridge(AgentState(messages=[task]))
-    await bridge._track_state([task], provider_output, [])
+    await bridge._track_state([task], provider_output, [], None)
     copy = provider_output.message.model_copy(update={"id": "wire"})
 
     apply_message_ids(bridge, [task.model_copy(update={"id": "wire-task"}), copy])
@@ -2636,7 +2636,7 @@ async def test_request_filter_text_edit_keeps_pending_work(
 
     bridge = _GrantRecordingBridge(AgentState(messages=[]), filter=generate)
     bridge.registered = []
-    output, _ = await bridge_generate(
+    output, _, _ = await bridge_generate(
         bridge,
         get_model("mockllm/model", custom_outputs=[provider_output]),
         [ChatMessageUser(content="hi")],
@@ -2744,7 +2744,7 @@ async def test_response_filter_returning_its_own_generation_hands_over_that_repl
         case "in_process":
             bridge = AgentBridge(AgentState(messages=[]))
             bridge.response_filter = regenerate
-            output, _ = await bridge_generate(
+            output, _, _ = await bridge_generate(
                 bridge,
                 model,
                 [ChatMessageUser(content="hi")],
@@ -2837,7 +2837,7 @@ async def test_response_filter_regeneration_edit_or_other_model_is_an_edit(
 
     bridge = AgentBridge(AgentState(messages=[]))
     bridge.response_filter = regenerate
-    output, _ = await bridge_generate(
+    output, _, _ = await bridge_generate(
         bridge,
         model,
         [ChatMessageUser(content="hi")],
@@ -3005,7 +3005,7 @@ async def test_response_filter_regeneration_keeps_replay_state_only_from_bridged
                     requested_model=None,
                 )
             return
-        output, _ = await bridge_generate(
+        output, _, _ = await bridge_generate(
             bridge,
             model,
             [ChatMessageUser(content="hi")],
@@ -3254,7 +3254,7 @@ async def test_response_filter_regeneration_of_a_request_with_agent_headers(
                     requested_model=None,
                 )
             return
-        output, _ = await bridge_generate(
+        output, _, _ = await bridge_generate(
             bridge,
             model,
             [ChatMessageUser(content="hi")],
@@ -3343,7 +3343,7 @@ async def test_response_filter_regeneration_through_a_sidecar(
             bridge = AgentBridge(
                 AgentState(messages=state.messages), response_filter=regenerate
             )
-            output, _ = await bridge_generate(
+            output, _, _ = await bridge_generate(
                 bridge,
                 model,
                 state.messages,
@@ -3423,7 +3423,7 @@ async def test_response_filter_annotated_regeneration_with_an_edit_is_an_edit(
 
     bridge = AgentBridge(AgentState(messages=[]))
     bridge.response_filter = annotate_and_edit
-    output, _ = await bridge_generate(
+    output, _, _ = await bridge_generate(
         bridge,
         model,
         [ChatMessageUser(content="hi")],

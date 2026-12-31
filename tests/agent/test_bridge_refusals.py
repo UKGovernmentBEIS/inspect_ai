@@ -72,7 +72,7 @@ async def _generate(
         filter=filter,
         retry_refusals=retry_refusals,
     )
-    output, _ = await bridge_generate(
+    output, _, _ = await bridge_generate(
         bridge, model, list(messages), [], None, config, requested_model=None
     )
     return output, len(generations)

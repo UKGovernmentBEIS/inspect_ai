@@ -395,7 +395,7 @@ async def run_bridge(
     if approval is not None:
         bridge.approval = approval
 
-    output, _ = await bridge_generate(
+    output, _, _ = await bridge_generate(
         bridge,
         model,
         list(messages),
@@ -3621,7 +3621,7 @@ async def test_track_state_is_unaffected_by_the_round_trip() -> None:
     # the caller's list is what the dialect impl hands to _track_state
     assert [(m.role, m.text) for m in messages] == [("user", TASK)]
 
-    await bridge._track_state(messages, run.output, [])
+    await bridge._track_state(messages, run.output, [], None)
     assert [m.text for m in bridge.state.messages] == [TASK, run.output.message.text]
 
 
@@ -14006,6 +14006,7 @@ async def test_repeated_google_results_are_matched_in_linear_time(host: bool) ->
                     messages,
                     ModelOutput.from_message(reply),
                     [messages_from_google_contents([wire], None)],
+                    None,
                 )
                 if host:
                     assert reply.id is not None

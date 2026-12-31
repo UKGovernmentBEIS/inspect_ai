@@ -123,6 +123,8 @@ def set_agent_bridge_context(context: AgentBridgeContext) -> None:
     group child) changes only that task's copy, so the request keeps its
     previous value and nothing reports the miss.
 
+    Label the agent whose answer is to be scored "root" (see `bridge.state`).
+
     A "utility" context records the agent turns made for the rest of the
     request's attempt with `ModelEvent.utility` set, so the log viewer shows
     those that use no tool as utility (their `origin` stays `"agent"` and
