@@ -6,6 +6,7 @@ import pytest
 from click.testing import CliRunner
 
 import inspect_ai._cli.view as view_cli
+from inspect_ai._cli.main import inspect as root_command
 from inspect_ai._util import dotenv
 from inspect_ai._view.network import ViewerNetworkPolicyError
 
@@ -425,3 +426,23 @@ def test_view_restrict_log_dir_rejected_for_bundle_and_embed(
     assert result.exit_code == 2
     assert "does not apply" in result.output
     assert captured_trust == {}
+
+
+@pytest.mark.parametrize(
+    "variable, option",
+    [
+        ("INSPECT_VIEW_START_TRUST_CONTENT", "trust_content"),
+        ("INSPECT_VIEW_START_RESTRICT_LOG_DIR", "restrict_to_log_dir"),
+    ],
+)
+def test_view_start_keeps_the_value_of_its_own_prefixed_variable(
+    captured_view: dict[str, Any], variable: str, option: str
+) -> None:
+    result = CliRunner().invoke(
+        root_command,
+        ["view", "start"],
+        env={variable: "false"},
+        auto_envvar_prefix="INSPECT",
+    )
+    assert result.exit_code == 0, result.output
+    assert captured_view[option] is False

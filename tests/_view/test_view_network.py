@@ -1427,6 +1427,12 @@ def test_ftp_requests_are_restricted_to_the_log_dirs_host_and_port(
     assert not policy._validate_log_dir("ftp://host:21/logs/a.eval")
     assert not policy._validate_log_dir("ftp://other:2121/logs/a.eval")
 
+    # user names and passwords are compared exactly, unlike host names
+    login = fastapi_server.OnlyDirAccessPolicy("ftp://alice:Secret.@host/logs")
+    assert login._validate_log_dir("ftp://alice:Secret.@HOST/logs/a.eval")
+    assert not login._validate_log_dir("ftp://Alice:Secret.@host/logs/a.eval")
+    assert not login._validate_log_dir("ftp://alice:secret@host/logs/a.eval")
+
     default_port = fastapi_server.OnlyDirAccessPolicy("ftp://host/logs")
     assert default_port._validate_log_dir("ftp://host/logs/a.eval")
     assert default_port._validate_log_dir("ftp://host:21/logs/a.eval")
@@ -1461,6 +1467,16 @@ def test_log_named_with_a_double_colon_is_served(tmp_path: Path) -> None:
         )
 
     assert (response.status_code, response.content) == (200, b"inside")
+
+
+@pytest.mark.parametrize("host", ["example.com", "[::1]:8080"])
+def test_remote_log_named_with_a_double_colon_is_allowed(host: str) -> None:
+    policy = fastapi_server.OnlyDirAccessPolicy(f"http://{host}/logs")
+
+    for name in ["a.eval", "task::taskid.eval", "sub/task::taskid.eval"]:
+        assert policy._validate_log_dir(f"http://{host}/logs/{name}"), name
+    assert not policy._validate_log_dir(f"http://{host}/logs/a.eval::s3://bucket/k")
+    assert not policy._validate_log_dir(f"http://{host}/other/task::taskid.eval")
 
 
 def test_name_with_a_double_colon_is_also_checked_up_to_it(tmp_path: Path) -> None:

@@ -910,7 +910,7 @@ class OnlyDirAccessPolicy(AccessPolicy):
         super().__init__()
         self.dir = dir
         self._fs = filesystem(dir)
-        self._chained = "::" in dir
+        self._chained = is_filesystem_chain(dir)
         protocol = self._fs.fs.protocol
         self._protocols = (protocol,) if isinstance(protocol, str) else tuple(protocol)
         self._dir_uri = self._canonical_uri(dir)
@@ -920,7 +920,7 @@ class OnlyDirAccessPolicy(AccessPolicy):
         # What the filesystem uses for a setting that nothing else gives (the
         # FTP port, say).
         self._class_defaults = {
-            name: store_option_value(parameter.default)
+            name: store_option_value(name, parameter.default)
             for name, parameter in inspect.signature(
                 type(self._fs.fs).__init__
             ).parameters.items()
@@ -980,7 +980,8 @@ class OnlyDirAccessPolicy(AccessPolicy):
         return _StoreSettings(
             from_url=url_store_options(type(self._fs.fs), path),
             defaults={
-                name: store_option_value(value) for name, value in defaults.items()
+                name: store_option_value(name, value)
+                for name, value in defaults.items()
             },
         )
 
@@ -1013,7 +1014,9 @@ class OnlyDirAccessPolicy(AccessPolicy):
             return False
         # Some readers open a name with `::` in it up to the `::`, so that
         # shorter name must be one the viewer may open too.
-        if opened and "::" in file and not self._chained:
+        # (Local names only: a remote URL has no links to follow, and its
+        # host can be an IPv6 address.)
+        if opened and "::" in file and self._fs.is_local():
             return self._validate_log_dir(file.split("::", 1)[0])
         return True
 
