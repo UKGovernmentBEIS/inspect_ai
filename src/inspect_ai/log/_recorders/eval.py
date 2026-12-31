@@ -2204,8 +2204,9 @@ DEFAULT_MAX_SUMMARY_SIZE = 1024 * 1024 * 1024
 # in the reader's 1 MiB chunks would turn one request to remote storage into
 # dozens, so they are requested in larger pieces. A piece is still bounded:
 # an archive that overstates a member's compressed size gets no more than
-# this per request, and reading stops where the file ends.
-_SUMMARY_READ_CHUNK_SIZE = 64 * 1024 * 1024
+# this per request, and reading stops where the file ends. Much larger pieces
+# cost more to decompress than they save in requests.
+_SUMMARY_READ_CHUNK_SIZE = 8 * 1024 * 1024
 
 
 def _max_member_size(env: str, default: int) -> int:

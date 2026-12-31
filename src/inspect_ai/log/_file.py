@@ -701,12 +701,10 @@ def read_written_eval_log(location: str) -> EvalLog:
     return run_coroutine(read_written_eval_log_async(location))
 
 
-async def read_written_eval_log_async(
-    location: str, header_only: bool = False
-) -> EvalLog:
+async def read_written_eval_log_async(location: str) -> EvalLog:
     """Async form of `read_written_eval_log`."""
     return await _read_eval_log_async(
-        location, header_only, False, "eval", None, read_reductions=False
+        location, False, False, "eval", None, read_reductions=False
     )
 
 
