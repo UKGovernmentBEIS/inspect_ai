@@ -740,3 +740,59 @@ def test_vllm_named_server_keeps_default_key(
     monkeypatch.delenv("VLLM_API_KEY", raising=False)
     api = VLLMAPI("org/model", base_url="http://localhost:8000/v1", lazy_init=False)
     assert api.api_key == "inspectai"
+
+
+def test_vllm_completion_params_top_k(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("inspect_ai.model._providers.vllm._vllm_servers", {})
+    api = VLLMAPI("org/model", base_url="http://localhost:8000/v1", lazy_init=False)
+
+    params = api.completion_params(GenerateConfig(top_k=50), tools=False)
+    assert params["extra_body"] == {"top_k": 50}
+
+    # explicit extra_body["top_k"] takes precedence over config.top_k
+    params_override = api.completion_params(
+        GenerateConfig(top_k=50, extra_body={"top_k": 20, "min_p": 0.05}),
+        tools=False,
+    )
+    assert params_override["extra_body"] == {"top_k": 20, "min_p": 0.05}
+
+    # top_k=None does not add top_k or extra_body
+    params_none = api.completion_params(GenerateConfig(top_k=None), tools=False)
+    assert "extra_body" not in params_none
+
+    params_none_with_extra = api.completion_params(
+        GenerateConfig(top_k=None, extra_body={"min_p": 0.05}),
+        tools=False,
+    )
+    assert params_none_with_extra["extra_body"] == {"min_p": 0.05}
+
+
+@pytest.mark.parametrize("provider", ["vllm", "vllm-completions"])
+async def test_vllm_top_k_forwarded_in_http_request(
+    vllm_http_server: _VLLMHTTPServer,
+    provider: str,
+) -> None:
+    async with get_model(
+        f"{provider}/my-model",
+        base_url=vllm_http_server.base_url,
+        config=GenerateConfig(max_retries=0),
+        memoize=False,
+    ) as model:
+        await model.generate(
+            "Hi",
+            config=GenerateConfig(top_k=50, top_p=0.9, temperature=0.7),
+        )
+        override_extra_body = {"top_k": 20}
+        await model.generate(
+            "Hi",
+            config=GenerateConfig(top_k=50, extra_body=override_extra_body),
+        )
+        assert override_extra_body == {"top_k": 20}
+        await model.generate("Hi", config=GenerateConfig(top_k=None))
+
+    req_forwarded, req_override, req_none = vllm_http_server.requests
+    assert req_forwarded["top_k"] == 50
+    assert req_forwarded["top_p"] == 0.9
+    assert req_forwarded["temperature"] == 0.7
+    assert req_override["top_k"] == 20
+    assert "top_k" not in req_none
