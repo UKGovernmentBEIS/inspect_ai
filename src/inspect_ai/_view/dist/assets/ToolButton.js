@@ -273,7 +273,7 @@ var iconForMimeType = (mimeType) => {
 };
 // ../../packages/react/src/icons/Icon.tsx
 /** Decorative by default; pass `aria-hidden={false}` with an `aria-label` when the icon carries meaning on its own. */ var Icon = (t0) => {
-	const $ = (0, import_compiler_runtime.c)(10);
+	const $ = import_compiler_runtime.c(10);
 	let className;
 	let name;
 	let rest;
@@ -298,7 +298,7 @@ var iconForMimeType = (mimeType) => {
 	} else t2 = $[6];
 	let t3;
 	if ($[7] !== rest || $[8] !== t2) {
-		t3 = /*#__PURE__*/ (0, import_jsx_runtime.jsx)("i", {
+		t3 = /*#__PURE__*/ import_jsx_runtime.jsx("i", {
 			"aria-hidden": "true",
 			...rest,
 			className: t2
@@ -325,8 +325,8 @@ var ToolButton_module_default = {
 	collapsibleLabel: "_collapsibleLabel_k7xmg_31"
 };
 // ../../packages/react/src/components/ToolButton.tsx
-var ToolButton = /*#__PURE__*/ (0, import_react.forwardRef)((t0, ref) => {
-	const $ = (0, import_compiler_runtime.c)(33);
+var ToolButton = /*#__PURE__*/ import_react.forwardRef((t0, ref) => {
+	const $ = import_compiler_runtime.c(33);
 	let className;
 	let collapseLabel;
 	let icon;
@@ -381,7 +381,7 @@ var ToolButton = /*#__PURE__*/ (0, import_react.forwardRef)((t0, ref) => {
 	} else t5 = $[18];
 	let t6;
 	if ($[19] !== collapseLabel || $[20] !== icon || $[21] !== label) {
-		t6 = icon && /*#__PURE__*/ (0, import_jsx_runtime.jsx)(Icon, {
+		t6 = icon && /*#__PURE__*/ import_jsx_runtime.jsx(Icon, {
 			name: icon,
 			className: label && !collapseLabel ? ToolButton_module_default.marginRight : void 0
 		});
@@ -392,7 +392,7 @@ var ToolButton = /*#__PURE__*/ (0, import_react.forwardRef)((t0, ref) => {
 	} else t6 = $[22];
 	let t7;
 	if ($[23] !== collapseLabel || $[24] !== label) {
-		t7 = collapseLabel && label ? /*#__PURE__*/ (0, import_jsx_runtime.jsx)("span", {
+		t7 = collapseLabel && label ? /*#__PURE__*/ import_jsx_runtime.jsx("span", {
 			className: ToolButton_module_default.collapsibleLabel,
 			children: label
 		}) : label;
@@ -402,7 +402,7 @@ var ToolButton = /*#__PURE__*/ (0, import_react.forwardRef)((t0, ref) => {
 	} else t7 = $[25];
 	let t8;
 	if ($[26] !== ref || $[27] !== rest || $[28] !== t4 || $[29] !== t5 || $[30] !== t6 || $[31] !== t7) {
-		t8 = /*#__PURE__*/ (0, import_jsx_runtime.jsxs)("button", {
+		t8 = /*#__PURE__*/ import_jsx_runtime.jsxs("button", {
 			ref,
 			type: "button",
 			className: t4,
