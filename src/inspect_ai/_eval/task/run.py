@@ -3092,7 +3092,7 @@ async def _task_run_sample_attempt(
 
         sample_record_writer = (
             logger.tamper_evident.sample_writer(
-                logger.buffer_db, sample_id, state.epoch, attempt.number
+                logger.buffer_db, sample_id, state.epoch
             )
             if logger and logger.tamper_evident and logger.buffer_db
             else None

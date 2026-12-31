@@ -328,7 +328,7 @@ The store location is a bucket and an optional prefix (`s3://<bucket>/<prefix>`)
             └── closing
 ```
 
-The sample id is URL-encoded in the key. A sample that `retry_on_error` runs again gets a new attempt folder. For example, here are the keys under the prefix after a run with three samples:
+The sample id is URL-encoded in the key. A sample that `retry_on_error` runs again, or that `inspect ctl sample requeue` re-runs, gets a new attempt folder. For example, here are the keys under the prefix after a run with three samples:
 
 ``` default
 DDFJFT9DJ3jySnhqgPWDVy/closing
@@ -380,7 +380,7 @@ The store supports the setups in the Supported column of this table. Some of the
 | Tools | Tools on the host or in a sandbox, called through `execute_tools()` (for example by `react()`). With a weaker guarantee: a tool or `sandbox().exec()` that solver code calls directly. The sample writes to the store before each model request and at its end, but not between a model response and the tool call that the response asked for | |
 | Sandboxed agents | `sandbox_agent_bridge()` with no `bridged_tools` | `sandbox_agent_bridge(bridged_tools=...)` |
 | In-process agents | | `agent_bridge()` (and `bridge()`, which uses it): the agent runs its own tools in the Inspect process, outside `execute_tools()` |
-| Retries | `retry_on_error`, `task_retry_attempts`, `eval_retry()` and `eval_set()` retries | |
+| Retries | `retry_on_error`, `task_retry_attempts`, `eval_retry()` and `eval_set()` retries, and `inspect ctl sample requeue` | |
 | Checkpoints | No checkpointing | `checkpoint` on the eval or the task |
 | Sentinel | No sentinel | `sentinel` on the eval or the task, and `sentinel_proxy` other than `"off"` |
 | Rescoring | `inspect score` and `score()` with the store location, with `append` or `overwrite`, from and to a `.eval` file | `inspect score` from or to a `.json` file, and `score()` of a log read from a `.json` file |

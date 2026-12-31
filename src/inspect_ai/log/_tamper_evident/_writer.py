@@ -95,8 +95,15 @@ class EvalRecordWriter:
         buffer_db: SampleBufferDatabase,
         sample_id: str | int,
         epoch: int,
-        attempt: int,
     ) -> "SampleRecordWriter":
+        """The writer of the sample's next attempt in this eval.
+
+        Attempts are numbered across every run of the sample in the eval, so
+        a requeued run follows the earlier runs' attempts.
+        """
+        attempt = 1 + sum(
+            1 for a in self._attempts if (a.sample_id, a.epoch) == (sample_id, epoch)
+        )
         ref = SampleAttemptRef(sample_id=sample_id, epoch=epoch, attempt=attempt)
         self._attempts.append(ref)
         return SampleRecordWriter(self, buffer_db, ref)
