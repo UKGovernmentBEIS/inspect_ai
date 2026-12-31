@@ -2024,7 +2024,6 @@ async def eval_retry_async(
                 "configuration from the call instead of the log."
             )
     # opportunistically recover crashed logs before retrying
-    from inspect_ai.log._recorders.eval import EvalLogMemberTooLarge
     from inspect_ai.log._recover import (
         RecoveryNotAvailable,
         RecoveryThresholdExceeded,
@@ -2066,9 +2065,6 @@ async def eval_retry_async(
                     finalized_indexes.add(i)
                 elif recovered.location:
                     recovered_files[i] = recovered.location
-            except EvalLogMemberTooLarge:
-                # a refused log is not one with nothing to recover
-                raise
             except RecoveryNotAvailable:
                 pass  # no recovery data available — proceed with flushed samples
             except Exception as ex:

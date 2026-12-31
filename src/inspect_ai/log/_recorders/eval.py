@@ -2246,10 +2246,8 @@ def _max_summary_size() -> int:
 class EvalLogMemberTooLarge(ValueError):
     """A log member is over its decompressed size limit, so the log was not read.
 
-    A distinct type so that code which treats other read failures as "nothing
-    here" (automatic recovery before a retry, say) can let this one through:
-    acting as if a refused log were absent or empty would be a silent change
-    of result.
+    A `ValueError`, as other unreadable logs are, with its own type so that a
+    caller can tell a refusal from a malformed log.
     """
 
 

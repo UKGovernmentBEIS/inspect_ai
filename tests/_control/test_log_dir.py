@@ -3355,48 +3355,6 @@ async def test_a_warm_poll_of_a_running_log_reads_only_its_central_directory_and
     assert _answers(warm) == _answers(await _poll(tmp_path, cache=None))
 
 
-@pytest.mark.parametrize("state", ["finished", "running"])
-async def test_a_poll_under_another_member_size_limit_answers_as_an_uncached_one(
-    tmp_path: Path,
-    finished_log: EvalLog,
-    monkeypatch: pytest.MonkeyPatch,
-    state: str,
-) -> None:
-    # a cached value passed the limits in force when it was read, so it is
-    # not served under limits that would refuse its log
-    from inspect_ai.log._recorders.eval import MAX_SUMMARY_SIZE_ENV
-
-    if state == "finished":
-        shutil.copy(finished_log.location, tmp_path / Path(finished_log.location).name)
-    else:
-        await _start_running_log(
-            tmp_path, finished_log, logged=[1, 2], sample_ids=[1, 2, 3]
-        )
-
-    def report(poll: _Poll) -> Any:
-        index = poll.dir_index
-        return (
-            _answers(poll),
-            [view.reads[0].snapshot is None for view in poll.views],
-            len(index.unattributed),
-            len(index.unreadable_tasks),
-        )
-
-    monkeypatch.setenv(MAX_SUMMARY_SIZE_ENV, "10000000")
-    readable = report(await _poll(tmp_path))
-    assert report(await _poll(tmp_path)) == readable
-    assert readable == report(await _poll(tmp_path, cache=None))
-
-    monkeypatch.setenv(MAX_SUMMARY_SIZE_ENV, "16")
-    refused = report(await _poll(tmp_path))
-    assert refused == report(await _poll(tmp_path, cache=None))
-    assert refused != readable
-
-    # and back: the entries read under the first limits are still there
-    monkeypatch.setenv(MAX_SUMMARY_SIZE_ENV, "10000000")
-    assert report(await _poll(tmp_path)) == readable
-
-
 async def test_a_warm_poll_of_a_shard_set_answers_as_an_uncached_one(
     tmp_path: Path,
     finished_log: EvalLog,

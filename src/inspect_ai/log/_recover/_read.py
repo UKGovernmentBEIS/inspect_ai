@@ -26,7 +26,6 @@ from inspect_ai.log._recorders.eval import (
     LogStart,
     _read_config_updates_async,
     _read_header_member_json,
-    _read_summary_member_json,
 )
 from inspect_ai.log._resolve import rebind_sample_timelines, resolve_sample_events_data
 
@@ -161,10 +160,15 @@ async def _read_journal_summaries(
 
     Reads from _journal/summaries/*.json (intermediate flush files).
     A crashed log won't have consolidated summaries.json.
+
+    The summary size limit is not applied. Recovery completes a log that an
+    eval on this machine was writing (it needs that eval's sample buffer), and
+    a refused read here would be taken as "nothing to recover", so a retry
+    would silently rerun samples that recovery should finalize.
     """
     # If consolidated summaries exist (shouldn't for crashed logs, but handle it)
     if SUMMARIES_JSON in entry_names:
-        return _parse_summaries(await _read_summary_member_json(reader, SUMMARIES_JSON))
+        return _parse_summaries(await _read_member_json(reader, SUMMARIES_JSON))
 
     # Read intermediate summary files
     summary_prefix = _journal_summary_path()
@@ -181,9 +185,7 @@ async def _read_journal_summaries(
     summary_files.sort()
     summaries: list[EvalSampleSummary] = []
     for _, path in summary_files:
-        summaries.extend(
-            _parse_summaries(await _read_summary_member_json(reader, path))
-        )
+        summaries.extend(_parse_summaries(await _read_member_json(reader, path)))
     return summaries
 
 

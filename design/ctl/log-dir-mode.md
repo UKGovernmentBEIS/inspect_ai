@@ -635,10 +635,6 @@ of what changed (`cache.py`):
   uncached read can advance to the rewrite; both are real versions.
   Concurrent pollers may overwrite each other's entries in either order;
   every surviving entry describes a real version of its log.
-  Entries read under non-default member size limits
-  (`INSPECT_EVAL_LOG_MAX_HEADER_SIZE`, `INSPECT_EVAL_LOG_MAX_SUMMARY_SIZE`)
-  are named by the limits as well as the log's key, so a log refused under
-  one setting is not answered from values cached under another.
 - **Writes** are atomic, once per log per invocation, into the existing
   directory, which a write never recreates. Any cache failure turns the
   cache off for the rest of the invocation and never changes output

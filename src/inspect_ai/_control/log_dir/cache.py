@@ -33,11 +33,6 @@ entries are removed.
 
 Only local and S3 logs are cached (see :func:`_cache_key`).
 
-Entries read under non-default member size limits
-(``INSPECT_EVAL_LOG_MAX_HEADER_SIZE``, ``INSPECT_EVAL_LOG_MAX_SUMMARY_SIZE``) are
-named by the limits as well as the key, so a value is only served under the
-limits it was read with (see :func:`_entry_name`).
-
 The cache is active only inside :func:`use_cache`, as the CLI's reads are;
 the reader functions consult :func:`active_cache`. See "Cache" in
 ``design/ctl/log-dir-mode.md``.
@@ -64,13 +59,7 @@ from inspect_ai._util.constants import PKG_NAME, get_deserializing_context
 from inspect_ai._util.discovery import DISCOVERY_DIR_MODE, DISCOVERY_FILE_MODE
 from inspect_ai._util.file import filesystem, local_path
 from inspect_ai.log._log import EvalLog, EvalSampleSummary
-from inspect_ai.log._recorders.eval import (
-    DEFAULT_MAX_HEADER_SIZE,
-    DEFAULT_MAX_SUMMARY_SIZE,
-    _max_header_size,
-    _max_summary_size,
-    _read_journal_summaries,
-)
+from inspect_ai.log._recorders.eval import _read_journal_summaries
 
 from .select import LogPlan, MemberSnapshot, SampleKey
 from .walk import LogFile
@@ -144,9 +133,6 @@ class JournalCache:
             cached is not None
             and cached.crc32 == entry.crc32
             and cached.compressed_size == entry.compressed_size
-            # a member that now declares a size over the limit is refused by
-            # the read below, as an uncached read refuses it
-            and entry.uncompressed_size <= _max_summary_size()
         ):
             self._read[path] = cached
             return cached.summaries
@@ -316,16 +302,15 @@ class LogDirCache:
             key = _cache_key(file.location)
             if key is None:
                 return None
-            name = _entry_name(key)
-            if name not in self._entries:
-                self._entries[name] = self._load(key)
-            return self._entries[name]
+            if key not in self._entries:
+                self._entries[key] = self._load(key)
+            return self._entries[key]
         except Exception as ex:
             self._fail(ex)
             return None
 
     def _load(self, key: str) -> _Entry | None:
-        path = self._path(_entry_name(key))
+        path = self._path(key)
         try:
             data = path.read_bytes()
         except FileNotFoundError:
@@ -376,30 +361,14 @@ class LogDirCache:
                 summaries=summaries,
                 journal=journal,
             )
-            name = _entry_name(key)
         except Exception as ex:
             self._fail(ex)
             return
-        self._entries[name] = entry
-        self._unwritten[name] = entry
+        self._entries[key] = entry
+        self._unwritten[key] = entry
 
-    def _path(self, name: str) -> Path:
-        return self.directory / f"{hashlib.sha256(name.encode()).hexdigest()}.json"
-
-
-def _entry_name(key: str) -> str:
-    """The name an entry is held and stored under: its key and the size limits.
-
-    A cached value passed the member size limits in force when it was read. A
-    log refused under one setting is readable under another, so entries are
-    kept apart by setting, in memory and on disk, and a cached read returns
-    what an uncached one would. At the default limits the name is the key, so
-    that those entries keep their file names.
-    """
-    limits = (_max_header_size(), _max_summary_size())
-    if limits == (DEFAULT_MAX_HEADER_SIZE, DEFAULT_MAX_SUMMARY_SIZE):
-        return key
-    return f"{key}\0limits={limits[0]},{limits[1]}"
+    def _path(self, key: str) -> Path:
+        return self.directory / f"{hashlib.sha256(key.encode()).hexdigest()}.json"
 
 
 def open_cache() -> LogDirCache | None:

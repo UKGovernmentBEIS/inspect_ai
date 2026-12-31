@@ -1779,7 +1779,6 @@ def _recover_crashed_log(
         The recovered log and file info, or the originals when no recovery was available.
     """
     if eval_log.status == "started" and eval_log.location:
-        from inspect_ai.log._recorders.eval import EvalLogMemberTooLarge
         from inspect_ai.log._recover import (
             RecoveryNotAvailable,
             RecoveryThresholdExceeded,
@@ -1810,9 +1809,6 @@ def _recover_crashed_log(
             if recovered.location:
                 log_info = log_info.model_copy(update={"name": recovered.location})
             eval_log = recovered
-        except EvalLogMemberTooLarge:
-            # a refused log is not one with nothing to recover
-            raise
         except RecoveryNotAvailable:
             pass  # no recovery data available
         except Exception as ex:

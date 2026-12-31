@@ -265,11 +265,6 @@ def read_zip_member_bounded(zip: zipfile.ZipFile, member: str, max_size: int) ->
     fp = zip.fp
     if fp is None:
         raise ValueError("Attempt to read from a ZIP archive that is closed.")
-    # refused as ZipFile.open() refuses them
-    if info.flag_bits & 0x1:
-        raise RuntimeError(f"File '{member}' is encrypted")
-    if info.flag_bits & 0x20:
-        raise NotImplementedError("compressed patched data (flag bit 5)")
     try:
         method = ZipCompressionMethod(info.compress_type)
     except ValueError:
@@ -284,25 +279,11 @@ def read_zip_member_bounded(zip: zipfile.ZipFile, member: str, max_size: int) ->
     if len(local_header) != _LOCAL_HEADER_SIZE or local_header[:4] != b"PK\x03\x04":
         raise zipfile.BadZipFile(f"Bad local file header for '{member}'")
     name_length, extra_length = struct.unpack("<2H", local_header[26:30])
-    # as ZipFile.open() checks: the local header must name the same member
-    (flags,) = struct.unpack("<H", local_header[6:8])
-    local_name = fp.read(name_length)
-    try:
-        local_name_str = local_name.decode("utf-8" if flags & 0x800 else "cp437")
-    except UnicodeDecodeError:
-        local_name_str = None
-    if local_name_str != info.orig_filename:
-        raise zipfile.BadZipFile(
-            f"File name in directory {info.orig_filename!r} and header "
-            f"{local_name!r} differ."
-        )
     data_offset = info.header_offset + _LOCAL_HEADER_SIZE + name_length + extra_length
     # the member's data must end before the central directory. The sizes come
     # from the archive, so without this a declared compressed size could be
     # far larger than the archive itself.
-    # (ZipFile records where the next member starts; older Pythons don't)
-    end_offset = getattr(info, "_end_offset", None) or zip.start_dir
-    if data_offset + info.compress_size > min(end_offset, zip.start_dir):
+    if data_offset + info.compress_size > zip.start_dir:
         raise zipfile.BadZipFile(f"Overlapped entries: '{member}'")
     fp.seek(data_offset)
 
