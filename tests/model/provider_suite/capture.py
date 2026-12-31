@@ -23,19 +23,31 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
 
-from .fixtures import CASE_MODES, FIXTURES_DIR, WIRES, Fixture, Mode, Response
+from .fixtures import (
+    CASE_MODES,
+    FIXTURES_DIR,
+    WIRES,
+    Fixture,
+    Mode,
+    Response,
+    _google_chunks,
+)
 from .runner import PROMPT
 
 MAX_TOKENS_PROMPT = "Count from 1 to 50, separated by spaces."
+TOOL_CALLS_PROMPT = "Use the get_weather tool to look up the weather in Paris."
 MAX_TOKENS = 10
 RESPONSES_MAX_TOKENS = 16
 """The Responses API's smallest `max_output_tokens`."""
 
-CAPTURABLE = ("ok", "max_tokens", "model_length", "bad_request")
+CAPTURABLE = ("ok", "max_tokens", "model_length", "bad_request", "tool_calls")
 
 BAD_REQUEST_WIRES = ("xai-grpc",)
 """Wires whose capture produces a bad request on request (an out-of-range
 temperature). Other wires' bad requests come from incidents or documentation."""
+
+TOOL_CALLS_WIRES = ("google-genai",)
+"""Wires whose capture sends a tool for the model to call."""
 
 BAD_TEMPERATURE = 5.0
 
@@ -45,6 +57,8 @@ def _messages(case: str, context_tokens: int) -> list[dict[str, str]]:
         return [{"role": "user", "content": PROMPT}]
     if case == "max_tokens":
         return [{"role": "user", "content": MAX_TOKENS_PROMPT}]
+    if case == "tool_calls":
+        return [{"role": "user", "content": TOOL_CALLS_PROMPT}]
     # about one token per repeated word; past the model's context window
     return [{"role": "user", "content": "hello " * context_tokens}]
 
@@ -313,6 +327,17 @@ def capture_google_genai(
             "maxOutputTokens": MAX_TOKENS,
             "thinkingConfig": {"thinkingLevel": "low"},
         }
+    elif case == "tool_calls":
+        get_weather = {
+            "name": "get_weather",
+            "description": "Get the current weather in a city.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {"city": {"type": "STRING"}},
+                "required": ["city"],
+            },
+        }
+        request["tools"] = [{"functionDeclarations": [get_weather]}]
     method = "streamGenerateContent" if mode == "streamed" else "generateContent"
     url = f"{base_url or GOOGLE_BASE_URL}/v1beta/models/{model}:{method}"
     with httpx.Client(timeout=120) as client:
@@ -505,6 +530,17 @@ CONTEXT_LENGTH_ERRORS = {
 }
 """Whether a response is the wire's rejection of a prompt that is too long."""
 
+
+def _google_calls_tool(response: Response) -> bool:
+    """Whether the first candidate calls a function, in the body or any chunk."""
+    return any(
+        "functionCall" in part
+        for chunk in _google_chunks(response)
+        for candidate in (chunk.get("candidates") or [])[:1]
+        for part in (candidate.get("content") or {}).get("parts") or []
+    )
+
+
 STOP_REASONS = {
     ("openai-chat", "ok"): "stop",
     ("openai-chat", "max_tokens"): "length",
@@ -514,12 +550,13 @@ STOP_REASONS = {
     ("anthropic-messages", "max_tokens"): "max_tokens",
     ("google-genai", "ok"): "STOP",
     ("google-genai", "max_tokens"): "MAX_TOKENS",
+    ("google-genai", "tool_calls"): "STOP",
     ("bedrock-converse", "ok"): "end_turn",
     ("bedrock-converse", "max_tokens"): "max_tokens",
     ("xai-grpc", "ok"): "REASON_STOP",
     ("xai-grpc", "max_tokens"): "REASON_MAX_LEN",
 }
-"""The wire stop reason an `ok` or `max_tokens` capture must end with."""
+"""The wire stop reason an `ok`, `max_tokens` or `tool_calls` capture must end with."""
 
 CAPTURES = {
     "openai-chat": capture_openai_chat,
@@ -571,7 +608,12 @@ def _check_case(wire: str, case: str, fixture: Fixture) -> None:
             f"a {case} capture ended with {stop_reason!r}, not "
             f"{STOP_REASONS[(wire, case)]!r}; nothing was written"
         )
-    if not WIRES[wire].text(fixture):
+    if case == "tool_calls":
+        if not _google_calls_tool(fixture.response):
+            raise RuntimeError(
+                "a tool_calls capture calls no tool; nothing was written"
+            )
+    elif not WIRES[wire].text(fixture):
         raise RuntimeError(f"a {case} capture has no text; nothing was written")
     if WIRES[wire].usage(fixture) is None:
         raise RuntimeError(f"a {case} capture reports no usage; nothing was written")
@@ -592,8 +634,10 @@ def capture(
     today: date | None = None,
 ) -> Path:
     """Capture one fixture and write it to `directory/<wire>/`."""
-    if case not in CAPTURABLE or (
-        case == "bad_request" and wire not in BAD_REQUEST_WIRES
+    if (
+        case not in CAPTURABLE
+        or (case == "bad_request" and wire not in BAD_REQUEST_WIRES)
+        or (case == "tool_calls" and wire not in TOOL_CALLS_WIRES)
     ):
         raise ValueError(f"case {case!r} is not captured on request for {wire}")
     if mode not in CASE_MODES[case]:

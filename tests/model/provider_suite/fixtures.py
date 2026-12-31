@@ -36,6 +36,7 @@ Case = Literal[
     "content_filter",
     "model_length",
     "max_tokens",
+    "tool_calls",
 ]
 FixtureMode = Literal["streamed", "non_streamed", "both"]
 Mode = Literal["streamed", "non_streamed"]
@@ -52,6 +53,7 @@ CASE_MODES: dict[str, tuple[Mode, ...]] = {
     "content_filter": ("streamed", "non_streamed"),
     "model_length": ("non_streamed",),
     "max_tokens": ("streamed", "non_streamed"),
+    "tool_calls": ("streamed", "non_streamed"),
 }
 
 

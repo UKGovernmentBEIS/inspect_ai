@@ -1,0 +1,56 @@
+{
+  "wire": "google-genai",
+  "case": "tool_calls",
+  "mode": "non_streamed",
+  "source": {
+    "kind": "recorded",
+    "date": "2026-12-30",
+    "model": "gemini-3.8-flash",
+    "sdk_version": "google-genai 3.12.0"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json; charset=UTF-8"
+    },
+    "body": {
+      "candidates": [
+        {
+          "content": {
+            "parts": [
+              {
+                "functionCall": {
+                  "name": "get_weather",
+                  "args": {
+                    "city": "Paris"
+                  },
+                  "id": "call_15947771618934834043"
+                },
+                "thoughtSignature": "EtICCs8CAVjVB3vqH+NRi0CxlL8BdCwiYyztreuv0WEcnfohMFtXx7foJwNh5NcJJCezrnGTDUGxmUs/6N7XeBftZxZVOKPfBfDUGqG/kFylUV6CZrN4SuwJXplKQTdDry12fJQrgyndMeKh0E58FZYeakrUOfKFe9+TSyDFjSuXrJCcNI7vtoGfrSnssfySfra8tWvCepani73NxbVWivJ5Wo1YBSHk37wdlcxXTXE7FFomlS1UuH6jWDkSkUOWh1jZ1Nw9r63xPf19lIzc06RSFdnRwck7me8egDMij0G+oOhV5ftS6Ed7Q1SArPI7/c8Sl1i3mC9oU9mHZe43PuzI47NVL9LimtyfEqseFVdk3hb+4Ob8B2D/B+ZWMrMRMvBcKm9/6FU1wjHdVKcIBgaOrGHHUFwiA8BHNrMqbdU+km7EfpYyE5dcjFVAZavGJcCY+r0="
+              }
+            ],
+            "role": "model"
+          },
+          "finishReason": "STOP",
+          "index": 0,
+          "finishMessage": "Model generated function call(s)."
+        }
+      ],
+      "usageMetadata": {
+        "promptTokenCount": 60,
+        "candidatesTokenCount": 16,
+        "totalTokenCount": 116,
+        "promptTokensDetails": [
+          {
+            "modality": "TEXT",
+            "tokenCount": 60
+          }
+        ],
+        "thoughtsTokenCount": 40,
+        "serviceTier": "standard"
+      },
+      "modelVersion": "gemini-3.8-flash",
+      "responseId": "WWA0a5bqDJjN_PUPs_aocA"
+    }
+  }
+}

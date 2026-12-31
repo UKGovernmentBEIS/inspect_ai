@@ -311,8 +311,8 @@ async def _empty_stream(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> Non
 
 async def _no_retry(
     test: SuiteTest, monkeypatch: pytest.MonkeyPatch, stop_reason: str
-) -> None:
-    """Rows 7 and 8: an output with `stop_reason`, no exception, no retry."""
+) -> ModelOutput:
+    """Rows 7, 8 and 11: an output with `stop_reason`, no exception, no retry."""
     with recorded_retries(monkeypatch) as retries:
         outputs, player = await generate(
             test.adapter, test.mode, [Delivery(test.fixture)], gap=test.gap
@@ -320,6 +320,7 @@ async def _no_retry(
     assert outputs[0].stop_reason == stop_reason
     assert retries == []
     assert player.requests == 1
+    return outputs[0]
 
 
 async def _bad_request(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -351,6 +352,11 @@ async def _max_tokens(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
     assert output.stop_reason == "max_tokens"
     check_against_fixture(outcome(output), WIRES[test.adapter.wire], test.fixture)
     assert retries == []
+
+
+async def _tool_calls(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
+    output = await _no_retry(test, monkeypatch, "tool_calls")
+    assert output.message.tool_calls
 
 
 class StreamBarrier:
@@ -434,4 +440,5 @@ _RUNNERS = {
     "model_length": _model_length,
     "max_tokens": _max_tokens,
     "concurrent": _concurrent,
+    "tool_calls": _tool_calls,
 }

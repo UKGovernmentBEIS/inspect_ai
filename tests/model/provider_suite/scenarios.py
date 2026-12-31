@@ -79,6 +79,7 @@ SCENARIOS: dict[str, Scenario] = {
         Scenario(9, "max_tokens", BOTH, "max_tokens", False),
         # an exception gap could hide the other call's failure or output
         Scenario(10, "concurrent", BOTH, "max_tokens", True, (None,), frozenset()),
+        Scenario(11, "tool_calls", BOTH, "tool_calls", False),
     ]
 }
 

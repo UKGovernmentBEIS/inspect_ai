@@ -134,7 +134,9 @@ response, and splits a stream with the SDK's own parser. Its `max_tokens`
 capture asks for low thinking, so the token limit cuts text rather than
 thoughts. The xAI script calls the SDK's gRPC stub directly, so it keeps
 the status, details and metadata the server sent. On `xai-grpc` the script
-also captures `bad_request`, by sending an out-of-range temperature.
+also captures `bad_request`, by sending an out-of-range temperature. On
+`google-genai` it also captures `tool_calls`, by sending a tool with a prompt
+that asks for it, and writes nothing when the model calls no tool.
 `model_length` sends a prompt of `--context-tokens` words; set it
 above the model's context window (the current fixtures used 1,100,000 for
 `gpt-4.1` and `gemini-3.8-flash`, and 1,500,000 for `claude-sonnet-4-6`). The script writes nothing when the response is not

@@ -246,6 +246,37 @@ def test_completion_choice_multiple_function_calls():
             f"ID should start with function name: {call.id}"
         )
 
+    assert choice.stop_reason == "tool_calls"
+
+
+@pytest.mark.parametrize(
+    "parts, finish_reason, stop_reason",
+    [
+        (["call"], FinishReason.STOP, "tool_calls"),
+        (["text", "call"], FinishReason.STOP, "tool_calls"),
+        (["call"], None, "stop"),
+        (["text"], FinishReason.STOP, "stop"),
+        (["call"], FinishReason.MAX_TOKENS, "max_tokens"),
+        (["call"], FinishReason.SAFETY, "content_filter"),
+    ],
+)
+def test_completion_choice_tool_call_stop_reason(
+    parts: list[str], finish_reason: FinishReason | None, stop_reason: str
+) -> None:
+    """Only a tool call turn that ended with STOP is reported as tool_calls."""
+    by_name = {
+        "text": Part(text="Let me check."),
+        "call": Part(function_call=FunctionCall(name="lookup", args={})),
+    }
+    candidate = Candidate(
+        content=Content(role="model", parts=[by_name[name] for name in parts]),
+        finish_reason=finish_reason,
+    )
+
+    choice = completion_choice_from_candidate("test-model", candidate)
+
+    assert choice.stop_reason == stop_reason
+
 
 def test_completion_choice_drops_safety_decision():
     """A safety_decision is not replayed, so its result needs no acknowledgement."""
