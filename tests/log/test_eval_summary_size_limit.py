@@ -6,9 +6,12 @@ limit a small crafted `.eval` file could exhaust memory when it is opened or
 listed.
 """
 
+import gc
 import os
 import struct
+import tracemalloc
 import zlib
+from collections.abc import Callable
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
@@ -20,10 +23,15 @@ from inspect_ai._util.compression import DecompressedSizeError
 from inspect_ai.log import (
     EvalConfig,
     EvalDataset,
+    EvalLog,
     EvalPlan,
+    EvalResults,
+    EvalSampleReductions,
+    EvalSampleScore,
     EvalSpec,
     read_eval_log,
     read_eval_log_sample_summaries,
+    write_eval_log,
 )
 from inspect_ai.log._recorders.eval import (
     MAX_HEADER_SIZE_ENV,
@@ -314,3 +322,99 @@ async def test_member_read_in_several_requests_is_bounded(
         assert len(fs.read_sizes) > 8
         with pytest.raises(DecompressedSizeError):
             await reader.read_member_fully(entry, len(data) - 1, chunk)
+
+
+def _write_understated_member(path: Path, member: str) -> Path:
+    """A log whose `member` declares 2 bytes and expands to 8 MiB."""
+    prefix = b"{}" if member == "header.json" else b"[]"
+    with ZipFile(path, "w", compression=ZIP_DEFLATED, compresslevel=9) as zip:
+        if member != "header.json":
+            zip.writestr("_journal/start.json", _START_JSON)
+        zip.writestr(member, prefix + b" " * (8 * MIB))
+    _understate_size(path, member, prefix)
+    return path
+
+
+def _refusal(read: Callable[[], object], env: str) -> tuple[ValueError, int]:
+    """The error `read` raises, and the traced memory still held with it."""
+    # once untraced, so lazily built caches are not counted
+    with pytest.raises(ValueError, match=env):
+        read()
+    gc.collect()
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match=env) as ex:
+            read()
+        error = ex.value
+        del ex
+        gc.collect()
+        held = tracemalloc.get_traced_memory()[0]
+    finally:
+        tracemalloc.stop()
+    return error, held
+
+
+@pytest.mark.parametrize(
+    "member,env",
+    [
+        ("reductions.json", MAX_SUMMARY_SIZE_ENV),
+        ("summaries.json", MAX_SUMMARY_SIZE_ENV),
+        ("_journal/summaries/1.json", MAX_SUMMARY_SIZE_ENV),
+        ("header.json", MAX_HEADER_SIZE_ENV),
+    ],
+)
+@pytest.mark.parametrize("source", ["path", "stream"])
+def test_refused_member_is_not_kept_with_the_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, member: str, env: str, source: str
+) -> None:
+    # the data decompressed before the refusal (up to the limit) is released
+    # even while the error is kept, as a listing keeps an unreadable log's
+    monkeypatch.setenv(env, str(4 * MIB))
+    log_file = _write_understated_member(tmp_path / "bomb.eval", member)
+
+    def read() -> None:
+        if member in _SUMMARY_MEMBERS:
+            if source == "path":
+                read_eval_log_sample_summaries(str(log_file))
+            else:
+                with ZipFile(log_file) as zip:
+                    _read_all_summaries(zip)
+        else:
+            _read(log_file, source, header_only=True)
+
+    error, held = _refusal(read, env)
+
+    assert error.__context__ is None
+    assert held < MIB
+
+
+def _log(status: str, reductions: bool) -> EvalLog:
+    log = EvalLog.model_validate_json(_START_JSON)
+    log.status = "success" if status == "success" else "started"
+    if reductions:
+        log.results = EvalResults()
+        log.reductions = [
+            EvalSampleReductions(
+                scorer="scorer", samples=[EvalSampleScore(value=1, sample_id=1)]
+            )
+        ]
+    return log
+
+
+def test_writing_a_log_is_not_refused_for_its_own_reductions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # a write that replaced the destination must not then report failure
+    log_file = tmp_path / "log.eval"
+    write_eval_log(_log("started", reductions=False), str(log_file))
+
+    monkeypatch.setenv(MAX_SUMMARY_SIZE_ENV, "16")
+    write_eval_log(_log("success", reductions=True), str(log_file))
+
+    # the limit still applies to reading the log back
+    with pytest.raises(ValueError, match=MAX_SUMMARY_SIZE_ENV):
+        read_eval_log(str(log_file), header_only=True)
+    monkeypatch.delenv(MAX_SUMMARY_SIZE_ENV)
+    written = read_eval_log(str(log_file), header_only=True)
+    assert written.status == "success"
+    assert written.reductions is not None and len(written.reductions) == 1

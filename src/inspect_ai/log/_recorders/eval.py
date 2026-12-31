@@ -1645,13 +1645,19 @@ class ZipLogFile:
                 # read_eval_log(), which raises in a trio async context.
                 if not header_only and current_async_backend() == "trio":
                     eval_log = _read_log_from_bytes(
-                        self._temp_file, self._file, header_only=False
+                        self._temp_file,
+                        self._file,
+                        header_only=False,
+                        limit_reductions=False,
                     )
                     eval_log.etag = self._etag
                     return eval_log
                 # Always read header only from temp file (fast path)
                 eval_log = _read_log_from_bytes(
-                    self._temp_file, self._file, header_only=True
+                    self._temp_file,
+                    self._file,
+                    header_only=True,
+                    limit_reductions=False,
                 )
                 if not header_only:
                     # Attach lazy lists that load samples/reductions on first access.
@@ -2114,16 +2120,32 @@ async def _read_log(
 
 
 def _read_log_from_bytes(
-    log: IO[bytes], location: str, header_only: bool = False
+    log: IO[bytes],
+    location: str,
+    header_only: bool = False,
+    *,
+    limit_reductions: bool = True,
 ) -> EvalLog:
+    """Read a log from a stream.
+
+    `limit_reductions=False` reads `reductions.json` without the summary size
+    limit. It is for a writer reading back the file it has just written: the
+    reductions are its own, and by then the destination holds the finished
+    log, so refusing them would report a failed write that had succeeded.
+    """
     with ZipFile(log, mode="r") as zip:
         eval_log = _read_header(zip, location)
         if REDUCTIONS_JSON in zip.namelist():
+            if limit_reductions:
+                data = _read_summary_member_json_sync(zip, REDUCTIONS_JSON)
+            else:
+                with zip.open(REDUCTIONS_JSON, "r") as f:
+                    data = json.load(f)
             reductions = [
                 EvalSampleReductions.model_validate(
                     reduction, context=get_deserializing_context()
                 )
-                for reduction in _read_summary_member_json_sync(zip, REDUCTIONS_JSON)
+                for reduction in data
             ]
             if eval_log.results is not None:
                 eval_log.reductions = reductions
@@ -2213,6 +2235,13 @@ def _header_too_large_error(member: str, max_size: int) -> ValueError:
 
 
 def _summary_too_large_error(member: str, max_size: int) -> ValueError:
+    """The error for a member over the summary limit.
+
+    Callers raise it after leaving the `except` block that caught the
+    decompressor's error. Raised inside the handler, it would keep that error
+    as its context, and with it the traceback frames that hold the data
+    decompressed so far (up to the limit) for as long as the error is kept.
+    """
     return ValueError(
         f"'{member}' in this log is larger than the {max_size:,} byte limit for "
         f"log summaries and reductions, so the log was not read. If you trust "
@@ -2228,8 +2257,10 @@ async def _read_header_member_json(
     try:
         return json.loads(await reader.read_member_fully(member, max_size))
     except DecompressedSizeError:
-        name = member.filename if isinstance(member, ZipEntry) else member
-        raise _header_too_large_error(name, max_size) from None
+        pass
+    # raised outside the handler: see _summary_too_large_error
+    name = member.filename if isinstance(member, ZipEntry) else member
+    raise _header_too_large_error(name, max_size)
 
 
 def _read_header_member_json_sync(zip: ZipFile, member: str) -> Any:
@@ -2237,7 +2268,8 @@ def _read_header_member_json_sync(zip: ZipFile, member: str) -> Any:
     try:
         return json.loads(read_zip_member_bounded(zip, member, max_size))
     except DecompressedSizeError:
-        raise _header_too_large_error(member, max_size) from None
+        pass
+    raise _header_too_large_error(member, max_size)
 
 
 async def _read_summary_member_json(
@@ -2250,8 +2282,9 @@ async def _read_summary_member_json(
             await reader.read_member_fully(member, max_size, _SUMMARY_READ_CHUNK_SIZE)
         )
     except DecompressedSizeError:
-        name = member.filename if isinstance(member, ZipEntry) else member
-        raise _summary_too_large_error(name, max_size) from None
+        pass
+    name = member.filename if isinstance(member, ZipEntry) else member
+    raise _summary_too_large_error(name, max_size)
 
 
 def _read_summary_member_json_sync(zip: ZipFile, member: str) -> Any:
@@ -2259,7 +2292,8 @@ def _read_summary_member_json_sync(zip: ZipFile, member: str) -> Any:
     try:
         return json.loads(read_zip_member_bounded(zip, member, max_size))
     except DecompressedSizeError:
-        raise _summary_too_large_error(member, max_size) from None
+        pass
+    raise _summary_too_large_error(member, max_size)
 
 
 async def _read_header_async(
