@@ -81,6 +81,7 @@ from ._log import (
     EvalStatus,
     EventsData,
     HeadlineMetric,
+    SampleArtifact,
 )
 from ._metric import recompute_metrics
 from ._recover import (
@@ -138,6 +139,7 @@ __all__ = [
     "EvalSampleScore",
     "EvalSampleReductions",
     "EvalSampleSummary",
+    "SampleArtifact",
     "EvalScore",
     "EvalShardEntry",
     "EvalShards",

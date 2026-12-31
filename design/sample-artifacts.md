@@ -276,7 +276,12 @@ under the key), and its `read()` raises `ValueError`.
 
 An `EvalSample` read from an `.eval` file or URL remembers, in a private
 attribute, its **source**: the log's absolute location and the record key it
-was read under. That source is how its artifacts are read and copied; it
+was read under. A location containing `::`, such as `simplecache::log.eval`, is
+saved exactly as given, so a relative path in it stops working when the process
+changes directory. Changing directory while a read is in progress is not
+supported. Artifacts cannot be read from a log passed inline as a `data:` URL,
+or from a log opened by a relative path in a directory whose name contains
+`::`. That source is how its artifacts are read and copied; it
 survives `model_copy`. A pydantic private attribute takes part in model
 equality, so `EvalSample` gets an `__eq__` that leaves out only the source and
 compares everything else as today, its existing private attributes included;
@@ -335,7 +340,11 @@ Elsewhere than a running sample, `read()` raises `ValueError` whenever there is
 no stored content to read (a sample without a source), whatever the name, and
 `KeyError` when the listing has no such name. Stored content is verified
 against the listing's size and SHA-256; a mismatch or a listed member missing
-from the source raises `ValueError` naming the log, sample and artifact.
+from the source raises `ValueError` naming the sample and artifact. A
+decompression error during the read counts as damaged content and raises the
+same `ValueError`, whichever layer raised it. A log that cannot be reached
+(deleted, denied, timed out) raises the storage error instead, and
+`swarm_diff()` must allow for it.
 `swarm_diff()`'s `ValueError` cases are these, plus a failed save of a name
 with no earlier successful write in the attempt (a failed replacement leaves
 the earlier entry): `read()` reports it as `KeyError`, and the companion
@@ -610,8 +619,8 @@ they are left out and the listing is carried (a retry whose prior log was
 deleted re-logs the samples it still holds in memory this way); any other error
 opening a source fails the write as any I/O error does, an access denial
 included (on S3, a missing key read without list permission is a denial).
-`read()` verifies size and digest and raises `ValueError` naming the log, sample
-and artifact when a member is missing or wrong, so a record left without its
+`read()` verifies size and digest and raises `ValueError` naming the sample and
+artifact when a member is missing or wrong, so a record left without its
 member (an older release's rewrite, outside damage, or a source location that
 now holds another generation of the log) reads its listing as before and fails
 at `read(name)`, and a log with an absent artifact, or one whose bytes are

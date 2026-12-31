@@ -1,6 +1,6 @@
 from logging import getLogger
 from types import TracebackType
-from typing import Any, Literal, Type
+from typing import Any, Literal, NamedTuple, Type
 
 from pydantic import (
     BaseModel,
@@ -471,6 +471,32 @@ class EvalRetryError(BaseModel):
     """Events prior to error (goes back to last ModelEvent)."""
 
 
+class SampleArtifact(BaseModel, frozen=True):
+    """An artifact stored with a sample."""
+
+    name: str
+    """Name, unique within the sample."""
+
+    size: int
+    """Size of the content in bytes."""
+
+    sha256: str
+    """SHA-256 of the content, lowercase hex."""
+
+
+class ArtifactSource(NamedTuple):
+    """The `.eval` log and record key a sample's artifacts are stored under."""
+
+    location: str
+    """Absolute location of the log."""
+
+    sample_id: str
+    """Id of the record the sample was read from."""
+
+    epoch: int
+    """Epoch of the record the sample was read from."""
+
+
 class EvalSample(BaseModel):
     """Sample from evaluation task.
 
@@ -627,6 +653,13 @@ class EvalSample(BaseModel):
     attachment content) by passing `resolve_attachments=True` to log reading functions.
     """
 
+    artifacts: list[SampleArtifact] | None = Field(default=None)
+    """Artifacts stored with the sample.
+
+    Lists each artifact's name, size and digest. Read the content with
+    `sample_artifacts()`.
+    """
+
     events_data: EventsData | None = Field(default=None)
     """Pooled dedup data for condensed events (messages and calls)."""
 
@@ -657,6 +690,21 @@ class EvalSample(BaseModel):
     """How far attachment references have been resolved: "condensed" (not
     at all), "core" (all but `ModelEvent.call` and the call pool) or "full".
     Set by `resolve_sample_attachments()`; read when condensing."""
+
+    _artifact_source: ArtifactSource | None = PrivateAttr(default=None)
+    """Where the sample's artifacts are stored (`None` unless the sample was
+    read from an `.eval` file or URL)."""
+
+    def __eq__(self, other: Any) -> bool:
+        # pydantic compares private attributes: where a sample was read from
+        # does not make it a different sample
+        if (
+            isinstance(other, EvalSample)
+            and self._artifact_source != other._artifact_source
+        ):
+            other = other.model_copy()
+            other._artifact_source = self._artifact_source
+        return super().__eq__(other)
 
     def summary(self) -> EvalSampleSummary:
         """Summary of sample.

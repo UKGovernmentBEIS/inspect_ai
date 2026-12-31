@@ -37,6 +37,7 @@ from inspect_ai.util._limit import (
     working_limit,
 )
 
+from ._artifacts import SampleArtifacts, sample_artifacts
 from ._background import background
 from ._checkpoint import (
     ArchiveSnapshots,
@@ -241,4 +242,6 @@ __all__ = [
     "TimeInterval",
     "TokenInterval",
     "TurnInterval",
+    "sample_artifacts",
+    "SampleArtifacts",
 ]
