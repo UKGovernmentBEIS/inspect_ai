@@ -555,3 +555,9 @@
     Model API provider (`nodecode/<model>`) for Cyber v1, an uncensored DeepSeek V4.1 Flash for coding and authorized security testing, with a 1M-token context window, tool calling, reasoning and image input.
   author: "[Nodecode](https://nodecode.ai)"
   categories: ["Tooling"]
+
+- name: "[Judge Calibration Metrics](https://github.com/hiddenlif/inspect-judge-calibration)"
+  description: |
+    Calibration-aware `@metric` estimators (`inspect-judge-calibration`) for LLM-as-judge evaluations: Rogan-Gladen prevalence correction, calibration-propagated Rogan-Gladen intervals, Prediction-Powered Inference (PPI/PPI++), and clustered bootstrap confidence intervals.
+  author: "[Kalif Shear](https://github.com/hiddenlif)"
+  categories: ["Analysis"]
