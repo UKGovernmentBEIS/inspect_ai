@@ -63,14 +63,14 @@ def resolve_viewer_network_policy(
     """Validate and resolve standalone viewer network trust configuration.
 
     `restrict_to_log_dir` says whether requests may only name paths inside the
-    viewer's log directory. The viewer always restricts access to its log
-    directory without request authorization or on a bind beyond loopback,
-    where every client an authenticating proxy admits makes requests with the
-    authorization value. On loopback with authorization, it restricts access by default only
-    when a trusted host or origin is given: the VS Code extension starts the
-    viewer without one and opens logs wherever the user asks. `True` or
-    `False` overrides that default on authorized loopback; `False` is refused
-    anywhere else.
+    viewer's log directory. The restriction always applies without request
+    authorization and on a bind beyond loopback, where every client an
+    authenticating proxy admits holds the authorization value. With
+    authorization on a loopback bind it is on by default only when a trusted
+    origin or host is given: the VS Code extension starts the viewer without
+    either and opens logs wherever the user asks. `True` or `False` overrides
+    that default; `False` is accepted only with authorization on a loopback
+    bind.
     """
     if not 1 <= port <= 65535:
         raise ViewerNetworkPolicyError(f"Invalid viewer port: {port}")
@@ -172,18 +172,8 @@ def serves_only_log_dir(policy: ViewerNetworkPolicy) -> bool:
     )
 
 
-def local_only(policy: ViewerNetworkPolicy) -> bool:
-    """Whether the viewer is bound to loopback with no request authorization.
-
-    That is `inspect view` as run on a person's own machine. With
-    authorization the viewer may be behind a proxy that admits other people,
-    and beyond loopback other machines reach it.
-    """
-    return _is_loopback_host(policy.bind_host) and not policy.authorization
-
-
 def unsafe_network_warning(policy: ViewerNetworkPolicy) -> str | None:
-    if not policy.unsafe_allow_unauthenticated or policy.authorization:
+    if not policy.unsafe_allow_unauthenticated or policy.authorization is not None:
         return None
     return (
         "Inspect View is allowing unauthenticated access on "

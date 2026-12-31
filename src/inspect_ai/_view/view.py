@@ -60,13 +60,12 @@ def view(
             whatever the log's own `ViewerConfig(trust_content=...)`. `None`
             (the default) or `True` defers to each log; it never shows an
             untrusted log richly.
-        restrict_to_log_dir: Restrict requests to paths inside `log_dir`. The
-            viewer always does this without `authorization` or when `host` is
-            not a loopback address. On a loopback host with `authorization`
-            (how the VS Code extension runs the viewer), it does so by default
-            only when a trusted host or origin is given; `True` or `False`
-            overrides that default there. `False` anywhere else raises
-            `ViewerNetworkPolicyError`.
+        restrict_to_log_dir: Serve only paths inside `log_dir`. This always
+            applies without `authorization` and when `host` is not a loopback
+            address. With `authorization` on a loopback host (how the VS Code
+            extension runs the viewer) it applies by default only when a
+            trusted origin or host is given; `True` or `False` overrides
+            that default there.
     """
     init_dotenv()
     init_logger(log_level)

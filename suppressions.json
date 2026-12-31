@@ -620,7 +620,7 @@
   },
   "src/inspect_ai/log/_convert.py": {
     "noqa:SLF001": {
-      "count": 1
+      "count": 2
     }
   },
   "src/inspect_ai/log/_file.py": {
