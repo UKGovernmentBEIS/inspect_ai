@@ -1,0 +1,66 @@
+{
+  "wire": "google-genai",
+  "case": "ok",
+  "mode": "streamed",
+  "extra_ok": true,
+  "source": {
+    "kind": "incident",
+    "date": "2026-11-11",
+    "model": "gemini-3.8-flash",
+    "evidence": "https://github.com/UKGovernmentBEIS/inspect_ai/issues/6512: Inspect returned '(no content)' for a streamed request to Gemini on Vertex. The events are the issue's STREAM_CHUNKS, the bodies Vertex sent from :streamGenerateContent?alt=sse, verbatim except the thought signature, which the issue shortened. No candidate has an index: Vertex omits it when it is 0."
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "events": [
+      {
+        "data": {
+          "candidates": [
+            {
+              "content": {
+                "role": "model",
+                "parts": [
+                  {
+                    "text": "pong"
+                  }
+                ]
+              }
+            }
+          ],
+          "usageMetadata": {
+            "trafficType": "ON_DEMAND"
+          },
+          "modelVersion": "gemini-3.8-flash",
+          "responseId": "xbv0apKcO-HitfAP-JGSoAw"
+        }
+      },
+      {
+        "data": {
+          "candidates": [
+            {
+              "content": {
+                "role": "model",
+                "parts": [
+                  {
+                    "text": "",
+                    "thoughtSignature": "AY89a1/0L5LF"
+                  }
+                ]
+              },
+              "finishReason": "STOP"
+            }
+          ],
+          "usageMetadata": {
+            "promptTokenCount": 7,
+            "candidatesTokenCount": 1,
+            "totalTokenCount": 8
+          },
+          "modelVersion": "gemini-3.8-flash",
+          "responseId": "xbv0apKcO-HitfAP-JGSoAw"
+        }
+      }
+    ]
+  }
+}
