@@ -1100,8 +1100,18 @@ async def test_converted_error_refuses_unnormalized_cache_writes(
         await api.aclose()
 
 
-async def test_chat_completion_stream_refuses_usage_back_to_zero() -> None:
-    """A stream that reports usage and then zero usage is refused."""
+@pytest.mark.parametrize(
+    "trailing_chunks",
+    [
+        [],
+        [_chunk(dict(choices=[]))],
+    ],
+    ids=["ends-on-zero", "ends-on-usage-less-after-zero"],
+)
+async def test_chat_completion_stream_refuses_usage_back_to_zero(
+    trailing_chunks: list[ChatCompletionChunk],
+) -> None:
+    """A stream that reports usage and ends without recovering from zero usage is refused."""
     fake_stream: Any = _FakeChunkStream(
         [
             _chunk(dict(choices=[], usage=_USAGE)),
@@ -1111,6 +1121,7 @@ async def test_chat_completion_stream_refuses_usage_back_to_zero() -> None:
                     usage=dict(prompt_tokens=0, completion_tokens=0, total_tokens=0),
                 )
             ),
+            *trailing_chunks,
         ]
     )
     with pytest.raises(ValueError, match="reported usage and then reported zero"):
@@ -1159,6 +1170,54 @@ async def test_chat_completion_stream_allows_transient_zero_usage() -> None:
     assert completion.usage.prompt_tokens == 41
     assert completion.usage.completion_tokens == 2
     assert completion.usage.total_tokens == 43
+
+
+async def test_converted_error_keeps_usage_after_transient_zero_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mid-stream converted error after a zero-usage chunk keeps the prior non-zero usage."""
+    api = OpenAICompatibleAPI(
+        model_name="openai-api/openai/gpt-5",
+        api_key="test",
+        base_url="https://example.com",
+        stream=True,
+    )
+
+    async def fake_create(**kwargs: Any) -> _ErroringChunkStream:
+        return _ErroringChunkStream(
+            [
+                _chunk(_CONTENT),
+                _chunk(dict(choices=[], usage=_USAGE)),
+                _chunk(
+                    dict(
+                        choices=[],
+                        usage=dict(
+                            prompt_tokens=0, completion_tokens=0, total_tokens=0
+                        ),
+                    )
+                ),
+            ],
+            _mid_stream_error(_BLOCK),
+        )
+
+    monkeypatch.setattr(api.client.chat.completions, "create", fake_create)
+
+    try:
+        output, _call = await api.generate(
+            input=[ChatMessageUser(content="hi")],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+        )
+        assert isinstance(output, ModelOutput)
+        assert output.stop_reason == "content_filter"
+        assert output.usage is not None
+        assert output.usage.input_tokens == _USAGE["prompt_tokens"]
+        assert output.usage.output_tokens == _USAGE["completion_tokens"]
+        assert output.usage.total_tokens == _USAGE["total_tokens"]
+        assert output._rejection is False
+    finally:
+        await api.aclose()
 
 
 class _ScriptedChunkStream(_FakeChunkStream):

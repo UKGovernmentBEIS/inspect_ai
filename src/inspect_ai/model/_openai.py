@@ -1249,7 +1249,7 @@ class ChatCompletionStreamReceipt:
     """Whether any chunk carried output (see `_chunk_has_output()`)."""
 
     usage: CompletionUsage | None = None
-    """The last usage a chunk carried."""
+    """The last non-zero usage a chunk carried, or the last usage if no non-zero usage was reported yet."""
 
     model: str | None = None
     """The last model a chunk named: the model that served the request."""
@@ -1271,7 +1271,7 @@ class ChatCompletionStreamReceipt:
                 # chunk before a final chunk with the real totals; keep the
                 # prior non-zero usage and validate at stream end instead.
                 self._zero_usage_after_usage = True
-                self._zero_usage_model = chunk.model
+                self._zero_usage_model = chunk.model or self.model
             else:
                 self.usage = chunk.usage
         if not self.output and _chunk_has_output(chunk):
