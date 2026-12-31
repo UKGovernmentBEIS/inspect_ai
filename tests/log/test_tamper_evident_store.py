@@ -6399,7 +6399,9 @@ def two_sandbox_checkpoints(
 def _corrupt_sandbox_payload(sample_dir: Path, name: str) -> int:
     """Flip a byte in each restic pack of sandbox ``name``; returns how many."""
     packs = [
-        p for p in (sample_dir / "sandboxes" / name).rglob("data/*/*") if p.is_file()
+        p
+        for p in (sample_dir / "restic" / "sandboxes" / name).rglob("data/*/*")
+        if p.is_file()
     ]
     for pack in packs:
         data = bytearray(pack.read_bytes())
