@@ -45,6 +45,7 @@ from inspect_ai._util.file import (
 )
 from inspect_ai._util.local_server import get_machine_ip
 from inspect_ai.log import EvalLog
+from inspect_ai.log._convert import store_option_value, url_store_options
 from inspect_ai.log._edit import LogUpdate
 from inspect_ai.log._file import read_eval_log_headers_async
 from inspect_ai.log._recorders.buffer import sample_buffer
@@ -906,10 +907,13 @@ class OnlyDirAccessPolicy(AccessPolicy):
         )
 
     def _store_settings(self, path: str) -> "_StoreSettings":
-        from_url: dict[str, Any] = type(self._fs.fs)._get_kwargs_from_urls(path)
+        from_url = url_store_options(type(self._fs.fs), path)
+        defaults = {
+            name: store_option_value(value)
+            for name, value in default_fs_options(path).items()
+        }
         return _StoreSettings(
-            from_url=frozenset(from_url),
-            values={**default_fs_options(path), **from_url},
+            from_url=frozenset(from_url), values={**defaults, **from_url}
         )
 
     def _validate_log_dir(self, file: str) -> bool:

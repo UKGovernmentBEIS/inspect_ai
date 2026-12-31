@@ -353,18 +353,28 @@ def _same_remote_store(
     ):
         return True
     fs_class = type(input_fs)
-    input_options = fs_class._get_kwargs_from_urls(input_file)  # noqa: SLF001  # dec-17-2026 baseline
-    output_options = fs_class._get_kwargs_from_urls(output_file)  # noqa: SLF001  # dec-17-2026 baseline
+    input_options = url_store_options(fs_class, input_file)
+    output_options = url_store_options(fs_class, output_file)
     shared = (input_options.keys() & output_options.keys()) - _URL_CREDENTIAL_OPTIONS
     for option in shared:
-        input_value = _url_option_value(input_options[option])
-        output_value = _url_option_value(output_options[option])
+        input_value = input_options[option]
+        output_value = output_options[option]
         if None not in (input_value, output_value) and input_value != output_value:
             return False
     return True
 
 
-def _url_option_value(value: Any) -> Any:
+def url_store_options(fs_class: Any, url: str) -> dict[str, Any]:
+    """The filesystem options `fs_class` reads from `url`, such as an Azure account.
+
+    Host and account names are folded as DNS compares them (no case, no
+    trailing dot), so two spellings of one name are equal.
+    """
+    options: dict[str, Any] = fs_class._get_kwargs_from_urls(url)  # noqa: SLF001  # dec-17-2026 baseline
+    return {name: store_option_value(value) for name, value in options.items()}
+
+
+def store_option_value(value: Any) -> Any:
     if isinstance(value, str):
         return value.casefold().rstrip(".")
     return value

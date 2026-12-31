@@ -1201,6 +1201,7 @@ def test_azure_requests_are_restricted_to_the_log_dirs_account(
 
     assert allowed(f"{_AZURE_DIR}/a.eval")
     assert allowed("abfs://container@account.dfs.core.windows.net/logs/a.eval")
+    assert allowed("abfss://container@ACCOUNT.dfs.core.windows.net/logs/a.eval")
     assert not allowed("abfss://container@other.dfs.core.windows.net/logs/a.eval")
     assert not allowed("abfss://other@account.dfs.core.windows.net/logs/a.eval")
     # a listed name carries no account: it is the directory's only when the
