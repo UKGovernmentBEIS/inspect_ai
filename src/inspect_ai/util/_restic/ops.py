@@ -113,11 +113,16 @@ async def restore_repo(
     password: str,
     target: str,
     *,
-    snapshot_id: str = "latest",
+    snapshot_id: str,
     max_files: int,
     max_bytes: int,
 ) -> None:
     """Restore snapshot ``snapshot_id``'s single source directory into ``target``.
+
+    ``snapshot_id`` is the full id the checkpoint records (64 hex
+    characters), never a prefix or ``latest``: restic checks that a
+    snapshot's content hashes to its id, so the id names the whole tree,
+    and a newer snapshot added to the repo is never restored in its place.
 
     The repo is untrusted input on resume: it is copied byte-for-byte from
     whatever the resume source holds, and a repo that opens cleanly says
@@ -163,8 +168,9 @@ async def restore_repo(
             the restored tree holds something other than regular files
             and directories, or a file whose setuid, setgid or sticky bit
             could not be cleared.
-        RuntimeError: ``target`` is a symlink or not a directory, the repo
-            has no snapshot, the snapshot records no/several source paths,
+        RuntimeError: ``snapshot_id`` is not a full snapshot id, ``target``
+            is a symlink or not a directory, the repo has no such snapshot,
+            the snapshot records no/several source paths,
             or its source path is not a directory in the listing.
         OSError: ``target`` could not be created or emptied, a restored
             entry's mode could not be set, or the restored tree could not
@@ -172,6 +178,10 @@ async def restore_repo(
         subprocess.CalledProcessError: ``restic restore`` failed, including
             a ``--verify`` mismatch.
     """
+    if not is_full_snapshot_id(snapshot_id):
+        raise RuntimeError(
+            f"restic restore: {snapshot_id!r} is not a full restic snapshot id"
+        )
     target_dir = _prepare_target(target)
     snapshot, nodes = await _list_snapshot(
         restic, repo, password, snapshot_id, max_nodes=max_files
@@ -199,7 +209,7 @@ async def restore_repo(
             "--exclude-xattr",
             "*",
             "--",
-            f"{snapshot['id']}:{subfolder}",
+            f"{snapshot_id}:{subfolder}",
         ],
         env=restic_env(password),
         check=True,
@@ -336,16 +346,22 @@ def _empty_dir(path: Path) -> None:
             os.unlink(entry.path)
 
 
+def is_full_snapshot_id(snapshot_id: str) -> bool:
+    """Whether ``snapshot_id`` is a full restic snapshot id (64 lowercase hex characters)."""
+    return re.fullmatch(r"[0-9a-f]{64}", snapshot_id) is not None
+
+
 async def _list_snapshot(
-    restic: Path, repo: str, password: str, snapshot: str, *, max_nodes: int
+    restic: Path, repo: str, password: str, snapshot_id: str, *, max_nodes: int
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """``snapshot``'s record and node records, from ``restic ls --json <snapshot>``.
+    """A snapshot's record and node records, from ``restic ls --json <id>``.
 
     The first record ``ls --json`` prints is the snapshot itself (``id``,
     ``paths``, ...), so no separate ``snapshots`` call is needed; each
     restic invocation re-derives the repo key, which costs about half a
-    second. Restic exits non-zero when the repo has no snapshot; that is
-    reported as ``RuntimeError`` carrying restic's message.
+    second. Restic exits non-zero when the repo has no such snapshot (or
+    the snapshot file does not hash to its id); that is reported as
+    ``RuntimeError`` carrying restic's message.
 
     Node parsing stops after ``max_nodes + 1`` node records. The listing
     is untrusted and is decoded synchronously on the event loop, so the
@@ -358,17 +374,16 @@ async def _list_snapshot(
     """
     try:
         proc = await anyio.run_process(
-            [str(restic), "-r", repo, "ls", "--json", "--", snapshot],
+            [str(restic), "-r", repo, "ls", "--json", "--", snapshot_id],
             env=restic_env(password),
             check=True,
         )
     except CalledProcessError as ex:
         stderr = ex.stderr.decode(errors="replace").strip() if ex.stderr else ""
-        detail = "no snapshot to restore" if "no snapshot found" in stderr else "failed"
         raise RuntimeError(
-            f"restic restore: listing snapshot {snapshot} in {repo} {detail}: {stderr}"
+            f"restic restore: listing snapshot {snapshot_id} in {repo} failed: {stderr}"
         ) from ex
-    found: dict[str, Any] | None = None
+    snapshot: dict[str, Any] | None = None
     nodes: list[dict[str, Any]] = []
     for raw in io.BytesIO(proc.stdout):
         line = raw.decode().strip()
@@ -377,18 +392,18 @@ async def _list_snapshot(
         record = json.loads(line)
         # restic 0.17+ emits ``message_type``; ``struct_type`` is the pre-0.17 key.
         kind = record.get("message_type", record.get("struct_type"))
-        if kind == "snapshot" and found is None:
-            found = record
+        if kind == "snapshot" and snapshot is None:
+            snapshot = record
         elif kind == "node":
             nodes.append(record)
             if len(nodes) > max_nodes:
                 break
-    if found is None or not isinstance(found.get("id"), str):
+    if snapshot is None or snapshot.get("id") != snapshot_id:
         raise RuntimeError(
-            f"restic restore: `restic ls --json {snapshot}` on {repo} produced no "
-            "snapshot record"
+            f"restic restore: `restic ls --json {snapshot_id}` on {repo} produced "
+            "no record of that snapshot"
         )
-    return found, nodes
+    return snapshot, nodes
 
 
 def _check_snapshot_nodes(

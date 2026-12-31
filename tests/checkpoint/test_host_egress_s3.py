@@ -25,7 +25,6 @@ from inspect_ai.solver import Generate, Solver, TaskState, solver
 from inspect_ai.util import CheckpointConfig, checkpointer
 from inspect_ai.util._checkpoint._host_egress import MANIFEST_FILENAME, host_egress
 from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
-    checkpoint_file_id,
     write_checkpoint_file,
 )
 from inspect_ai.util._checkpoint._layout.schemas import Checkpoint, SnapshotDetails
@@ -335,23 +334,6 @@ async def test_failed_upload_needs_no_delete(
     assert resumed == [0]
 
 
-async def test_failed_checkpoint_file_unlink_is_not_needed(
-    tmp_path: Path, mock_s3: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A checkpoint file that can't be removed doesn't skip its id."""
-    unlink = Path.unlink
-
-    def no_checkpoint_unlink(self: Path, missing_ok: bool = False) -> None:
-        if checkpoint_file_id(self.name) is not None:
-            raise PermissionError(f"{self}: unlink denied")
-        unlink(self, missing_ok=missing_ok)
-
-    monkeypatch.setattr(Path, "unlink", no_checkpoint_unlink)
-    log, resumed = await _resume_after_failures(tmp_path, monkeypatch, {2: "index"})
-    assert log.status == "success", log.error
-    assert resumed == [0, 4]
-
-
 @pytest.mark.parametrize(
     "failures",
     [
@@ -447,6 +429,7 @@ async def test_prune_after_upload_retry(
             str(downloaded / repo.relative_to(staging)),
             "pwd",
             str(target),
+            snapshot_id=summary.snapshot_id,
             max_files=100,
             max_bytes=1024,
         )

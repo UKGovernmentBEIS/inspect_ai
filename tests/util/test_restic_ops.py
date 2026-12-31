@@ -244,8 +244,8 @@ async def test_run_backup_absolutizes_relative_source(
 _SNAPSHOT_PATH = "/host/sample/context"
 _SNAPSHOT_ID = "abc123" + "0" * 58
 _NO_SNAPSHOT_STDERR = (
-    b'{"message_type":"exit_error","code":1,"message":"snapshot filter '
-    b'(Paths:[] Tags:[] Hosts:[]): no snapshot found"}'
+    b'{"message_type":"exit_error","code":1,"message":"no matching ID found '
+    b'for prefix"}'
 )
 
 
@@ -317,8 +317,8 @@ def _fake_restic(
 ) -> list[list[str]]:
     """Stub ``anyio.run_process`` for ``ls``/``restore``; return the calls.
 
-    ``listing`` is the ``ls --json latest`` output: records, raw bytes, or
-    ``None`` for a repo with no snapshot (restic exits 1 there).
+    ``listing`` is the ``ls --json <id>`` output: records, raw bytes, or
+    ``None`` for a repo without that snapshot (restic exits 1 there).
     """
     calls: list[list[str]] = []
 
@@ -346,9 +346,15 @@ def _write_store(target: Path) -> None:
     (target / "store.json").write_text("{}")
 
 
-async def _restore(target: Path) -> None:
+async def _restore(target: Path, snapshot_id: str = _SNAPSHOT_ID) -> None:
     await restore_repo(
-        Path("/r"), "/repo", "pw", str(target), max_files=8, max_bytes=1024
+        Path("/r"),
+        "/repo",
+        "pw",
+        str(target),
+        snapshot_id=snapshot_id,
+        max_files=8,
+        max_bytes=1024,
     )
 
 
@@ -362,7 +368,7 @@ async def test_restore_repo_restores_known_subfolder(
     await _restore(target)
 
     assert [c[3] for c in calls] == ["ls", "restore"]
-    assert calls[0][3:] == ["ls", "--json", "--", "latest"]
+    assert calls[0][3:] == ["ls", "--json", "--", _SNAPSHOT_ID]
     restore_dir = Path(calls[1][calls[1].index("--target") + 1])
     assert restore_dir == _restore_dir(target, during=restore_dir)
     assert calls[1][3:] == [
@@ -378,14 +384,39 @@ async def test_restore_repo_restores_known_subfolder(
     assert [p.name for p in target.iterdir()] == ["store.json"]
 
 
-async def test_restore_repo_rejects_empty_repo(
+async def test_restore_repo_rejects_missing_snapshot(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """``ls latest`` on a repo with no snapshot exits 1 — reported, not restored."""
+    """``ls <id>`` on a repo without that snapshot exits 1 — reported, not restored."""
     calls = _fake_restic(monkeypatch, None, _write_store)
 
-    with pytest.raises(RuntimeError, match="no snapshot"):
+    with pytest.raises(RuntimeError, match=f"listing snapshot {_SNAPSHOT_ID}"):
         await _restore(tmp_path / "ctx")
+    assert [c[3] for c in calls] == ["ls"]
+
+
+@pytest.mark.parametrize(
+    "snapshot_id", ["latest", _SNAPSHOT_ID[:8], _SNAPSHOT_ID.upper(), ""]
+)
+async def test_restore_repo_refuses_partial_snapshot_id(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, snapshot_id: str
+) -> None:
+    """Only a full id names one tree; ``latest`` or a prefix never reaches restic."""
+    calls = _fake_restic(monkeypatch, _STORE_ONLY, _write_store)
+
+    with pytest.raises(RuntimeError, match="not a full restic snapshot id"):
+        await _restore(tmp_path / "ctx", snapshot_id)
+    assert calls == []
+
+
+async def test_restore_repo_refuses_listing_of_another_snapshot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A listing whose snapshot record names another id is not restored."""
+    calls = _fake_restic(monkeypatch, _STORE_ONLY, _write_store)
+
+    with pytest.raises(RuntimeError, match="no record of that snapshot"):
+        await _restore(tmp_path / "ctx", "f" * 64)
     assert [c[3] for c in calls] == ["ls"]
 
 
@@ -394,7 +425,7 @@ async def test_restore_repo_rejects_listing_without_snapshot_record(
 ) -> None:
     calls = _fake_restic(monkeypatch, _STORE_ONLY[1:], _write_store)
 
-    with pytest.raises(RuntimeError, match="no snapshot record"):
+    with pytest.raises(RuntimeError, match="no record of that snapshot"):
         await _restore(tmp_path / "ctx")
     assert [c[3] for c in calls] == ["ls"]
 

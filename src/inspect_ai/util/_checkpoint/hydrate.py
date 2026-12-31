@@ -1025,7 +1025,7 @@ def _validate_resume_state(
     # Checkpoint spans must open in commit order, tolerating retry spans
     # left by tolerated (non-fatal) capture failures: a failed fire commits
     # nothing but reopens the next span under the same `checkpoint K` name
-    # (`_next_span_name` rescans committed ckpt-*.json), so `checkpoint K`
+    # (the next id advances only on a commit), so `checkpoint K`
     # may legitimately repeat until `CheckpointEvent K` commits. Walk in
     # event order, tracking the in-progress (not-yet-committed) id.
     expected_in_progress = 1
