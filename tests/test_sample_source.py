@@ -234,7 +234,6 @@ def test_sample_source_cancelled_before_completion_log_keeps_total_samples(
 
     seen: set[str] = set()
     both_parked = threading.Event()
-    eval_returned = threading.Event()
 
     @solver(name="enqueue_then_park")
     def enqueue_then_park() -> Solver:
@@ -252,12 +251,12 @@ def test_sample_source_cancelled_before_completion_log_keeps_total_samples(
 
         return solve
 
+    # one SIGINT only: a second one is a hard interrupt that can stop the
+    # cancelled log's write
     def send_sigint() -> None:
         both_parked.wait(60)
         time.sleep(0.5)
-        while not eval_returned.is_set():
-            os.kill(os.getpid(), signal.SIGINT)
-            eval_returned.wait(3)
+        os.kill(os.getpid(), signal.SIGINT)
 
     sigint_thread = threading.Thread(target=send_sigint, daemon=True)
     sigint_thread.start()
@@ -280,8 +279,6 @@ def test_sample_source_cancelled_before_completion_log_keeps_total_samples(
         )
     except KeyboardInterrupt:
         pass
-    finally:
-        eval_returned.set()
     sigint_thread.join(timeout=5)
 
     log_files = list_eval_logs(str(tmp_path))
