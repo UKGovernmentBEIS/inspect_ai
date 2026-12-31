@@ -637,11 +637,13 @@ def checkpoint_retry_on_error_setup(
     store: MotoStore, log_dir: Path, failures: Path
 ) -> bool:
     failures.write_text(json.dumps({"s0": 1}))
+    # one sample at a time (s1 first): a refused checkpoint record stops the
+    # eval before s0's failure waits for s1, so it must not cancel s1
     return _eval_one(
         store,
         log_dir,
         retried_task(str(failures), checkpoints=2),
-        max_samples=2,
+        max_samples=1,
         retry_on_error=1,
     )
 
