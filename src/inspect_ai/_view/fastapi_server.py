@@ -69,6 +69,7 @@ from .common import (
     get_log_info,
     get_log_size,
     get_logs,
+    log_dir_uri,
     normalize_uri,
     parse_log_token,
     read_eval_set_info_async,
@@ -240,6 +241,25 @@ def view_server_app(
         # file can be a symlink to somewhere else), so check the file too.
         await _validate_read(request, f"{dir.rstrip('/')}/{name}" if dir else name)
 
+    default_dir_uri = log_dir_uri(default_dir) if default_dir else None
+
+    def _resolve_log_dir(log_dir: str | None) -> str:
+        """Resolve an incoming `log_dir` parameter before access checks.
+
+        Values matching the server's configured `default_dir` or its unencoded
+        canonical URI (`log_dir_uri(default_dir)`) are kept as-is so literal
+        `%` or `#` characters in the directory name survive viewer round-trips.
+        All other values are normalized via `normalize_uri()`.
+        """
+        if not log_dir:
+            return default_dir
+        if default_dir and (
+            log_dir == default_dir
+            or (default_dir_uri is not None and log_dir == default_dir_uri)
+        ):
+            return log_dir
+        return normalize_uri(log_dir)
+
     def _validate_mutating_request(request: Request) -> None:
         if request.headers.get(VIEW_REQUEST_HEADER) != VIEW_REQUEST_HEADER_VALUE:
             raise HTTPException(status_code=HTTP_403_FORBIDDEN)
@@ -406,7 +426,7 @@ def view_server_app(
         request: Request,
         log_dir: str | None = Query(None, alias="log_dir"),
     ) -> LogDirResponse:
-        log_dir = normalize_uri(log_dir) if log_dir is not None else default_dir
+        log_dir = _resolve_log_dir(log_dir)
         await _validate_list(request, log_dir)
         return get_log_dir(log_dir)
 
@@ -415,7 +435,7 @@ def view_server_app(
         request: Request,
         log_dir: str | None = Query(None, alias="log_dir"),
     ) -> LogFilesResponse:
-        log_dir = normalize_uri(log_dir) if log_dir is not None else default_dir
+        log_dir = _resolve_log_dir(log_dir)
         await _validate_list(request, log_dir)
 
         client_etag = request.headers.get("If-None-Match")
@@ -443,7 +463,7 @@ def view_server_app(
         request: Request,
         log_dir: str | None = Query(None, alias="log_dir"),
     ) -> LogListingResponse | Response:
-        log_dir = normalize_uri(log_dir) if log_dir is not None else default_dir
+        log_dir = _resolve_log_dir(log_dir)
         await _validate_list(request, log_dir)
         listing = await get_logs(
             await _map_file(request, log_dir),
@@ -472,7 +492,7 @@ def view_server_app(
         sub_dir: str = Query(None, alias="dir"),
     ) -> EvalSet | None:
         # resolve the eval-set directory (using the log_dir and dir params)
-        base_dir = normalize_uri(log_dir) if log_dir else default_dir
+        base_dir = _resolve_log_dir(log_dir)
         if sub_dir:
             sub_dir = normalize_uri(sub_dir)
         if sub_dir and base_dir:
@@ -501,7 +521,7 @@ def view_server_app(
         sub_dir: str = Query(None, alias="dir"),
     ) -> Response:
         # resolve the eval-set directory (using the log_dir and dir params)
-        base_dir = normalize_uri(log_dir) if log_dir else default_dir
+        base_dir = _resolve_log_dir(log_dir)
         if sub_dir:
             sub_dir = normalize_uri(sub_dir)
         if sub_dir and base_dir:

@@ -2596,6 +2596,77 @@ def test_standalone_viewer_rejects_encoded_traversal_in_log_dir(
             assert "outside-secret" not in resp.text
 
 
+@pytest.mark.parametrize("dir_name", ["a%20b", "a#b"])
+def test_standalone_viewer_roundtrips_literal_special_chars_in_log_dir(
+    tmp_path: Path, dir_name: str
+) -> None:
+    from inspect_ai._view.network import resolve_viewer_network_policy
+
+    special_dir = tmp_path / dir_name
+    special_dir.mkdir()
+    write_eval_log_named(
+        special_dir, "2025-01-01T00-00-00+00-00_t1_id1.eval", "t1", "id1"
+    )
+    (special_dir / "flow.yaml").write_text("name: special")
+
+    app = fastapi_server.standalone_view_app(
+        log_dir=str(special_dir),
+        network_policy=resolve_viewer_network_policy(bind_host="127.0.0.1", port=7575),
+    )
+    with fastapi.testclient.TestClient(app, base_url="http://127.0.0.1:7575") as client:
+        # First listing without log_dir gives the server-issued log_dir_uri
+        # that the viewer sends back on subsequent requests.
+        initial_resp = client.get("/api/logs")
+        assert initial_resp.status_code == 200
+        initial_body = initial_resp.json()
+        issued_uri = initial_body["log_dir_uri"]
+        assert issued_uri is not None
+        assert dir_name in issued_uri
+        assert len(initial_body["files"]) == 1
+
+        # Round-tripping the server-issued log_dir_uri must succeed across the
+        # directory endpoints (previously normalize_uri mutated %20 / # and
+        # OnlyDirAccessPolicy rejected the request with 403).
+        logs_resp = client.get("/api/logs", params={"log_dir": issued_uri})
+        assert logs_resp.status_code == 200
+        logs_body = logs_resp.json()
+        assert len(logs_body["files"]) == 1
+        assert logs_body["files"][0]["task"] == "t1"
+
+        log_files_resp = client.get("/api/log-files", params={"log_dir": issued_uri})
+        assert log_files_resp.status_code == 200
+        assert len(log_files_resp.json()["files"]) == 1
+
+        log_dir_resp = client.get("/api/log-dir", params={"log_dir": issued_uri})
+        assert log_dir_resp.status_code == 200
+        assert dir_name in log_dir_resp.json()["log_dir"]
+
+        flow_resp = client.get("/api/flow", params={"log_dir": issued_uri})
+        assert flow_resp.status_code == 200
+        assert flow_resp.text == "name: special"
+
+        eval_set_resp = client.get("/api/eval-set", params={"log_dir": issued_uri})
+        assert eval_set_resp.status_code == 200
+        assert eval_set_resp.json() is None
+
+        # Round-tripping the configured default_dir path directly also succeeds.
+        raw_dir_resp = client.get("/api/logs", params={"log_dir": str(special_dir)})
+        assert raw_dir_resp.status_code == 200
+        assert len(raw_dir_resp.json()["files"]) == 1
+
+        # Encoded traversal appended to the URI is not an exact match and must
+        # still be decoded and rejected.
+        traversal_resp = client.get(
+            "/api/logs", params={"log_dir": f"{issued_uri}/%2e%2e"}
+        )
+        assert traversal_resp.status_code == 403
+
+        sub_traversal_resp = client.get(
+            "/api/flow", params={"log_dir": issued_uri, "dir": "%2e%2e"}
+        )
+        assert sub_traversal_resp.status_code == 403
+
+
 def test_fastapi_only_dir_access_policy_accepts_listed_file_uri(
     tmp_path: Path,
 ) -> None:
