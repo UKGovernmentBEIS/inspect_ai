@@ -1,7 +1,6 @@
 import math
 import re
 import string
-import unicodedata
 from decimal import Decimal, InvalidOperation
 from typing import Callable, Literal
 
@@ -89,14 +88,14 @@ def match_str(
     if ignore_case:
         v = v.casefold()
         t = t.casefold()
-    numeric_target = strip_numeric_punctuation(t) if numeric else t
-    if numeric and _is_number(numeric_target):
+    if numeric:
+        t = strip_numeric_punctuation(t)
+    if numeric and _is_number(t):
         # the target is a number: extract the relevant number(s) from the
         # value, normalize both, and compare for numeric equality. we do
         # NOT fall through to the text comparison below because e.g.
         # "25".endswith("5") is True but 25 != 5.
         v = strip_numeric_punctuation(v)
-        t = numeric_target
         words = re.split(r"\s+", v)
         if location == "any":
             # match if any number in the value equals t
@@ -117,21 +116,14 @@ def match_str(
         return normalize_number(number), _numbers_equal(number, t)
     elif ignore_punctuation:
         if numeric:
-            keep_currency = any(unicodedata.category(c) == "Sc" for c in t)
-            v = _strip_punctuation_keep_sign(v, keep_currency)
-            t = _strip_punctuation_keep_sign(t, keep_currency)
+            v = _strip_punctuation_keep_sign(v)
+            t = _strip_punctuation_keep_sign(t)
         else:
             v = strip_punctuation(v)
             t = strip_punctuation(t)
 
     if numeric and t:
-        matched = _match_text_at_number_boundary(v, t, location)
-        # Historically these three symbols were optional under punctuation
-        # stripping. Only retry on a bare amount, never another currency.
-        if not matched and ignore_punctuation and re.match(r"-?[$€£]\.?\d", t):
-            bare = re.sub(r"[$€£]", "", t, count=1)
-            matched = _match_text_at_number_boundary(v, bare, location, bare_only=True)
-        return answer, matched
+        return answer, _match_text_at_number_boundary(v, t, location)
 
     # comparisons
     if location == "begin":
@@ -156,190 +148,61 @@ _NUMERIC_PUNCTUATION_TRIM = "!?:;()[]{}'\"`！？：；（）［］｛｝＇＂�
 
 
 def _match_text_at_number_boundary(
-    value: str,
-    target: str,
-    location: Literal["begin", "end", "any", "exact"],
-    *,
-    bare_only: bool = False,
+    value: str, target: str, location: Literal["begin", "end", "any", "exact"]
 ) -> bool:
     """Match a non-numeric target under `numeric=True` without splitting a number.
 
     A target such as "60%" is compared as text, but a plain suffix, prefix or
     substring test would accept "160%" (or "5%" in "25"), so the match may not
     continue a digit run or decimal on the side where the target has a digit.
-    A minus sign that opens a number is part of it, so "-5%" and "5%" do not
-    match each other.
+    A minus sign directly attached to the number is part of it, so "-5%" and
+    "5%" do not match each other.
     """
     if location == "exact":
         return value == target
-    before = ""
-    if target.startswith("-") and _starts_with_amount(target[1:]):
-        # a minus right after an ASCII letter, digit, "%" or "°" is a hyphen
-        # ("GPT-5", "40-5%"); text without spaces such as CJK keeps the sign
+    body = re.escape(target)
+    if re.match(r"-\.?\d", target):
+        # a minus right after a letter, digit, "%" or "°" is a hyphen ("GPT-5",
+        # "40-5%"). The answer may keep a $, € or £ that the target dropped.
         before = r"(?<![A-Za-z\d%°])"
-    elif _starts_with_amount(target):
-        # any other minus right before the digits makes the number negative
-        before = r"(?<!\d)(?<!\d,)(?<!\.)(?<!^-)(?<![^A-Za-z\d%°]-)"
-        if re.match(r"[A-Za-z]{0,3}\$", target):
-            before += r"(?<![A-Za-z])"
+        body = "-" + _OPTIONAL_SYMBOL + re.escape(target[1:])
+    elif target[0].isdigit():
+        before = r"(?<!\d)(?<!\d[.,])" + _NO_ATTACHED_MINUS
+    else:
+        before = ""
     after = r"(?![.,]?\d)" if target[-1].isdigit() else ""
-    pattern = before + re.escape(target) + after
+    pattern = before + body + after
     if location == "begin":
         return re.match(pattern, value) is not None
-    if location == "end":
-        pattern += r"\Z"
-    if not bare_only and not _starts_with_amount(target):
-        return re.search(pattern, value) is not None
-    # An invalid prefix must not hide a later valid match at "any".
-    return any(
-        _allows_amount_prefix(value, m.start(), bare_only)
-        for m in re.finditer(pattern, value)
-    )
-
-
-# Keep the code list explicit. Treating any three letters as currency
-# would reject ordinary answers such as "it was 5 million". Codes that are
-# also common English words (ALL, CUP, MAD, RUB, TOP, TRY) are left out.
-_CURRENCY_CODE = (
-    r"(?:USD|EUR|GBP|CHF|JPY|CNY|RMB|INR|KRW|CAD|AUD|NZD|SGD|HKD|TWD|"
-    r"BRL|MXN|ARS|CLP|SEK|NOK|DKK|ISK|PLN|CZK|HUF|RON|ZAR|NGN|EGP|KES|"
-    r"AED|SAR|QAR|KWD|BHD|OMR|ILS|PKR|BDT|THB|IDR|MYR|VND)"
-)
-_IS_CURRENCY_CODE = re.compile(rf"{_CURRENCY_CODE}\Z", re.I)
-_LETTER_PREFIX = re.compile(r"(?<![A-Za-z])[A-Za-z]{1,3}\Z")
-
-
-def _is_currency_symbol(c: str) -> bool:
-    return unicodedata.category(c) == "Sc"
-
-
-def _skip_back(
-    value: str, start: int, *, whitespace: Literal["all", "inline"] | None = None
-) -> int:
-    """Skip emphasis and the same Unicode whitespace as the amount patterns."""
-    while start:
-        char = value[start - 1]
-        if char not in "*_":
-            if whitespace is None or not char.isspace():
-                break
-            if whitespace == "inline" and char in "\r\n":
-                break
-        start -= 1
-    return start
-
-
-def _allows_amount_prefix(value: str, start: int, bare_only: bool) -> bool:
-    """Check the currency and sign in front of an amount at `start`.
-
-    Line breaks, spaces or emphasis can split the prefix, as in
-    "-**US$** 5,000", "-USD $5,000" or "-AED 5,000". A minus that opens it
-    makes the whole amount negative, so it never matches a target without
-    one. With `bare_only` (the answer left out the target's `$`, `€` or
-    `£`), any currency in front of the amount also blocks the match.
-    """
-    pos = _skip_back(value, start, whitespace="all")
-    has_symbol = pos > 0 and _is_currency_symbol(value[pos - 1])
-    if has_symbol:
-        pos -= 1
-        if pos and value[pos - 1] == "\\":
-            pos -= 1
-    letters_end = _skip_back(value, pos, whitespace="inline") if has_symbol else pos
-    letters = _LETTER_PREFIX.search(value, max(0, letters_end - 4), letters_end)
-    if letters:
-        # region letters on a dollar sign ("US$") or a known code ("USD")
-        is_code = (has_symbol and letters_end == pos) or bool(
-            _IS_CURRENCY_CODE.match(letters.group())
-        )
-        pos = letters.start()
+    elif location == "end":
+        return re.search(pattern + r"\Z", value) is not None
     else:
-        is_code = False
-    pos = _skip_back(value, pos)
-    # Any letters count for the sign: a minus right before a word is never
-    # a hyphen ("x-5"), so "-XYZ 5" is a negative amount.
-    signed = (
-        (has_symbol or letters is not None)
-        and pos > 0
-        and value[pos - 1] == "-"
-        and re.match(r"[A-Za-z\d%°]", value[pos - 2 : pos - 1] or " ") is None
-    )
-    if signed:
-        return False
-    return not (bare_only and (has_symbol or is_code))
+        return re.search(pattern, value) is not None
 
 
 _MINUS_TO_ASCII = str.maketrans(dict.fromkeys(_MINUS_CHARS - {"-"}, "-"))
 
+# strip_numeric_punctuation() drops these from a target, so an answer may
+# carry one between the minus and the digits ("-$5 million").
+_OPTIONAL_SYMBOL = r"[$€£]?"
 
-_SIGNED_LETTER_PREFIX = re.compile(
-    r"[A-Za-z]{1,3}(?![A-Za-z])[*_]*[^\S\r\n]*[*_]*"
-    r"(?:\\?(?P<symbol>[^\w\s])[*_]*\s*[*_]*)?(?=\.?\d)"
+# An unsigned target must not match a number with a minus attached to it.
+# The minus counts only at the start or after a character that cannot end a
+# word or a number, so "40-60%" still matches "60%".
+_NO_ATTACHED_MINUS = "".join(
+    rf"(?<!^-{gap})(?<![^A-Za-z\d%°]-{gap})" for gap in ("", r"\.", "[$€£]")
 )
 
 
-def _opens_letter_prefixed_amount(text: str) -> bool:
-    """Letters such as "USD", "AED" or "USD $" followed by an amount."""
-    m = _SIGNED_LETTER_PREFIX.match(text)
-    return m is not None and (m["symbol"] is None or _is_currency_symbol(m["symbol"]))
-
-
-def _starts_with_amount(text: str) -> bool:
-    return bool(text) and (
-        re.match(r"\.?\d", text) is not None
-        or unicodedata.category(text[0]) == "Sc"
-        or re.match(r"[A-Za-z]{1,3}\$", text) is not None
-        or re.match(rf"{_CURRENCY_CODE}\s*[*_]*\.?\d", text, re.I) is not None
-    )
-
-
-def _strip_punctuation_keep_sign(s: str, keep_currency: bool) -> str:
-    """Trim enclosing punctuation without splitting a signed or decimal number."""
+def _strip_punctuation_keep_sign(s: str) -> str:
+    """strip_punctuation(), keeping a minus that directly opens a number."""
     s = s.translate(_MINUS_TO_ASCII)
-    # A closing math delimiter must not consume the next currency prefix
-    # in an answer such as "$-5 million or $5 million", even when spaces
-    # or emphasis come before the amount ("/$ 5 million", "/$**5 million**").
-    # Emphasis or brackets may enclose the pair ("**$-5°C$**", "($-5°C$)").
-    s = re.sub(
-        r"^([*_(\[{]*)(\${1,2})(-\.?\d[^$\r\n]*)(?<![\s\\])\2"
-        r"(?!\$|[*_]*[^\S\r\n]*[*_]*\.?\d)",
-        r"\1\3",
-        s,
-    )
-
-    def currency_prefix(m: re.Match[str]) -> str:
-        if unicodedata.category(m["symbol"]) != "Sc":
-            return m[0]
-        prefix = (m["region"] or "") + m["symbol"] if keep_currency else ""
-        return prefix + m["amount"]
-
-    # Bind the whole prefix (e.g. US$ or ₹**) before removing grouping
-    # commas. Only a target without currency can ignore the prefix.
-    s = re.sub(
-        r"(?<!\d)"
-        r"(?:(?<=-)(?:\*\*?|__?)?(?P<region>[A-Za-z]{1,3}(?=\\?\$))?)?"
-        r"\\?(?P<symbol>[^\w\s])(?:(?:\*\*?|__?)(?=[^\S\r\n]))?[^\S\r\n]*"
-        r"(?P<em>\*\*?|__?)?(?P<amount>\.?\d+(?:[.,]\d+)*)(?P=em)?",
-        currency_prefix,
-        s,
-    )
-    # Emphasis can enclose just the code or the whole amount. Resolve it
-    # before comma removal so the prefix check still sees the minus.
-    s = re.sub(
-        rf"(?<!\w)(\*\*?|__?)(-?{_CURRENCY_CODE})\1?(?=\s*[*_]*\.?\d)",
-        r"\2",
-        s,
-        flags=re.I,
-    )
-    s = re.sub(r"(?<=-)(?:\*\*?|__?)(?=\.?\d)", "", s)
-    s = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", s)
-    # Preserve a leading $ across line breaks for the prefix check, but
-    # still trim a closing math delimiter for a currency-free target.
-    trim = string.whitespace + string.punctuation.replace("$", "")
-    stripped = s.lstrip(trim).rstrip(trim if keep_currency else trim + "$")
-    if _starts_with_amount(stripped) or _opens_letter_prefixed_amount(stripped):
-        leading = s[: len(s) - len(s.lstrip(trim))]
-        prefix = re.search(r"-?\.\Z|-(?=[*_]*\Z)", leading)
-        if prefix:
-            return prefix.group() + stripped
+    stripped = strip_punctuation(s)
+    if stripped[:1].isdigit():
+        leading = s[: len(s) - len(s.lstrip(string.whitespace + string.punctuation))]
+        sign = re.search(r"-[$€£]?\.?\Z", leading)
+        if sign:
+            return sign.group() + stripped
     return stripped
 
 
