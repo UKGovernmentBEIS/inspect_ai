@@ -10,7 +10,7 @@ later names to the current frontier so the context window resolves correctly.
 
 import pytest
 
-from inspect_ai.model import GenerateConfig, get_model
+from inspect_ai.model import GenerateConfig, get_model, get_model_info
 from inspect_ai.model._model_info import get_model_input_tokens
 from inspect_ai.model._providers.grok import GrokAPI
 
@@ -33,6 +33,7 @@ KNOWN_MODELS = [
     "grok-4.6",
     "grok-4.7",
     "grok-5",
+    "grok-5-beta",
 ]
 
 NON_GENERATIVE_MODELS = [
@@ -79,7 +80,7 @@ def test_original_grok_4_omits_reasoning_effort(model_name: str) -> None:
     assert "reasoning_effort" not in params
 
 
-@pytest.mark.parametrize("model_name", CODENAME_MODELS + ["grok-5"])
+@pytest.mark.parametrize("model_name", CODENAME_MODELS + ["grok-6"])
 def test_unknown_models_alias_to_frontier_context_window(model_name: str) -> None:
     # input_tokens_name() aliases to the current frontier so the context window
     # resolves instead of coming back empty
@@ -87,7 +88,8 @@ def test_unknown_models_alias_to_frontier_context_window(model_name: str) -> Non
 
 
 @pytest.mark.parametrize(
-    "model_name", ["grok-4.5", "grok-4.6", "grok-4.7", "grok-3", "grok-3-mini"]
+    "model_name",
+    ["grok-4.5", "grok-4.6", "grok-4.7", "grok-5-beta", "grok-3", "grok-3-mini"],
 )
 def test_known_model_input_tokens_name_unchanged(model_name: str) -> None:
     assert _api(model_name).input_tokens_name() == f"grok/{model_name}"
@@ -97,6 +99,15 @@ def test_older_families_not_aliased_to_frontier() -> None:
     # grok-2 is absent from the model-info database; aliasing it to the
     # frontier would overstate its context window
     assert _api("grok-2-1212").input_tokens_name() == "grok/grok-2-1212"
+
+
+def test_grok_5_beta_model_info() -> None:
+    model = get_model("grok/grok-5-beta", api_key="test-key")
+    assert get_model_input_tokens(model) == 576000
+    info = get_model_info(model)
+    assert info is not None
+    assert info.reasoning is True
+    assert info.reasoning_effort_default == "medium"
 
 
 def test_codename_context_window_resolves() -> None:

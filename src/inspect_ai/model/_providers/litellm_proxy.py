@@ -1114,12 +1114,14 @@ class LiteLLMProxyAPI(OpenAICompatibleAPI):
         """The effort to ask for, before any rejections.
 
         `requested`, except for Google models (see `_gemini_effort`) and for
-        `max` on Grok, which becomes `xhigh` as in the native provider: xAI
-        accepts `max` but documents no level above `xhigh`.
+        levels xAI doesn't document for a Grok model: `max` becomes `xhigh`,
+        and on Grok 5, which has `max` but not `xhigh`, `xhigh` becomes `high`.
         """
         if requested is None:
             return None
         if self._vendor == "grok":
+            if "grok-5" in self.model_family().lower():
+                return "high" if requested == "xhigh" else requested
             return "xhigh" if requested == "max" else requested
         if self._vendor != "google":
             return requested

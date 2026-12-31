@@ -158,6 +158,15 @@ grok:
       # to `high`; reasoning cannot be disabled.
       # https://docs.x.ai/developers/grok-4-7
       reasoning_effort_default: high
+    grok-5-beta:
+      display_name: "Grok 5 Beta"
+      release_date: 2026-12-31
+      context_length: 576000
+      reasoning: True
+      # Grok 5 Beta accepts reasoning_effort (low/medium/high/max) and defaults
+      # to `medium`; reasoning cannot be disabled.
+      # https://docs.grok.com/developers/grok-5-beta
+      reasoning_effort_default: medium
     grok-3:
       display_name: "Grok 3"
       release_date: 2025-02-17
