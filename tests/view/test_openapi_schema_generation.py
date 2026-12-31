@@ -10,6 +10,7 @@ For each field pattern, we verify:
   - Whether the property has anyOf with null (nullable)
 """
 
+from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple
 
 import pytest
@@ -500,3 +501,119 @@ def test_models_of_different_shape_keep_qualified_names() -> None:
     assert _merge_same_shape_models(schema) == _schema_with_two_references(
         {"cite": {"type": "string"}}
     )
+
+
+def test_json_change_openapi_schema_allows_omitted_value_and_replaced() -> None:
+    """`JsonChange.value` and `replaced` are optional in the OpenAPI schema."""
+    import json
+
+    from jsonschema import Draft202012Validator
+
+    from inspect_ai._util.json import JsonChange, to_json_safe
+
+    app = FastAPI(title="test", version="0.1.0")
+
+    @app.get("/json-change")
+    def _endpoint() -> JsonChange:
+        raise NotImplementedError
+
+    openapi = build_openapi_schema(app)
+    json_change_schema = openapi["components"]["schemas"]["JsonChange"]
+    assert json_change_schema["required"] == ["op", "path"]
+
+    validator = Draft202012Validator(
+        {
+            "$ref": "#/components/schemas/JsonChange",
+            "components": openapi["components"],
+        }
+    )
+
+    valid_changes = [
+        JsonChange(op="add", path="/messages/1", value={"role": "assistant"}),
+        JsonChange(op="add", path="/k", value=None),
+        JsonChange(op="remove", path="/messages/0"),
+        JsonChange(op="replace", path="/x", value="new", replaced="old"),
+        JsonChange(op="replace", path="/x", value=None, replaced="old"),
+        JsonChange(op="replace", path="/x", value="new", replaced=None),
+        JsonChange.model_validate({"op": "move", "path": "/b", "from": "/a"}),
+        JsonChange.model_validate({"op": "copy", "path": "/b", "from": "/a"}),
+        JsonChange(op="test", path="/x", value=1),
+    ]
+    for change in valid_changes:
+        dumped = json.loads(to_json_safe(change))
+        if change.op == "add" and change.value is not None:
+            assert "replaced" not in dumped
+        elif change.op in ("remove", "move", "copy"):
+            assert "value" not in dumped and "replaced" not in dumped
+        assert list(validator.iter_errors(dumped)) == []
+
+    # Explicit null values also remain valid
+    assert (
+        list(
+            validator.iter_errors(
+                {"op": "replace", "path": "/x", "value": None, "replaced": None}
+            )
+        )
+        == []
+    )
+
+    # Required fields are still enforced
+    assert list(validator.iter_errors({"op": "add"})) != []
+    assert list(validator.iter_errors({"path": "/x"})) != []
+
+
+def test_eval_sample_validates_against_log_schema(tmp_path: Path) -> None:
+    """A sample written by `eval()` validates against `inspect log schema`."""
+    import json
+    import zipfile
+
+    from jsonschema import Draft202012Validator
+
+    from inspect_ai import Task, eval
+    from inspect_ai._util.constants import PKG_PATH
+    from inspect_ai._util.file import local_path
+    from inspect_ai.dataset import Sample
+    from inspect_ai.scorer import match
+    from inspect_ai.solver import generate
+
+    task = Task(
+        dataset=[Sample(input="2+2", target="4")],
+        solver=generate(),
+        scorer=match(),
+    )
+    logs = eval(
+        task,
+        model="mockllm/model",
+        log_dir=str(tmp_path),
+        log_format="eval",
+        display="none",
+    )
+    assert len(logs) == 1
+    assert logs[0].status == "success"
+
+    with zipfile.ZipFile(local_path(logs[0].location)) as zf:
+        sample_data = json.loads(zf.read("samples/1_epoch_1.json"))
+
+    # Confirm the sample exercises the reported case: an `add` op without `replaced`
+    add_changes = [
+        change
+        for event in sample_data["events"]
+        if event.get("event") == "state"
+        for change in event.get("changes", [])
+        if change.get("op") == "add"
+    ]
+    assert any(
+        change.get("path") == "/messages/1" and "replaced" not in change
+        for change in add_changes
+    )
+
+    openapi = json.loads(
+        (PKG_PATH / "_view" / "inspect-openapi.json").read_text(encoding="utf-8")
+    )
+    validator = Draft202012Validator(
+        {
+            "$ref": "#/components/schemas/EvalSample",
+            "components": openapi["components"],
+        }
+    )
+    assert list(validator.iter_errors(sample_data)) == []

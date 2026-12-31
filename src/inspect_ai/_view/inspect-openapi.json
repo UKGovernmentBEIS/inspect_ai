@@ -7466,17 +7466,29 @@
             "type": "string"
           },
           "replaced": {
-            "$ref": "#/components/schemas/JsonValue"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/JsonValue"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "value": {
-            "$ref": "#/components/schemas/JsonValue"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/JsonValue"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
           "op",
-          "path",
-          "value",
-          "replaced"
+          "path"
         ],
         "title": "JsonChange",
         "type": "object"
