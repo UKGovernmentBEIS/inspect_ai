@@ -723,243 +723,48 @@ async def test_numeric_near_miss_scores_incorrect_with_unchanged_answer() -> Non
     assert result.answer == "1.875e+05"
 
 
-# --- boxed final answers and answer-marker scan bounds (#6536) ---------------
-
-
-@pytest.mark.parametrize(
-    ("completion", "target", "expected_answer", "expected_match"),
-    [
-        (
-            "She earns 9 * 2 = 18 dollars a day.\n\nANSWER: \\boxed{126}",
-            "18",
-            "126",
-            False,
-        ),
-        (
-            "Janet sells them at $2 per egg.\n\nANSWER: \\boxed{18}",
-            "18",
-            "18",
-            True,
-        ),
-        ("ANSWER: 18", "18", "18", True),
-    ],
-)
-def test_numeric_boxed_issue_repro_table(
-    completion: str,
-    target: str,
-    expected_answer: str,
-    expected_match: bool,
-) -> None:
-    assert match_str(
-        completion,
-        target,
-        location="end",
-        ignore_case=True,
-        ignore_punctuation=True,
-        numeric=True,
-    ) == (expected_answer, expected_match)
+# --- boxed final answers in numeric end match (#6536) ------------------------
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("completion", "target", "expected_score", "expected_answer"),
     [
-        # Wrapper variants, nested boxes, and styling macros
-        ("9 * 2 = 18.\n\\boxed{42}", "42", CORRECT, "42"),
-        ("9 * 2 = 18.\n\\fbox{42}", "42", CORRECT, "42"),
-        ("9 * 2 = 18.\n\\beginboxed{42}", "42", CORRECT, "42"),
-        ("9 * 2 = 18.\nboxed{42}", "42", CORRECT, "42"),
-        ("9 * 2 = 18.\nfbox{42}", "42", CORRECT, "42"),
-        ("9 * 2 = 18.\noxed{42}", "42", CORRECT, "42"),
-        ("9 * 2 = 18.\n\\boxed{\\fbox{ 42 }}", "42", CORRECT, "42"),
-        ("9 * 2 = 18.\n\\boxed{\\mathbf{42}}", "42", CORRECT, "42"),
-        ("9 * 2 = 18.\n\\textbf{\\boxed{42}}", "42", CORRECT, "42"),
-        ("9 * 2 = 18.\n\\boxed{\\left(42\\right)}", "42", CORRECT, "42"),
-        ("9 * 2 = 18.\n\\boxed{42\\text{ cm}}", "42", CORRECT, "42"),
-        ("9 * 2 = 18.\n\\boxed{x = 42}", "42", CORRECT, "42"),
-        ("9 * 2 = 18.\nANSWER: \\boxed{18}\\text{ dollars}", "18", CORRECT, "18"),
-        # Math delimiters, markdown bold, trailing sentence punctuation, currency, commas
-        ("9 * 2 = 18.\nANSWER: $\\boxed{42}$.", "42", CORRECT, "42"),
-        ("9 * 2 = 18.\nANSWER: $$\\boxed{42}$$", "42", CORRECT, "42"),
-        ("9 * 2 = 18.\n\\[\\boxed{42}\\]", "42", CORRECT, "42"),
-        ("9 * 2 = 18.\n\\(\\boxed{42}\\)", "42", CORRECT, "42"),
-        ("9 * 2 = 18.\n**ANSWER: \\boxed{42}**", "42", CORRECT, "42"),
-        ("9 * 2 = 18.\n**Answer:** \\boxed{42}", "42", CORRECT, "42"),
-        ("9 * 2 = 18.\n**Answer**: \\boxed{42}", "42", CORRECT, "42"),
-        ("9 * 2 = 18.\nANSWER:\\boxed{42}", "42", CORRECT, "42"),
-        ("9 * 2 = 18.\nANSWER: \\boxed{\\$1,234.50}", "1234.5", CORRECT, "1234.5"),
-        ("9 * 2 = 18.\nANSWER: \\boxed{1\\,234}", "1234", CORRECT, "1234"),
-        ("9 * 2 = 18.\nANSWER: \\boxed{-3.25}", "-3.25", CORRECT, "-3.25"),
-        # Minus sign outside the box is preserved
-        ("9 * 2 = 18.\nANSWER: -\\boxed{42}", "-42", CORRECT, "-42"),
-        ("9 * 2 = 18.\nANSWER: $-\\boxed{42}$", "-42", CORRECT, "-42"),
-        ("9 * 2 = 18.\n-\\boxed{42}", "-42", CORRECT, "-42"),
-        # Adjacent box after period, `$...$`, `=`, brackets, or CJK does not glue tokens
-        ("She earns 18.\\boxed{126}", "126", CORRECT, "126"),
-        ("She earns 18.\\boxed{126}", "18", INCORRECT, "126"),
-        ("She earns 18.$\\boxed{126}$", "126", CORRECT, "126"),
-        ("She earns 18.**\\boxed{126}**", "126", CORRECT, "126"),
-        ("\\boxed{9}\\boxed{18}", "18", CORRECT, "18"),
-        ("$\\boxed{9}$$\\boxed{18}$", "18", CORRECT, "18"),
-        ("9 * 2 = 18. $x=\\boxed{42}$", "42", CORRECT, "42"),
-        ("9 * 7 * 2 =\\boxed{126}", "126", CORRECT, "126"),
-        ("Answer(\\boxed{42})", "42", CORRECT, "42"),
-        ("答えは「\\boxed{42}」", "42", CORRECT, "42"),
-        ("答えは\\boxed{42}です。", "42", CORRECT, "42"),
-        # Inequality bounds and bare percentages stay rejected
-        ("Earlier 42.\nThe answer is <\\boxed{42}", "42", INCORRECT, ""),
-        ("Earlier 42.\nThe answer is <$\\boxed{42}$", "42", INCORRECT, ""),
-        ("Earlier 42.\nThe answer is <=\\boxed{42}", "42", INCORRECT, ""),
-        ("Earlier 42.\nANSWER: \\boxed{< 42}", "42", INCORRECT, ""),
-        ("Earlier 60.\nANSWER: \\boxed{60}%", "60", INCORRECT, ""),
-        ("Earlier 60.\nANSWER: $\\boxed{60}$%", "60", INCORRECT, ""),
-        # Compound math expressions inside a box do not match a single operand
-        ("ANSWER: \\boxed{\\frac{ 18 }{ 7 }}", "7", INCORRECT, ""),
-        ("ANSWER: \\boxed{18 / 7}", "7", INCORRECT, ""),
-        ("ANSWER: \\boxed{3 + 18}", "18", INCORRECT, ""),
-        ("ANSWER: \\boxed{18 + \\sqrt{2}}", "18", INCORRECT, ""),
-        ("ANSWER: \\boxed{2 \\pi}", "2", INCORRECT, ""),
-        ("ANSWER: \\boxed{(3, 18)}", "18", INCORRECT, ""),
-        ("ANSWER: \\boxed{3 * 6}", "36", INCORRECT, ""),
-        ("ANSWER: \\boxed{3 * 6}", "3", INCORRECT, ""),
-        ("ANSWER: \\boxed{3 * 6}", "6", INCORRECT, ""),
-        ("ANSWER: \\boxed{3*6}", "36", INCORRECT, ""),
-        ("ANSWER: \\boxed{3 \\times 6}", "36", INCORRECT, ""),
-        ("ANSWER: \\boxed{3 \\cdot 6}", "6", INCORRECT, ""),
-        ("ANSWER: \\boxed{(3,18)}", "318", INCORRECT, ""),
-        ("ANSWER: \\boxed{(3,18)}", "18", INCORRECT, ""),
-        ("ANSWER: \\boxed{(3,18)}", "3", INCORRECT, ""),
-        ("ANSWER: \\boxed{3,18}", "318", INCORRECT, ""),
-        ("ANSWER: \\boxed{(1, 234)}", "1234", INCORRECT, ""),
-        ("ANSWER: \\boxed{(1, 234)}", "234", INCORRECT, ""),
-        # Valid thousands separators remain supported
-        ("ANSWER: \\boxed{1,234}", "1234", CORRECT, "1234"),
-        ("ANSWER: \\boxed{(1,234)}", "1234", CORRECT, "1234"),
-        ("ANSWER: \\boxed{\\$1,234,567.89}", "1234567.89", CORRECT, "1.2346e+06"),
-        ("ANSWER: \\boxed{1\\,234\\,567}", "1234567", CORRECT, "1.2346e+06"),
-        # Boxed arithmetic (including nested boxes and LaTeX-spaced subtraction)
-        # does not give credit for an operand
-        ("ANSWER: \\boxed{3 + \\boxed{6}}", "6", INCORRECT, ""),
-        ("ANSWER: \\boxed{3 + \\boxed{6}}", "3", INCORRECT, ""),
-        ("ANSWER: \\boxed{\\boxed{3} + 6}", "6", INCORRECT, ""),
-        ("ANSWER: \\boxed{\\boxed{3} + 6}", "3", INCORRECT, ""),
-        ("ANSWER: \\boxed{\\boxed{3} + \\boxed{6}}", "6", INCORRECT, ""),
-        ("ANSWER: \\boxed{3-\\,6}", "6", INCORRECT, ""),
-        ("ANSWER: \\boxed{3-\\,6}", "3", INCORRECT, ""),
-        ("ANSWER: \\boxed{x -\\, 6}", "6", INCORRECT, ""),
-        ("Earlier 6.\nANSWER: \\boxed{3 + \\boxed{6}}", "6", INCORRECT, ""),
-        ("ANSWER: \\boxed{\\text{step: }\\boxed{42}}", "42", CORRECT, "42"),
-        ("ANSWER: \\boxed{x = \\boxed{42}}", "42", CORRECT, "42"),
-        ("ANSWER: \\boxed{-\\boxed{42}}", "-42", CORRECT, "-42"),
-        ("ANSWER: \\boxed{-\\boxed{42}}", "42", INCORRECT, "-42"),
-        # Signs and percent suffixes preserved through LaTeX spacing/escaping and math delimiters
-        ("ANSWER: \\boxed{-\\,42}", "42", INCORRECT, "-42"),
-        ("ANSWER: \\boxed{-\\,42}", "-42", CORRECT, "-42"),
-        ("ANSWER: \\boxed{- 42}", "42", INCORRECT, "-42"),
-        ("ANSWER: \\boxed{- 42}", "-42", CORRECT, "-42"),
-        ("ANSWER: \\boxed{-\\quad 42}", "-42", CORRECT, "-42"),
-        ("ANSWER: -\\,\\boxed{42}", "-42", CORRECT, "-42"),
-        ("ANSWER: -\\,\\boxed{42}", "42", INCORRECT, "-42"),
-        ("ANSWER: $-\\,42$", "-42", CORRECT, "-42"),
-        ("\\(-\\,42\\)", "-42", CORRECT, "-42"),
-        ("\\(-\\,42\\)", "42", INCORRECT, "-42"),
-        ("-\\(\\boxed{42}\\)", "-42", CORRECT, "-42"),
-        ("-\\(\\boxed{42}\\)", "42", INCORRECT, "-42"),
-        ("-\\[\\boxed{42}\\]", "-42", CORRECT, "-42"),
-        ("-\\,\\(\\boxed{42}\\)", "-42", CORRECT, "-42"),
-        ("-\\(42\\)", "-42", CORRECT, "-42"),
-        ("-\\(42\\)", "42", INCORRECT, "-42"),
-        ("ANSWER: \\boxed{60 \\%}", "60", INCORRECT, ""),
-        ("ANSWER: \\boxed{60\\,\\%}", "60", INCORRECT, ""),
-        ("ANSWER: \\boxed{60} \\%", "60", INCORRECT, ""),
-        ("ANSWER: \\boxed{60\\text{ \\%}}", "60", INCORRECT, ""),
-        ("ANSWER: 60 \\%", "60", INCORRECT, ""),
-        ("$\\boxed{60}$ \\%", "60", INCORRECT, ""),
-        ("\\(\\boxed{60}\\) \\%", "60", INCORRECT, ""),
-        ("$$\\boxed{60}$$ \\%", "60", INCORRECT, ""),
-        # Next-line abstentions and values after prose markers
-        ("18. The final answer is\nunknown.", "18", INCORRECT, ""),
-        ("18. The final answer is\r\nunknown.", "18", INCORRECT, ""),
-        ("18. The final answer is\n\ncannot be determined.", "18", INCORRECT, ""),
-        ("18. The final answer is\nreasonable.", "18", CORRECT, "18"),
-        ("18. The final answer is\n42.", "42", CORRECT, "42"),
-        # Unboxed locale comma groupings remain intact outside boxes
-        ("1,23,456", "1,23,456", CORRECT, "1.2346e+05"),
-        ("1,23,456", "123456", CORRECT, "1.2346e+05"),
-        # Styled text stops at inner answer box
-        ("\\textbf{18 then \\boxed{unknown}}", "18", INCORRECT, ""),
-        ("\\textbf{18 then \\boxed{}}", "18", INCORRECT, ""),
-        ("\\textbf{18 then \\boxed{42}}", "18", INCORRECT, "42"),
-        ("\\textbf{18 then \\boxed{42}}", "42", CORRECT, "42"),
-        ("\\textbf{18 then -\\boxed{42}}", "-42", CORRECT, "-42"),
-        ("\\textbf{18 then -\\boxed{42}}", "42", INCORRECT, "-42"),
-        # Prose markers require a value or abstention
-        ("18. The final answer is reasonable.", "18", CORRECT, "18"),
         (
-            "ANSWER: 18. The answer is determined by substitution.",
+            "She earns 9 * 2 = 18 dollars a day.\n\nANSWER: \\boxed{126}",
+            "18",
+            INCORRECT,
+            "126",
+        ),
+        (
+            "Janet sells them at $2 per egg.\n\nANSWER: \\boxed{18}",
             "18",
             CORRECT,
             "18",
         ),
-        ("18. The final answer is uniquely determinable.", "18", CORRECT, "18"),
-        ("18. The answer is unknown", "18", INCORRECT, ""),
-        ("18. The answer is cannot be determined", "18", INCORRECT, ""),
-        ("18. The answer cannot be determined", "18", INCORRECT, ""),
+        ("\\boxed{10} inches tall after 3 weeks", "10", CORRECT, "10"),
+        ("\\boxed{10} inches tall after 3 weeks", "3", INCORRECT, "10"),
         (
-            "18. The final answer cannot be determined from the given information.",
+            "First \\boxed{9}, final \\boxed{18} after 3 checks",
+            "18",
+            CORRECT,
+            "18",
+        ),
+        (
+            "She earns 9 * 2 = 18 dollars a day.\n\nANSWER: \\boxed{unknown}",
             "18",
             INCORRECT,
             "",
         ),
-        # Unparseable or truncated final answers after markers or inside boxes do not fall back
-        ("Step 1: 9 * 2 = 18.\nANSWER: unknown", "18", INCORRECT, ""),
-        ("Step 1: 9 * 2 = 18.\nFinal answer is: not determinable", "18", INCORRECT, ""),
-        ("Step 1: 9 * 2 = 18.\nFinal answer is unknown", "18", INCORRECT, ""),
-        ("Step 1: 9 * 2 = 18.\nTherefore, the answer is N/A.", "18", INCORRECT, ""),
-        ("Step 1: 9 * 2 = 18.\nResult = \\frac{18}{7}", "18", INCORRECT, ""),
-        ("Step 1: 9 * 2 = 18.\n\\[ \\boxed{\\text{unknown}} \\]", "18", INCORRECT, ""),
-        ("Step 1: 9 * 2 = 18.\\boxed{}", "18", INCORRECT, ""),
-        ("Step 1: 9 * 2 = 18.$\\boxed{}$", "18", INCORRECT, ""),
-        ("Step 1: 9 * 2 = 18.\n\\textbf{\\boxed{unknown}}", "18", INCORRECT, ""),
-        ("Step 1: 9 * 2 = 18.\n\\boxed{126", "18", INCORRECT, ""),
-        ("Step 1: 9 * 2 = 18.\n\\boxed{ \\fbox{unknown} ", "18", INCORRECT, ""),
-        ("Step 1: \\boxed{18}.\nANSWER: unknown", "18", INCORRECT, ""),
-        # Trailing verification prose does not swallow an earlier announced answer
-        ("ANSWER: 18\nThis result is reasonable.", "18", CORRECT, "18"),
-        ("ANSWER: 18.\nThe answer is reasonable.", "18", CORRECT, "18"),
-        ("ANSWER: 18.\nThus, the answer is reasonable.", "18", CORRECT, "18"),
         (
-            "Final answer: 18.\nWe double-checked that the final answer is an integer.",
+            "She earns 9 * 2 = 18 dollars a day.\n\nANSWER: \\boxed{}",
             "18",
-            CORRECT,
-            "18",
+            INCORRECT,
+            "",
         ),
-        (
-            "ANSWER: 42.\nIn summary, the final answer is consistent with the bounds.",
-            "42",
-            CORRECT,
-            "42",
-        ),
-        (
-            "ANSWER: 42.\nNotice that `result = f(x)` has no side effects.",
-            "42",
-            CORRECT,
-            "42",
-        ),
-        ("28 + 32 = 60.\nAs a result: we are done.", "60", CORRECT, "60"),
-        ("28 + 32 = 60.\nThe result is an even integer.", "60", CORRECT, "60"),
-        (
-            "28 + 32 = 60\n- The answer is positive.\n- The answer is even.",
-            "60",
-            CORRECT,
-            "60",
-        ),
-        ("28 + 32 = 60\nCheck that the answer is positive.", "60", CORRECT, "60"),
-        ("9 * 2 = 18.\n\\boxed{18}\nThis solves the problem.", "18", CORRECT, "18"),
-        ("9 * 2 = 18.\n\\boxed{18}\nThe answer is reasonable.", "18", CORRECT, "18"),
     ],
 )
-async def test_numeric_boxed_and_marker_end_cases(
+async def test_numeric_end_uses_last_boxed_content(
     completion: str,
     target: str,
     expected_score: str,
@@ -967,236 +772,44 @@ async def test_numeric_boxed_and_marker_end_cases(
 ) -> None:
     scorer = match(numeric=True)
     result = await scorer(simple_task_state(model_output=completion), Target([target]))
+
     assert result is not None
     assert result.text == expected_score
     assert result.answer == expected_answer
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    ("location", "completion", "expected"),
-    [
-        ("end", "Step 1: 3/5 = 0.6. ANSWER: \\boxed{60\\%}", CORRECT),
-        ("end", "Step 1: 3/5 = 0.6. ANSWER: \\boxed{60 \\%}", CORRECT),
-        ("end", "Step 1: 3/5 = 0.6. ANSWER: \\boxed{60\\,\\%}", CORRECT),
-        ("end", "Step 1: 3/5 = 0.6. ANSWER: \\boxed{60} \\%", CORRECT),
-        ("end", "Step 1: 3/5 = 0.6. ANSWER: \\boxed{60\\text{ \\%}}", CORRECT),
-        ("end", "Step 1: 3/5 = 0.6. ANSWER: 60 \\%", CORRECT),
-        ("end", "Step 1: 3/5 = 0.6. $\\boxed{60}$ \\%", CORRECT),
-        ("end", "Step 1: 3/5 = 0.6. \\(\\boxed{60}\\) \\%", CORRECT),
-        ("end", "Step 1: 3/5 = 0.6. $$\\boxed{60}$$ \\%", CORRECT),
-        ("end", "Step 1: 3/5 = 0.6. ANSWER: \\boxed{60}%", CORRECT),
-        ("end", "Step 1: 3/5 = 0.6. ANSWER: $\\boxed{60\\%}$", CORRECT),
-        ("end", "Step 1: 3/5 = 0.6. \\[\\boxed{60\\%}\\]", CORRECT),
-        ("begin", "\\boxed{60%} of the base", CORRECT),
-        ("begin", "\\boxed{600%} of the base", INCORRECT),
-        ("any", "It rose \\boxed{60\\%} overall", CORRECT),
-        ("end", "Step 1: 60%.\nANSWER: \\boxed{75%}", INCORRECT),
-    ],
-)
-async def test_numeric_boxed_percentage_multi_target_recipe(
-    location: Literal["begin", "end", "any"],
-    completion: str,
-    expected: str,
-) -> None:
-    scorer = match(numeric=True, location=location)
-    result = await scorer(
-        simple_task_state(model_output=completion), Target(["60", "60%"])
+async def test_boxed_rule_leaves_other_cases_unchanged() -> None:
+    # Text target matches inside a box as on main
+    result = await match()(
+        simple_task_state(model_output="\\boxed{x=5}"), Target(["x=5"])
     )
     assert result is not None
-    assert result.text == expected
-
-
-@pytest.mark.anyio
-async def test_uppercase_marker_bounds_scan_when_case_sensitive() -> None:
-    scorer = match(numeric=True, ignore_case=False)
-    result = await scorer(
-        simple_task_state(model_output="Step: 18 apples.\nANSWER: unknown"),
-        Target(["18"]),
+    assert result.text == CORRECT
+    result = await match(numeric=True)(
+        simple_task_state(model_output="\\boxed{x=5}"), Target(["x=5"])
+    )
+    assert result is not None
+    assert result.text == CORRECT
+    # Unboxed "60 %" still scans as on main
+    result = await match(numeric=True)(
+        simple_task_state(model_output="60 %"), Target(["60"])
+    )
+    assert result is not None
+    assert result.text == CORRECT
+    # Other locations ignore box scoping and behave as on main
+    result = await match(numeric=True, location="begin")(
+        simple_task_state(model_output="18 then \\boxed{126}"), Target(["18"])
+    )
+    assert result is not None
+    assert result.text == CORRECT
+    result = await match(numeric=True, location="any")(
+        simple_task_state(model_output="18 then \\boxed{126}"), Target(["18"])
+    )
+    assert result is not None
+    assert result.text == CORRECT
+    result = await match(numeric=True, location="exact")(
+        simple_task_state(model_output="\\boxed{42}"), Target(["42"])
     )
     assert result is not None
     assert result.text == INCORRECT
-    assert result.answer == ""
-
-
-@pytest.mark.parametrize(
-    ("location", "completion", "target", "expected"),
-    [
-        ("begin", "\\boxed{126} because 9 * 2 = 18", "126", True),
-        ("begin", "\\boxed{126} because 9 * 2 = 18", "9", False),
-        ("any", "We found \\boxed{42} in step 2.", "42", True),
-        ("any", "ANSWER:\\boxed{42} in step 2.", "42", True),
-        ("exact", "\\boxed{42}", "42", False),
-        ("exact", "42", "42", True),
-        ("exact", "1,23,456", "1,23,456", True),
-        ("exact", "1,23,456", "123456", True),
-    ],
-)
-def test_numeric_boxed_other_locations(
-    location: Literal["begin", "end", "any", "exact"],
-    completion: str,
-    target: str,
-    expected: bool,
-) -> None:
-    assert _numeric_match(completion, target, location=location) is expected
-
-
-def test_numeric_boxed_linear_time_on_deep_and_unclosed_inputs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import time
-
-    from inspect_ai.scorer import _common
-
-    # Guard against quadratic backtracking or recursion on adversarial inputs.
-    assert _numeric_match(r"\boxed{" * 5_000 + "42" + "}" * 5_000, "42")
-    assert _numeric_match(r"\boxed{" * 10_000 + " 42", "42")
-    assert _numeric_match("42 " + r"\boxed{}" * 20_000 + r" \boxed{42}", "42")
-    assert _numeric_match("ANSWER: 42." + " " * 100_000 + "done", "42")
-    assert _numeric_match(
-        "ANSWER: 18.\n" + "The answer is reasonable.\n" * 10_000, "18"
-    )
-    assert _numeric_match(
-        "18. " + "The final answer is determined by substitution. " * 10_000, "18"
-    )
-    assert _numeric_match(
-        "".join(r"\boxed{step: " for _ in range(5_000)) + r"\boxed{42}" + "}" * 5_000,
-        "42",
-    )
-    assert not _numeric_match(
-        "".join(r"\boxed{step + " for _ in range(5_000)) + r"\boxed{42}" + "}" * 5_000,
-        "42",
-    )
-    assert not _numeric_match(
-        "".join(r"\boxed{step + " for _ in range(5_000)) + "42" + "}" * 5_000,
-        "42",
-    )
-    assert not _numeric_match(
-        "".join(r"\textbf{18 then " for _ in range(3_000))
-        + r"\boxed{unknown}"
-        + "}" * 3_000,
-        "18",
-    )
-
-    # Deterministic work-growth checks (input scaled 8x: n=250 -> n=2000).
-    chars_seen = 0
-    orig_normalize_inner = _common._normalize_box_inner_info
-    orig_strip_emph = _common._strip_outer_emphasis
-    orig_clause = _common._clause_has_value_or_abstention
-    orig_parse = _common._parse_number
-
-    def count_normalize_inner(inner: str) -> _common._ChildBoxInfo:
-        nonlocal chars_seen
-        chars_seen += len(inner)
-        return orig_normalize_inner(inner)
-
-    def count_strip_emph(s: str) -> str:
-        nonlocal chars_seen
-        chars_seen += len(s)
-        return orig_strip_emph(s)
-
-    def count_clause(clause: str) -> bool:
-        nonlocal chars_seen
-        chars_seen += len(clause)
-        return orig_clause(clause)
-
-    def count_parse(s: str, *, trim_punctuation: bool = True) -> float | None:
-        nonlocal chars_seen
-        chars_seen += len(s)
-        return orig_parse(s, trim_punctuation=trim_punctuation)
-
-    monkeypatch.setattr(_common, "_normalize_box_inner_info", count_normalize_inner)
-    monkeypatch.setattr(_common, "_strip_outer_emphasis", count_strip_emph)
-    monkeypatch.setattr(_common, "_clause_has_value_or_abstention", count_clause)
-    monkeypatch.setattr(_common, "_parse_number", count_parse)
-
-    work_cases = [
-        (
-            "verification_lines",
-            lambda n: ("ANSWER: 18.\n" + "The answer is reasonable.\n" * n, "18", True),
-        ),
-        (
-            "nested_labeled_boxes",
-            lambda n: (
-                "".join(r"\boxed{step: " for _ in range(n)) + r"\boxed{42}" + "}" * n,
-                "42",
-                True,
-            ),
-        ),
-        (
-            "nested_arithmetic_boxes",
-            lambda n: (
-                "".join(r"\boxed{step + " for _ in range(n)) + r"\boxed{42}" + "}" * n,
-                "42",
-                False,
-            ),
-        ),
-        (
-            "nested_styled_unknown",
-            lambda n: (
-                "".join(r"\textbf{18 then " for _ in range(n))
-                + r"\boxed{unknown}"
-                + "}" * n,
-                "18",
-                False,
-            ),
-        ),
-        (
-            "boxed_emphasis",
-            lambda n: (r"\boxed{" + "*" * n + "42" + "*" * n + "}", "42", True),
-        ),
-    ]
-    for label, builder in work_cases:
-        chars_seen = 0
-        v_small, t_small, expected = builder(250)
-        assert _numeric_match(v_small, t_small) is expected, label
-        small_chars = chars_seen
-
-        chars_seen = 0
-        v_large, t_large, expected = builder(2_000)
-        assert _numeric_match(v_large, t_large) is expected, label
-        large_chars = chars_seen
-
-        assert large_chars <= 12 * max(small_chars, 1), (
-            f"{label}: work grew from {small_chars} to {large_chars} chars for 8x input"
-        )
-
-    # Restore real helpers before relative timing checks on regex/scan paths.
-    monkeypatch.undo()
-
-    timing_cases = [
-        ("unboxed_decimal", lambda n: ("0." + "1" * n, "0." + "1" * n, True)),
-        (
-            "boxed_decimal",
-            lambda n: (r"\boxed{0." + "1" * n + "}", "0." + "1" * n, True),
-        ),
-        (
-            "boxed_decimal_comma",
-            lambda n: (r"\boxed{0." + "1" * n + " + (3,18)}", "318", False),
-        ),
-        (
-            "boxed_emphasis_stars",
-            lambda n: (r"\boxed{" + "*" * n + "42" + "*" * n + "}", "42", True),
-        ),
-        (
-            "boxed_emphasis_spaced",
-            lambda n: (r"\boxed{" + "* " * n + "42" + " *" * n + "}", "42", True),
-        ),
-    ]
-
-    def measure_min(v: str, t: str, expected: bool) -> float:
-        assert _numeric_match(v, t) is expected
-        best = float("inf")
-        for _ in range(5):
-            t0 = time.perf_counter()
-            assert _numeric_match(v, t) is expected
-            best = min(best, time.perf_counter() - t0)
-        return best
-
-    for label, builder in timing_cases:
-        small_time = measure_min(*builder(2_000))
-        large_time = measure_min(*builder(16_000))
-        assert large_time <= 20 * max(small_time, 0.0005), (
-            f"{label}: time grew from {small_time * 1000:.2f}ms to "
-            f"{large_time * 1000:.2f}ms for 8x input"
-        )

@@ -21,16 +21,13 @@ def match(
        ignore_case: Do case insensitive comparison.
        numeric: Is this a numeric match? When True, currency symbols
           (`$`, `€`, `£`), thousands separators (`,`), and formatting
-          markers (`*`, `_`) are stripped, and LaTeX box wrappers
-          (`\boxed{...}`, `\fbox{...}`, `\beginboxed{...}`, `boxed{...}`,
-          `fbox{...}`) and math delimiters (`\( ... \)`, `\[ ... \]`) are
-          unwrapped (except under `location="exact"`) before numbers are
-          normalized and compared. With `location="end"`, the backward scan
-          stops at the last announced answer marker (e.g. `ANSWER:`,
-          `Final answer is`, `Result =`) or the last boxed expression rather
-          than falling through into earlier reasoning. When both the answer
-          and the target parse as finite numbers with Python's ordinary
-          float syntax and represent integers, they are compared exactly. Other pairs, including any
+          markers (`*`, `_`) are stripped before numbers are normalized
+          and compared. With `location="end"`, if the output contains
+          `\boxed{...}`, only the contents of the last box are scanned.
+          For mathematical expression answers, use the `math()` scorer
+          instead. When both the answer and the target parse as
+          finite numbers with Python's ordinary float syntax and represent
+          integers, they are compared exactly. Other pairs, including any
           number only the Unicode fallback parses (such as fullwidth
           digits with a fullwidth decimal point), compare to 5 significant
           digits. The percent sign is not stripped: `60%` is
