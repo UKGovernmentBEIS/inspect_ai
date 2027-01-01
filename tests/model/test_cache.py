@@ -43,6 +43,7 @@ from inspect_ai.model import (
     Model,
     ModelOutput,
     ModelUsage,
+    StopDetails,
     get_model,
 )
 from inspect_ai.model import _cache as cache_module
@@ -693,6 +694,35 @@ def test_cache_skips_content_filter(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     fetched = cache_fetch(cache_entry())
     assert fetched is not None
     assert fetched.completion == "Hi"
+
+
+def test_cache_skips_schema_enforcement_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A failed structured output is not replayed; other `unknown` stops cache."""
+    monkeypatch.setenv("INSPECT_CACHE_DIR", str(tmp_path))
+    entry = CacheEntry(
+        base_url=None,
+        config=GenerateConfig(),
+        input=[ChatMessageUser(content="Hello")],
+        model="mockllm/model",
+        policy=CachePolicy(),
+        tool_choice=None,
+        tools=[],
+    )
+    failed = ModelOutput.from_content(
+        model="mockllm/model",
+        content='{"next": ',
+        stop_reason="unknown",
+        stop_details=StopDetails(type="schema_enforcement_failed"),
+    )
+    assert cache_store(entry=entry, output=failed) is False
+    assert cache_fetch(entry) is None
+
+    unknown = ModelOutput.from_content(
+        model="mockllm/model", content="Hi", stop_reason="unknown"
+    )
+    assert cache_store(entry=entry, output=unknown) is True
 
 
 def test_cache_entry_from_before_input_context_tokens(

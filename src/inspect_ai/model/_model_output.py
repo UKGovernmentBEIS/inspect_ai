@@ -151,6 +151,10 @@ class StopDetails(BaseModel):
     """All categories that triggered the stop. Always a list (may be empty for free-text refusals)."""
 
 
+SCHEMA_ENFORCEMENT_FAILED = "schema_enforcement_failed"
+"""`StopDetails.type` when output does not match the requested schema."""
+
+
 def collect_stop_details(
     provider: str,
     logger: Logger,
@@ -271,6 +275,27 @@ class ChatCompletionChoice(BaseModel):
         return values
 
 
+def schema_enforcement_failed(choice: ChatCompletionChoice) -> bool:
+    """Whether the provider reported output that does not match the requested schema.
+
+    `StopReason` has no value for this stop, so it is `unknown` with these
+    `stop_details`.
+    """
+    return (
+        choice.stop_details is not None
+        and choice.stop_details.type == SCHEMA_ENFORCEMENT_FAILED
+    )
+
+
+def truncated_stop_reason(choice: ChatCompletionChoice) -> StopReason:
+    """The choice's stop reason, with a schema enforcement failure as `max_tokens`.
+
+    For wire formats with no value for that failure. Anthropic's OpenAI
+    compatible API also reports it as a response cut off at the token limit.
+    """
+    return "max_tokens" if schema_enforcement_failed(choice) else choice.stop_reason
+
+
 class ModelOutput(BaseModel):
     """Output from model generation."""
 
@@ -305,7 +330,7 @@ class ModelOutput(BaseModel):
     """Additional metadata associated with model output."""
 
     error: str | None = Field(default=None)
-    """Error message in the case of content moderation refusals."""
+    """Error message for a content moderation refusal or output that failed the requested schema."""
 
     response_id: str | None = Field(default=None)
     """Provider id for the response (e.g. `resp_...`, `chatcmpl-...`, `msg_...`)."""

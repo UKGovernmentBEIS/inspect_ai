@@ -91,7 +91,7 @@ from inspect_ai.model._internal import (
     parse_content_with_internal_blocks,
 )
 from inspect_ai.model._model import Model, ModelName, tools_for_tool_choice
-from inspect_ai.model._model_output import StopReason
+from inspect_ai.model._model_output import StopReason, truncated_stop_reason
 from inspect_ai.model._openai_responses import (
     RESPONSES_NAMESPACE,
     RESPONSES_VERBATIM,
@@ -437,7 +437,9 @@ async def inspect_responses_api_request_impl(
     response = Response(
         id=output.message.id or uuid(),
         created_at=int(time()),
-        incomplete_details=responses_incomplete_details(output.stop_reason),
+        incomplete_details=responses_incomplete_details(
+            truncated_stop_reason(output.choices[0])
+        ),
         model=model_name,
         object="response",
         output=responses_output_items_from_assistant_message(
