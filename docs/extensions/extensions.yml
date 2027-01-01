@@ -573,3 +573,9 @@
     Compares the logs of an eval before and after a change and says if something got worse beyond chance, in the whole eval or in one group of samples. While the runs come in, it also says when they are enough.
   author: "[Alessandro Potenza](https://github.com/alepot55)"
   categories: ["Analysis"]
+
+- name: "[judge-checker](https://github.com/moshood-adekunjo/judge-checker/blob/main/docs/integrations/inspect.md)"
+  description: |
+    Reads Inspect logs and checks `model_graded_qa` or `model_graded_fact` grades against human grades. Reports Cohen's kappa, false-pass and false-fail rates with confidence intervals, and can fail a CI run when kappa is too low.
+  author: "[Moshood Adekunjo](https://github.com/moshood-adekunjo)"
+  categories: ["Analysis"]
