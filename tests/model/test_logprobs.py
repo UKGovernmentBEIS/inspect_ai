@@ -19,7 +19,6 @@ from inspect_ai.model import ChatMessageUser, GenerateConfig, ModelOutput, get_m
 async def generate_with_logprobs(
     model_name: str,
     *,
-    temperature: float | None = 0.001,
     extra_body: dict[str, Any] | None = None,
     **model_kwargs: Any,
 ) -> ModelOutput:
@@ -28,7 +27,7 @@ async def generate_with_logprobs(
         config=GenerateConfig(
             logprobs=True,
             top_logprobs=2,
-            temperature=temperature,
+            temperature=0.001,
             max_tokens=50,
             max_retries=0,
             extra_body=extra_body,
@@ -59,19 +58,18 @@ async def test_openai_responses_logprobs() -> None:
 @pytest.mark.anyio
 @skip_if_no_moonshot
 async def test_moonshot_logprobs() -> None:
-    # K3 rejects logprobs outright ("only false is allowed for this model"),
-    # so use K2.6 with thinking disabled -- with thinking on (the default) the
-    # small max_tokens budget is spent on reasoning tokens and no completion
-    # logprobs are emitted. K2.6 pins temperature to 0.6 even with thinking
-    # disabled, so send no temperature at all.
+    # K3 rejects logprobs. K3.2 Flash returns them for reasoning tokens too, which
+    # can use up max_tokens, so disable thinking. Moonshot's docs say K3 models
+    # don't support this field, but the API honors it (2026-12-31).
     response = await generate_with_logprobs(
-        "moonshot/kimi-k2.6",
-        temperature=None,
+        "moonshot/kimi-k3.2-flash",
         extra_body={"thinking": {"type": "disabled"}},
     )
-    assert response.choices[0].logprobs is not None
-    assert response.choices[0].logprobs.content[0].top_logprobs is not None
-    assert len(response.choices[0].logprobs.content[0].top_logprobs) == 2
+    logprobs = response.choices[0].logprobs
+    assert logprobs is not None
+    assert "".join(lp.token for lp in logprobs.content) == response.completion != ""
+    assert logprobs.content[0].top_logprobs is not None
+    assert len(logprobs.content[0].top_logprobs) == 2
 
 
 def test_together_logprobs_params_passthrough() -> None:
