@@ -972,13 +972,15 @@ LIVE_PROVIDERS = [
         responses_api=(True,),
     ),
     LiveProvider(
-        name="kimi-k2.6",
+        name="kimi-k3.2-flash",
         family="deepseek",
         env=("MOONSHOT_API_KEY",),
         litellm_params={
-            "model": "moonshot/kimi-k2.6",
+            "model": "moonshot/kimi-k3.2-flash",
             "api_key": "os.environ/MOONSHOT_API_KEY",
         },
+        # LiteLLM rejects reasoning_effort until its model map lists this model;
+        # the provider drops it and retries, so Kimi uses its default effort
         check=check_reasoning_content_replay,
     ),
     LiveProvider(
