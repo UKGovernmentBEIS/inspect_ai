@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from inspect_ai._util.hash import mm3_hash
+from inspect_ai._util.hash import content_key
 from inspect_ai._util.json import to_json_str_safe
 from inspect_ai.event import InfoEvent, ModelEvent
 from inspect_ai.log._log import EvalSample, EventsData
@@ -512,10 +512,13 @@ def test_page_scoped_history_loads_only_referenced_attachments(tmp_path):
     )
 
     with db.open_sample_history_from("sample", 1, 1) as history:
-        assert set(history.attachments) == {mm3_hash(big_second)}
+        assert set(history.attachments) == {content_key(big_second)}
 
     with db.open_sample_history("sample", 1) as history:
-        assert set(history.attachments) == {mm3_hash(big_first), mm3_hash(big_second)}
+        assert set(history.attachments) == {
+            content_key(big_first),
+            content_key(big_second),
+        }
 
 
 def test_page_scoped_history_materializes_pool_entry_attachments(tmp_path):
@@ -545,7 +548,7 @@ def test_page_scoped_history_materializes_pool_entry_attachments(tmp_path):
     )
 
     with db.open_sample_history_from("sample", 1, 1) as history:
-        assert mm3_hash(big_content) in history.attachments
+        assert content_key(big_content) in history.attachments
 
     events = BufferTranscriptHistoryProvider(db, "sample", 1).events_from(1, 1)
     assert len(events) == 1

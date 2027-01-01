@@ -96,7 +96,8 @@ class ScannerConfig(BaseModel):
 
     filter: str | list[str] = Field(default_factory=list)
     """SQL WHERE clause(s) applied per-sample to skip transcripts that
-    don't match (e.g. `"error = ''"` to scan only successful samples).
+    don't match (e.g. `"error IS NULL OR error = ''"` to scan samples
+    whose error message is missing or empty).
     Mirrors scout's `Transcripts.where(...)` semantics."""
 
     model: Any = Field(default=None)

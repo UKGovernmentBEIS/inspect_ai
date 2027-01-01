@@ -25,6 +25,7 @@ from inspect_ai.util._checkpoint._host_egress import (
 )
 from inspect_ai.util._checkpoint._layout._paths import sample_dir_segment
 from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
+    delete_eval_checkpoints_dir,
     ensure_sample_checkpoints_dir,
     sample_checkpoints_dir,
     write_checkpoint_file,
@@ -497,3 +498,46 @@ async def test_copy_payload_files_file_uri_source_reads_listed_names(
 
     assert written == ["restic/%2e%2e/config"]
     assert (dest / "restic" / "%2e%2e" / "config").read_bytes() == b"cfg"
+
+
+async def test_delete_eval_checkpoints_dir_on_s3(mock_s3: None) -> None:
+    """Deletes every key under the eval dir, checkpoint files first, newest first.
+
+    Keys that only share the dir's name as a prefix are kept.
+    """
+    root = f"{S3_BUCKET}/{uuid4().hex}"
+    eval_dir = f"{root}/a.checkpoints"
+    payload = [
+        f"{eval_dir}/s1__1/ckpt-00001.json",
+        f"{eval_dir}/s1__1/ckpt-00002.json",
+        f"{eval_dir}/s1__1/restic/host/config",
+        f"{eval_dir}/s2__1/ckpt-00001.json",
+        f"{eval_dir}/s2__1/context/state.json",
+    ]
+    kept = [f"{root}/a.checkpoints-other/s1__1/ckpt-00001.json", f"{root}/a.eval"]
+
+    deleted: list[str] = []
+    delete_file = AsyncFilesystem.delete_file
+
+    async def recording_delete(self: AsyncFilesystem, filename: str) -> None:
+        deleted.append(filename)
+        await delete_file(self, filename)
+
+    async with AsyncFilesystem() as fs:
+        for uri in [*payload, *kept]:
+            await _put(fs, uri, b"x")
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(AsyncFilesystem, "delete_file", recording_delete)
+            await delete_eval_checkpoints_dir(eval_dir)
+            await delete_eval_checkpoints_dir(eval_dir)  # idempotent
+
+        assert [uri async for uri in fs.iter_files(eval_dir, recursive=True)] == []
+        for uri in kept:
+            assert await fs.exists(uri)
+
+    assert sorted(deleted) == sorted(payload)
+    assert deleted[0] == f"{eval_dir}/s1__1/ckpt-00002.json"
+    assert sorted(deleted[1:3]) == [
+        f"{eval_dir}/s1__1/ckpt-00001.json",
+        f"{eval_dir}/s2__1/ckpt-00001.json",
+    ]

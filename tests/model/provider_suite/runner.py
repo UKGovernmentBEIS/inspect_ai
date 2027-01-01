@@ -133,13 +133,47 @@ def is_gap_failure(gap: Gap, ex: BaseException) -> bool:
         return False
     if not isinstance(ex, gap.raises) or isinstance(ex, PlayerError):
         return False
-    tb = ex.__traceback__
-    if tb is None:
+    module = _raising_module(ex)
+    if module is None:
         return False
-    while tb.tb_next is not None:
-        tb = tb.tb_next
-    module = str(tb.tb_frame.f_globals.get("__name__", ""))
     return module == gap.origin or module.startswith(gap.origin + ".")
+
+
+_FUTURE_PROPAGATION = frozenset(
+    {
+        ("asyncio.futures", "Future.__await__"),
+        ("asyncio.futures", "Future.result"),
+        ("asyncio.tasks", "Task.__step"),
+        ("asyncio.tasks", "Task.__step_run_and_handle_result"),
+        ("asyncio.tasks", "Task.__wakeup"),
+    }
+)
+"""asyncio's pure-Python frames that re-raise an exception set on a Future."""
+
+
+def _raising_module(ex: BaseException) -> str | None:
+    """The module of the innermost traceback frame that raised `ex`.
+
+    An exception set on asyncio's pure-Python Future (installed by
+    `nest_asyncio` on Python 3.11) is re-raised from the Future's and Task's
+    own frames, so those trailing frames are skipped: the code that awaited the
+    future is the one that raised it. Any other asyncio frame keeps its origin.
+    """
+    frames = []
+    tb = ex.__traceback__
+    while tb is not None:
+        frames.append(tb.tb_frame)
+        tb = tb.tb_next
+    while (
+        len(frames) > 1
+        and (
+            str(frames[-1].f_globals.get("__name__", "")),
+            frames[-1].f_code.co_qualname,
+        )
+        in _FUTURE_PROPAGATION
+    ):
+        frames.pop()
+    return str(frames[-1].f_globals.get("__name__", "")) if frames else None
 
 
 def named_check(test: SuiteTest, check: GapCheck, passed: bool, message: str) -> None:
@@ -277,8 +311,8 @@ async def _empty_stream(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> Non
 
 async def _no_retry(
     test: SuiteTest, monkeypatch: pytest.MonkeyPatch, stop_reason: str
-) -> None:
-    """Rows 7 and 8: an output with `stop_reason`, no exception, no retry."""
+) -> ModelOutput:
+    """Rows 7, 8 and 11: an output with `stop_reason`, no exception, no retry."""
     with recorded_retries(monkeypatch) as retries:
         outputs, player = await generate(
             test.adapter, test.mode, [Delivery(test.fixture)], gap=test.gap
@@ -286,6 +320,7 @@ async def _no_retry(
     assert outputs[0].stop_reason == stop_reason
     assert retries == []
     assert player.requests == 1
+    return outputs[0]
 
 
 async def _bad_request(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -306,6 +341,17 @@ async def _content_filter(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> N
 
 async def _model_length(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
     await _no_retry(test, monkeypatch, "model_length")
+
+
+async def _schema_enforcement_failed(
+    test: SuiteTest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = await _no_retry(test, monkeypatch, "unknown")
+    details = output.choices[0].stop_details
+    assert details is not None
+    assert details.type == "schema_enforcement_failed"
+    assert output.error is not None
+    assert output.error == details.explanation
 
 
 async def _max_tokens(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -400,4 +446,5 @@ _RUNNERS = {
     "model_length": _model_length,
     "max_tokens": _max_tokens,
     "concurrent": _concurrent,
+    "schema_enforcement_failed": _schema_enforcement_failed,
 }

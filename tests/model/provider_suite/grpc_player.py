@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import struct
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from types import TracebackType
 from typing import Any
 
@@ -38,6 +38,15 @@ EXECUTE_BATCH_ERROR: type[Exception] = importlib.import_module(
 
 CUT_CLOSE_TIMEOUT = 5.0
 """Seconds the relay waits for the provider to close its end after a cut."""
+
+_RPC_COROUTINE = "_schedule_rpc_coro"
+"""The coroutine gRPC runs each server call in.
+
+Its task ends once the call's last operation has completed in the event
+loop. gRPC delivers each completion to the loop the operation started in, so
+one still pending when the test's loop closes fails the next test that uses
+gRPC with "Event loop is closed".
+"""
 
 _DATA_FRAME = 0x0
 _FRAME_HEADER = 9
@@ -180,6 +189,11 @@ class GrpcPlayer:
         before the close. A relay cancelled before it started, or while it
         was still connecting upstream, never closed its client, so every
         accepted client is closed here.
+
+        The server's stop returns once its connections are gone, which can be
+        before gRPC has finished a call on one of them, so the player then
+        waits for gRPC's call tasks. The player's server is the only gRPC
+        server in the event loop.
         """
         assert self._relay_server is not None and self._server is not None
         self._relay_server.close()
@@ -195,6 +209,7 @@ class GrpcPlayer:
         self._connections.clear()
         await self._relay_server.wait_closed()
         await self._server.stop(None)
+        await asyncio.gather(*_rpc_tasks(), return_exceptions=True)
 
     def check(self) -> None:
         """Fail with every problem the player recorded."""
@@ -328,12 +343,12 @@ class GrpcPlayer:
         headers = tuple(fixture.response.headers.items())
         trailers = tuple(payload.trailers.items())
         if delivery.fault == "empty":
-            await context.send_initial_metadata(headers)
+            await _send(context.send_initial_metadata(headers))
             return None
         if not messages and payload.code != grpc.StatusCode.OK:
             # an error before any message is a trailers-only response
             await context.abort(payload.code, payload.details, trailers)
-        await context.send_initial_metadata(headers)
+        await _send(context.send_initial_metadata(headers))
         if write is not None:
             for message in messages:
                 await write(message)
@@ -371,7 +386,7 @@ class _Handler(grpc.GenericRpcHandler):
 
             async def stream(request: bytes, context: grpc.aio.ServicerContext) -> Any:
                 async def write(message: bytes) -> None:
-                    await context.write(message)
+                    await _send(context.write(message))
 
                 await _serving(player, method, context, write)
 
@@ -383,6 +398,37 @@ class _Handler(grpc.GenericRpcHandler):
             return response
 
         return grpc.unary_unary_rpc_method_handler(unary)
+
+
+def _rpc_tasks() -> set[asyncio.Task[Any]]:
+    """The tasks gRPC runs the server calls in, in the running event loop."""
+    return {
+        task
+        for task in asyncio.all_tasks()
+        if getattr(task.get_coro(), "__qualname__", None) == _RPC_COROUTINE
+    }
+
+
+async def _send(send: Coroutine[Any, Any, None]) -> None:
+    """Run a send on a call to its end, even if gRPC cancels the handler meanwhile.
+
+    gRPC cancels the handler when the client goes away before the status is
+    sent. A send the handler stopped waiting for still completes, later, in
+    the event loop it started in, which the test may have closed by then.
+    Once the handler is cancelled, the send failing on the gone call is
+    expected, and the cancellation is raised instead.
+    """
+    failures: list[Exception] = []
+
+    async def sending() -> None:
+        try:
+            await send
+        except Exception as ex:
+            failures.append(ex)
+
+    await _finish(sending())
+    if failures:
+        raise failures[0]
 
 
 class _SendAfterDrop(Exception):
@@ -412,6 +458,11 @@ async def _serving(
     write: Callable[[bytes], Awaitable[None]] | None,
 ) -> bytes | None:
     """Serve a call, recording any failure of the player's own."""
+    if not _rpc_tasks():
+        player.errors.append(
+            f"gRPC runs no {_RPC_COROUTINE} task for the call, so the player "
+            "cannot wait for the call to finish at exit"
+        )
     try:
         return await player.serve(method, context, write)
     except (asyncio.CancelledError, grpc.aio.AbortError):

@@ -5,6 +5,7 @@ from typing import Any
 
 from typing_extensions import override
 
+from inspect_ai._util.redact import redact_url
 from inspect_ai.tool._tool_def import ToolDef
 from inspect_ai.tool._tool_info import MCP_SERVER_TOOL_PREFIX, REDACTED, ToolInfo
 
@@ -146,6 +147,57 @@ def redact_responses_mcp_tools(request: dict[str, Any]) -> dict[str, Any]:
             for t in tools
         ]
     }
+
+
+def redact_interactions_mcp_tools(request: dict[str, Any]) -> dict[str, Any]:
+    """Google Interactions payload with `mcp_server` headers and URL credentials redacted.
+
+    Walks nested dicts, lists, and tuples (covering top-level `tools`, echoed
+    responses, and nested error payloads such as `error.details` or
+    `interaction.tools`) and redacts `webhook_config.uris` credentials. Returns
+    `request` itself when nothing needs redaction.
+    """
+    redacted = _redact_nested_interactions_payload(request)
+    return redacted if isinstance(redacted, dict) else request
+
+
+def _redact_nested_interactions_payload(value: Any) -> Any:
+    if isinstance(value, dict):
+        is_mcp = value.get("type") == "mcp_server"
+        changed = False
+        items: dict[Any, Any] = {}
+        for key, item in value.items():
+            if is_mcp and key == "headers" and isinstance(item, dict) and item:
+                new_item: Any = {k: REDACTED for k in item}
+            elif is_mcp and key == "url" and isinstance(item, str):
+                new_item = redact_url(item)
+            elif key == "webhook_config" and isinstance(item, dict):
+                new_item = _redact_webhook_config(item)
+            else:
+                new_item = _redact_nested_interactions_payload(item)
+            if new_item is not item and new_item != item:
+                changed = True
+            items[key] = new_item
+        return items if changed else value
+    if isinstance(value, (list, tuple)):
+        new_items = [_redact_nested_interactions_payload(item) for item in value]
+        if any(new is not old for new, old in zip(new_items, value)):
+            return tuple(new_items) if isinstance(value, tuple) else new_items
+        return value
+    return value
+
+
+def _redact_webhook_config(config: dict[str, Any]) -> dict[str, Any]:
+    uris = config.get("uris")
+    if not isinstance(uris, (list, tuple)):
+        return config
+    new_uris_list = [redact_url(u) if isinstance(u, str) else u for u in uris]
+    new_uris: list[Any] | tuple[Any, ...] = (
+        tuple(new_uris_list) if isinstance(uris, tuple) else new_uris_list
+    )
+    if new_uris == uris:
+        return config
+    return {**config, "uris": new_uris}
 
 
 def redact_grok_mcp_tools(request: dict[str, Any]) -> dict[str, Any]:

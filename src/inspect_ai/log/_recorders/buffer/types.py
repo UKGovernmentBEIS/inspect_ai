@@ -226,6 +226,25 @@ class SampleBuffer(abc.ABC):
         """
         ...
 
+    async def get_sample_data_async(
+        self,
+        id: str | int,
+        epoch: int,
+        after_event_id: int | None = None,
+        after_attachment_id: int | None = None,
+        after_message_pool_id: int | None = None,
+        after_call_pool_id: int | None = None,
+    ) -> SampleData | None:
+        """Get sample data after the given cursors, using async I/O when available."""
+        return self.get_sample_data(
+            id=id,
+            epoch=epoch,
+            after_event_id=after_event_id,
+            after_attachment_id=after_attachment_id,
+            after_message_pool_id=after_message_pool_id,
+            after_call_pool_id=after_call_pool_id,
+        )
+
     @abc.abstractmethod
     def get_sample_metadata(self, id: str | int, epoch: int) -> dict[str, Any] | None:
         """Get the full metadata persisted for a sample, if available."""

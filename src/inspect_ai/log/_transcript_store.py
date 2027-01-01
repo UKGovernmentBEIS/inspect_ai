@@ -3,11 +3,12 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from sqlite3 import Connection, connect
+from sqlite3 import Connection, IntegrityError, connect
 from threading import RLock
-from typing import TextIO
+from typing import Iterator, TextIO
 
 from pydantic import JsonValue
 from pydantic_core import to_jsonable_python
@@ -25,6 +26,7 @@ from inspect_ai.event._pool_index import (
     condense_model_event_with_indices,
 )
 from inspect_ai.log._condense import (
+    AttachmentKeyConflictError,
     WalkContext,
     attachment_refs_from_object,
     attachment_refs_from_value,
@@ -45,6 +47,20 @@ class TranscriptEventStoreCounts:
     call_pool: int
     attachments: int
     db_bytes: int
+
+
+_ATTACHMENT_KEY_CONFLICT = "attachment key is already stored with different content"
+
+
+@contextmanager
+def _attachment_key_conflicts() -> Iterator[None]:
+    """Raise `AttachmentKeyConflictError` for an insert the attachments trigger refuses."""
+    try:
+        yield
+    except IntegrityError as ex:
+        if _ATTACHMENT_KEY_CONFLICT in str(ex):
+            raise AttachmentKeyConflictError(str(ex)) from ex
+        raise
 
 
 class TranscriptEventStore:
@@ -240,10 +256,11 @@ class TranscriptEventStore:
         for ref in refs:
             content = attachment_lookup(ref)
             if content is not None:
-                self._conn.execute(
-                    "INSERT OR IGNORE INTO attachments(hash, content) VALUES (?, ?)",
-                    (ref, content),
-                )
+                with _attachment_key_conflicts():
+                    self._conn.execute(
+                        "INSERT OR IGNORE INTO attachments(hash, content) VALUES (?, ?)",
+                        (ref, content),
+                    )
             elif not self._has_attachment(ref):
                 logger.warning(
                     "Transcript event references missing attachment: %s", ref
@@ -292,10 +309,11 @@ class TranscriptEventStore:
     def _insert_attachments(self, attachments: Mapping[str, str]) -> None:
         if not attachments:
             return
-        self._conn.executemany(
-            "INSERT OR IGNORE INTO attachments(hash, content) VALUES (?, ?)",
-            attachments.items(),
-        )
+        with _attachment_key_conflicts():
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO attachments(hash, content) VALUES (?, ?)",
+                attachments.items(),
+            )
 
     def merge_attachment_refs(
         self, refs: Iterable[str], attachment_lookup: Callable[[str], str | None]
@@ -541,7 +559,7 @@ class TranscriptEventStore:
     @staticmethod
     def _init_schema(conn: Connection) -> None:
         conn.executescript(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS metadata (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -569,6 +587,16 @@ class TranscriptEventStore:
                 hash TEXT PRIMARY KEY,
                 content TEXT NOT NULL
             );
+
+            CREATE TRIGGER IF NOT EXISTS attachments_key_conflict
+            BEFORE INSERT ON attachments
+            WHEN EXISTS (
+                SELECT 1 FROM attachments
+                WHERE hash = NEW.hash AND content != NEW.content
+            )
+            BEGIN
+                SELECT RAISE(ABORT, '{_ATTACHMENT_KEY_CONFLICT}');
+            END;
             """
         )
         conn.commit()

@@ -303,3 +303,37 @@ class TestListEvalLogsAsyncIntegration:
         assert len(logs) == 1
         assert logs[0].task == "local_task"
         assert logs[0].task_id == "local_id"
+
+    def test_list_eval_logs_respects_inspect_log_dir_after_import(
+        self, tmp_path, monkeypatch
+    ):
+        from inspect_ai.log import list_eval_logs
+
+        header = _make_full_header(task="env_task", task_id="env_id")
+        log_dir = tmp_path / "logs"
+        log_dir.mkdir()
+        _make_eval_zip(str(log_dir / "no_timestamp.eval"), header)
+        monkeypatch.setenv("INSPECT_LOG_DIR", str(log_dir))
+
+        logs = list_eval_logs()
+
+        assert len(logs) == 1
+        assert logs[0].task == "env_task"
+        assert logs[0].task_id == "env_id"
+
+    async def test_list_eval_logs_async_respects_inspect_log_dir_after_import(
+        self, tmp_path, monkeypatch
+    ):
+        from inspect_ai.log import list_eval_logs_async
+
+        header = _make_full_header(task="env_task_async", task_id="env_id_async")
+        log_dir = tmp_path / "logs"
+        log_dir.mkdir()
+        _make_eval_zip(str(log_dir / "no_timestamp.eval"), header)
+        monkeypatch.setenv("INSPECT_LOG_DIR", str(log_dir))
+
+        logs = await list_eval_logs_async()
+
+        assert len(logs) == 1
+        assert logs[0].task == "env_task_async"
+        assert logs[0].task_id == "env_id_async"

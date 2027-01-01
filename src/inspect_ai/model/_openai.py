@@ -5,7 +5,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Collection, Iterator, 
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Literal, NamedTuple, TypeAlias, cast
 
 if TYPE_CHECKING:
@@ -58,9 +58,11 @@ from inspect_ai._util.constants import BASE_64_DATA_REMOVED, NO_CONTENT
 from inspect_ai._util.content import (
     Content,
     ContentAudio,
+    ContentDocument,
     ContentImage,
     ContentReasoning,
     ContentText,
+    ContentVideo,
 )
 from inspect_ai._util.http import (
     is_retryable_http_status,
@@ -108,6 +110,7 @@ from ._model_output import (
     StopReason,
     as_stop_reason,
     collect_stop_details,
+    truncated_stop_reason,
 )
 from ._openai_models import is_gpt_5_model, is_o_series_model, openai_gpt_version
 from ._stream import (
@@ -140,11 +143,16 @@ def supports_explicit_prompt_cache(model_name: str) -> bool:
     return version is not None and version >= (5, 6)
 
 
-# Roles this provider actually emits `prompt_cache_breakpoint` for (user,
-# system/developer). Keep in sync with `_openai_system_content` and
-# `_openai_responses_content_param` — `resolve_explicit_prompt_cache` uses
-# this to detect a mark in an unsupported position.
+# Roles this provider emits `prompt_cache_breakpoint` for in Chat Completions
+# (user, system/developer). Keep in sync with `_openai_system_content` and
+# `openai_chat_completion_part`; `resolve_explicit_prompt_cache` uses this to
+# detect a mark in an unsupported position.
 _CACHE_BREAKPOINT_SUPPORTED_ROLES = {"user", "system"}
+# Responses API also emits `prompt_cache_breakpoint` on tool-result text parts
+# (`_openai_responses_function_call_output`, `_openai_responses_custom_tool_call_output`);
+# tool errors and native-replay bypasses are excluded separately in
+# `resolve_explicit_prompt_cache` and `has_bypassed_cache_breakpoint`.
+_RESPONSES_CACHE_BREAKPOINT_SUPPORTED_ROLES = {"user", "system", "tool"}
 
 
 def _cache_breakpoint(block: ContentText) -> bool:
@@ -188,15 +196,19 @@ def resolve_explicit_prompt_cache(
     messages: list[ChatMessage],
     model_name: str,
     cache_prompt: Literal["auto"] | bool | None,
+    *,
+    responses_api: bool = False,
 ) -> bool:
     """Whether `messages` should switch this request to OpenAI's explicit prompt-cache mode.
 
     True only when every `ContentText.cache_breakpoint` mark in `messages` is
-    in a supported position (non-empty user/system text blocks), the model
-    is gpt-5.6+, and `cache_prompt` hasn't disabled caching. Any mark in an
-    unsupported position (assistant, tool content, empty text block) forces
-    the whole request back to normal implicit caching, rather than honoring
-    some marks and silently dropping others.
+    in a supported position (non-empty user/system text blocks, plus non-error
+    tool result text blocks when `responses_api` is True), the model is
+    gpt-5.6+, and `cache_prompt` hasn't disabled caching. Any mark in an
+    unsupported position (assistant, tool content on Chat Completions, errored
+    tool result, empty text block) forces the whole request back to normal
+    implicit caching, rather than honoring some marks and silently dropping
+    others.
 
     No cap is applied on the number of marks: OpenAI documents a per-request
     write budget but not a hard limit on `prompt_cache_breakpoint` count.
@@ -208,8 +220,22 @@ def resolve_explicit_prompt_cache(
     total_marks = count_cache_breakpoints(messages)
     if total_marks == 0:
         return False
+    supported_roles = (
+        _RESPONSES_CACHE_BREAKPOINT_SUPPORTED_ROLES
+        if responses_api
+        else _CACHE_BREAKPOINT_SUPPORTED_ROLES
+    )
+    representable_messages = (
+        [
+            m
+            for m in messages
+            if not (isinstance(m, ChatMessageTool) and m.error is not None)
+        ]
+        if responses_api
+        else messages
+    )
     representable_marks = count_cache_breakpoints(
-        messages, roles=_CACHE_BREAKPOINT_SUPPORTED_ROLES, require_text=True
+        representable_messages, roles=supported_roles, require_text=True
     )
     return representable_marks == total_marks
 
@@ -423,6 +449,9 @@ async def openai_chat_message(
     reasoning_handler: Callable[[ContentReasoning], dict[str, JsonValue] | str]
     | None = None,
     cache_breakpoints: bool = False,
+    *,
+    video_handler: Callable[[ContentVideo], ChatCompletionContentPartParam]
+    | None = None,
 ) -> ChatCompletionMessageParam:
     if message.role == "system":
         match system_role:
@@ -448,7 +477,9 @@ async def openai_chat_message(
                 message.content
                 if isinstance(message.content, str)
                 else [
-                    await openai_chat_completion_part(content, cache_breakpoints)
+                    video_handler(content)
+                    if isinstance(content, ContentVideo) and video_handler is not None
+                    else await openai_chat_completion_part(content, cache_breakpoints)
                     for content in message.content
                 ]
             ),
@@ -649,7 +680,7 @@ def openai_chat_choices(choices: list[ChatCompletionChoice]) -> list[Choice]:
         )
         oai_choices.append(
             Choice(
-                finish_reason=openai_finish_reason(choice.stop_reason),
+                finish_reason=openai_finish_reason(truncated_stop_reason(choice)),
                 index=index,
                 message=message,
                 logprobs=ChoiceLogprobs(**choice.logprobs.model_dump())
@@ -1016,9 +1047,33 @@ def content_from_openai(
         ]
     elif content["type"] == "refusal":
         return [ContentText(text=content["refusal"], refusal=True)]
+    elif content["type"] == "file":
+        return [_content_document_from_openai_file(content["file"])]
     else:
         content_type = content["type"]
         raise ValueError(f"Unexpected content type '{content_type}' in message.")
+
+
+def _content_document_from_openai_file(file: FileFile) -> ContentDocument:
+    """Read a Chat Completions `file` content part as a `ContentDocument`.
+
+    Only inline `file_data` can be read. A `file_id` refers to a file uploaded
+    to the provider's Files API, which Inspect has no way to resolve, so it is
+    rejected with an error that says so.
+    """
+    file_data = file.get("file_data")
+    if not file_data:
+        if file.get("file_id"):
+            raise ValueError(
+                "A 'file' content part that references an uploaded file "
+                f"(file_id={file['file_id']!r}) is not supported; send the "
+                "file inline as 'file_data' (a base64 'data:' URI) instead."
+            )
+        raise ValueError("A 'file' content part must include 'file_data'.")
+    filename = file.get("filename")
+    if filename:
+        return ContentDocument(document=file_data, filename=filename)
+    return ContentDocument(document=file_data)
 
 
 CompletionsReasoningSource: TypeAlias = Literal[
@@ -1073,11 +1128,15 @@ def chat_message_assistant_from_openai(
         if reasoning is None:
             reasoning = content_reasoning_from_openai_reasoning(reasoning_content)
 
+        # an empty remainder means the reply was only a <think> block: keep
+        # it empty unless there is a refusal string to show instead
+        if remaining_content is None or (not remaining_content and refusal):
+            text = msg_content
+        else:
+            text = remaining_content
         content: str | list[Content] = [
             reasoning,
-            ContentText(
-                text=remaining_content or msg_content, refusal=True if refusal else None
-            ),
+            ContentText(text=text, refusal=True if refusal else None),
         ]
 
     elif refusal is not None:
@@ -1191,32 +1250,47 @@ class ChatCompletionStreamReceipt:
     """Whether any chunk carried output (see `_chunk_has_output()`)."""
 
     usage: CompletionUsage | None = None
-    """The last usage a chunk carried."""
+    """The last non-zero usage a chunk carried, or the last usage if no non-zero usage was reported yet."""
 
     model: str | None = None
     """The last model a chunk named: the model that served the request."""
 
-    def record(self, chunk: ChatCompletionChunk) -> None:
-        """Record a chunk's output, usage and model.
+    _zero_usage_after_usage: bool = field(default=False, init=False, repr=False)
+    _zero_usage_model: str | None = field(default=None, init=False, repr=False)
 
-        Raises:
-            ValueError: If the chunk reports zero usage after an earlier chunk
-                reported usage (an unsupported sequence).
-        """
+    def record(self, chunk: ChatCompletionChunk) -> None:
+        """Record a chunk's output, usage and model."""
         if chunk.model:
             self.model = chunk.model
         if chunk.usage is not None:
-            if usage_reported(model_usage_from_openai(self.usage)) and not (
-                usage_reported(model_usage_from_openai(chunk.usage))
-            ):
-                raise ValueError(
-                    f"A Chat Completions stream from '{chunk.model}' reported "
-                    "usage and then reported zero usage. Inspect does not "
-                    "support streams whose usage goes back to zero."
-                )
-            self.usage = chunk.usage
+            if usage_reported(model_usage_from_openai(chunk.usage)):
+                self.usage = chunk.usage
+                self._zero_usage_after_usage = False
+                self._zero_usage_model = None
+            elif usage_reported(model_usage_from_openai(self.usage)):
+                # Some providers (e.g. Cloudflare) emit an intermediate 0-usage
+                # chunk before a final chunk with the real totals; keep the
+                # prior non-zero usage and validate at stream end instead.
+                self._zero_usage_after_usage = True
+                self._zero_usage_model = chunk.model or self.model
+            else:
+                self.usage = chunk.usage
         if not self.output and _chunk_has_output(chunk):
             self.output = True
+
+    def validate(self) -> None:
+        """Raise if the stream ended with zero usage after reporting usage.
+
+        Raises:
+            ValueError: If a chunk reported zero usage after an earlier chunk
+                reported usage and no subsequent chunk reported non-zero usage.
+        """
+        if self._zero_usage_after_usage:
+            raise ValueError(
+                f"A Chat Completions stream from '{self._zero_usage_model}' reported "
+                "usage and then reported zero usage. Inspect does not "
+                "support streams whose usage goes back to zero."
+            )
 
     def settle(self, output: ModelOutput | Exception) -> None:
         """Settle an output converted from an error that ended this request (see `settle_converted_error()`).
@@ -1352,6 +1426,7 @@ async def openai_chat_completion_stream_final(
         raise NoStreamDataError(
             "Streaming response ended without delivering any chunks."
         )
+    receipt.validate()
     completion: ChatCompletion
     try:
         completion = state.get_final_completion()
@@ -1853,7 +1928,7 @@ def openai_media_filter(key: JsonValue | None, value: JsonValue) -> JsonValue:
         for v in value:
             if isinstance(v, dict) and "image_url" in v:
                 v.update(image_url=BASE_64_DATA_REMOVED)
-    if key == "image_url" and isinstance(value, dict) and "url" in value:
+    if key in ("image_url", "video_url") and isinstance(value, dict) and "url" in value:
         url = str(value.get("url"))
         if url.startswith("data:"):
             value = copy(value)

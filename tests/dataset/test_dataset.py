@@ -1,8 +1,11 @@
 import csv as csv_module
+import functools
+import http.server
 import inspect
 import json as json_module
 import os
 import random
+import threading
 from pathlib import Path
 from typing import Any, Callable, Type, TypeVar
 from unittest.mock import Mock
@@ -24,6 +27,7 @@ from inspect_ai.dataset import (
     file_dataset,
     json_dataset,
 )
+from inspect_ai.dataset._sources.util import default_dataset_name
 from inspect_ai.dataset._util import read_choices
 from inspect_ai.model._chat_message import ChatMessageUser
 from inspect_ai.util import (
@@ -159,6 +163,13 @@ limit_dataset_params = [
 ]
 
 
+def test_csv_dataset_name_is_not_last_column(tmp_path: Path) -> None:
+    path = tmp_path / "arithmetic.csv"
+    path.write_text("input,target,category\n1+1?,2,easy\n2+2?,4,easy\n")
+    assert csv_dataset(str(path), name="x").name == "x"
+    assert csv_dataset(str(path)).name == "arithmetic"
+
+
 @pytest.mark.parametrize(
     ("suffix", "reader", "file_argument"),
     [
@@ -182,6 +193,136 @@ def test_file_dataset_url_query_uses_path_extension(
 
     assert file_dataset(url) is expected
     assert mock_reader.call_args.kwargs[file_argument] == url
+
+
+@pytest.mark.parametrize(
+    ("file", "reader", "file_argument"),
+    [
+        (r"C:\Users\alice\run#1\data.csv", "csv_dataset", "csv_file"),
+        ("s3://my-bucket/run#1/data.json", "json_dataset", "json_file"),
+        ("s3://my-bucket/run?v=1/data.jsonl", "json_dataset", "json_file"),
+        ("/tmp/dir?x/data.tsv", "csv_dataset", "csv_file"),
+    ],
+)
+def test_file_dataset_hash_or_question_in_earlier_segment(
+    file: str,
+    reader: str,
+    file_argument: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = object()
+    mock_reader = Mock(return_value=expected)
+    monkeypatch.setattr(f"inspect_ai.dataset._sources.file.{reader}", mock_reader)
+
+    assert file_dataset(file) is expected
+    assert mock_reader.call_args.kwargs[file_argument] == file
+
+
+@pytest.mark.parametrize(
+    ("address", "contents"),
+    [
+        (
+            "http://example.test/data.json?download=copy.csv",
+            '[{"input":"hello","target":"world"}]',
+        ),
+        (
+            "https://example.test/data.json#copy.tsv",
+            '[{"input":"hello","target":"world"}]',
+        ),
+        (
+            "https://example.test/data.tsv?next=/copy.csv",
+            "input\ttarget\nhello\tworld\n",
+        ),
+        ("https://example.test/data.csv#copy.tab", "input,target\nhello,world\n"),
+    ],
+)
+def test_file_dataset_conflicting_url_suffix(
+    address: str, contents: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "records"
+    source.write_text(contents, encoding="utf-8")
+
+    def open_local(url: str, *args: Any, **kwargs: Any) -> Any:
+        assert url == address
+        return file(str(source), *args, **kwargs)
+
+    monkeypatch.setattr("inspect_ai.dataset._sources.json.file", open_local)
+    monkeypatch.setattr("inspect_ai.dataset._sources.csv.file", open_local)
+    dataset = file_dataset(address)
+    assert len(dataset) == 1
+    assert dataset[0].input == "hello"
+    assert dataset[0].target == "world"
+
+
+def test_file_dataset_rejects_unknown_url_path_before_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opener = Mock(side_effect=AssertionError("unexpected open"))
+    monkeypatch.setattr("inspect_ai.dataset._sources.csv.file", opener)
+    monkeypatch.setattr("inspect_ai.dataset._sources.json.file", opener)
+    with pytest.raises(
+        ValueError, match=r"No dataset reader for file with extension \.txt"
+    ):
+        file_dataset("https://example.test/data.txt?download=copy.csv")
+
+
+@pytest.mark.parametrize(
+    ("address", "contents"),
+    [
+        (
+            "s3://my-bucket/data.csv?versionId=abc123",
+            "input,target\nhello,world\n",
+        ),
+        (
+            "s3://my-bucket/data.csv?versionId=copy.json",
+            "input,target\nhello,world\n",
+        ),
+        (
+            "s3://my-bucket/run#1/data.tsv?versionId=abc123",
+            "input\ttarget\nhello\tworld\n",
+        ),
+    ],
+)
+def test_file_dataset_s3_version_selector(
+    address: str, contents: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "records"
+    source.write_text(contents, encoding="utf-8")
+
+    def open_local(url: str, *args: Any, **kwargs: Any) -> Any:
+        assert url == address
+        return file(str(source), *args, **kwargs)
+
+    monkeypatch.setattr("inspect_ai.dataset._sources.json.file", open_local)
+    monkeypatch.setattr("inspect_ai.dataset._sources.csv.file", open_local)
+    dataset = file_dataset(address)
+    assert len(dataset) == 1
+    assert dataset[0].input == "hello"
+    assert dataset[0].target == "world"
+
+
+def test_file_dataset_rejects_unknown_s3_key_before_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opener = Mock(side_effect=AssertionError("unexpected open"))
+    monkeypatch.setattr("inspect_ai.dataset._sources.csv.file", opener)
+    monkeypatch.setattr("inspect_ai.dataset._sources.json.file", opener)
+    with pytest.raises(
+        ValueError, match=r"No dataset reader for file with extension \.txt"
+    ):
+        file_dataset("s3://my-bucket/data.txt?versionId=copy.csv")
+
+
+def test_file_dataset_reads_csv_under_hash_directory(tmp_path: Path) -> None:
+    hash_dir = tmp_path / "dir#1"
+    hash_dir.mkdir()
+    csv_file = hash_dir / "data.csv"
+    csv_file.write_text("input,target\nhello,world\n", encoding="utf-8")
+
+    dataset = file_dataset(str(csv_file))
+
+    assert len(dataset) == 1
+    assert dataset[0].input == "hello"
 
 
 @pytest.mark.parametrize(
@@ -659,10 +800,47 @@ def test_dataset_empty_string_files_not_resolved(tmp_path: Path) -> None:
         )
         + "\n"
     )
-    sample = json_dataset(dataset_file.as_posix())[0]
+    sample = json_dataset(
+        dataset_file.as_posix(),
+        FieldSpec(sandbox="sandbox", files="files", setup="setup"),
+    )[0]
     assert sample.files == {"submission/report.md": ""}
     assert sample.setup == ""
     assert sample.sandbox is not None and sample.sandbox.config == ""
+
+
+@pytest.mark.parametrize("suffix", [".json", ".jsonl"])
+@pytest.mark.parametrize("role", ["system", "user", "assistant", "tool"])
+def test_json_dataset_message_metadata(tmp_path: Path, suffix: str, role: str) -> None:
+    nested = {"labels": {"difficulty": "hard"}}
+    record = {
+        "input": [
+            {"role": role, "content": "a", "metadata": nested},
+            {"role": role, "content": "b", "metadata": {}},
+            {"role": role, "content": "c", "metadata": None},
+            {"role": role, "content": "d"},
+        ],
+        "metadata": {"split": "test"},
+    }
+    path = tmp_path / f"messages{suffix}"
+    path.write_text(json_module.dumps([record] if suffix == ".json" else record))
+
+    sample = json_dataset(str(path))[0]
+    assert isinstance(sample.input, list)
+    assert [message.metadata for message in sample.input] == [nested, {}, None, None]
+    assert sample.metadata == {"split": "test"}
+
+
+@pytest.mark.parametrize("metadata", ["invalid", []])
+def test_json_dataset_invalid_message_metadata(
+    tmp_path: Path, metadata: object
+) -> None:
+    message = {"role": "user", "content": "question", "metadata": metadata}
+    path = tmp_path / "messages.jsonl"
+    path.write_text(json_module.dumps({"input": [message]}))
+
+    with pytest.raises(ValidationError, match="metadata"):
+        json_dataset(str(path))
 
 
 def test_dataset_auto_id() -> None:
@@ -700,7 +878,9 @@ def test_dataset_nan_target_treated_as_missing() -> None:
 def test_dataset_nan_fields_treated_as_missing() -> None:
     from inspect_ai.dataset._util import record_to_sample_fn
 
-    rec2sample = record_to_sample_fn(FieldSpec())
+    rec2sample = record_to_sample_fn(
+        FieldSpec(sandbox="sandbox", files="files", setup="setup")
+    )
 
     # NaN input should raise ValueError("No input in dataset")
     with pytest.raises(ValueError, match="No input in dataset"):
@@ -1379,7 +1559,9 @@ def test_csv_well_formed_blank_row_is_still_skipped(tmp_path: Path) -> None:
     assert [sample.input for sample in dataset] == ["2+2", "3+3"]
 
 
-sample_field_spec = FieldSpec(input="input", target="label", metadata=["extra"])
+sample_field_spec = FieldSpec(
+    input="input", target="label", metadata=["extra"], sandbox="sandbox"
+)
 
 
 def data_to_sample(data: dict) -> Sample:
@@ -1746,3 +1928,44 @@ def test_csv_dataset_rejects_duplicate_column_names(tmp_path: Path) -> None:
     assert len(ds) == 1
     assert ds[0].input == "Question"
     assert ds[0].target == "correct"
+
+
+@pytest.mark.parametrize(
+    ("file", "name"),
+    [
+        ("data/d.jsonl", "d"),
+        ("https://h.example/data/d.jsonl", "d"),
+        # an HTTP URL's query and fragment are not part of its filename
+        ("https://h.example/data/d.jsonl?token=a.b.c&v=1.0", "d"),
+        ("HTTPS://h.example/data/d.csv#key=a.b", "d"),
+        # with no filename, the host names it
+        ("http://localhost:8123", "localhost:8123"),
+        ("https://api.example.com/", "api.example.com"),
+        ("http://user:pass@localhost:8123/?token=a.b", "localhost:8123"),
+        # elsewhere `?` and `#` are ordinary characters
+        ("s3://bucket/data/d#1?.jsonl", "d#1?"),
+        ("/data/d#1?.csv", "d#1?"),
+    ],
+)
+def test_default_dataset_name(file: str, name: str) -> None:
+    assert default_dataset_name(file) == name
+
+
+class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+
+def test_json_dataset_name_from_an_http_url_omits_its_query(tmp_path: Path) -> None:
+    (tmp_path / "d.jsonl").write_text('{"input": "hi", "target": "there"}\n')
+    handler = functools.partial(_QuietHandler, directory=str(tmp_path))
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            dataset = json_dataset(
+                f"http://127.0.0.1:{server.server_port}/d.jsonl?token=a.b.c&v=1.0"
+            )
+        finally:
+            server.shutdown()
+    assert dataset.name == "d"
+    assert len(dataset) == 1

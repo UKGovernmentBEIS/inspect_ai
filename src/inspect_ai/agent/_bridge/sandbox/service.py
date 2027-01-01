@@ -75,7 +75,8 @@ def _forward_provider_errors(
     So are the errors a call through a sentinel sidecar raises to fail its
     sample (`SAMPLE_FAILURES`): a sample the sidecar refused, a call it couldn't
     judge, including one of a sample it lost, which a sample retry registers
-    again, and a registration that failed. So is an `UnmeteredCallError`, a
+    again, a registration that failed, and a call Inspect can't finish, as
+    one paused for a person at a later request. So is an `UnmeteredCallError`, a
     call to a model with no cost data refused under a cost limit. Their types
     are kept, so the sample runner retries or refuses the sample as it does a
     native agent's.

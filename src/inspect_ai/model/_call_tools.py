@@ -89,7 +89,7 @@ from inspect_ai.tool._tool_def import ToolDef, tool_def_fields, tool_defs
 from inspect_ai.tool._tool_info import parse_docstring
 from inspect_ai.tool._tool_params import ToolParams
 from inspect_ai.util import OutputLimitExceededError
-from inspect_ai.util._json import dataclass_fields
+from inspect_ai.util._json import dataclass_fields, without_extra_fields
 from inspect_ai.util._limit import (
     LimitExceededError,
     apply_limits,
@@ -1379,8 +1379,10 @@ async def agent_handoff(
 
     # if our ChatMessageTool boundary was removed (e.g. due to using the `remove_tools`
     # or `content_only` filter) then add a ChatMessageUser boundary.
-    if not is_transferred_to_tool_response(agent_conversation[-1]):
-        agent_conversation.append(ChatMessageUser(content=tool_result))
+    if not agent_conversation or not is_transferred_to_tool_response(
+        agent_conversation[-1]
+    ):
+        agent_conversation = [*agent_conversation, ChatMessageUser(content=tool_result)]
 
     def is_agent_conversation_boundary(message: ChatMessage) -> bool:
         if is_transferred_to_tool_response(message):
@@ -2339,7 +2341,7 @@ def tool_call_view(call: ToolCall, tdefs: list[ToolDef]) -> ToolCallContent | No
 def validate_tool_input(input: dict[str, Any], parameters: ToolParams) -> str | None:
     from jsonschema import Draft7Validator
 
-    schema = parameters.model_dump(exclude_none=True)
+    schema = without_extra_fields(parameters).model_dump(exclude_none=True)
     validator = Draft7Validator(schema)
     errors = list(validator.iter_errors(input))
     if errors:

@@ -25,12 +25,17 @@ import httpx2
 import pytest
 from markdown_it import MarkdownIt
 from tenacity import wait_none
+from test_helpers.service_dispatch import (
+    dispatching_service,
+    serve_beside_failure_monitor,
+)
 from test_helpers.stand_in_sidecar import (
-    _MODEL_ROUTES,
     ENDPOINT,
+    GEMINI_STREAM,
     UNAUTHORIZED,
     StandInSidecar,
     Turn,
+    model_route,
 )
 from test_helpers.utils import skip_if_trio
 
@@ -59,6 +64,12 @@ from inspect_ai._sentinel._sidecar._review import (
 )
 from inspect_ai._sentinel._sidecar._task import SampleFacts, task_sidecars
 from inspect_ai._util.working import sample_wait
+from inspect_ai.agent import AgentState
+from inspect_ai.agent._bridge.sandbox.service import (
+    _forward_provider_errors,
+    generate_anthropic,
+)
+from inspect_ai.agent._bridge.sandbox.types import SandboxAgentBridge
 from inspect_ai.approval import Approval
 from inspect_ai.approval._approval import ApprovalDecision
 from inspect_ai.approval._human import acp as acp_module
@@ -122,6 +133,8 @@ class _Paused:
     `model_input` the question is about the request.
     """
     route: str
+    body: bytes = b""
+    """The body of the request that was paused. A try of the call has it."""
     state: str = "awaiting_review"
     turn: Turn | None = None
     """The provider's reply, once the provider was called."""
@@ -163,6 +176,14 @@ class ReviewingSidecar(StandInSidecar):
 
     Calls after the list runs out aren't paused.
     """
+    paused_at_request: int = 1
+    """Which request of a new model call is paused, counting from one.
+
+    A provider can send more than one request in a model call, as Gemini's
+    continuation of a reply that stopped short is the call's second. The
+    requests before it are answered as the provider answers them.
+    """
+    _requests_seen: dict[str, int] = field(default_factory=dict)
     paused: dict[str, _Paused] = field(default_factory=dict)
     cancelled: list[str] = field(default_factory=list)
     judged_reply_statuses: list[int] = field(default_factory=list)
@@ -352,14 +373,21 @@ class ReviewingSidecar(StandInSidecar):
         if path == JUDGED_REPLY_PATH:
             self.requests.append(request)
             return self._held(request, self._judged_reply(request))
-        if path in _MODEL_ROUTES and context is not None:
+        if model_route(path) is not None and context is not None:
             irid = request.headers.get("x-irid")
+            if irid not in self.paused and self.pauses and irid is not None:
+                # a request of a new call before the one to pause is answered
+                # as the provider answers it
+                self._requests_seen[irid] = self._requests_seen.get(irid, 0) + 1
+                if self._requests_seen[irid] < self.paused_at_request:
+                    return super()._handle(request)
             if irid in self.paused or self.pauses:
                 self.requests.append(request)
                 unread = self._unread(context, irid)
                 if unread is not None:
                     self.refused.append(unread)
                     return _refusal(unread)
+                self._took(context)
                 assert irid is not None
                 return self._held(request, self._paused_call(request, irid))
         if path == ENDPOINT:
@@ -403,7 +431,9 @@ class ReviewingSidecar(StandInSidecar):
         asked = json.loads(request.content)
         paused = self.paused.get(irid)
         if paused is None:
-            paused = self.paused[irid] = _Paused(self.pauses.pop(0), request.url.path)
+            paused = self.paused[irid] = _Paused(
+                self.pauses.pop(0), request.url.path, request.content
+            )
             paused.tries = 1
             if paused.stage in _AT_THE_REPLY:
                 # the provider replied, and the stand-in holds the reply
@@ -424,6 +454,13 @@ class ReviewingSidecar(StandInSidecar):
                     paused.state = "decided"
                     paused.judgment = {"outcome": "proceed", "steps": []}
             return self._pending(request)
+        if request.content != paused.body:
+            # as the sidecar refuses a different request under a paused
+            # call's `x-irid`, unjudged
+            return _refusal(
+                "A different request with this x-irid is, or was, paused for a "
+                "person's review."
+            )
         paused.tries += 1
         if paused.state != "awaiting_resend":
             # Only a call at `awaiting_resend` is passed on to the provider.
@@ -455,7 +492,7 @@ class ReviewingSidecar(StandInSidecar):
             paused.turn = turn
             paused.state = "decided"
             paused.judgment = {"outcome": "proceed", "steps": []}
-        replied = _MODEL_ROUTES[paused.route](turn, bool(asked.get("stream")), asked)
+        replied = _replied(paused.route, turn, asked)
         if turn.status != 200 and self.failure_message is not None:
             replied = self._failed(turn.status, self.failure_message)
         if turn.status != 200 and not self.sdk_retries:
@@ -520,10 +557,8 @@ class ReviewingSidecar(StandInSidecar):
         ):
             # The provider's error. `x-sentinel-failed-try` names the failed
             # try, and `x-should-retry: false` stops the SDK retrying the fetch.
-            failed = _MODEL_ROUTES[paused.route](
-                Turn(status=paused.failure["reply"]["status"]),
-                bool(asked.get("stream")),
-                asked,
+            failed = _replied(
+                paused.route, Turn(status=paused.failure["reply"]["status"]), asked
             )
             if self.failure_message is not None:
                 failed = self._failed(
@@ -546,9 +581,7 @@ class ReviewingSidecar(StandInSidecar):
             or (paused.judgment or {}).get("outcome") != "proceed"
         ):
             return _refusal("no judged reply")
-        return _MODEL_ROUTES[paused.route](
-            paused.turn, bool(asked.get("stream")), asked
-        )
+        return _replied(paused.route, paused.turn, asked)
 
     def _unaccepted(self, method: str, params: dict[str, Any]) -> dict[str, Any] | None:
         if method != "answer_question":
@@ -875,6 +908,16 @@ def _held_turn(turn: Turn) -> ChatMessageAssistant:
     )
 
 
+def _replied(route: str, turn: Turn, asked: dict[str, Any]) -> httpx2.Response:
+    # the provider's answer on the model's path, streamed where the request or,
+    # for Gemini, its method asks
+    handler = model_route(route)
+    assert handler is not None
+    return handler(
+        turn, bool(asked.get("stream")) or route.endswith(GEMINI_STREAM), asked
+    )
+
+
 def _refusal(message: str) -> httpx2.Response:
     return httpx2.Response(400, json={"error": {"type": "error", "message": message}})
 
@@ -922,6 +965,16 @@ class Person:
 
 
 def _model(stand_in: StandInSidecar, provider: str = "anthropic") -> Model:
+    if provider == "google":
+        # google-genai takes no HTTP client as a model arg: `_through` makes
+        # the stand-in's the one its calls are sent with
+        return get_model(
+            "google/gemini-2.5-flash",
+            base_url="http://proxy.test",
+            api_key="test-key",
+            memoize=False,
+            streaming=False,
+        )
     name = {
         "anthropic": "anthropic/claude-haiku-4-5",
         "openai-api": "openai-api/together/meta-llama-3",
@@ -935,6 +988,35 @@ def _model(stand_in: StandInSidecar, provider: str = "anthropic") -> Model:
         memoize=False,
         http_client=stand_in.http_client(),
     )
+
+
+def _through(
+    stand_in: StandInSidecar, provider: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A Google model's calls, and its calls to the sidecar, go through the
+    # stand-in's client, and the model's key and API version come from its
+    # args alone. Nothing for the other providers, which take the client as an
+    # arg.
+    if provider != "google":
+        return
+    from inspect_ai._sentinel._sidecar import _http
+    from inspect_ai.model._providers import google
+
+    for name in [
+        "GOOGLE_API_KEY",
+        "GEMINI_API_KEY",
+        "VERTEX_API_KEY",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_GENAI_API_VERSION",
+        "GOOGLE_USE_ADC",
+    ]:
+        monkeypatch.delenv(name, raising=False)
+
+    def client(**kwargs: Any) -> httpx2.AsyncClient:
+        return stand_in.http_client()
+
+    monkeypatch.setattr(google, "default_async_client", client)
+    monkeypatch.setattr(_http, "default_async_client", client)
 
 
 def _run(
@@ -992,6 +1074,13 @@ def _called(stand_in: StandInSidecar, method: str) -> list[dict[str, Any]]:
 
 
 _OSLO = Turn(text="Checking.", calls=[("call_1", "weather", {"city": "Oslo"})])
+
+# the path of a model call, by provider
+_ROUTES = {
+    "anthropic": "/v1/messages",
+    "openai-api": "/v1/chat/completions",
+    "google": "/v1beta/models/gemini-2.5-flash:generateContent",
+}
 
 
 # --- a call with no sidecar ---------------------------------------------------
@@ -1090,13 +1179,14 @@ def test_a_person_is_shown_the_conversation_as_inspect_holds_it(
     assert [(m.role, m.text) for m in history] == [("user", "What's the weather?")]
 
 
-@pytest.mark.parametrize("provider", ["anthropic", "openai-api"])
+@pytest.mark.parametrize("provider", ["anthropic", "openai-api", "google"])
 def test_the_judged_reply_of_an_approved_call_is_fetched_on_the_same_model_event(
     provider: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     person = Person("approve")
     person.install(monkeypatch)
     stand_in = ReviewingSidecar(pauses=["tool_call"], turns=[_OSLO, Turn()])
+    _through(stand_in, provider, monkeypatch)
 
     sample = _sample(_run(stand_in, provider))
 
@@ -1118,7 +1208,7 @@ def test_the_judged_reply_of_an_approved_call_is_fetched_on_the_same_model_event
     # Inspect sent the same request twice under one `x-irid`: first to the
     # model's path, then to the judged-reply path as a fetch. The provider was
     # called once.
-    route = "/v1/messages" if provider == "anthropic" else "/v1/chat/completions"
+    route = _ROUTES[provider]
     first, second, third = [
         r for r in stand_in.requests if r.url.path in (route, JUDGED_REPLY_PATH)
     ]
@@ -1899,7 +1989,7 @@ class _WatchingSidecar(ReviewingSidecar):
         return self._events[name]
 
     async def _handle_async(self, request: httpx2.Request) -> httpx2.Response:
-        if request.url.path in _MODEL_ROUTES:
+        if model_route(request.url.path) is not None:
             irid = request.headers.get("x-irid", "")
             if irid not in self.irids:
                 self.irids.append(irid)
@@ -2129,13 +2219,15 @@ async def test_the_wait_to_take_the_connection_again_isnt_the_calls_time() -> No
     await slot.release()
 
 
+@pytest.mark.parametrize("provider", ["anthropic", "google"])
 def test_a_call_paused_at_its_request_is_resent_for_the_provider(
-    monkeypatch: pytest.MonkeyPatch,
+    provider: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     Person("approve").install(monkeypatch)
     stand_in = ReviewingSidecar(pauses=["tool_result"], turns=[Turn(text="Sunny.")])
+    _through(stand_in, provider, monkeypatch)
 
-    sample = _sample(_run(stand_in, solver=generate()))
+    sample = _sample(_run(stand_in, provider, solver=generate()))
 
     # Inspect sent the request twice to the model's path under one `x-irid`.
     # The second is the resend, which the sidecar passed on to the provider.
@@ -2147,6 +2239,163 @@ def test_a_call_paused_at_its_request_is_resent_for_the_provider(
     assert event.error is None
     assert event.output.message.text == "Sunny."
     assert sample.output.completion == "Sunny."
+
+
+def test_a_resent_call_whose_reply_needs_a_continuation_fails_with_what_happened(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Person("approve").install(monkeypatch)
+    # Gemini answers the resend of an approved request with a reply that
+    # stopped short, and its continuation is a different request under the
+    # call's `x-irid`, which the sidecar refuses
+    stand_in = ReviewingSidecar(
+        pauses=["tool_result"],
+        turns=[Turn(text="first", stop_reason="CONTINUATION"), Turn(text="second")],
+    )
+    _through(stand_in, "google", monkeypatch)
+
+    sample = _sample(_run(stand_in, "google", solver=generate(), fail_on_error=False))
+
+    # the call fails, saying the later request came after the person's answer,
+    # not that the person was asked about it
+    assert sample.error is not None
+    assert "After the person answered" in sample.error.message
+    asked, resent, continued = stand_in.model_calls
+    assert asked.content == resent.content != continued.content
+    assert stand_in.judged_reply_requests == []
+    assert len(_called(stand_in, "answer_question")) == 1
+
+
+def test_a_fetched_reply_that_needs_a_continuation_fails_with_what_happened(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Person("approve").install(monkeypatch)
+    # A person approves Gemini's reply, which stopped short. The fetch hands
+    # it to Inspect's provider, whose continuation is a different request
+    # under the call's `x-irid`.
+    stand_in = ReviewingSidecar(
+        pauses=["model_output"],
+        turns=[Turn(text="first", stop_reason="CONTINUATION"), Turn(text="second")],
+    )
+    _through(stand_in, "google", monkeypatch)
+
+    sample = _sample(_run(stand_in, "google", solver=generate(), fail_on_error=False))
+
+    # the call fails, saying the later request came after the person's
+    # answer, and the fetched reply was billed, and counts
+    assert sample.error is not None
+    assert "After the person answered" in sample.error.message
+    assert len(stand_in.judged_reply_requests) >= 1
+    assert sum(u.total_tokens for u in sample.model_usage.values()) == 7
+
+
+# Gemini's continuation of a reply that stopped short, and Anthropic's of a
+# turn that a server tool paused
+@pytest.mark.parametrize(
+    "provider,stop_reason", [("google", "CONTINUATION"), ("anthropic", "pause_turn")]
+)
+@pytest.mark.parametrize("pause", ["model_output", "tool_result"])
+def test_a_call_paused_at_a_later_request_fails_rather_than_hand_on_part_of_its_reply(
+    pause: str, provider: str, stop_reason: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Person("approve").install(monkeypatch)
+    # The provider's code continues a reply with a second request of the
+    # call, and the sidecar asks a person about that request's reply, or
+    # about the request itself
+    stand_in = ReviewingSidecar(
+        pauses=[pause],
+        paused_at_request=2,
+        turns=[Turn(text="first", stop_reason=stop_reason), Turn(text="second")],
+        judged_step=True,
+    )
+    _through(stand_in, provider, monkeypatch)
+
+    sample = _sample(_run(stand_in, provider, solver=generate(), fail_on_error=False))
+
+    # Inspect can fetch or resend only the call's first request, so the call
+    # fails, rather than hand on the second request's reply as the whole one
+    assert sample.error is not None
+    assert "later request of this model call" in sample.error.message
+    assert stand_in.judged_reply_requests == []
+    first, second = stand_in.model_calls
+    assert first.headers["x-irid"] == second.headers["x-irid"]
+    assert first.content != second.content
+    # the person was asked, and the paused call is cancelled at the sidecar
+    assert len(_called(stand_in, "answer_question")) == 1
+    assert stand_in.cancelled == [first.headers["x-irid"]]
+    # the first request's reply was billed, and counts where the provider's
+    # code reports it, as Google's does
+    if provider == "google":
+        assert sum(u.total_tokens for u in sample.model_usage.values()) == 7
+    # what the person approved of the later request's reply is recorded,
+    # though the call fails
+    if pause == "model_output":
+        [step] = [
+            e
+            for e in sample.events
+            if isinstance(e, SentinelEvent) and e.action == "proceed"
+        ]
+        assert step.remote is not None and step.remote.human_reviews is not None
+        [review] = step.remote.human_reviews
+        assert (review.decision, review.resolution) == ("approve", "answered")
+
+
+@solver
+def _sandbox_bridged_turn(monkeypatch: pytest.MonkeyPatch) -> Solver:
+    # a sandbox-bridged agent's call, through the model service's own method,
+    # the service dispatcher and the bridge's failure monitor, as
+    # `sandbox_agent_bridge` runs them
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        bridge = SandboxAgentBridge(
+            state=AgentState(messages=state.messages),
+            filter=None,
+            retry_refusals=None,
+            compaction=None,
+            port=13131,
+            model=None,
+        )
+        request = {
+            "model": "inspect",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "Hi."}],
+        }
+        service = dispatching_service(
+            monkeypatch,
+            "generate_anthropic",
+            _forward_provider_errors(generate_anthropic(None, None, bridge), bridge),
+            {"json_data": request},
+            [],
+        )
+        # the failure the monitor raised unwinds the agent, and reaches the
+        # sample runner as the sample's error
+        for failure in await serve_beside_failure_monitor(service, bridge):
+            raise failure
+        return state
+
+    return solve
+
+
+def test_a_sandbox_bridged_call_paused_at_a_later_request_fails_its_sample(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Person("approve").install(monkeypatch)
+    # A server tool pauses a sandbox-bridged agent's turn, and the sidecar
+    # asks a person about the continuation. Inspect can't finish the call, so
+    # the sample fails: the agent isn't handed the error as a provider's,
+    # which it would retry.
+    stand_in = ReviewingSidecar(
+        pauses=["model_output"],
+        paused_at_request=2,
+        turns=[Turn(text="Searching.", stop_reason="pause_turn"), Turn(text="Sunny.")],
+    )
+
+    log = _run(stand_in, solver=_sandbox_bridged_turn(monkeypatch), fail_on_error=False)
+
+    sample = _sample(log)
+    assert sample.error is not None
+    assert "UnfinishedCallError" in sample.error.message
+    assert "later request of this model call" in sample.error.message
+    assert len(stand_in.model_calls) == 2
 
 
 def test_a_resend_refused_for_an_unpriced_model_under_a_cost_limit_isnt_looked_up(
@@ -2432,8 +2681,9 @@ def test_a_provider_error_after_a_review_is_the_error_the_model_event_records(
     assert len(stand_in.model_calls) == 2
 
 
+@pytest.mark.parametrize("provider", ["anthropic", "google"])
 def test_inspect_fetches_the_providers_error_when_it_holds_the_sidecars_own(
-    monkeypatch: pytest.MonkeyPatch,
+    provider: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     Person("approve").install(monkeypatch)
     # The provider answers the resend with a 403, which Inspect doesn't
@@ -2444,15 +2694,18 @@ def test_inspect_fetches_the_providers_error_when_it_holds_the_sidecars_own(
         turns=[Turn(status=403)],
         error_hidden_by_pending_review=True,
     )
+    _through(stand_in, provider, monkeypatch)
 
-    sample = _sample(_run(stand_in, solver=generate(), fail_on_error=False))
+    sample = _sample(_run(stand_in, provider, solver=generate(), fail_on_error=False))
 
     # The sample and the call's one model event both fail with the
-    # provider's error, not with the sidecar's "pending review".
-    assert sample.error is not None and "403" in sample.error.message
+    # provider's error, not with the sidecar's "pending review". Google's
+    # provider gives the error's message alone.
+    said = "Refused." if provider == "google" else "403"
+    assert sample.error is not None and said in sample.error.message
     [event] = _model_events(sample)
     assert event.pending is None
-    assert event.error is not None and "403" in event.error
+    assert event.error is not None and said in event.error
     assert "pending review" not in event.error
     # Inspect fetched the error once from the judged-reply path, under the
     # call's id. It didn't resend, because it doesn't retry a 403.
@@ -3482,6 +3735,7 @@ def _restarts_and_another_sample_registers(
             ),
             "another_sample",
             1,
+            attempt_id="another_attempt",
         )
         await another.ensure_registered(received.sidecar)
 

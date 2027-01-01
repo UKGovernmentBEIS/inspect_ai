@@ -17,14 +17,17 @@ from test_helpers.utils import skip_if_no_bedrock, skip_if_trio
 
 from inspect_ai.model import (
     ChatMessageUser,
+    ModelCall,
     ModelOutput,
     ModelUsage,
     RetryDecision,
+    StopDetails,
     get_model,
 )
 from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._providers.bedrock import (
     BedrockAPI,
+    BedrockStreamEndedError,
     ConverseResponse,
     bedrock_error_code,
     converse_response_from_stream,
@@ -413,7 +416,9 @@ def test_bedrock_error_code_normalises_case() -> None:
 
 async def test_bedrock_stream_without_stop_reason_raises() -> None:
     events: list[dict[str, Any]] = [{"messageStart": {"role": "assistant"}}]
-    with pytest.raises(RuntimeError, match="without delivering a stop reason"):
+    with pytest.raises(
+        BedrockStreamEndedError, match="without delivering a stop reason"
+    ):
         await converse_response_from_stream(_events(events))
 
 
@@ -427,7 +432,7 @@ async def test_bedrock_stream_without_usage_raises() -> None:
         {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "hi"}}},
         {"messageStop": {"stopReason": "end_turn"}},
     ]
-    with pytest.raises(RuntimeError, match="without delivering usage"):
+    with pytest.raises(BedrockStreamEndedError, match="without delivering usage"):
         await converse_response_from_stream(_events(events))
 
 
@@ -605,7 +610,9 @@ class _ConverseClient:
         raise self._error
 
 
-async def _generate_with(client: _ConverseClient, streaming: bool) -> ModelOutput:
+async def _generate_raw(
+    client: _ConverseClient, streaming: bool
+) -> tuple[ModelOutput | Exception, ModelCall]:
     from unittest.mock import patch
 
     api = BedrockAPI(
@@ -622,7 +629,11 @@ async def _generate_with(client: _ConverseClient, streaming: bool) -> ModelOutpu
             config=GenerateConfig(),
         )
     assert isinstance(result, tuple)
-    output, _ = result
+    return result
+
+
+async def _generate_with(client: _ConverseClient, streaming: bool) -> ModelOutput:
+    output, _ = await _generate_raw(client, streaming)
     assert isinstance(output, ModelOutput)
     return output
 
@@ -744,3 +755,58 @@ async def test_bedrock_output_budget_over_context_is_model_length() -> None:
     output = await _generate_with(_ConverseClient(error=error), False)
 
     assert output.stop_reason == "model_length"
+
+
+@skip_if_trio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    ("message", "matched"),
+    [
+        # Anthropic on Bedrock Converse / ConverseStream (also in test_anthropic.py)
+        ("Output blocked by content filtering policy", True),
+        # Amazon Nova documented ValidationException (text-error-handing.html)
+        (
+            "This request has been blocked by our content filters. Please adjust your text prompt to submit a new request.",
+            True,
+        ),
+        # Ordinary ValidationExceptions must continue to raise
+        ("The provided model identifier is invalid.", False),
+        (
+            "Malformed input request: #/guardrailConfig/contentPolicyConfig: invalid content filter strength",
+            False,
+        ),
+    ],
+)
+async def test_bedrock_content_filter_validation_exception(
+    message: str, matched: bool, streaming: bool
+) -> None:
+    """Content-filter ValidationExceptions become content_filter; unrelated ones stay errors."""
+    from botocore.exceptions import ClientError
+
+    if streaming:
+        client = _ConverseClient(
+            stream_frames=[_exception_frame("validationException", message)]
+        )
+    else:
+        client = _ConverseClient(
+            error=ClientError(
+                {"Error": {"Code": "ValidationException", "Message": message}},
+                "Converse",
+            )
+        )
+
+    output, call = await _generate_raw(client, streaming)
+
+    assert call.error is True
+    if matched:
+        assert isinstance(output, ModelOutput)
+        assert output.stop_reason == "content_filter"
+        assert output.completion == message
+        assert output.choices[0].stop_details == StopDetails(
+            type="refusal", explanation=message
+        )
+        assert output._rejection is True
+        assert output.usage is None
+    else:
+        assert isinstance(output, ClientError)
+        assert bedrock_error_code(output) == "ValidationException"

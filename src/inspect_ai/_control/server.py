@@ -69,7 +69,11 @@ from inspect_ai._control.cancel import (
     cancel_tool_call,
     drain_task,
 )
-from inspect_ai._control.discovery import default_socket_path, discovery_dir
+from inspect_ai._control.discovery import (
+    default_socket_path,
+    discovery_dir,
+    unavailable_reason,
+)
 from inspect_ai._control.events import DEFAULT_PAGE_LIMIT, sample_events
 from inspect_ai._control.limits import (
     UnknownConcurrencyKeyError,
@@ -1924,6 +1928,11 @@ async def control_server(
     depends on the control channel coming up.
     """
     if not enabled:
+        yield None
+        return
+
+    if reason := unavailable_reason():
+        logger.warning("%s The eval will run without it.", reason)
         yield None
         return
 

@@ -22,7 +22,10 @@ class AgentBridgeContext:
       (e.g. a Claude Code Task agent or a Codex spawned agent).
     - "utility": machinery calls serving the main agent's plumbing (compaction,
       approval review, internal helper models) — no delegated goal or thread.
-      Matches the timeline's utility-agent concept.
+      Matches the timeline's utility-agent concept. A request set to
+      "utility" with `set_agent_bridge_context()` records its agent turns
+      with `ModelEvent.utility` set: the log viewer shows those that use no
+      tool as utility, and sentinels check them as any agent turn.
     - "unknown": the bridge could not determine the calling agent.
     """
 
@@ -119,6 +122,16 @@ def set_agent_bridge_context(context: AgentBridgeContext) -> None:
     the filter itself: a set made inside a task the filter spawns (e.g. a task
     group child) changes only that task's copy, so the request keeps its
     previous value and nothing reports the miss.
+
+    A "utility" context records the agent turns made for the rest of the
+    request's attempt with `ModelEvent.utility` set, so the log viewer shows
+    those that use no tool as utility (their `origin` stays `"agent"` and
+    sentinels check them as any agent turn): the bridge's generation, calls
+    the filter makes after setting it, and the response filter's calls. Each
+    attempt (a refusal retry, a regeneration after an approval rejection)
+    starts as "unknown" and runs the filter again, which classifies it anew.
+    A call made within a region that is not an agent turn (`model_origin()`,
+    a tool, a scorer, an approver) is not marked.
 
     Within the current task, the value lasts until the enclosing
     `bridged_request_scope` installed by `bridge_generate` exits, so it cannot

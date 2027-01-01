@@ -139,7 +139,7 @@ carries; its tests are in the matching file under `tests/model/providers/`.
 
 | Provider | What it carries |
 |---|---|
-| OpenAI Chat Completions and every OpenAI-compatible provider | `ChatCompletionStreamReceipt` in `src/inspect_ai/model/_openai.py` records what the stream delivered: whether any chunk carried output, the last usage reported (kept across later usage-less chunks) and the serving model. The shared `generate()` settles a converted error from it through `settle_converted_error()`, so subclasses that convert in their own handlers are covered. A provider that strips content from chunks before the final accumulation records them first (`record_chat_completion_chunks()`) |
+| OpenAI Chat Completions and every OpenAI-compatible provider | `ChatCompletionStreamReceipt` in `src/inspect_ai/model/_openai.py` records what the stream delivered: whether any chunk carried output, the last non-zero usage reported (kept across later usage-less or intermediate zero-usage chunks) and the serving model. The shared `generate()` settles a converted error from it through `settle_converted_error()`, so subclasses that convert in their own handlers are covered. A provider that strips content from chunks before the final accumulation records them first (`record_chat_completion_chunks()`) |
 | OpenAI Responses (streaming, background, batch) | `_StreamState` in `openai_responses.py`: a converted error carries the usage of the request's last `Response`, with that response's model, and is a rejection only when neither the stream nor that response carried output or usage |
 | LiteLLM proxy | As OpenAI-compatible; its malformed-function-call loop sums every attempt's usage into the final output and clears the label when a discarded attempt delivered a choice or reported usage |
 | Anthropic | `_ContinuationChain` in `anthropic.py`: a converted error from any of `generate()`'s conversion sites carries the usage the failing stream reported so far plus every earlier request's, attributed per serving model (`metadata["served_usage"]`) so a chain that fell back is priced per serving model as a completed chain is, and is a rejection only when no request of the chain produced anything |
@@ -157,11 +157,13 @@ unset and the model layer derives it from the summed usage, as it does when
 such a chain succeeds: an overestimate, which can only make compaction
 trigger early (decision: Ransom, 2026-12-01).
 
-Two Chat Completions stream shapes are refused rather than settled, with
-or without a cost limit: a stream that reports usage and later reports zero
-usage, and one that reports cache writes before an error in a form the
-conversion cannot count. Each fails the call with an error that names the
-model (`ChatCompletionStreamReceipt` in `src/inspect_ai/model/_openai.py`).
+Two Chat Completions stream shapes are refused, with or without a cost
+limit: a completed stream that reports usage and ends on zero usage without
+a subsequent non-zero usage (a converted mid-stream error after a zero-usage
+chunk still settles with the prior non-zero usage), and a stream that
+reports cache writes before an error in a form the conversion cannot count.
+Each fails the call with an error that names the model
+(`ChatCompletionStreamReceipt` in `src/inspect_ai/model/_openai.py`).
 
 ### Where the check runs
 
@@ -351,9 +353,10 @@ With or without a cost limit:
 
 - Usage that providers reported before a converted error reaches the
   output, so sample and eval usage, token limits and cost include it.
-- A Chat Completions stream that reports usage and later reports zero
-  usage, or reports cache writes before an error in a form the conversion
-  cannot count, fails the call ("Provider settlements").
+- A completed Chat Completions stream that reports usage and ends on zero
+  usage without a subsequent non-zero usage, or a stream that reports
+  cache writes before an error in a form the conversion cannot count, fails
+  the call ("Provider settlements").
 
 Stored data and public API: no log, schema, viewer-type or cache-format
 change; the rejection label is not serialized, and the `ModelEvent` of a

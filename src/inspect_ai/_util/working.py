@@ -14,7 +14,10 @@ from bisect import bisect_left, bisect_right
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Callable, Iterator
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Iterator
+
+if TYPE_CHECKING:
+    from inspect_ai.util._limit import _WorkingLimit
 
 
 class _Timeline:
@@ -152,6 +155,11 @@ class SampleTiming:
     _timeline: _Timeline = field(default_factory=_Timeline)
     # spans whose work is not yet closed (open, or pending classification)
     _spans: dict["_WorkSpan", None] = field(default_factory=dict)
+    # active scoped working limits while monitor_working_limit() is running
+    # (`None` when the monitor is not running)
+    _scoped_limits: dict["_WorkingLimit", None] | None = field(
+        default=None, init=False, repr=False
+    )
 
     def now(self) -> float:
         return self.clock()

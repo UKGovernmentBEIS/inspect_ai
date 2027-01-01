@@ -89,6 +89,7 @@ from ._layout.staging_dir import (
     clear_sample_staging_dir,
     ensure_context_dir,
     ensure_sample_staging_dir,
+    ensure_storage_dir,
     host_repo_dir,
     is_remote_destination,
 )
@@ -297,13 +298,17 @@ async def hydrate(
     # and resume detection read the same committed checkpoint.
     if is_remote_destination(new_sample_checkpoints_dir):
         if resume_checkpoint:
-            await clear_sample_staging_dir(log_location, sample_id, epoch)
-        sample_staging = await ensure_sample_staging_dir(log_location, sample_id, epoch)
+            await clear_sample_staging_dir(new_eval_checkpoints_dir, sample_id, epoch)
+        sample_staging = await ensure_sample_staging_dir(
+            new_eval_checkpoints_dir, sample_id, epoch
+        )
         sample_root = sample_staging
     else:
         sample_staging = None
         sample_root = new_sample_checkpoints_dir
-    sample_context_dir = await ensure_context_dir(sample_root)
+    sample_context_dir = await ensure_context_dir(
+        sample_root, private=sample_staging is not None
+    )
 
     # remote destination: pull the payload into local staging (restic
     # can't run against S3). The egress manifest is seeded after Phase 2
@@ -398,6 +403,7 @@ async def hydrate(
         storage_subpath = strategy_storage_subpath(
             strategy_config_name(strategy_config), name
         )
+        await ensure_storage_dir(sample_root, storage_subpath)
         sandbox_sessions[name] = SandboxSnapshotSession(
             strategy=create_strategy(strategy_config),
             context=SnapshotContext(
@@ -642,14 +648,11 @@ def _load_host_state(
         synthesized = _synthesize_trailing_checkpoint_event(
             sample_root, latest_committed_id
         )
-        # Stamp the synthesized event with the restored session's active
-        # span (the innermost still-open span), matching the span the
-        # prior checkpoint events carry. Constructing the event live
-        # otherwise stamps `current_span_id()` — the *resuming* session's
-        # span, which lives outside the `prior_run` wrap and would dangle
-        # the checkpoint under the current agent instead of nesting it as
-        # a peer of the other restored checkpoints.
-        synthesized.span_id = _innermost_open_span_id(rehydrated_events)
+        # Constructing the event here stamps `current_span_id()` — the
+        # *resuming* session's span, which lives outside the `prior_run`
+        # wrap and would dangle the checkpoint under the current agent
+        # instead of nesting it as a peer of the other restored checkpoints.
+        synthesized.span_id = _checkpoint_parent_span_id(rehydrated_events)
         rehydrated_events.append(synthesized)
 
     rehydrated_events = materialize_pooled_events(
@@ -864,19 +867,33 @@ def _synthesize_trailing_checkpoint_event(
     )
 
 
-def _innermost_open_span_id(events: list[Event]) -> str | None:
-    """Return the id of the innermost span still open at the end of ``events``.
+def _checkpoint_parent_span_id(events: list[Event]) -> str | None:
+    """Return the span the latest live fire stamped on its ``CheckpointEvent``.
 
-    This is the restored session's active span at context-write time — the
-    agent span the checkpoints fire within. ``None`` if no span is open.
+    The fire ends the last ``checkpoint`` span in the firing task, so that
+    span's ``SpanEndEvent`` carries the firing task's current span as its
+    ``span_id``. If that is another span (the fire ran inside the caller's own
+    ``span()``), return it. Otherwise (``span_id`` is the checkpoint span
+    itself, or there is no end event) return the checkpoint span's parent.
+    The innermost span still open at context-write time is not a substitute:
+    a subagent span opened inside the checkpoint span can still be open when
+    the checkpoint fires. ``None`` if there is no checkpoint span.
     """
-    open_span_ids: list[str] = []
-    for e in events:
-        if isinstance(e, SpanBeginEvent):
-            open_span_ids.append(e.id)
-        elif isinstance(e, SpanEndEvent) and e.id in open_span_ids:
-            open_span_ids.remove(e.id)
-    return open_span_ids[-1] if open_span_ids else None
+    begin = next(
+        (
+            e
+            for e in reversed(events)
+            if isinstance(e, SpanBeginEvent) and e.type == "checkpoint"
+        ),
+        None,
+    )
+    if begin is None:
+        return None
+    end_span_id = next(
+        (e.span_id for e in events if isinstance(e, SpanEndEvent) and e.id == begin.id),
+        None,
+    )
+    return end_span_id if end_span_id not in (None, begin.id) else begin.parent_id
 
 
 def _validate_resume_state(

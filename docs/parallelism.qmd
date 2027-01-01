@@ -9,7 +9,7 @@ aliases:
 
 Inspect runs evaluations using a parallel async architecture, eagerly executing many samples in parallel while at the same time ensuring that resources aren't over-saturated by enforcing various limits (e.g. maximum number of concurrent model connections, maximum number of subprocesses, etc.).
 
-There are a progression of concurrency concerns, and while most evaluations can rely on the Inspect default behaviour, others will benefit from more customisation. Below we'll cover the following:
+There is a progression of concurrency concerns, and while most evaluations can rely on the Inspect default behaviour, others will benefit from more customisation. Below we'll cover the following:
 
 1.  Evaluating multiple models in parallel.
 2.  Evaluating multiple tasks in parallel.
@@ -311,7 +311,7 @@ Note that there are some features of Inspect that do not yet work when using Tri
 
 2. Interaction with AWS S3 (e.g. for log storage) uses the [s3fs](https://s3fs.readthedocs.io/en/latest/) package, which currently works only with asyncio.
 
-3. The [Bedrock](providers.qmd#aws-bedrock) and [Grok](providers.qmd#grok) providers depend on asyncio so cannot be used with the Trio backend.
+3. The [Bedrock](providers.qmd#aws-bedrock) and [Grok](providers.qmd#grok) providers, as well as [Gemini on Vertex AI](providers.qmd#gemini-on-vertex-ai) and the [Gemini Interactions API](providers.qmd#google-interactions-api), depend on asyncio so cannot be used with the Trio backend. (The Gemini Developer API using GenerateContent continues to work with Trio.)
 
 4. The `--acp-server` option (which exposes a running eval over the Agent Client Protocol so external editors can attach) depends on the asyncio-only `acp` library. Inspect raises a clear startup error if `--acp-server` is specified while the Trio backend is configured. Evals that don't use `--acp-server` are unaffected and run normally under Trio.
 

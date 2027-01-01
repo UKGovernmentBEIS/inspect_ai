@@ -9,7 +9,7 @@ from openai import (
     NotGiven,
     UnprocessableEntityError,
 )
-from openai._types import NOT_GIVEN
+from openai._types import NOT_GIVEN  # noqa: PLC2701  # dec-17-2026 baseline
 from openai.types.chat import ChatCompletion
 
 from inspect_ai._util.logger import warn_once
@@ -37,7 +37,7 @@ from .._openai import (
     resolve_explicit_prompt_cache,
 )
 from .._openai_models import TopEffort, cap_reasoning_effort
-from .._openai_responses import reasons_at_effort
+from .._openai_responses import reasoning_effort_to_send, reasons_at_effort
 from .util.hooks import HttpxHooks
 
 if TYPE_CHECKING:
@@ -233,7 +233,11 @@ def completion_params_completions(
     ):
         del params["reasoning_effort"]
 
-    effort = params.get("reasoning_effort")
+    effort = params.pop("reasoning_effort", None)
+    if effort is not None:
+        effort = reasoning_effort_to_send(
+            openai_api, openai_api.service_model_name(), effort
+        )
     if effort is not None:
         top = _chat_completions_top_effort(openai_api)
         params["reasoning_effort"] = cap_reasoning_effort(effort, top)

@@ -25,6 +25,24 @@ def status_code_of(ex: BaseException) -> int | None:
     return None
 
 
+def is_truncated_aiohttp_payload(ex: BaseException) -> bool:
+    """Whether `ex` is an aiohttp payload parser error.
+
+    aiohttp raises `ClientPayloadError` with the parser error as its
+    `__cause__`. A `PayloadEncodingError` cause includes the chunked
+    (`TransferEncodingError`) and Content-Length (`ContentLengthError`)
+    errors of a body cut off part-way through (connection reset by the peer
+    or an intermediary), which a retry can recover from.
+    """
+    try:
+        import aiohttp
+    except ImportError:
+        return False
+    return isinstance(ex, aiohttp.ClientPayloadError) and isinstance(
+        ex.__cause__, aiohttp.http_exceptions.PayloadEncodingError
+    )
+
+
 # Provider-specific reset-window headers (used as fallback when Retry-After is absent).
 # OpenAI / Groq / Azure OpenAI use the `x-ratelimit-reset-*` family; Anthropic
 # uses an `anthropic-ratelimit-*` family of its own (per

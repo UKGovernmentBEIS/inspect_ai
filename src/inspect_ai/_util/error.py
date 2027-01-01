@@ -66,8 +66,18 @@ def exception_message(ex: BaseException) -> str:
 
 
 class PrerequisiteError(Exception):
-    def __init__(self, message: RenderableType) -> None:
+    def __init__(self, message: RenderableType, *, markup: bool = True) -> None:
+        """An error the CLI reports with its message alone, without a traceback.
+
+        Args:
+            message: The message to print.
+            markup: Whether the CLI reads `message` as Rich markup and emoji
+                codes. Pass `False` for text that must print as written: the
+                CLI then prints it without markup, emoji, highlighting or
+                wrapping.
+        """
         self.message = message
+        self.markup = markup
 
 
 class SilentException(Exception):
@@ -94,8 +104,10 @@ def exception_hook() -> Callable[..., None]:
         if isinstance(exception, PrerequisiteError):
             if get_console().quiet:
                 sys.stderr.write(f"\n{exception.message}\n\n")
-            else:
+            elif exception.markup:
                 print(f"\n{exception.message}\n")
+            else:
+                get_console().out(f"\n{exception.message}\n", highlight=False)
         elif isinstance(exception, (CancelledError, KeyboardInterrupt)):
             # User-initiated interruption (Ctrl-C → SIGINT, or an inner
             # CancelledError re-raised from the task group to preserve

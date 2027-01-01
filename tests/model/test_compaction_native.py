@@ -6,6 +6,7 @@ from typing import Any, Sequence, cast
 import anyio
 import httpx2
 import pytest
+from tenacity import RetryError
 from test_helpers.compaction import CompactRetryError, patch_compact
 from test_helpers.utils import (
     no_flaky_retry,
@@ -31,6 +32,7 @@ from inspect_ai.model import (
     Model,
     ModelOutput,
     ModelUsage,
+    RetryDecision,
 )
 from inspect_ai.model._compaction._compaction import compaction
 from inspect_ai.model._compaction.auto import CompactionAuto
@@ -395,6 +397,41 @@ async def test_native_compaction_retry_records_each_attempt(
     assert failed.output.empty
     assert succeeded.error is None
     assert succeeded.output.usage == usage
+
+
+@pytest.mark.parametrize(
+    ("max_transient_retries", "decision", "succeeds"),
+    [
+        (0, RetryDecision.transient(), False),
+        (1, RetryDecision.transient(), True),
+        (0, RetryDecision.rate_limit(), True),
+    ],
+)
+async def test_native_compaction_transient_retry_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    max_transient_retries: int,
+    decision: RetryDecision,
+    succeeds: bool,
+) -> None:
+    """The transient limit alone stops compaction, and a rate limit doesn't count."""
+    calls = patch_compact(
+        monkeypatch,
+        [ModelUsage(input_tokens=5, output_tokens=5, total_tokens=10)],
+        fail=[CompactRetryError("failed")],
+    )
+    monkeypatch.setattr(MockLLM, "should_retry", lambda self, ex: decision)
+    init_transcript(Transcript())
+    model = get_model(
+        "mockllm/model",
+        config=GenerateConfig(max_transient_retries=max_transient_retries),
+        memoize=False,
+    )
+    if succeeds:
+        await model.compact(_sample_messages(), [])
+    else:
+        with pytest.raises(RetryError):
+            await model.compact(_sample_messages(), [])
+    assert len(calls) == 1 + int(succeeds)
 
 
 async def test_native_compaction_failure_records_error_event(
