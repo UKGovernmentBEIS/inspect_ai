@@ -1691,12 +1691,13 @@ async def test_state_holds_the_latest_root_request_while_a_helper_is_tracked(
 @pytest.mark.parametrize(
     "change", ["assign output", "edit completion", "append message"]
 )
+@pytest.mark.parametrize("helper_continues", [False, True])
 async def test_root_request_beside_a_helper_leaves_program_changes_alone(
-    change: str,
+    helper_continues: bool, change: str
 ) -> None:
     bridge = AgentBridge(AgentState(messages=[]))
     root = await labeled_request(bridge, "root", [TASK], "Checking")
-    await labeled_request(bridge, "subagent", HELPER, "Report")
+    helper = await labeled_request(bridge, "subagent", HELPER, "Report")
     if change == "assign output":
         bridge.state.output = ModelOutput.from_content("mockllm/model", "Mine")
     elif change == "edit completion":
@@ -1704,6 +1705,8 @@ async def test_root_request_beside_a_helper_leaves_program_changes_alone(
     else:
         bridge.state.messages.append(ChatMessageUser(content="Mine"))
     changed = reported(bridge)
+    if helper_continues:
+        await labeled_request(bridge, "subagent", [*helper, "Continue"], "More")
 
     # the main agent asks twice, so neither request is tracked
     for reply in ("Castle", "Tower"):

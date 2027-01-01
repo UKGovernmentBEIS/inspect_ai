@@ -1451,6 +1451,7 @@ class AgentBridge:
         (`calls == 1`) thread regardless of length.
         """
         helper = kind in ("subagent", "utility")
+        written = True
         if not helper or self._last_root is None:
             self.state.messages = messages
             self.state.output = output
@@ -1458,7 +1459,13 @@ class AgentBridge:
         elif not self._root_reported:
             self._hold_root(*self._last_root)
             self._root_reported = True
-        self._helper_digest = self._state_digest() if helper else None
+        else:
+            written = False
+        if not helper:
+            self._helper_digest = None
+        elif written or self._helper_digest is None:
+            # kept while `state` isn't written, so a program's change still shows
+            self._helper_digest = self._state_digest()
         tracked: list[tuple[str, str]] = [
             (m.id, m.role) for m in messages if m.id is not None
         ]
