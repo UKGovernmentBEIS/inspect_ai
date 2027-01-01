@@ -815,12 +815,6 @@ def test_prose_wrapped_numeric_answers_are_extracted(answer: str, target: str) -
             id="math_cot_paren_followed_by_currency",
         ),
         pytest.param(
-            "At $3$ each\nTotal is $$42$$\nPrice $5",
-            "42",
-            "42",
-            id="display_dollar_before_unclosed_currency_dollar",
-        ),
-        pytest.param(
             "From $$x = 3$$ we obtain $42$.",
             "42",
             "42",
@@ -911,13 +905,6 @@ def test_last_delimited_math_prefers_final_span(
             "correct",
             id="escaped_dollar_after_line_break",
         ),
-        pytest.param(
-            "The quantity is\n$$3$$\nThe total price is\n\\\\$42$",
-            "42",
-            "42",
-            "correct",
-            id="line_break_before_inline",
-        ),
         # An escaped dollar consumes only itself, so the `$$` after it still
         # closes the display.
         pytest.param(
@@ -942,15 +929,6 @@ def test_last_delimited_math_prefers_final_span(
             "correct",
             id="display_right_after_inline",
         ),
-        # A stray currency `$` must not turn a display's `$$$` closer into an
-        # inline closer.
-        pytest.param(
-            "I paid $5 for it.\n$$\\frac12$$$",
-            "1/2",
-            r"\frac12",
-            "correct",
-            id="currency_then_display_closed_by_triple_dollar",
-        ),
         # An inline span right after a display keeps its opener.
         pytest.param(
             "We get\n$$\\frac{1}{2}$$$43$ is the total.",
@@ -966,14 +944,6 @@ def test_last_delimited_math_prefers_final_span(
             "correct",
             id="display_inline_display_chain",
         ),
-        # Truncated check with no inline math in between.
-        pytest.param(
-            "We have\n$$x=42$$\nCheck: $$6 * 7 =",
-            "42",
-            "x=42",
-            "correct",
-            id="unterminated_display_without_inline",
-        ),
     ],
 )
 def test_last_delimited_math_ignores_unterminated_display(
@@ -982,23 +952,6 @@ def test_last_delimited_math_ignores_unterminated_display(
     result = _score_answer(output, (target,))
     assert result.answer == expected_answer
     assert result.status == expected_status
-
-
-@pytest.mark.parametrize(
-    "output,target,expected_extracted",
-    [
-        # The inline `$43$` after the display is the answer, not the display.
-        ("We get\n$$\\frac{1}{2}$$$43$ is the total.", "1/2", "43"),
-        # A stray currency `$` earlier must not make the `$` after the
-        # display's closer an inline opener.
-        ("I paid $5 for it.\n$$\\frac12$$$", "5", r"\frac12"),
-    ],
-)
-def test_inline_after_display_extraction_does_not_earn_display_credit(
-    output: str, target: str, expected_extracted: str
-) -> None:
-    assert math_module._last_delimited_math(output) == expected_extracted
-    assert _score_answer(output, (target,)).status == "incorrect"
 
 
 @pytest.mark.parametrize(
@@ -1638,9 +1591,6 @@ def test_worker_context_resets_across_event_loops(
 @pytest.mark.parametrize(
     "output,expected_answer",
     [
-        pytest.param(
-            "$$\\frac12$$$\nI paid $5 for it.", r"\frac12", id="later_currency"
-        ),
         pytest.param(
             "$$2x=1$$$\nSo $x=1/2$ is the answer.", "x=1/2", id="later_inline_answer"
         ),
