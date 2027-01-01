@@ -46,11 +46,26 @@ MISSING: list[Missing] = [
     *_missing("openai-responses", "content_filter", "streamed", "non_streamed"),
     # google-genai: a safety block
     *_missing("google", "content_filter", "streamed", "non_streamed"),
-    # bedrock-converse: a safety block
-    *_missing("bedrock", "content_filter", "streamed", "non_streamed"),
+    # bedrock-converse: a streamed safety block
+    *_missing("bedrock", "content_filter", "streamed"),
     # xai-grpc: a mid-stream error and a streamed safety block
     *_missing("grok", "mid_stream_error", "streamed"),
     *_missing("grok", "content_filter", "streamed"),
 ]
 
-DOES_NOT_APPLY: list[DoesNotApply] = []
+DOES_NOT_APPLY: list[DoesNotApply] = [
+    DoesNotApply(
+        adapter,
+        "schema_enforcement_failed",
+        None,
+        "only the Claude API has this stop reason; Bedrock returns a 400 instead",
+    )
+    for adapter in (
+        "openai",
+        "openai-api",
+        "openai-responses",
+        "google",
+        "bedrock",
+        "grok",
+    )
+]

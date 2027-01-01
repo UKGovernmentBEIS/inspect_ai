@@ -49,7 +49,11 @@ from inspect_ai.model._internal import (
 )
 from inspect_ai.model._message_ids import shown_text
 from inspect_ai.model._model import Model, ModelName
-from inspect_ai.model._model_output import ModelUsage, StopReason
+from inspect_ai.model._model_output import (
+    ChatCompletionChoice,
+    ModelUsage,
+    schema_enforcement_failed,
+)
 from inspect_ai.model._providers._anthropic_citations import to_inspect_citation
 from inspect_ai.model._providers.anthropic import (
     _WEB_SEARCH_TOOL_TYPES,
@@ -98,6 +102,7 @@ from .util import (
     client_request_object,
     client_request_string,
     client_tool_options,
+    drop_client_extra_body_for_google,
     eval_tool_options,
     narrow_max_uses,
     relax_tool_choice_for_withheld,
@@ -181,6 +186,7 @@ async def inspect_anthropic_api_request_impl(
         clear_generation_params(config)
     withhold_client_request_settings(bridge, config, _eval_request_settings(model))
     validate_client_config(config)
+    drop_client_extra_body_for_google(model, config)
     config.extra_headers = headers
     # Hoist the request's `system` value into leading system messages, ONE PER
     # ANTHROPIC BLOCK. Block boundaries are load-bearing: the API consumes a
@@ -225,7 +231,7 @@ async def inspect_anthropic_api_request_impl(
         content=await assistant_message_blocks(output.message, beta=beta),
         model=output.model,
         role="assistant",
-        stop_reason=anthropic_stop_reason(output.stop_reason),
+        stop_reason=anthropic_stop_reason(output.choices[0]),
         type="message",
         usage=anthropic_usage(output.usage or ModelUsage(), beta=beta),
     )
@@ -680,16 +686,21 @@ def content_block_to_contents(
     | BrowserStateBlockParam,
 ) -> list[Content]:
     if block["type"] == "text":
+        raw_citations = block.get("citations", None)
+        citations = (
+            [
+                citation
+                for cite in raw_citations
+                if (citation := to_inspect_citation(cite)) is not None
+            ]
+            if raw_citations
+            else None
+        )
         return [
             ContentText(
                 text=parsed.text,
                 internal=parsed.internal,
-                citations=[
-                    to_inspect_citation(cite)
-                    for cite in block.get("citations", []) or []
-                ]
-                if block.get("citations", None) is not None
-                else None,
+                citations=list(citations) if citations else None,
             )
             for parsed in parse_content_with_internal_blocks(
                 block["text"], CONTENT_INTERNAL_TAG
@@ -737,7 +748,9 @@ def content_block_to_contents(
             if isinstance(c, str):
                 return [ContentText(text=c)]
             else:
-                return content_block_to_contents(list(c)[0])
+                return [
+                    content for item in c for content in content_block_to_contents(item)
+                ]
         else:
             raise RuntimeError(f"Unsupported document source type: {source['type']}")
     else:
@@ -753,8 +766,10 @@ def base_64_data(data: str | IO[bytes] | PathLike[str]) -> str:
         raise RuntimeError(f"Unsupported image content type: {data}")
 
 
-def anthropic_stop_reason(stop_reason: StopReason) -> AnthropicStopReason:
-    match stop_reason:
+def anthropic_stop_reason(choice: ChatCompletionChoice) -> AnthropicStopReason:
+    if schema_enforcement_failed(choice):
+        return "schema_enforcement_failed"
+    match choice.stop_reason:
         case "stop":
             return "end_turn"
         case "max_tokens":

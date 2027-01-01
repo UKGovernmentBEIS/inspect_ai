@@ -25,7 +25,12 @@ from inspect_ai.model._chat_message import (
 from inspect_ai.model._generate_config import GenerateConfig, ResponseSchema
 from inspect_ai.model._message_ids import canonical_tool_arguments
 from inspect_ai.model._model import ModelName
-from inspect_ai.model._model_output import ModelOutput, ModelUsage, StopReason
+from inspect_ai.model._model_output import (
+    ModelOutput,
+    ModelUsage,
+    StopReason,
+    truncated_stop_reason,
+)
 from inspect_ai.model._providers._google_computer_use import (
     gemini_action_from_tool_call,
 )
@@ -383,10 +388,14 @@ def tools_from_google_tools(
             for func_decl in function_declarations:
                 # Parameters can be in "parameters" or "parametersJsonSchema"
                 parameters = func_decl.get(
-                    "parameters", func_decl.get("parametersJsonSchema", {})
+                    "parameters", func_decl.get("parametersJsonSchema")
                 )
                 # Convert Google SDK enum types to strings before validation
                 parameters = _convert_google_enums(parameters)
+                if parameters is None:
+                    # The Google SDK's name for "parametersJsonSchema". Not converted:
+                    # a Python function's enum default in it is case-sensitive.
+                    parameters = func_decl.get("parameters_json_schema")
                 tools.append(
                     ToolInfo(
                         name=func_decl.get("name", ""),
@@ -1186,7 +1195,9 @@ def gemini_response_from_output(output: ModelOutput, model_name: str) -> dict[st
         "candidates": [
             {
                 "content": {"parts": parts, "role": "model"},
-                "finishReason": gemini_finish_reason(output.stop_reason),
+                "finishReason": gemini_finish_reason(
+                    truncated_stop_reason(output.choices[0])
+                ),
                 "index": 0,
                 "safetyRatings": [],
             }
@@ -1259,7 +1270,8 @@ def gemini_usage_metadata(usage: ModelUsage | None) -> dict[str, int]:
     # arithmetic sees an impossible response.
     reasoning = usage.reasoning_tokens or 0
     metadata = {
-        "promptTokenCount": usage.input_tokens,
+        # Gemini's prompt total includes cache reads, `input_tokens` doesn't
+        "promptTokenCount": usage.input_tokens + (usage.input_tokens_cache_read or 0),
         "candidatesTokenCount": max(usage.output_tokens - reasoning, 0),
         "totalTokenCount": usage.total_tokens,
     }
@@ -1270,6 +1282,8 @@ def gemini_usage_metadata(usage: ModelUsage | None) -> dict[str, int]:
     # "not reported" stay distinguishable.
     if usage.reasoning_tokens is not None:
         metadata["thoughtsTokenCount"] = usage.reasoning_tokens
+    if usage.input_tokens_cache_read is not None:
+        metadata["cachedContentTokenCount"] = usage.input_tokens_cache_read
     return metadata
 
 

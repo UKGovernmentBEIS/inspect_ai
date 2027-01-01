@@ -48,12 +48,17 @@ class OllamaAPI(OpenAICompatibleAPI):
         if "reasoning_effort" in params:
             del params["reasoning_effort"]
         if config.reasoning_effort is not None:
-            # Ollama's API accepts low/medium/high; clamp the extended effort
-            # values (minimal/xhigh/max) so requests aren't rejected.
-            clamped = clamp_reasoning_effort_to_low_medium_high(config.reasoning_effort)
-            if clamped is not None:
+            # Ollama's API accepts none (which turns thinking off) as well as
+            # low/medium/high; clamp the extended effort values
+            # (minimal/xhigh/max) so requests aren't rejected.
+            effort = (
+                "none"
+                if config.reasoning_effort == "none"
+                else clamp_reasoning_effort_to_low_medium_high(config.reasoning_effort)
+            )
+            if effort is not None:
                 params.setdefault("extra_body", {})["reasoning"] = {
-                    "effort": clamped,
+                    "effort": effort,
                 }
 
         return params

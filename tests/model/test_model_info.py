@@ -176,10 +176,11 @@ class TestGetModelInfo:
         [
             ("kimi-k3.1-pro", "Kimi K3.1 Pro"),
             ("kimi-k3.1-pro-highspeed", "Kimi K3.1 Pro Highspeed"),
+            ("kimi-k3.2-flash", "Kimi K3.2 Flash"),
         ],
     )
-    def test_known_kimi_k3_1_pro_models(self, model, display_name):
-        """Test lookup of Kimi K3.1 Pro and its highspeed variant."""
+    def test_known_kimi_k3_series_models(self, model, display_name):
+        """Later K3-series models resolve to their own entry, not Kimi K3."""
         info = get_model_info(f"moonshot/{model}")
         assert info is not None
         assert info.organization == "Moonshot AI"
@@ -972,11 +973,14 @@ class TestGetModelInputTokens:
         assert info.reasoning is True
         assert info.reasoning_effort_default == "high"
 
-    def test_gemini_helium(self) -> None:
-        """Gemini Helium resolves to its own entry (1M context, 64K output)."""
-        model = get_model("google/gemini-helium", api_key="test-key")
+    @pytest.mark.parametrize(
+        "model_name", ["google/gemini-helium", "google/gemini-4-helium"]
+    )
+    def test_gemini_helium(self, model_name: str) -> None:
+        """Gemini Helium (and gemini-4-helium alias) resolves to its own entry."""
+        model = get_model(model_name, api_key="test-key")
         assert get_model_input_tokens(model) == 1_048_576
-        info = get_model_info("google/gemini-helium")
+        info = get_model_info(model_name)
         assert info is not None
         assert info.model == "Gemini Helium"
         assert str(info.release_date) == "2026-12-18"

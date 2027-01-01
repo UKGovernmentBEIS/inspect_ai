@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 # tagless shallow clone. Without it the project builds as 0.1.devN, below the
 # inspect-ai floor of dev dependencies like inspect-scout, and `uv lock` fails.
 # Release Please updates it with each release.
-fallback_version = "0.3.298"
+fallback_version = "0.3.299"
 git_describe_command = [
   'git',
   'describe',
@@ -110,6 +110,7 @@ addopts = "-ra --doctest-modules --color=yes --dist worksteal"
 testpaths = ["tests"]
 doctest_optionflags = ["NORMALIZE_WHITESPACE", "IGNORE_EXCEPTION_DETAIL"]
 norecursedirs = [
+  ".hypothesis",
   "tests/test_helpers",
   "tests/test_package",
   "tests/test_task_list",
@@ -232,12 +233,13 @@ dev = [
   "azure-ai-inference",
   "azure-identity",
   "brotli",  # tests decode the agent bridge's forwarded Accept-Encoding: br; not a runtime dependency, since it makes httpx advertise br on every request
-  "google-genai>=3.3.0",
+  "google-genai>=3.6.0",
   "griffe>=2",
   "groq>=0.28.0",
   "huggingface_hub>=1.6.0",
+  "hypothesis",
   "inspect-scout>=0.5.5",
-  "inspect-sentinel>=0.5.0",
+  "inspect-sentinel>=0.5.1",
   "ipython",
   "jsonpath-ng",
   "latex2sympy2-extended==1.11.0",

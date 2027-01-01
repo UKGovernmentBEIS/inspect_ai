@@ -44826,12 +44826,6 @@ var e = { env: {} };
 			*
 			*/
 			Object.defineProperty(t, `__esModule`, { value: !0 }), t.mhchemParser = void 0;
-			var n = function() {
-				function e() {}
-				return e.toTex = function(e, t) {
-					return a.go(i.go(e, t), t !== `tex`);
-				}, e;
-			}();
 			function r(e) {
 				var t, n, r = {};
 				for (t in e) for (n in e[t]) {
@@ -44856,7 +44850,12 @@ var e = { env: {} };
 				}
 				return r;
 			}
-			t.mhchemParser = n;
+			t.mhchemParser = function() {
+				function e() {}
+				return e.toTex = function(e, t) {
+					return a.go(i.go(e, t), t !== `tex`);
+				}, e;
+			}();
 			var i = {
 				go: function(e, t) {
 					if (!e) return [];
@@ -52641,8 +52640,7 @@ $2$3`).split(`\r
 					this.category = ``, this.rules = /* @__PURE__ */ new Map();
 				}
 				static parseUnicode(e) {
-					let t = parseInt(e, 16);
-					return String.fromCodePoint(t);
+					return String.fromCodePoint(parseInt(e, 16));
 				}
 				static testDynamicConstraints_(e, t) {
 					return r.default.getInstance().strict ? t.cstr.equal(e) : r.default.getInstance().comparator.match(t.cstr);

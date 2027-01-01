@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from typing import Any
 
 from inspect_ai import Task, task
@@ -37,7 +38,19 @@ _EXPECTED_TASK_IDENTIFIERS: dict[int, str] = {
     # passed as a task or solver argument in their redacted form (the fixture
     # passes one, so its hash is not comparable with 5's).
     6: "tests/test_task_identifier_version.py@version_test_task#3399a575ab4dd588c0f97497323e4dc311096f4bf66bff51b7d1959ea546fed2/mockllm/model/d483f9479695fa68ca7dec4fd29dcdb4488a8e503cf371baf26899a7c8128c34",
+    # 7 hashes an azure_ad_token_provider that is not a plain function (a
+    # dataclass, say) as None, as a plain function already was (the fixture
+    # passes one, so its hash is not comparable with 6's).
+    7: "tests/test_task_identifier_version.py@version_test_task#3399a575ab4dd588c0f97497323e4dc311096f4bf66bff51b7d1959ea546fed2/mockllm/model/0aaad13031aa6dc235a764210a956e06a8963b4cf9257d3426a73dd5456abaab",
 }
+
+
+@dataclass
+class _TokenProvider:
+    value: str
+
+    def __call__(self) -> str:
+        return self.value
 
 
 def _create_resolved_task_with_all_fields(
@@ -45,6 +58,7 @@ def _create_resolved_task_with_all_fields(
     url_credentials: bool = True,
     mcp_credentials: bool = True,
     mcp_region: str | None = None,
+    token_provider: bool = True,
 ):
     """Create a ResolvedTask that exercises all fields contributing to task_identifier.
 
@@ -80,6 +94,8 @@ def _create_resolved_task_with_all_fields(
     # hashed in the redacted form that logs record. So is the credential in the
     # base URL of a model passed as a task argument.
     model_args: dict[str, Any] = {"auth_token": "credential"} if credentials else {}
+    if token_provider:
+        model_args["azure_ad_token_provider"] = _TokenProvider("credential")
     model = get_model(
         "mockllm/model",
         config=GenerateConfig(
@@ -166,23 +182,42 @@ def test_task_identifier_version_stability():
 
 def test_task_identifier_without_credentials_is_unchanged_by_version_4():
     identifier = _task_identifier(
-        credentials=False, url_credentials=False, mcp_credentials=False
+        credentials=False,
+        url_credentials=False,
+        mcp_credentials=False,
+        token_provider=False,
     )
     assert identifier == _EXPECTED_TASK_IDENTIFIERS[3]
 
 
 def test_task_identifier_without_url_credentials_is_unchanged_by_version_5():
     identifier = _task_identifier(
-        credentials=True, url_credentials=False, mcp_credentials=False
+        credentials=True,
+        url_credentials=False,
+        mcp_credentials=False,
+        token_provider=False,
     )
     assert identifier == _EXPECTED_TASK_IDENTIFIERS[4]
 
 
 def test_task_identifier_without_mcp_credentials_is_unchanged_by_version_6():
     identifier = _task_identifier(
-        credentials=True, url_credentials=True, mcp_credentials=False
+        credentials=True,
+        url_credentials=True,
+        mcp_credentials=False,
+        token_provider=False,
     )
     assert identifier == _EXPECTED_TASK_IDENTIFIERS[5]
+
+
+def test_task_identifier_without_token_provider_is_unchanged_by_version_7():
+    identifier = _task_identifier(
+        credentials=True,
+        url_credentials=True,
+        mcp_credentials=True,
+        token_provider=False,
+    )
+    assert identifier == _EXPECTED_TASK_IDENTIFIERS[6]
 
 
 def _task_identifier(
@@ -190,10 +225,11 @@ def _task_identifier(
     url_credentials: bool,
     mcp_credentials: bool,
     mcp_region: str | None = None,
+    token_provider: bool = True,
 ) -> str:
     return task_identifier(
         _create_resolved_task_with_all_fields(
-            credentials, url_credentials, mcp_credentials, mcp_region
+            credentials, url_credentials, mcp_credentials, mcp_region, token_provider
         ),
         EvalSetArgsInTaskIdentifier(
             config=GenerateConfig(temperature=0.7, max_retries=3),

@@ -419,6 +419,25 @@ def _response_json_schema(response_schema: ResponseSchema) -> dict[str, Any]:
     return json_schema_dump(schema, exclude=JSON_SCHEMA_EXTENDED_FIELDS)
 
 
+_BEDROCK_MODEL_LENGTH_MARKERS = (
+    "too many input tokens",
+    "is too long",
+    # input plus max_tokens over Claude's window
+    "exceed context limit",
+    # input over Nova's window
+    "input tokens exceeded",
+)
+
+_BEDROCK_CONTENT_FILTER_MARKERS = (
+    # Anthropic on Bedrock Converse / ConverseStream (e.g.
+    # "Output blocked by content filtering policy")
+    "blocked by content filter",
+    # Amazon Nova input content-filter deflection (documented ValidationException:
+    # "This request has been blocked by our content filters...")
+    "blocked by our content filter",
+)
+
+
 def bedrock_error_code(ex: "ClientError") -> str:
     """The AWS error code of a `ClientError`, in shape-name (PascalCase) form.
 
@@ -431,6 +450,36 @@ def bedrock_error_code(ex: "ClientError") -> str:
     """
     code = str(ex.response.get("Error", {}).get("Code", "") or "")
     return code[:1].upper() + code[1:]
+
+
+def _bedrock_validation_error_output(
+    model_name: str, ex: "ClientError"
+) -> ModelOutput | None:
+    """Convert a terminal Bedrock ValidationException into a ModelOutput, if recognized.
+
+    Returns None for non-validation errors and ordinary validation errors
+    (invalid parameters, malformed schemas, unknown model IDs, etc.) so they
+    continue to raise as errors.
+    """
+    if bedrock_error_code(ex) != "ValidationException":
+        return None
+    raw_message = str(ex.response.get("Error", {}).get("Message") or "")
+    error_message = raw_message.lower()
+    if any(marker in error_message for marker in _BEDROCK_MODEL_LENGTH_MARKERS):
+        return ModelOutput.from_content(
+            model=model_name,
+            content=error_message,
+            stop_reason="model_length",
+        )
+    if any(marker in error_message for marker in _BEDROCK_CONTENT_FILTER_MARKERS):
+        content = raw_message.strip()
+        return ModelOutput.from_content(
+            model=model_name,
+            content=content,
+            stop_reason="content_filter",
+            stop_details=StopDetails(type="refusal", explanation=content),
+        )
+    return None
 
 
 class BedrockAPI(ModelAPI):
@@ -924,27 +973,12 @@ class BedrockAPI(ModelAPI):
                     )
                     # Look for an explicit validation exception
                     if bedrock_error_code(ex) == "ValidationException":
-                        error_message = ex.response["Error"]["Message"].lower()
-                        if (
-                            "too many input tokens" in error_message
-                            or "is too long" in error_message
-                            # input plus max_tokens over Claude's window
-                            or "exceed context limit" in error_message
-                            # input over Nova's window
-                            or "input tokens exceeded" in error_message
-                        ):
-                            return (
-                                progress.settle(
-                                    ModelOutput.from_content(
-                                        model=self.model_name,
-                                        content=error_message,
-                                        stop_reason="model_length",
-                                    )
-                                ),
-                                model_call,
-                            )
-                        else:
-                            return ex, model_call
+                        converted = _bedrock_validation_error_output(
+                            self.model_name, ex
+                        )
+                        if converted is not None:
+                            return progress.settle(converted), model_call
+                        return ex, model_call
                     else:
                         raise ex
 
