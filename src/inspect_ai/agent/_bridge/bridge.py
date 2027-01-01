@@ -201,17 +201,13 @@ def _decodable_content_codings() -> frozenset[str]:
     decodable and the client's `Accept-Encoding` is dropped.
     """
     try:
-        from httpx._decoders import (
-            SUPPORTED_DECODERS as httpx_decoders,  # noqa: PLC2701  # httpx has no public list of the content codings it decodes; without it the bridge could advertise one the client cannot decode
-        )
+        from httpx._decoders import SUPPORTED_DECODERS as httpx_decoders  # noqa: PLC2701  # httpx has no public list of the content codings it decodes; without it the bridge could advertise one the client cannot decode
     except ImportError:
         return frozenset()
 
     codings = set(httpx_decoders)
     try:
-        from httpx2._decoders import (
-            SUPPORTED_DECODERS as httpx2_decoders,  # noqa: PLC2701  # httpx has no public list of the content codings it decodes; without it the bridge could advertise one the client cannot decode
-        )
+        from httpx2._decoders import SUPPORTED_DECODERS as httpx2_decoders  # noqa: PLC2701  # httpx has no public list of the content codings it decodes; without it the bridge could advertise one the client cannot decode
     except ImportError:
         pass
     else:
@@ -528,21 +524,10 @@ def init_openai_request_patch() -> None:
     # inspect_ai (we only get it transitively via openai >= 3), and this
     # module must import without openai installed
     import httpx2
-    from openai._base_client import (  # noqa: PLC2701  # the bridge patches AsyncAPIClient.request, which has no public hook, to route the SDK's requests to Inspect models
-        AsyncAPIClient,
-        _AsyncStreamT,
-    )
-    from openai._constants import (
-        RAW_RESPONSE_HEADER,  # noqa: PLC2701  # the SDK has no public way to detect a .with_raw_response call; without the header check those callers crash
-    )
-    from openai._models import (
-        FinalRequestOptions,  # noqa: PLC2701  # parameter type of the patched AsyncAPIClient.request; the SDK does not export it publicly
-    )
-    from openai._types import (  # noqa: PLC2701  # dec-17-2026 baseline
-        NotGiven,
-        Omit,
-        ResponseT,
-    )
+    from openai._base_client import AsyncAPIClient, _AsyncStreamT  # noqa: PLC2701  # the bridge patches AsyncAPIClient.request, which has no public hook, to route the SDK's requests to Inspect models
+    from openai._constants import RAW_RESPONSE_HEADER  # noqa: PLC2701  # the SDK has no public way to detect a .with_raw_response call; without the header check those callers crash
+    from openai._models import FinalRequestOptions  # noqa: PLC2701  # parameter type of the patched AsyncAPIClient.request; the SDK does not export it publicly
+    from openai._types import NotGiven, Omit, ResponseT  # noqa: PLC2701  # dec-17-2026 baseline
 
     # extract headers
     def request_headers(options: FinalRequestOptions) -> dict[str, str] | None:
@@ -684,20 +669,10 @@ def init_anthropic_request_patch() -> None:
     # httpx2 deferred for the same reason as in init_openai_request_patch
     # above (it arrives transitively via anthropic >= 1)
     import httpx2
-    from anthropic._base_client import (  # noqa: PLC2701  # the bridge patches AsyncAPIClient.request, which has no public hook, to route the SDK's requests to Inspect models
-        AsyncAPIClient,
-        _AsyncStreamT,
-    )
-    from anthropic._constants import (
-        RAW_RESPONSE_HEADER,  # noqa: PLC2701  # the SDK has no public way to detect a .with_raw_response call; without the header check those callers crash
-    )
-    from anthropic._models import (
-        FinalRequestOptions,  # noqa: PLC2701  # parameter type of the patched AsyncAPIClient.request; the SDK does not export it publicly
-    )
-    from anthropic._types import (  # noqa: PLC2701  # dec-17-2026 baseline
-        Omit,
-        ResponseT,
-    )
+    from anthropic._base_client import AsyncAPIClient, _AsyncStreamT  # noqa: PLC2701  # the bridge patches AsyncAPIClient.request, which has no public hook, to route the SDK's requests to Inspect models
+    from anthropic._constants import RAW_RESPONSE_HEADER  # noqa: PLC2701  # the SDK has no public way to detect a .with_raw_response call; without the header check those callers crash
+    from anthropic._models import FinalRequestOptions  # noqa: PLC2701  # parameter type of the patched AsyncAPIClient.request; the SDK does not export it publicly
+    from anthropic._types import Omit, ResponseT  # noqa: PLC2701  # dec-17-2026 baseline
     from anthropic.types.beta import BetaMessage
 
     # extract headers
@@ -818,9 +793,7 @@ def init_google_request_patch() -> None:
     except ModuleNotFoundError:
         return
 
-    from google.genai._api_client import (
-        BaseApiClient,  # noqa: PLC2701  # the bridge patches BaseApiClient.async_request, which has no public hook, to route google-genai requests to Inspect models
-    )
+    from google.genai._api_client import BaseApiClient  # noqa: PLC2701  # the bridge patches BaseApiClient.async_request, which has no public hook, to route google-genai requests to Inspect models
     from google.genai.types import HttpResponse as SdkHttpResponse
 
     # get reference to original method

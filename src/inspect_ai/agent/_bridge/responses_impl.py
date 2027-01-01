@@ -847,12 +847,16 @@ def tool_from_responses_tool(
         # it verbatim: ToolParams validation is lossy (drops schema extensions
         # like `encrypted: true`, normalizes `required`) and models with
         # reserved tool schemas (e.g. codex collaboration tools) reject drift.
+        raw_params = tool_param["parameters"]
+        parameters = (
+            ToolParams.model_validate(resolve_schema_references_safe(dict(raw_params)))
+            if raw_params is not None
+            else ToolParams.model_validate(raw_params)
+        )
         return ToolInfo(
             name=tool_param["name"],
             description=tool_param["description"] or tool_param["name"],
-            parameters=ToolParams.model_validate(
-                resolve_schema_references_safe(dict(tool_param["parameters"]))
-            ),
+            parameters=parameters,
             options={RESPONSES_VERBATIM: dict(tool_param)},
         )
     elif is_custom_tool_param(tool_param):
