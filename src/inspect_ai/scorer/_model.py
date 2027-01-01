@@ -312,12 +312,16 @@ def _model_graded_qa_single(
         else:
             question = state.input_text
 
+        # present each target on its own line (target.text would run
+        # several targets together with no separator)
+        criterion = "\n".join(target)
+
         # format the scoring template
         scoring_prompt = model_scoring_prompt(
             template=grading_template,
             question=question,
             output=state.output,
-            criterion=target.text,
+            criterion=criterion,
             instructions=instructions,
             metadata=metadata,
             nonce=nonce,

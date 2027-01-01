@@ -8,6 +8,7 @@ from shortuuid import uuid
 
 from inspect_ai._util._async import raise_unwrapped
 from inspect_ai._util.working import untracked_sandbox_execs
+from inspect_ai.log._tamper_evident._writer import sample_record_writer
 from inspect_ai.model._compaction.types import CompactionStrategy
 from inspect_ai.model._model import (
     GenerateFilter,
@@ -26,6 +27,7 @@ from inspect_ai.tool._tools._web_search._web_search import (
 )
 from inspect_ai.util._anyio import inner_exception
 from inspect_ai.util._checkpoint.checkpointer import Checkpointer
+from inspect_ai.util._limit import combined_limit_error, first_or_combined_limit
 from inspect_ai.util._sandbox._cli import SANDBOX_CLI
 from inspect_ai.util._sandbox.exec_remote import (
     ExecCompleted,
@@ -225,6 +227,9 @@ async def sandbox_agent_bridge(
             (see ``ModelResponseFilter``). Return ``None`` to pass through;
             return a ``ModelOutput`` to replace the response.
     """
+    if (writer := sample_record_writer()) is not None:
+        writer.check_supported(bridged_tools=bridged_tools)
+
     # instance id for this bridge
     instance = f"proxy_{uuid()}"
 
@@ -370,7 +375,7 @@ async def sandbox_agent_bridge(
             )
         else:
             # Error occurred before or during agent execution
-            raise_unwrapped(ex, inner_exception(ex))
+            raise_unwrapped(ex, first_or_combined_limit(ex))
     finally:
         if proxy_events is not None:
             with anyio.CancelScope(shield=True):
@@ -388,17 +393,22 @@ async def _error_after_unwind(
     """The error to raise once the agent has unwound, if any.
 
     A requested sample failure (`SandboxAgentBridge.request_fail`), else the
-    generation limit recorded (`SandboxAgentBridge.generation_limit`). A
-    failure `_monitor_failure` raised, so the agent unwound with it, is
-    returned as is. Otherwise a pending enclosing cancellation is delivered
-    first: it passes through, and a failure the monitor had not yet raised is
-    lost with the limit (decision: Ransom, 2026-10-29).
+    limits kept (`SandboxAgentBridge.generation_limit`), with every limit
+    error the agent `unwound` with added to them. A failure
+    `_monitor_failure` raised, so the agent unwound with it, is returned as
+    is. Otherwise a pending enclosing cancellation is delivered first: it
+    passes through, and a failure the monitor had not yet raised is lost with
+    the limits (decision: Ransom, 2026-10-29).
     """
     if bridge is None:
         return None
     failure = bridge._failure
     if failure is not None and unwound is not None and _holds(unwound, failure):
         return failure
+    if failure is None and unwound is not None and bridge.generation_limit is not None:
+        escaping = combined_limit_error(unwound)
+        if escaping is not None:
+            bridge.keep_limits(escaping)
     error = failure or bridge.generation_limit
     if error is not None:
         await _deliver_enclosing_cancellation()

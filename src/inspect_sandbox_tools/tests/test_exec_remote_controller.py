@@ -618,7 +618,7 @@ class TestKillByJobKey:
         child_created = asyncio.Event()
         proceed = asyncio.Event()
         child_pids: list[int] = []
-        real_connect_pipes = base_subprocess.BaseSubprocessTransport._connect_pipes
+        real_connect_pipes = base_subprocess.BaseSubprocessTransport._connect_pipes  # noqa: SLF001  # asyncio has no public hook between creating the child and connecting its pipes; the test pauses there to check kill_key waits for the child
 
         async def paused_connect_pipes(
             transport: base_subprocess.BaseSubprocessTransport,

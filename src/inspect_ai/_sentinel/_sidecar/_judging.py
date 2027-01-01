@@ -76,17 +76,21 @@ def count_judging_as_waiting(
                 judging += judged
     else:
         looked = received.looked
-        if looked is None or not looked.judging_time:
-            return 0.0
         # For a paused call, the sidecar's `judging_time` is the total over
         # every try, and Inspect may retry such a call under the same id. So
-        # subtract what earlier attempts already counted as waiting. The
-        # result is never more than the attempt that the proxy held.
-        judging = min(
-            max(looked.judging_time - received.judging_before_attempt, 0.0),
-            end - start,
+        # subtract what earlier attempts already counted as waiting.
+        latest = (
+            max(looked.judging_time - received.judging_before_attempt, 0.0)
+            if looked is not None and looked.judging_time
+            else 0.0
         )
-        _count_as_waiting(attempts, end - judging, end)
+        # The sidecar's time is that of the attempt's latest request. The
+        # requests before it, which the provider's code followed with
+        # another, were each asked about as they returned. The result is
+        # never more than the attempt that the proxy held.
+        judging = min(latest + received.earlier_judging, end - start)
+        if judging > 0:
+            _count_as_waiting(attempts, end - judging, end)
     if not judging:
         return 0.0
     if isinstance(event, ModelEvent):

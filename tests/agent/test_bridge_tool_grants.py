@@ -1252,6 +1252,62 @@ async def test_bridge_materialization_updates_document_mime_type() -> None:
     assert document.mime_type == "application/pdf"
 
 
+def completions_file_request(file_data: str) -> dict[str, Any]:
+    return {
+        "model": "inspect/mockllm/model",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Summarize this."},
+                    {
+                        "type": "file",
+                        "file": {"file_data": file_data, "filename": "report.pdf"},
+                    },
+                ],
+            }
+        ],
+    }
+
+
+@BOTH_BRIDGES
+async def test_completions_file_part_reaches_model_as_document(
+    make_bridge: BridgeFactory,
+) -> None:
+    inputs: list[list[ChatMessage]] = []
+
+    async def capture(
+        model: Model,
+        input: list[ChatMessage],
+        tools: list[ToolInfo],
+        tool_choice: ToolChoice | None,
+        config: GenerateConfig,
+    ) -> ModelOutput:
+        inputs.append(input)
+        return ModelOutput.from_content(model="mockllm/model", content="ok")
+
+    await inspect_completions_api_request(
+        completions_file_request("data:application/pdf;base64,AAAA"),
+        None,
+        make_bridge(filter=capture),
+    )
+
+    content = inputs[0][-1].content
+    assert isinstance(content, list)
+    document = content[-1]
+    assert isinstance(document, ContentDocument)
+    assert document.document == "data:application/pdf;base64,AAAA"
+    assert document.filename == "report.pdf"
+    assert document.mime_type == "application/pdf"
+
+
+async def test_sandbox_completions_file_part_must_be_inline() -> None:
+    with pytest.raises(BridgePolicyError):
+        await inspect_completions_api_request(
+            completions_file_request("/etc/hosts"), None, sandbox_bridge()
+        )
+
+
 # --- request settings -------------------------------------------------------
 
 EVAL_GOVERNED_RESPONSES_FIELDS: dict[str, Any] = {

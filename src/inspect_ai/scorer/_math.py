@@ -6,7 +6,8 @@ import ast
 import math as stdlib_math
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from decimal import Decimal, localcontext
 from typing import Any, Literal
 
 import anyio
@@ -66,6 +67,12 @@ _PERCENT_SUFFIX = re.compile(
     r"\s*(?:\\?%|\\text\s*\{\s*(?:percent(?:age)?|pct)\s*\}|"
     r"\s+(?:percent(?:age)?|pct))\s*$",
     re.IGNORECASE,
+)
+_RELATION = r"(?:[<>!]?=|[<>≤≥≠]|\\(?:leq?|geq?|neq?|lt|gt)(?![A-Za-z]))"
+_RELATION_TO_NUMBER = re.compile(
+    rf"(?P<relation>(?:(?!{_RELATION}).)+{_RELATION}\s*)"
+    r"(?P<sign>[+-]?)\s*(?P<number>\d+(?:\.\d*)?|\.\d+)(?:\s*\\,)?",
+    re.DOTALL,
 )
 _LATEX_NUMBER = re.compile(r"[+-]?(?:\d+|\d*\.\d+)(?:E[+-]?\d+)?\Z")
 _LATEX_COMMA_NUMBER = re.compile(r"\s*-?\d{1,3}(?:,\d{3})+(?:\.\d+)?\s*\Z")
@@ -703,6 +710,10 @@ def _parse_plain_expression(
 ) -> Any | None:
     if "\\" in candidate or re.search(r"\^\s*\{", candidate):
         return None
+    # A base subscript such as "1011_2" is LaTeX, like "1011_{2}"; Python would
+    # read the underscore as a digit separator and parse it as 10112
+    if re.search(r"(?<!\w)\d+_\d{1,2}(?![\d_])", candidate):
+        return None
     # An equation's halves inherit the whole candidate's policy: "z = 1+i" is
     # complex on both sides even though "z" alone does not look complex.
     if policy is None:
@@ -775,7 +786,7 @@ def _parse_latex_expression(
     )
     from latex2sympy2_extended.latex2sympy2 import (  # type: ignore[import-untyped]
         ConversionConfig,
-        _Latex2Sympy,
+        _Latex2Sympy,  # noqa: PLC2701  # latex2sympy2_extended has no public hook for number parsing; the subclass overrides parse_number to read grouped numbers
     )
 
     normalized_candidate = re.sub(
@@ -863,6 +874,20 @@ def _percentage_base(candidate: str) -> str | None:
     if match is None:
         return None
     return candidate[: match.start()].rstrip() or None
+
+
+def _percentage_relation_as_decimal(percentage_base: str) -> str | None:
+    """Write "x = 5.6%" as "x = 0.056", so both are graded the same.
+
+    Only for one relation with a plain number on the right, where the percent sign
+    can't belong to anything else.
+    """
+    match = _RELATION_TO_NUMBER.fullmatch(percentage_base)
+    if match is None:
+        return None
+    with localcontext(prec=len(match["number"]) + 2):
+        value = Decimal(match["number"]).scaleb(-2).normalize()
+    return f"{match['relation']}{match['sign']}{value:f}"
 
 
 def _integer_too_large(value: Any) -> bool:
@@ -963,12 +988,23 @@ def _parse_candidate(
         expression, expression_policy = _parse_expression(
             percentage_base, sympy, policy
         )
-        if expression is not None:
-            expression = sympy.Mul(
-                expression,
-                sympy.UnevaluatedExpr(sympy.Rational(1, 100)),
-                evaluate=False,
-            )
+        if isinstance(expression, sympy.Rel):
+            # SymPy can't multiply a relation
+            decimal = _percentage_relation_as_decimal(percentage_base)
+            if decimal is not None:
+                # keep the original text, which the score records as the answer
+                return replace(_parse_candidate(decimal, policy), source=candidate)
+            # What the percent sign applies to is unclear, as in "x = 10% + 5%",
+            # so compare the text instead of a guess at its value.
+            text = " ".join(percentage_base.split())
+            expression = sympy.Tuple(sympy.core.symbol.Str(f"{text}%"))
+        elif expression is not None:
+            percent = sympy.UnevaluatedExpr(sympy.Rational(1, 100))
+            if isinstance(expression, (sympy.Expr, sympy.MatrixBase)):
+                expression = sympy.Mul(expression, percent, evaluate=False)
+            else:
+                # SymPy can't multiply a tuple, a set or a chain such as "0 < x < 10%"
+                expression = sympy.Tuple(expression, percent)
 
     if expression is None and (
         _looks_like_prose(candidate) or _is_short_composite_answer(candidate)
@@ -1071,6 +1107,21 @@ def _is_exact_number(expression: Any, sympy: Any) -> bool:
     )
 
 
+def _evaluate_percentage(value: Any, sympy: Any) -> Any:
+    r"""Evaluate a percentage, such as "5.6%" or "5.6%*2", to a plain number.
+
+    A percentage holds an unevaluated 1/100, which `sympy.N` can't convert. Only
+    products of numbers are evaluated: a trailing percent sign applies to
+    everything before it, so r"10\%+5.6\%" would become (10% + 5.6) / 100.
+    """
+    if value.has(sympy.UnevaluatedExpr) and all(
+        isinstance(node, (sympy.Mul, sympy.Number, sympy.UnevaluatedExpr))
+        for node in sympy.preorder_traversal(value)
+    ):
+        return value.doit()
+    return value
+
+
 def _numeric_equivalent(left: Any, right: Any, sympy: Any) -> bool:
     if not (
         _is_numeric_expression(left, sympy) and _is_numeric_expression(right, sympy)
@@ -1167,6 +1218,21 @@ def _expression_equivalent(left: _ParsedValue, right: _ParsedValue, sympy: Any) 
         equals = left_expression.equals(right_expression)
         if equals is True:
             return True
+        # The percent signs didn't cancel out, so compare "5.6%" as 0.056. If one
+        # side still holds a percentage, `equals` is unreliable: keep both as is.
+        if left_expression.is_number and right_expression.is_number:
+            left_value = _evaluate_percentage(left_expression, sympy)
+            right_value = _evaluate_percentage(right_expression, sympy)
+            if (left_value, right_value) != (
+                left_expression,
+                right_expression,
+            ) and not (
+                left_value.has(sympy.UnevaluatedExpr)
+                or right_value.has(sympy.UnevaluatedExpr)
+            ):
+                left_expression, right_expression = left_value, right_value
+                if left_expression.equals(right_expression) is True:
+                    return True
     except Exception:
         pass
 
@@ -1206,8 +1272,8 @@ def _score_answer_worker(
     from sympy.core.cache import clear_cache  # type: ignore[import-untyped]
 
     try:
-        candidates = _answer_candidates(completion)
         try:
+            candidates = _answer_candidates(completion)
             # Parse the answer under each target's own symbol policy (at most
             # one parse per distinct policy) so the pair shares assumptions.
             answers = {
@@ -1228,7 +1294,12 @@ def _score_answer_worker(
         # wrapper such as "42 because ..."), fall back to an expression-valued
         # candidate — the bare last line / last number — that the text masked.
         if not correct and answer.expression is None:
-            fallback = _matching_expression_candidate(candidates, parsed_targets, sympy)
+            try:
+                fallback = _matching_expression_candidate(
+                    candidates, parsed_targets, sympy
+                )
+            except _MathParseError:
+                fallback = None
             if fallback is not None:
                 correct = True
                 answer = fallback
@@ -1288,11 +1359,23 @@ def _status_metadata(status: str) -> dict[str, str]:
 
 @scorer(metrics=[accuracy(), stderr()])
 def math(*, timeout: float = _DEFAULT_TIMEOUT_SECONDS) -> Scorer:
-    """Create a mathematical expression scorer.
+    r"""Create a mathematical expression scorer.
 
     Extracts a bounded final answer from model output, parses it without
     evaluating Python, and compares it to each target under bounded symbolic
     work. Raises a scoring error if none of the reference answers can be parsed.
+
+    When the primary extracted answer is prose that does not match a target,
+    scoring falls back to other expression-valued candidates from the completion,
+    including the last non-empty line and the last number anywhere in the text.
+    A prose answer can therefore score `CORRECT` when the target appears later
+    in the output, with `Score.answer` recording the matched candidate. For
+    strict evals, recommend boxing the final answer as a number or parseable
+    expression in `\boxed{...}`. A bare final line alone can be ambiguous:
+    earlier inline math, such as `$42$` in the reasoning, can take precedence
+    over a bare final line. An answer in words, such as
+    `\boxed{no solution exists}`, can still fall back to a number mentioned
+    elsewhere.
 
     Args:
         timeout: Active-work budget in seconds for each parsing phase (target

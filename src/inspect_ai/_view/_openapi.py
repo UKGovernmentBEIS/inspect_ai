@@ -18,13 +18,14 @@ class _CustomJsonSchemaGenerator(GenerateJsonSchema):
     - JSON Schema `required` list is determined by nullability, not defaults.
       Non-nullable fields are always required even with defaults (`str = "foo"`
       → required). Nullable fields are never required (`str | None = None`
-      → not required). See design/type-optionality.md for rationale.
+      → not required). `Any` admits `None`, so it counts as nullable (`Any =
+      None` → not required). See design/type-generation-pipeline.md for rationale.
     """
 
     def _is_nullable_schema(self, schema: CoreSchema) -> bool:
         """Check if schema represents a nullable type."""
         schema_type = schema.get("type")
-        if schema_type == "nullable":
+        if schema_type in ("nullable", "any"):
             return True
         if schema_type in (
             "default",
@@ -57,7 +58,7 @@ def build_openapi_schema(app: FastAPI) -> dict[str, Any]:
     Returns:
         OpenAPI schema dict with post-processing applied.
     """
-    import fastapi._compat as fastapi_compat
+    import fastapi._compat as fastapi_compat  # noqa: PLC2701  # fastapi has no public option for the JSON schema generator; it is patched where fastapi looks it up so the schema uses our required-field rules
     import fastapi.openapi.utils as openapi_utils
     from fastapi.openapi.utils import get_openapi
 

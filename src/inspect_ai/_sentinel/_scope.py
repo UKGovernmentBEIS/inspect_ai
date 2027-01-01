@@ -66,6 +66,20 @@ def current_origin() -> ModelOrigin:
     return "setup" if origin == "agent" and not solving() else origin
 
 
+def classified_utility() -> bool:
+    """Whether an agent turn made here is for a bridged request its agent classified as utility (`ModelEvent.utility`).
+
+    The agent bridge context (`current_agent_bridge_context()`) is utility's, and a model call made here is an agent turn (a final region's origin is never `"agent"`). The call is still an agent turn: the classification comes from the agent's own requests, so it changes how the call is shown and nothing a sentinel checks.
+    """
+    # deferred: importing it loads `inspect_ai.agent`, which imports this module
+    from inspect_ai.agent._bridge.context import current_agent_bridge_context
+
+    if current_origin() != "agent":
+        return False
+    context = current_agent_bridge_context()
+    return context is not None and context.kind == "utility"
+
+
 def is_agent_turn(origin: str | None) -> bool:
     """Whether a model call with this origin is one of its conversation's agent turns.
 

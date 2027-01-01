@@ -83,7 +83,7 @@ These events surround calls to model providers, and are useful for tracking usag
 | Method | Data | Called |
 |------------------|------------------|-----------------------------------|
 | `on_before_model_generate` | `BeforeModelGenerate` | Before a model's `generate()` is invoked. Mutating `data.input`, `data.tools`, or `data.config` affects both the cache key and the actual API call. Fires once per retry attempt. |
-| `on_model_usage` | `ModelUsageData` | When a model call completes *without* hitting Inspect's local cache (`data.usage`, `data.call_duration`, `data.retries`). |
+| `on_model_usage` | `ModelUsageData` | When a model call completes *without* hitting Inspect's local cache (`data.usage`, `data.call_duration`, `data.retries`). `data.event_id` is the `uuid` of the `ModelEvent` for the attempt that reported the usage. |
 | `on_model_cache_usage` | `ModelCacheUsageData` | When a model call is satisfied by Inspect's local cache (`data.usage`). |
 
 ::: {.callout-warning appearance="simple"}

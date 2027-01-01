@@ -1,6 +1,6 @@
 from typing import Any
 
-from openai._types import NOT_GIVEN
+from openai._types import NOT_GIVEN  # noqa: PLC2701  # dec-17-2026 baseline
 from openai.types.responses import (
     Response,
     ResponseOutputItem,

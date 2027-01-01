@@ -36,6 +36,7 @@ Case = Literal[
     "content_filter",
     "model_length",
     "max_tokens",
+    "schema_enforcement_failed",
 ]
 FixtureMode = Literal["streamed", "non_streamed", "both"]
 Mode = Literal["streamed", "non_streamed"]
@@ -52,6 +53,7 @@ CASE_MODES: dict[str, tuple[Mode, ...]] = {
     "content_filter": ("streamed", "non_streamed"),
     "model_length": ("non_streamed",),
     "max_tokens": ("streamed", "non_streamed"),
+    "schema_enforcement_failed": ("streamed", "non_streamed"),
 }
 
 
@@ -546,7 +548,8 @@ WIRES: dict[str, Wire] = {
             endpoints=(
                 r"/v1beta/models/[^/:]+:(generateContent|streamGenerateContent)",
             ),
-            allowed_headers=frozenset({"content-type"}),
+            # Inspect's HttpHooks reads x-request-id into ModelEvent.request_ids
+            allowed_headers=frozenset({"content-type", "x-request-id"}),
             sse_event_names=False,
             stop_reasons={"STOP": "stop", "MAX_TOKENS": "max_tokens"},
         ),

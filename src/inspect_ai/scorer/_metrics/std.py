@@ -1,6 +1,6 @@
 import math
 from logging import getLogger
-from typing import Literal, cast
+from typing import Any, Callable, Literal, cast
 
 from .._metric import (
     Metric,
@@ -16,7 +16,9 @@ logger = getLogger(__name__)
 
 @metric
 def bootstrap_stderr(
-    num_samples: int = 1000, to_float: ValueToFloat = value_to_float()
+    num_samples: int = 1000,
+    to_float: ValueToFloat = value_to_float(),
+    seed: int | None = None,
 ) -> Metric:
     """Standard error of the mean using bootstrap.
 
@@ -29,6 +31,11 @@ def bootstrap_stderr(
           NOANSWER ("N") to 0, casts numeric values to
           float directly, and prints a warning and returns
           0 if the Value is a complex object (list or dict) or `None`.
+       seed: Seed for the bootstrap resampling. With a seed, the result
+          depends only on the scores and the seed, so recomputing metrics
+          on the same log gives the same value. `None` (the default) draws
+          from NumPy's global random state, so the value can change each
+          time metrics are computed.
 
     Returns:
        bootstrap_stderr metric
@@ -43,13 +50,7 @@ def bootstrap_stderr(
             # numpy empty-slice warnings from the resampling loop), mirroring
             # the insufficient-data guards in stderr()/std()/var().
             return 0.0
-        std = np.std(
-            [
-                np.mean(np.random.choice(values, len(values), replace=True))
-                for _ in range(num_samples)
-            ]
-        )
-        return cast(float, std.item())
+        return np.std(_bootstrap_means(values, None, num_samples, seed)).item()
 
     return metric
 
@@ -175,6 +176,7 @@ def ci(
     num_samples: int = 1000,
     to_float: ValueToFloat = value_to_float(),
     cluster: str | None = None,
+    seed: int | None = None,
 ) -> Metric:
     """Confidence interval for the mean of a list of scores.
 
@@ -207,6 +209,12 @@ def ci(
           with `clusters - 1` degrees of freedom and `method="bootstrap"`
           resamples whole clusters (cluster bootstrap), so the interval
           accounts for within-cluster correlation.
+       seed: Seed for the bootstrap resampling (only used when
+          `method="bootstrap"`). With a seed, the interval depends only on
+          the scores and the seed, so recomputing metrics on the same log
+          gives the same bounds. `None` (the default) draws from NumPy's
+          global random state, so the bounds can change each time metrics
+          are computed.
 
     Returns:
        ci metric returning a mapping `{"lower": ..., "upper": ...}`.
@@ -250,7 +258,7 @@ def ci(
             t = _t_inv_cdf(1.0 - tail, df)
             return {"lower": mean - t * se, "upper": mean + t * se}
         else:
-            boot_means = _bootstrap_means(values, partition, num_samples)
+            boot_means = _bootstrap_means(values, partition, num_samples, seed)
             lower = float(np.quantile(boot_means, tail))
             upper = float(np.quantile(boot_means, 1.0 - tail))
             return {"lower": lower, "upper": upper}
@@ -407,28 +415,45 @@ def _bootstrap_means(
     values: list[float],
     partition: list[list[float]] | None,
     num_samples: int,
+    seed: int | None = None,
 ) -> list[float]:
     """Bootstrap distribution of the mean.
 
     Resamples individual scores i.i.d. when `partition` is None, otherwise
     resamples whole clusters with replacement (cluster bootstrap) so
     within-cluster correlation is preserved.
+
+    With a `seed`, draws come from a generator local to this call, and the
+    values (and clusters) are put in a canonical order first. Resampling
+    draws indices, so without this the result would also depend on the
+    order the scores arrived in. The bootstrap distribution does not depend
+    on order, so sorting changes no statistics. With `seed=None`, draws come
+    from NumPy's global random state in the original order, which keeps the
+    unseeded results identical to earlier releases.
     """
     import numpy as np
+
+    choice: Callable[..., Any]
+    if seed is None:
+        choice = np.random.choice
+    else:
+        choice = np.random.default_rng(seed).choice
+        values = sorted(values)
+        if partition is not None:
+            partition = sorted(sorted(group) for group in partition)
 
     if partition is None:
         data = np.asarray(values, dtype=float)
         n = len(data)
         return [
-            float(np.mean(np.random.choice(data, n, replace=True)))
-            for _ in range(num_samples)
+            float(np.mean(choice(data, n, replace=True))) for _ in range(num_samples)
         ]
 
     cluster_arrays = [np.asarray(group, dtype=float) for group in partition]
     num_clusters = len(cluster_arrays)
     means: list[float] = []
     for _ in range(num_samples):
-        picks = np.random.choice(num_clusters, num_clusters, replace=True)
+        picks = choice(num_clusters, num_clusters, replace=True)
         resampled = np.concatenate([cluster_arrays[i] for i in picks])
         means.append(float(np.mean(resampled)))
     return means

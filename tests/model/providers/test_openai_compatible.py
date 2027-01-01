@@ -33,6 +33,7 @@ from inspect_ai.model._openai import (
     openai_chat_completion_stream_final,
     openai_handle_stream_error,
 )
+from inspect_ai.model._providers._openai_timeout import DEFAULT_OPENAI_REQUEST_TIMEOUT
 from inspect_ai.model._providers.openai_compatible import OpenAICompatibleAPI
 from inspect_ai.model._providers.together import TogetherAIAPI
 from inspect_ai.model._stream import ModelStreamObserver, model_stream_observer
@@ -328,14 +329,16 @@ def test_client_timeout_sets_http_timeout() -> None:
     assert timeout.connect == 1800.0
 
 
-def test_client_timeout_default_uses_sdk_default() -> None:
+def test_default_timeout_raises_read_deadline() -> None:
     api = OpenAICompatibleAPI(
         model_name="openai-api/openai/gpt-5",
         api_key="test",
         base_url="https://example.com",
     )
-    # SDK default is 600s
-    assert api.http_client.timeout.read == 600.0
+    timeout = api.http_client.timeout
+    assert timeout.read == DEFAULT_OPENAI_REQUEST_TIMEOUT
+    assert timeout.write == 600.0
+    assert timeout.pool == 600.0
 
 
 @pytest.mark.anyio
@@ -1097,8 +1100,18 @@ async def test_converted_error_refuses_unnormalized_cache_writes(
         await api.aclose()
 
 
-async def test_chat_completion_stream_refuses_usage_back_to_zero() -> None:
-    """A stream that reports usage and then zero usage is refused."""
+@pytest.mark.parametrize(
+    "trailing_chunks",
+    [
+        [],
+        [_chunk(dict(choices=[]))],
+    ],
+    ids=["ends-on-zero", "ends-on-usage-less-after-zero"],
+)
+async def test_chat_completion_stream_refuses_usage_back_to_zero(
+    trailing_chunks: list[ChatCompletionChunk],
+) -> None:
+    """A stream that reports usage and ends without recovering from zero usage is refused."""
     fake_stream: Any = _FakeChunkStream(
         [
             _chunk(dict(choices=[], usage=_USAGE)),
@@ -1108,10 +1121,103 @@ async def test_chat_completion_stream_refuses_usage_back_to_zero() -> None:
                     usage=dict(prompt_tokens=0, completion_tokens=0, total_tokens=0),
                 )
             ),
+            *trailing_chunks,
         ]
     )
     with pytest.raises(ValueError, match="reported usage and then reported zero"):
         await openai_chat_completion_stream_final(fake_stream)
+
+
+async def test_chat_completion_stream_allows_transient_zero_usage() -> None:
+    """A mid-stream zero-usage chunk followed by non-zero totals (e.g. Cloudflare) succeeds."""
+    fake_stream: Any = _FakeChunkStream(
+        [
+            _chunk(
+                dict(
+                    choices=[dict(index=0, delta=dict(role="assistant"))],
+                    usage=dict(prompt_tokens=41, completion_tokens=0, total_tokens=41),
+                )
+            ),
+            _chunk(
+                dict(
+                    choices=[dict(index=0, delta=dict(content="yes"))],
+                    usage=dict(prompt_tokens=0, completion_tokens=1, total_tokens=1),
+                )
+            ),
+            _chunk(
+                dict(
+                    choices=[dict(index=0, delta=dict(), finish_reason="stop")],
+                    usage=dict(prompt_tokens=0, completion_tokens=1, total_tokens=1),
+                )
+            ),
+            _chunk(
+                dict(
+                    choices=[],
+                    usage=dict(prompt_tokens=0, completion_tokens=0, total_tokens=0),
+                )
+            ),
+            _chunk(
+                dict(
+                    choices=[],
+                    usage=dict(prompt_tokens=41, completion_tokens=2, total_tokens=43),
+                )
+            ),
+        ]
+    )
+    completion = await openai_chat_completion_stream_final(fake_stream)
+    assert completion.choices[0].message.content == "yes"
+    assert completion.usage is not None
+    assert completion.usage.prompt_tokens == 41
+    assert completion.usage.completion_tokens == 2
+    assert completion.usage.total_tokens == 43
+
+
+async def test_converted_error_keeps_usage_after_transient_zero_usage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mid-stream converted error after a zero-usage chunk keeps the prior non-zero usage."""
+    api = OpenAICompatibleAPI(
+        model_name="openai-api/openai/gpt-5",
+        api_key="test",
+        base_url="https://example.com",
+        stream=True,
+    )
+
+    async def fake_create(**kwargs: Any) -> _ErroringChunkStream:
+        return _ErroringChunkStream(
+            [
+                _chunk(_CONTENT),
+                _chunk(dict(choices=[], usage=_USAGE)),
+                _chunk(
+                    dict(
+                        choices=[],
+                        usage=dict(
+                            prompt_tokens=0, completion_tokens=0, total_tokens=0
+                        ),
+                    )
+                ),
+            ],
+            _mid_stream_error(_BLOCK),
+        )
+
+    monkeypatch.setattr(api.client.chat.completions, "create", fake_create)
+
+    try:
+        output, _call = await api.generate(
+            input=[ChatMessageUser(content="hi")],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+        )
+        assert isinstance(output, ModelOutput)
+        assert output.stop_reason == "content_filter"
+        assert output.usage is not None
+        assert output.usage.input_tokens == _USAGE["prompt_tokens"]
+        assert output.usage.output_tokens == _USAGE["completion_tokens"]
+        assert output.usage.total_tokens == _USAGE["total_tokens"]
+        assert output._rejection is False
+    finally:
+        await api.aclose()
 
 
 class _ScriptedChunkStream(_FakeChunkStream):

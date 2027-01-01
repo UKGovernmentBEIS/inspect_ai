@@ -4,7 +4,7 @@ from typing import Annotated, Any, Callable, Iterator
 from pydantic import BaseModel, Field, WrapSerializer, field_serializer
 
 from inspect_ai._util.json import jsonable_python
-from inspect_ai._util.redact import redact_credentials, redact_url_userinfo
+from inspect_ai._util.redact import redact_credentials, redact_url
 from inspect_ai.model._generate_config import GenerateConfig, GenerateConfigForLog
 from inspect_ai.model._model import Model, get_model
 
@@ -92,8 +92,8 @@ def model_config_to_model(model_config: ModelConfig) -> Model:
 
 
 def base_url_for_log(base_url: str | None) -> str | None:
-    """Base URL as logs record it, with `user:password@` credentials redacted."""
-    return redact_url_userinfo(base_url) if base_url else base_url
+    """Base URL as logs record it, with its credentials redacted (see `redact_url()`)."""
+    return redact_url(base_url) if base_url else base_url
 
 
 def model_args_for_log(
@@ -103,6 +103,8 @@ def model_args_for_log(
 
     `api_key` and `aws_*` are left out, and other credentials are redacted
     (`extra_body` is request data, so it is not looked at).
+    `azure_ad_token_provider` is always recorded as `None`: a function has no
+    plain form, but another callable (e.g. a dataclass) can, and holds the token.
 
     Args:
         model_args: Model args, live or read from a log.
@@ -111,8 +113,11 @@ def model_args_for_log(
             they are written, so that args without credentials are recorded
             (and identify an eval set task) as they were before redaction.
     """
+    model_args = model_args_without_auth(model_args)
+    if "azure_ad_token_provider" in model_args:
+        model_args["azure_ad_token_provider"] = None
     redacted: dict[str, Any] = redact_credentials(
-        as_plain(model_args_without_auth(model_args)), skip=("extra_body",)
+        as_plain(model_args), skip=("extra_body",)
     )
     return redacted
 

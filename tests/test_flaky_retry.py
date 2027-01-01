@@ -1,7 +1,14 @@
+import inspect
+import time
+import traceback
+from types import SimpleNamespace
 from typing import cast
 
+import anyio
+import anyio.abc
 import pytest
-from test_helpers.utils import flaky_retry
+import test_helpers.utils
+from test_helpers.utils import flaky_retry, with_timeout
 
 
 class _FakeItem:
@@ -171,3 +178,208 @@ class TestFlakyRetry:
 
         assert test_function.__name__ == "test_function"
         assert test_function.__doc__ == "Test docstring."
+
+
+class TestFlakyRetryDeadline:
+    async def test_retries_of_a_hanging_test_fit_the_deadline(self):
+        """Per-attempt timeouts inside the retry stop at the total deadline.
+
+        This is conftest's stack for live tests (with_timeout inside
+        flaky_retry): four 0.5 s attempts would take 2 s, past a 1.25 s
+        deadline, so the third attempt gets only the remaining time.
+        """
+        call_count = 0
+        cleaned_up: list[str] = []
+
+        async def owned_child(*, task_status: anyio.abc.TaskStatus[None]) -> None:
+            try:
+                task_status.started()
+                await anyio.sleep_forever()
+            finally:
+                cleaned_up.append(f"child {call_count}")
+
+        @flaky_retry(max_retries=3, deadline=1.25)
+        @with_timeout(0.5)
+        async def always_hangs():
+            nonlocal call_count
+            call_count += 1
+            async with anyio.create_task_group() as tg:
+                await tg.start(owned_child)
+                try:
+                    await anyio.sleep_forever()
+                finally:
+                    cleaned_up.append(f"body {call_count}")
+
+        start = time.monotonic()
+        with pytest.raises(TimeoutError, match="deadline of 1.25s spent"):
+            await always_hangs()
+        elapsed = time.monotonic() - start
+
+        assert call_count == 3
+        assert elapsed < 1.75
+        # every attempt, including the one the deadline cut, cleaned up its
+        # body and its child task before the error escaped
+        assert sorted(cleaned_up) == sorted(
+            f"{part} {n}" for part in ("body", "child") for n in (1, 2, 3)
+        )
+
+    async def test_attempt_that_absorbs_deadline_cancellation_fails(self):
+        """An attempt that swallows the deadline's cancellation does not pass."""
+        call_count = 0
+
+        @flaky_retry(max_retries=3, deadline=0.05)
+        async def absorbs_cancellation():
+            nonlocal call_count
+            call_count += 1
+            try:
+                await anyio.sleep_forever()
+            except anyio.get_cancelled_exc_class():
+                return "passed"
+
+        with pytest.raises(TimeoutError, match="deadline of 0.05s spent"):
+            await absorbs_cancellation()
+
+        assert call_count == 1
+
+    async def test_shielded_success_after_deadline_fails(self):
+        """An attempt that returns only after the deadline does not pass."""
+        call_count = 0
+
+        @flaky_retry(max_retries=3, deadline=0.05)
+        async def shielded_success():
+            nonlocal call_count
+            call_count += 1
+            with anyio.CancelScope(shield=True):
+                await anyio.sleep(0.15)
+            return "passed"
+
+        with pytest.raises(TimeoutError, match="deadline of 0.05s spent"):
+            await shielded_success()
+
+        assert call_count == 1
+
+    async def test_async_no_retry_after_deadline(self):
+        """A failure after the deadline is spent is raised without retrying."""
+        call_count = 0
+
+        @flaky_retry(max_retries=3, deadline=0.1)
+        async def slow_failure():
+            nonlocal call_count
+            call_count += 1
+            with anyio.CancelScope(shield=True):
+                await anyio.sleep(0.2)
+            raise ValueError(f"Failed attempt {call_count}")
+
+        with pytest.raises(ValueError, match="Failed attempt 1"):
+            await slow_failure()
+
+        assert call_count == 1
+
+    def test_sync_no_retry_after_deadline(self):
+        """A sync failure after the deadline is spent is raised without retrying."""
+        call_count = 0
+
+        @flaky_retry(max_retries=3, deadline=0.1)
+        def slow_failure():
+            nonlocal call_count
+            call_count += 1
+            time.sleep(0.2)
+            raise ValueError(f"Failed attempt {call_count}")
+
+        with pytest.raises(ValueError, match="Failed attempt 1"):
+            slow_failure()
+
+        assert call_count == 1
+
+    def test_sync_deadline_spans_attempts(self, monkeypatch: pytest.MonkeyPatch):
+        """Retries stop once the attempts together have spent the deadline."""
+        clock = 0.0
+        call_count = 0
+        monkeypatch.setattr(
+            test_helpers.utils, "time", SimpleNamespace(monotonic=lambda: clock)
+        )
+
+        @flaky_retry(max_retries=5, deadline=1.0)
+        def short_failures():
+            nonlocal clock, call_count
+            call_count += 1
+            clock += 0.4
+            raise ValueError(f"Failed attempt {call_count}")
+
+        with pytest.raises(ValueError, match="Failed attempt 3"):
+            short_failures()
+
+        # 0.4 s and 0.8 s are under the deadline, so attempts 2 and 3 start;
+        # 1.2 s is past it, so attempt 4 does not
+        assert call_count == 3
+
+    def test_default_deadline_fits_scheduled_timeout(self):
+        """The default leaves headroom under the scheduled run's 900 s timeout."""
+        default = inspect.signature(flaky_retry).parameters["deadline"].default
+        assert default <= 800
+
+    async def test_async_no_attempt_starts_after_deadline_spent_in_bookkeeping(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The deadline is checked again after the bookkeeping between attempts."""
+        call_count = 0
+        monkeypatch.setattr(
+            test_helpers.utils, "_rearm_pytest_timeout", lambda: time.sleep(0.1)
+        )
+
+        @flaky_retry(max_retries=3, deadline=0.05)
+        async def fast_failure():
+            nonlocal call_count
+            call_count += 1
+            raise ValueError(f"Failed attempt {call_count}")
+
+        with pytest.raises(ValueError, match="Failed attempt 1"):
+            await fast_failure()
+
+        assert call_count == 1
+
+    def test_sync_no_attempt_starts_after_deadline_spent_in_bookkeeping(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The deadline is checked again after the bookkeeping between attempts."""
+        clock = 0.0
+        call_count = 0
+
+        def slow_rearm() -> None:
+            nonlocal clock
+            clock += 0.6
+
+        monkeypatch.setattr(
+            test_helpers.utils, "time", SimpleNamespace(monotonic=lambda: clock)
+        )
+        monkeypatch.setattr(test_helpers.utils, "_rearm_pytest_timeout", slow_rearm)
+
+        @flaky_retry(max_retries=3, deadline=1.0)
+        def short_failure():
+            nonlocal clock, call_count
+            call_count += 1
+            clock += 0.5
+            raise ValueError(f"Failed attempt {call_count}")
+
+        with pytest.raises(ValueError, match="Failed attempt 1"):
+            short_failure()
+
+        # attempt 1 fails at 0.5 s, under the deadline; the rearm takes the
+        # clock to 1.1 s, so attempt 2 does not start
+        assert call_count == 1
+
+    async def test_deadline_error_shows_where_the_attempt_was_blocked(self):
+        """The deadline error keeps the blocked await in its traceback."""
+
+        async def stuck_here() -> None:
+            await anyio.sleep_forever()
+
+        @flaky_retry(max_retries=3, deadline=0.05)
+        async def always_hangs():
+            await stuck_here()
+
+        with pytest.raises(TimeoutError, match="deadline of 0.05s spent") as exc:
+            await always_hangs()
+
+        assert isinstance(exc.value.__cause__, anyio.get_cancelled_exc_class())
+        assert "stuck_here" in "".join(traceback.format_exception(exc.value))

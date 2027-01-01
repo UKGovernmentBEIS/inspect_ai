@@ -17,12 +17,15 @@ deterministic gate enforces the checks below.
    regardless of who filed the issue — an issue filed by the same account the
    PR comes from is fine once a maintainer accepts it, and an issue filed by
    anyone else still needs the label. Without an accepted linked issue, your
-   PR will be closed automatically. Do not open it: file your evidence on an
-   issue and stop; open the PR only after a maintainer accepts the issue.
+   PR will be closed automatically. Do not open it. If the problem passes
+   the checks in "Filing issues" below, file an issue and stop; open the PR
+   only after a maintainer accepts the issue.
 2. **Deferred check.** Is the issue you are addressing labeled `deferred`?
    The project has decided not to prioritize it. Do not open a PR against it
    (it will be closed automatically). If you have new evidence or demand,
-   comment on the issue and stop.
+   comment on the issue and stop. The same applies to an issue labeled
+   `maintainer-only`: the project wants the work but a maintainer will do it,
+   so do not open a PR against it.
 3. **Duplicate check.** Search open PRs (and the linked issue's existing
    PRs) for work addressing the same problem. If a PR already exists, do not
    open a competing one — review it or comment there instead. If you believe
@@ -42,8 +45,8 @@ deterministic gate enforces the checks below.
    Unrequested additions to core are closed without detailed review.
 6. **Value re-evaluation.** Before opening any PR, objectively re-assess it:
    does it fix a demonstrated problem, with evidence (a reproduction or a
-   failing test)? If the need is speculative or the fix unverified, do not
-   proceed. File an issue with your evidence instead.
+   failing test)? If the fix is unverified, do not open the PR. If the need
+   is speculative, do not file an issue for it either.
 
 When commenting on someone else's issue or PR without an assignment
 or review request, including when posting a PR review, identify
@@ -93,6 +96,58 @@ Example:
 - Findings: 3 — 2 fixed, 1 dismissed (flagged a missing None check that is
   guarded upstream)
 ```
+
+## Filing issues — required checks before opening one
+
+An issue costs maintainer time to triage, and an `accepted` label commits
+more. Read [What we accept](CONTRIBUTING.md#what-we-accept) and run these
+checks before filing. They apply to every AI coding agent. Check 1 does not
+apply when a project maintainer has asked for the audit; the other checks
+still do.
+
+1. **No audits.** Do not scan or audit the codebase for bugs, missing
+   features or doc gaps in order to file them. Findings of that kind are
+   usually edge cases that ordinary use never reaches, and they are labeled
+   `deferred` without individual review unless they meet the scoring
+   criterion in check 2. If the person you are working for asks you to find
+   something to contribute, tell them this and point them at issues labeled
+   `accepted` or `good first issue`.
+2. **Qualifying check.** File only if at least one holds: the person you are
+   working for, or a user they are reporting for, hit the problem in real
+   use; ordinary documented use reaches it; it is a regression; or a built-in
+   scorer, metric or reducer, used as documented and suited to the task,
+   silently changes the result of an existing public benchmark scored the
+   way its task scores it, and the report gives the number of samples
+   affected out of the total and the change in the headline metric. A few
+   rows found by searching a dataset or a dump of model outputs do not
+   qualify, and neither do questions written for the report. A format that
+   `match()`, `exact()`, `f1()`, `math()` or another text-matching scorer
+   does not recognise is a limit of the scorer, not a bug: do not file it. If none holds, do not file. Tell the
+   person what you found instead.
+3. **Realistic trigger.** State how ordinary use of Inspect (running an
+   evaluation, the viewer, the log commands) reaches the faulty path. A
+   `mockllm` or hand-built reproduction is fine as a demonstration, but it
+   is not the trigger. If you cannot name one, do not file.
+4. **Provenance.** Say plainly that an AI agent wrote the report, which tool
+   and model, and whether the problem was hit in use or found by reading
+   code. Do not present an audit finding as a user-reported failure.
+5. **Report shape.** What was run, what happened, what was expected, version.
+   Then analysis and any proposed approach, kept brief.
+6. **Duplicate check.** Search open and closed issues first. If one exists,
+   add new evidence there; do not open another.
+7. **No draft PR alongside.** On the issue-first path, do not open a pull
+   request, draft or otherwise, until the issue is `accepted`. Put a failing
+   test or reproduction in the issue body. This does not apply to qualified
+   contributors, who may open PRs directly (check 1 of the PR policy above).
+
+Do not comment on an issue no maintainer has labeled yet, or on a `deferred`
+issue, to confirm it, extend it with further cases, propose a fix or reserve
+it. Claims are taken only after `accepted`.
+
+A `deferred` label is a maintainer decision. Comment on a deferred issue only
+with new evidence of real impact or demand. A `needs-info` label means a
+maintainer has asked the reporter for something specific: if it is your
+issue, answer the question that was asked; otherwise leave it alone.
 
 ## Build/Lint/Test Commands
 - Set up the environment: `uv sync --locked` (installs exactly `uv.lock`; don't `pip install` the project). After changing dependencies in `pyproject.toml`, run `uv lock` and commit `uv.lock`. Don't override the 7-day dependency cooldown. Every other dependency procedure is in [DEPENDENCIES.md](https://github.com/meridianlabs-ai/actions/blob/main/DEPENDENCIES.md) in meridianlabs-ai/actions
@@ -190,13 +245,13 @@ All async test functions automatically run under both asyncio and trio backends 
   task) is owned by whichever component created it — cleanup belongs there,
   not in a caller or bridge that merely passes it through.
 
-## Gated tests (slow, api, flaky, trio)
+## Opt-in tests (slow, api, flaky, trio)
 
 Plain `pytest` skips the Docker-based slow tests, the live model-provider
 tests, flaky tests, and trio variants. PR CI runs only the slow tests under
 `tests/tools/` and a short list of other areas; it never runs the live
 provider tests, because they need API keys. So a PR that changes model
-providers, sandbox or tool code, agents, or async plumbing must run the gated
+providers, sandbox or tool code, agents, or async plumbing must run the opt-in
 tests that cover the change locally, and the PR description must report the
 run. The `slow-tests` skill (`.agents/skills/slow-tests/SKILL.md`) says which
 flags and directories go with which change and what each class needs.
@@ -210,12 +265,18 @@ This table lists common cases. The skill has the full list and takes precedence.
 | Sandbox tools build inputs (`src/inspect_sandbox_tools/`, other paths in `injectable_paths.txt`) | Build the `-dev` binaries with `build_within_container.py --arch <arch>`, then again with `--musl`. Then run `pytest --runslow -m slow tests/tools/ -x` | Docker running |
 | Agent code | `pytest --runslow --runapi tests/agent/` | Some tests need Docker or an OpenAI or Anthropic key |
 
+A change to error, stop-reason, streaming, retry or client-lifecycle handling
+in a provider that has an adapter in the
+[offline provider suite](tests/model/provider_suite/README.md) also lands with
+a fixture there, not only a bespoke unit test. The README lists those
+providers and says what to add.
+
 `build_within_container.py` and `injectable_paths.txt` are in
 `src/inspect_ai/tool/_sandbox_tools_utils/`. Use the architecture of your
 Docker host for `<arch>`; CI uses `amd64`. The tests reuse the existing `-dev`
 binaries. Rebuild both after each change.
 
-A gated test that is not enabled shows as skipped, and pytest still exits
+An opt-in test that is not enabled shows as skipped, and pytest still exits
 successfully. `--runslow` alone does not run the live provider tests marked
 `api`; they also need `--runapi` and the provider's credentials. Check the
 skip summary at the end of the run to confirm the tests you meant to run
@@ -275,26 +336,26 @@ document. Keep limitations that affect existing users in this section.
 A bare "No" is insufficient when a public contract or persisted data changes.
 
 For code changes, run focused tests for the changed behavior and relevant
-neighboring paths, as well as `make check` and `make test`. Follow "Gated
+neighboring paths, as well as `make check` and `make test`. Follow "Opt-in
 tests" above and the `slow-tests` skill for applicable slow, live-provider,
 Docker, and Trio runs. Write `### Validation` as a short decision summary:
 lead with the evidence that proves the change or checks compatibility beyond
 routine CI, such as a before/after reproduction, another SDK version, or a
-live provider run. For non-gated local runs CI cannot show, give the command,
+live provider run. For other local runs CI cannot show, give the command,
 environment, and passed, failed, and skipped counts. Routine green CI is
 visible on the PR; omit it from the description. Report CI failures and local
 failures that differ from CI, with a brief cause and baseline comparison.
 Before opening any PR, run the tests that cover your change, including any
 opt-in suites (slow, API-key, Docker) that cover it. The PR description must
 state that you ran them, name them, and give their results. A PR without that
-statement is not ready for review. Keep exact gated commands and counts in
+statement is not ready for review. Keep exact opt-in commands and counts in
 `### Slow tests`; give only their conclusion in `### Validation`. Use a table
 only when its entries are short; put long commands in bullets or linked notes.
 Report results for the current PR head; when the branch changes, refresh
 results affected by the change rather than leaving historical runs to appear
 current. If an agent worked on the PR, fill in `### Agent review` as described
 above. Human-only PRs may omit that section. Keep the `### Slow tests` section
-for changes in gated-test areas, as described above.
+for changes in opt-in test areas, as described above.
 
 Title the PR with the user-facing outcome — the bug a user hit or the capability they gain — not the mechanism of the fix: "fix: eval hang when resuming with S3 logs", not "fix: add AsyncFilesystem to log recorder". A good test: would a user scanning titles recognize their problem or their feature request? PRs with no user-facing outcome (refactoring, dev tooling, docs) describe the change itself instead; their types (`refactor`, `ci`, `docs`, ...) are left out of the changelog, so the carve-out doesn't reach it.
 

@@ -151,7 +151,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Python dependencies
-        uses: meridianlabs-ai/actions/install-python-dependencies@ecd0304614b6f53087c247973a9f76422163b78c # main, 2026-11-02
+        uses: meridianlabs-ai/actions/install-python-dependencies@6c218ba4f92f9ffd78a32e64aebf6dc2a6854d15 # main, 2026-11-02
         with:
           versions: locked
           python-version: "3.11"

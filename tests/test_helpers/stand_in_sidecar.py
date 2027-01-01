@@ -5,6 +5,7 @@ The provider SDKs are given an httpx2 client whose transport answers here, so no
 It checks credentials as the sidecar does: it keeps the token an eval's first registration sends, never hands one back, and refuses a call or a model request whose signature doesn't match that token or whose timestamp is outside its window. A model request's signature covers its `x-irid`, and one without an `x-irid` is refused. The signatures are checked here with the standard library, not with Inspect's own signing, so the two are checked against each other.
 """
 
+import base64
 import hashlib
 import hmac
 import json
@@ -54,7 +55,7 @@ class Turn:
     """How many seconds the stand-in's clock moves on once the turn is answered, as during a long backoff before a retry. It needs `StandInSidecar.now` set."""
 
     stop_reason: str | None = None
-    """An Anthropic stop reason in place of the one the turn's content gives, such as `pause_turn`."""
+    """An Anthropic stop reason in place of the one the turn's content gives, such as `pause_turn`, or a Gemini finish reason, such as `CONTINUATION`."""
 
     judging: dict[str, Any] | None = None
     """What the sidecar's judging of the call took, such as `judging_time` and `judging_usage`, added to the answer `request_result` gives with `judgment`."""
@@ -116,6 +117,27 @@ class StandInSidecar:
     judging: dict[str, dict[str, Any]] = field(default_factory=dict)
     """What judging each of those calls took, by its `x-irid`."""
 
+    attempts: dict[str, str] = field(default_factory=dict)
+    """The attempt at each sample that the stand-in last took a model call of, by the sample's uuid, as `x-inspect-context` names them: the attempt a `sample_result` answer names, as a sidecar's does."""
+
+    _attempt_numbers: dict[str, int] = field(default_factory=dict)
+    """The number of each sample's attempt in `attempts`."""
+
+    names_attempt: bool = True
+    """Whether a `sample_result` answer names the attempt it is of, when the test's own answer doesn't. False answers as a sidecar from before it did."""
+
+    closes_attempts: bool = True
+    """Whether a `sample_result` that names the sample's attempt in `close_attempt` closes it, and every answer says whether it is `final`, when the test's own answer doesn't. False answers as a sidecar from before it could."""
+
+    closed: dict[str, str] = field(default_factory=dict)
+    """The attempt at each sample that a `sample_result` closed, by the sample's uuid. A later model call of it is refused, as a sidecar refuses it."""
+
+    _unkept: set[str] = field(default_factory=set)
+    """The `x-irid` of each model call refused as a closed attempt's, which `request_result` says it has no record of, as a sidecar keeps none."""
+
+    _judging: dict[tuple[str, str], int] = field(default_factory=dict)
+    """How many model calls of each sample's attempt are held, or were when their client gave up on them: a sidecar goes on judging a call its client abandoned."""
+
     @property
     def probes(self) -> list[httpx2.Request]:
         return [r for r in self.requests if r.url.path == "/sentinel/info"]
@@ -126,7 +148,7 @@ class StandInSidecar:
 
     @property
     def model_calls(self) -> list[httpx2.Request]:
-        return [r for r in self.requests if r.url.path in _MODEL_ROUTES]
+        return [r for r in self.requests if model_route(r.url.path) is not None]
 
     _holds: dict[int, float] = field(default_factory=dict)
     """How long to hold each model call before answering it, by the request's `id()`."""
@@ -145,7 +167,11 @@ class StandInSidecar:
         # held as a proxy holds a call while its sidecar judges
         hold = self._holds.pop(id(request), 0.0)
         if hold:
+            attempt = _attempt(request)
+            self._judging[attempt] = self._judging.get(attempt, 0) + 1
             await anyio.sleep(hold)
+            # not if the client gave up meanwhile: the call is judged all the same
+            self._judging[attempt] -= 1
         return response
 
     def _handle(self, request: httpx2.Request) -> httpx2.Response:
@@ -176,6 +202,29 @@ class StandInSidecar:
                 answer = self._default("request_result")(params)
             else:
                 answer = self.methods.get(method, self._default(method))(params)
+            if (
+                method == "sample_result"
+                and self.names_attempt
+                and "error" not in answer
+                and "attempt" not in answer
+                and params.get("sample_uuid") in self.attempts
+            ):
+                answer = answer | {"attempt": self.attempts[params["sample_uuid"]]}
+            if (
+                method == "sample_result"
+                and self.closes_attempts
+                and "error" not in answer
+            ):
+                # closed whatever `final` the test's own answer gives
+                sample = params.get("sample_uuid")
+                closing = params.get("close_attempt")
+                if closing is not None and closing == self.attempts.get(sample):
+                    self.closed[sample] = closing
+                if "final" not in answer:
+                    answer = answer | {
+                        "final": sample in self.closed
+                        and not self._judging.get((sample, self.closed[sample]))
+                    }
             if method == "register_task" and "error" not in answer:
                 # kept only once the registration succeeds
                 token = params.get("token")
@@ -187,7 +236,11 @@ class StandInSidecar:
             else:
                 body["result"] = answer
             return httpx2.Response(200, json=body)
-        if path in _MODEL_ROUTES:
+        if path == "/v1/messages/count_tokens":
+            # counted as Anthropic counts a message's tokens; not a model call
+            return httpx2.Response(200, json={"input_tokens": 1})
+        route = model_route(path)
+        if route is not None:
             asked = json.loads(request.content)
             context = request.headers.get("x-inspect-context")
             if context is not None:
@@ -198,6 +251,15 @@ class StandInSidecar:
                     return httpx2.Response(
                         400, json={"error": {"type": "error", "message": unread}}
                     )
+                self._took(context)
+                named = json.loads(context)
+                if self.closed.get(named["sample_uuid"]) == named["attempt"]:
+                    ended = "This sample has ended."
+                    self.refused.append(ended)
+                    self._unkept.add(request.headers["x-irid"])
+                    return httpx2.Response(
+                        400, json={"error": {"type": "error", "message": ended}}
+                    )
             turn = self.turns.pop(0) if self.turns else Turn()
             if turn.then is not None:
                 turn.then()
@@ -206,7 +268,9 @@ class StandInSidecar:
                 self.judgments[irid] = turn.judgment
                 self.judging[irid] = turn.judging or {}
             self._holds[id(request)] = turn.delay
-            answered = _MODEL_ROUTES[path](turn, bool(asked.get("stream")), asked)
+            # Gemini's method says whether the reply is streamed
+            stream = bool(asked.get("stream")) or path.endswith(GEMINI_STREAM)
+            answered = route(turn, stream, asked)
             if turn.later:
                 assert self.now is not None, "a turn's `later` needs `now` set"
                 self.now += turn.later
@@ -265,7 +329,37 @@ class StandInSidecar:
             params["timestamp"],
             params["mac"],
         )
+        closing = params.get("close_attempt")
+        if why is None and method == "sample_result" and closing is not None:
+            # a call's mac covers none of its params, so one that closes an
+            # attempt proves which with a second
+            if self.closes_attempts:
+                why = self._signed(
+                    held,
+                    [
+                        method,
+                        eval_id,
+                        params["timestamp"],
+                        params.get("sample_uuid"),
+                        closing,
+                    ],
+                    params["timestamp"],
+                    params.get("close_mac"),
+                )
         return self._refuse(UNAUTHORIZED, why) if why is not None else None
+
+    def _took(self, header: str) -> None:
+        # a model call whose accepted `x-inspect-context` makes its attempt the
+        # sample's latest, as a sidecar's taking a request of it does; a late
+        # call of an earlier attempt doesn't, as the sidecar never goes back
+        context = json.loads(header)
+        sample_uuid, number = context["sample_uuid"], context["attempt_number"]
+        # a later attempt replaces it; another of the same number is refused
+        if number > self._attempt_numbers.get(sample_uuid, 0):
+            self._attempt_numbers[sample_uuid] = number
+            self.attempts[sample_uuid] = context["attempt"]
+            # a later attempt begins open
+            self.closed.pop(sample_uuid, None)
 
     def _refuse(self, code: int, message: str) -> dict[str, Any]:
         self.refused.append(message)
@@ -317,7 +411,11 @@ class StandInSidecar:
                     **self.judging[params["id"]],
                 }
                 if params["id"] in self.judgments
-                else {}
+                else (
+                    {"id": params["id"], "records": "unknown"}
+                    if params["id"] in self._unkept
+                    else {}
+                )
             )
         if method == "sample_result":
             # a sidecar's answer always holds the store, if only an empty one
@@ -327,6 +425,18 @@ class StandInSidecar:
                 "store": {},
             }
         return lambda params: {}
+
+
+def _attempt(request: httpx2.Request) -> tuple[str, str]:
+    # the sample and the attempt at it that a model request names, each ""
+    # where it names none
+    try:
+        context = json.loads(request.headers.get("x-inspect-context", ""))
+    except ValueError:
+        return "", ""
+    if not isinstance(context, dict):
+        return "", ""
+    return str(context.get("sample_uuid", "")), str(context.get("attempt", ""))
 
 
 def _holds_nothing(method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -540,11 +650,122 @@ def _chat(turn: Turn, stream: bool, asked: dict[str, Any]) -> httpx2.Response:
     )
 
 
+def _gemini(turn: Turn, stream: bool, asked: dict[str, Any]) -> httpx2.Response:
+    if turn.status != 200:
+        error = {"code": turn.status, "message": "Refused.", "status": "REFUSED"}
+        return _error(turn, {"error": error})
+    parts: list[dict[str, Any]] = [{"text": turn.text}] if turn.text else []
+    parts += [
+        {"functionCall": {"id": id, "name": name, "args": arguments}}
+        for id, name, arguments in turn.calls
+    ]
+    candidate: dict[str, Any] = {
+        "content": {"role": "model", "parts": parts},
+        "finishReason": turn.stop_reason or "STOP",
+        "index": 0,
+    }
+    if turn.stop_reason == "CONTINUATION":
+        candidate["continuationToken"] = base64.b64encode(b"continue").decode()
+    reply = {
+        "candidates": [candidate],
+        "usageMetadata": {
+            "promptTokenCount": 5,
+            "candidatesTokenCount": 2,
+            "totalTokenCount": 7,
+        },
+        "modelVersion": "gemini-2.5-flash",
+        "responseId": "resp_1",
+    }
+    if not stream:
+        return httpx2.Response(200, json=reply)
+    # one event, and no `[DONE]`, as Gemini's stream ends
+    return httpx2.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content=f"data: {json.dumps(reply)}\n\n".encode(),
+    )
+
+
+def _gemini_interactions(
+    turn: Turn, stream: bool, asked: dict[str, Any]
+) -> httpx2.Response:
+    if turn.status != 200:
+        code = "invalid_request" if 400 <= turn.status < 500 else "internal_error"
+        return _error(turn, {"error": {"code": code, "message": "Refused."}})
+    steps: list[dict[str, Any]] = (
+        [{"type": "model_output", "content": [{"type": "text", "text": turn.text}]}]
+        if turn.text
+        else []
+    )
+    steps += [
+        {"type": "function_call", "id": id, "name": name, "arguments": arguments}
+        for id, name, arguments in turn.calls
+    ]
+    continuing = turn.stop_reason == "CONTINUATION"
+    status = (
+        "requires_continuation"
+        if continuing
+        else ("requires_action" if turn.calls else "completed")
+    )
+    interaction_id = "int_2" if asked.get("continuation_token") else "int_1"
+    model = str(asked.get("model") or "gemini-2.5-flash")
+    reply: dict[str, Any] = {
+        "id": interaction_id,
+        "model": model,
+        "status": status,
+        "steps": steps,
+        "usage": {
+            "total_input_tokens": 5,
+            "total_output_tokens": 2,
+            "total_tokens": 7,
+        },
+    }
+    if continuing:
+        reply["continuation_token"] = "continue"
+    if not stream:
+        return httpx2.Response(200, json=reply)
+    return _sse(
+        [
+            (
+                "interaction.created",
+                {
+                    "event_type": "interaction.created",
+                    "interaction": {
+                        "id": interaction_id,
+                        "model": model,
+                        "status": "in_progress",
+                    },
+                },
+            ),
+            (
+                "interaction.completed",
+                {"event_type": "interaction.completed", "interaction": reply},
+            ),
+        ]
+    )
+
+
 _MODEL_ROUTES = {
     "/v1/messages": _anthropic,
     "/v1/responses": _responses,
     "/v1/chat/completions": _chat,
 }
+
+GEMINI = ":generateContent"
+GEMINI_STREAM = ":streamGenerateContent"
+GEMINI_INTERACTIONS = "/interactions"
+"""The ends of the paths of Gemini's methods, on the Gemini API and on Vertex AI, whose paths hold the model's name or API version."""
+
+
+def model_route(
+    path: str,
+) -> Callable[[Turn, bool, dict[str, Any]], httpx2.Response] | None:
+    """The handler of a model call to the path, or None for a path that isn't one."""
+    if path.endswith((GEMINI, GEMINI_STREAM)):
+        return _gemini
+    if path.endswith(GEMINI_INTERACTIONS):
+        return _gemini_interactions
+    return _MODEL_ROUTES.get(path)
 
 
 def _error(turn: Turn, body: dict[str, Any]) -> httpx2.Response:

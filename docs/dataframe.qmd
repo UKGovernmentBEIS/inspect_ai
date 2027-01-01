@@ -434,7 +434,9 @@ EvalColumn("task_arg_*", path="eval.task_args")
 EvalColumn("score_*_*", path=eval_log_scores_dict)
 ```
 
-Note that scores are a two-level dictionary of `score_<scorer>_<metric>` and are extracted using a custom function. If you want to handle scores a different way you can build your own set of eval columns with a custom scores handler. For example, here we take a subset of eval columns along with our own custom handler (`custom_scores_fn`) for scores:
+The score extractor expands a two-level dictionary into `score_<name>_<metric>` columns. When multiple scorers report the same score name and metric key, those columns use `score_<scorer>_<name>_<metric>`, with any reducer suffix applied to the name as usual.
+
+If you want to handle scores a different way you can build your own set of eval columns with a custom scores handler. For example, here we take a subset of eval columns along with our own custom handler (`custom_scores_fn`) for scores:
 
 ``` python
 evals_df(
@@ -637,10 +639,13 @@ Note that `samples_df()` also includes `id` and `epoch` fields that serve distin
 
 The `messages_df()` function enables reading message level data from a set of eval logs. Each row corresponds to a message, and includes a `sample_id` and `eval_id` for linking back to its parents.
 
-The `messages_df()` function takes a `filter` parameter which can either be a list of `role` designations or a function that performs filtering. For example:
+The `messages_df()` function takes a `filter` parameter which can provide a function that performs filtering. For example, to read only assistant messages:
 
 ``` python
-assistant_messages = messages_df("logs", filter=["assistant"])
+def assistant_message_filter(message: ChatMessage) -> bool:
+    return message.role == "assistant"
+
+assistant_messages = messages_df("logs", filter=assistant_message_filter)
 ```
 
 #### Default Columns

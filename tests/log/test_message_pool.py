@@ -7,10 +7,16 @@ from typing import Literal
 
 import pytest
 from pydantic import JsonValue
+from test_helpers.mm3_collision import (
+    CALL_MESSAGE,
+    OTHER_CALL_MESSAGE,
+    OTHER_POOL_MESSAGE,
+    POOL_MESSAGE,
+)
 
 from inspect_ai._util.constants import LOG_SCHEMA_VERSION
 from inspect_ai._util.content import ContentReasoning, ContentText
-from inspect_ai._util.hash import mm3_hash
+from inspect_ai._util.hash import content_key
 from inspect_ai.event import Event, Timeline, TimelineEvent, TimelineSpan
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._pool import (
@@ -1253,4 +1259,37 @@ def test_msg_hash_matches_pydantic_json_for_valid_messages() -> None:
     ]
 
     for message in messages:
-        assert _msg_hash(message) == mm3_hash(message.model_dump_json())
+        assert _msg_hash(message) == content_key(message.model_dump_json())
+
+
+def test_pool_entries_with_one_mm3_hash_are_kept_apart() -> None:
+    """Messages are pooled apart, also when the mm3 hashes of their keys' inputs are equal."""
+    messages = [
+        ChatMessageUser(id="pool-test", content=text)
+        for text in [POOL_MESSAGE, OTHER_POOL_MESSAGE]
+    ]
+    calls: list[JsonValue] = [
+        {"role": "user", "content": text} for text in [CALL_MESSAGE, OTHER_CALL_MESSAGE]
+    ]
+    events: list[Event] = [
+        ModelEvent(
+            model="mockllm/model",
+            input=[message],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+            output=ModelOutput(),
+            call=ModelCall.create({"messages": [call]}, {}),
+        )
+        for message, call in zip(messages, calls)
+    ]
+
+    condensed, data = condense_events(events)
+
+    assert data["messages"] == messages
+    assert data["calls"] == calls
+    expanded = [e for e in expand_events(condensed, data) if isinstance(e, ModelEvent)]
+    assert [e.input for e in expanded] == [[m] for m in messages]
+    assert [e.call.request["messages"] for e in expanded if e.call is not None] == [
+        [c] for c in calls
+    ]

@@ -26,6 +26,10 @@ from inspect_ai.scorer._math import (
 )
 from inspect_ai.solver import generate
 
+# Budget for tests that check scoring results, not the time limit. The default
+# 2-second wall-clock budget can expire when the suite runs on a loaded host.
+LOAD_TOLERANT_TIMEOUT = 60.0
+
 CASES = json.loads(
     (Path(__file__).parent / "math_cases.json").read_text(encoding="utf-8")
 )
@@ -47,8 +51,7 @@ def _score_answer(
     ids=[f"{index}-{case['source']}" for index, case in enumerate(CASES)],
 )
 async def test_math_scorer_compatibility_cases(case: dict[str, str]) -> None:
-    # Checks parse/compare results; the default wall-clock budget flakes under load.
-    scorer = math(timeout=60)
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
     state = simple_task_state(model_output=case["output"])
     result = await scorer(state, Target([case["target"]]))
     assert result is not None
@@ -56,7 +59,7 @@ async def test_math_scorer_compatibility_cases(case: dict[str, str]) -> None:
 
 
 async def test_math_scorer_uses_last_boxed_answer() -> None:
-    scorer = math()
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
     state = simple_task_state(model_output=r"\boxed{10} and then \boxed{42}")
 
     result = await scorer(state, Target(["42"]))
@@ -71,7 +74,7 @@ async def test_math_scorer_uses_last_boxed_answer() -> None:
 async def test_final_boxed_answer_survives_a_flood_of_earlier_boxes() -> None:
     # The most recent \boxed{...} must win even after more boxes than any fixed
     # scan cap, so a genuine final answer can't be buried (also a gaming vector).
-    scorer = math()
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
     flood = " ".join(r"\boxed{9}" for _ in range(400))
     state = simple_task_state(model_output=f"{flood} \\boxed{{42}}")
     result = await scorer(state, Target(["42"]))
@@ -87,7 +90,7 @@ def test_assignment_target_matches_either_orientation(target: str) -> None:
 
 
 async def test_math_scorer_uses_valid_target_alternative() -> None:
-    scorer = math()
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
     state = simple_task_state(model_output=r"\boxed{42}")
     result = await scorer(
         state,
@@ -108,7 +111,7 @@ async def test_math_scorer_uses_valid_target_alternative() -> None:
     ],
 )
 async def test_unusable_targets_raise(targets: list[str]) -> None:
-    scorer = math()
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
     state = simple_task_state(model_output=r"\boxed{42}")
 
     with pytest.raises(ValueError, match="Could not parse any mathematical target:"):
@@ -116,8 +119,21 @@ async def test_unusable_targets_raise(targets: list[str]) -> None:
 
 
 async def test_model_complexity_rejection_is_incorrect() -> None:
-    scorer = math()
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
     state = simple_task_state(model_output=r"\boxed{2^{2^{2^{49}}}}")
+    result = await scorer(state, Target(["1"]))
+
+    assert result is not None
+    assert result.value == INCORRECT
+    assert result.reason == "invalid_response_format"
+    assert result.metadata == {"math_scorer_status": "answer_limit"}
+
+
+async def test_model_output_over_length_limit_is_incorrect() -> None:
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
+    state = simple_task_state(
+        model_output="1 " * (math_module._MAX_COMPLETION_CHARS // 2 + 1)
+    )
     result = await scorer(state, Target(["1"]))
 
     assert result is not None
@@ -149,7 +165,7 @@ async def test_parse_failure_records_invalid_response_format(output: str) -> Non
     answer when no candidate was extracted, per the custom-scorers guidance
     for extraction scorers.
     """
-    scorer = math()
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
     state = simple_task_state(model_output=output)
     result = await scorer(state, Target(["42"]))
 
@@ -162,7 +178,7 @@ async def test_parse_failure_records_invalid_response_format(output: str) -> Non
 
 async def test_parse_success_with_wrong_value_has_no_reason() -> None:
     """A parseable but wrong answer is plain INCORRECT with no reason tag."""
-    scorer = math()
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
     state = simple_task_state(model_output=r"The answer is \boxed{5}")
     result = await scorer(state, Target(["42"]))
 
@@ -171,6 +187,104 @@ async def test_parse_success_with_wrong_value_has_no_reason() -> None:
     assert result.reason is None
     assert result.metadata == {"math_scorer_status": "incorrect"}
     assert result.answer == "5"
+
+
+@pytest.mark.parametrize(
+    ("output", "expected_answer"),
+    [
+        pytest.param(
+            "We analyse the domain of the function.\n"
+            "Final answer: no solution\n"
+            "the set is open (0, 1)",
+            "no solution",
+            id="code_shaped_fallback",
+        ),
+        pytest.param(
+            "Final answer: every point where the function is continuous\n"
+            "the set is open (0, 1)\n"
+            "42",
+            "every point where the function is continuous",
+            id="code_shaped_fallback_before_matching_number",
+        ),
+        pytest.param(
+            "To find the determinant we expand along the first row.\n"
+            "Final answer: the matrix is singular, so no inverse exists\n"
+            r"\det A = 0"
+            "\n42",
+            "the matrix is singular, so no inverse exists",
+            id="eager_operation_fallback_before_matching_number",
+        ),
+        pytest.param(
+            "Final answer: a repeating decimal that never terminates\n0."
+            + "3" * (math_module._MAX_DIGIT_RUN + 1),
+            "a repeating decimal that never terminates",
+            id="oversized_literal_fallback",
+        ),
+        pytest.param(
+            "We analyse the domain of the function.\nFinal answer: continuous\n42",
+            "continuous",
+            id="single_word_symbol_skips_fallback",
+        ),
+    ],
+)
+async def test_fallback_rejected_candidate_keeps_extracted_answer(
+    output: str, expected_answer: str
+) -> None:
+    worker_result = _score_answer(output, ("42",))
+    assert worker_result.status == "incorrect"
+    assert worker_result.answer == expected_answer
+    assert worker_result.reason is None
+
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
+    state = simple_task_state(model_output=output)
+    result = await scorer(state, Target(["42"]))
+
+    assert result is not None
+    assert result.value == INCORRECT
+    assert result.reason is None
+    assert result.metadata == {"math_scorer_status": "incorrect"}
+    assert result.answer == expected_answer
+
+
+@pytest.mark.parametrize(
+    ("output", "expected_status"),
+    [
+        pytest.param(
+            "We analyse the domain of the function.\n"
+            "Final answer: the set is open (0, 1)",
+            "answer_parse_error",
+            id="code_shaped_primary",
+        ),
+        pytest.param(
+            "To find the determinant we expand along the first row.\n"
+            r"Final answer: \det A = 0",
+            "answer_limit",
+            id="eager_operation_primary",
+        ),
+        pytest.param(
+            "Final answer: 0." + "3" * (math_module._MAX_DIGIT_RUN + 1),
+            "answer_limit",
+            id="oversized_literal_primary",
+        ),
+    ],
+)
+async def test_primary_rejected_candidate_records_invalid_response_format(
+    output: str, expected_status: str
+) -> None:
+    worker_result = _score_answer(output, ("42",))
+    assert worker_result.status == expected_status
+    assert worker_result.answer is None
+    assert worker_result.reason is not None
+
+    scorer = math(timeout=LOAD_TOLERANT_TIMEOUT)
+    state = simple_task_state(model_output=output)
+    result = await scorer(state, Target(["42"]))
+
+    assert result is not None
+    assert result.value == INCORRECT
+    assert result.reason == "invalid_response_format"
+    assert result.metadata == {"math_scorer_status": expected_status}
+    assert result.answer == output
 
 
 def test_plain_and_latex_parsers_do_not_call_parse_expr(
@@ -327,11 +441,153 @@ def test_reported_subclasses_escape_never_reaches_parse_expr(
         ("33.5 pct", "0.335"),
         (r"\frac{1}{2}\%", "0.005"),
         (r"\frac{1}{2}\text{ percent}", "0.005"),
+        # A percentage equals its decimal or fraction value whatever the digits,
+        # and whichever side is written as the percentage.
+        (r"\boxed{10\%}", "0.1"),
+        (r"\boxed{29\%}", "0.29"),
+        (r"\boxed{5.6\%}", r"5.6\%"),
+        (r"\boxed{5.6\%}", "0.056"),
+        ("5.6%", "0.056"),
+        (r"\boxed{0.056}", r"5.6\%"),
+        (r"\boxed{5.67\%}", "0.0567"),
+        (r"\boxed{0.0567}", r"5.67\%"),
+        (r"\boxed{57.5\%}", "0.575"),
+        (r"\boxed{0.7\%}", "0.007"),
+        (r"\boxed{0.007}", r"0.7\%"),
+        (r"\boxed{0.7\%}", "7/1000"),
+        (r"\boxed{\frac{7}{1000}}", r"0.7\%"),
+        ("0%", "0"),
+        ("0", "0%"),
     ],
 )
 def test_percentage_suffixes_are_normalized(answer: str, target: str) -> None:
     result = _score_answer(answer, (target,))
     assert result.status == "correct"
+
+
+@pytest.mark.parametrize(
+    ("answer", "target"),
+    [
+        (r"\boxed{5.6\%}", "5.6"),
+        (r"\boxed{5.6}", r"5.6\%"),
+        (r"\boxed{5.6\%}", "0.057"),
+        (r"\boxed{5.6\%}", "0.0561"),
+        (r"\boxed{5.6\%}", "0.056000001"),
+        (r"\boxed{1\%}", "10000000001/1000000000000"),
+        (r"\boxed{\frac{10000000001}{1000000000000}}", r"1\%"),
+        ("0%", "1/1000000000000"),
+        ("1/1000000000000", "0%"),
+        (r"\boxed{\sqrt{2}\%}", "141421356237/10000000000000"),
+        # A list, set or matrix answer is a mismatch, not an error.
+        ("(1,2)+1", r"5.6\%"),
+        (r"\{1,2\}\%", r"5.6\%"),
+        (r"\begin{pmatrix}1&2\\3&4\end{pmatrix}^2\%", r"5.6\%"),
+        (r"(10, 20)\%", "10"),
+        (r"\{10, 20\}\%", "10"),
+        (r"1 - 0.9 = 0.1 = 10\%", "10"),
+    ],
+)
+def test_percentage_mismatches_stay_incorrect(answer: str, target: str) -> None:
+    assert _score_answer(answer, (target,)).status == "incorrect"
+
+
+@pytest.mark.parametrize(
+    ("answer", "target", "status"),
+    [
+        ("-(5.6%)", "-0.056", "correct"),
+        ("-(5.6%)", "0.056", "incorrect"),
+        (r"33\frac{1}{3}\%", "0.333333333333", "correct"),
+        ("5.6%*2", "0.112", "correct"),
+        ("5.6%*2", "0.113", "incorrect"),
+        # Percent signs on both sides can cancel out.
+        ("14/250*100%", "5.6%", "correct"),
+        ("14/250*100%", "5.7%", "incorrect"),
+        ("(5.6%)^2", "5.6%*5.6%", "correct"),
+        # Percentages in sums, quotients and powers are not evaluated.
+        ("0.05601+(0%)", "5.6%", "incorrect"),
+        ("0%/2", "1%*1%*1%*1%*1%*1%", "incorrect"),
+        ("5.6/(25%+25%)%", "14/125", "correct"),
+        ("5.6/(50%+25%)%", "5.6/0.75/100", "correct"),
+        (r"10\%+5.6\%", "0.057", "incorrect"),
+        ("0/(2-2)%", "0", "incorrect"),
+    ],
+)
+def test_percentages_in_expressions(answer: str, target: str, status: str) -> None:
+    assert _score_answer(answer, (target,)).status == status
+    assert _score_answer(target, (answer,)).status == status
+
+
+@pytest.mark.parametrize(
+    ("answer", "target", "status"),
+    [
+        # Boxed answers in NuminaMath-CoT and MATH
+        (r"x = 10\%", r"10\%", "correct"),
+        (r"0.56 = 56\%", "0.56", "correct"),
+        (r"\dfrac{2}{10}=20%", "20%", "correct"),
+        (r"\frac{60}{160} \times 100 = 37.5\%", "37.5%", "correct"),
+        (r"x = 10\%", r"x = 10\%", "correct"),
+        (r"x = 10 \text{ percent}", "0.1", "correct"),
+        (r"0.56 = 55\%", "0.56", "incorrect"),
+        (r"x = 10\%", "10", "incorrect"),
+        (r"x = 10\%", "0.2", "incorrect"),
+        # The percentage grades as its decimal value
+        ("x = 5.6%", "0.056", "correct"),
+        ("x = 5.6%", "x = 0.056", "correct"),
+        ("x = 5.6%", "x = 0.0561", "incorrect"),
+        ("x = 0%", "x = 0", "correct"),
+        ("x = - 10%", "-0.1", "correct"),
+        (r"x = 10\,\%", "0.1", "correct"),
+        ("x = 900719925474099300%", "9007199254740993", "correct"),
+        ("x = 900719925474099300%", "9007199254740992", "incorrect"),
+        (r"x = 10\%", r"y = 10\%", "incorrect"),
+        (r"0.5 = 50\%", r"0.25 = 25\%", "incorrect"),
+        # Inequalities keep their operator
+        (r"x > 10\%", "x > 0.1", "correct"),
+        (r"x \ge 5.6\%", "x >= 0.056", "correct"),
+        (r"x \ge 10\%", "x > 0.1", "incorrect"),
+        (r"x \le 10\%", "x < 0.1", "incorrect"),
+        (r"x < 10\%", "x <= 0.1", "incorrect"),
+        (r"x < 10\%", "x < 0.1", "correct"),
+        ("x >= 10%", "x >= 0.1", "correct"),
+        ("x >= 10%", "x > 0.1", "incorrect"),
+        ("x <= 10%", "x < 0.1", "incorrect"),
+        (r"x \ne 10\%", r"x \ne 0.1", "correct"),
+        (r"x \ge 100.00000000000000000000000001\%", "x >= 1", "incorrect"),
+        (r"x > 10\%", "x < 0.1", "incorrect"),
+        (r"x > 10\%", r"10\%", "incorrect"),
+        # Unless the right side is a plain number, the sign's scope is unclear
+        (r"x = 10\% + 5\%", r"x = 10\% + 5\%", "correct"),
+        (r"x = 10\% + 5\%", "0.051", "incorrect"),
+        (r"x = 10\% + 5\%", "0.05", "incorrect"),
+        ("x = 10% + 5%", "0", "incorrect"),
+        ("x = 0/(2-2)%", "0", "incorrect"),
+        ("x = 2 1/2%", "0.015", "incorrect"),
+        ("x = 2 1/2%", r"x = \frac{3}{2}\%", "incorrect"),
+        (r"x = 30 \div 50\%", r"x = \frac{3}{5}\%", "incorrect"),
+        (".5x = 1/2%", "5x = 1/2%", "incorrect"),
+        ("X = 1/2%", "x = 1/2%", "incorrect"),
+        ("(10, 20)%", r"(10,20)\%", "correct"),
+        (r"\{10, 20\}\%", r"\{20, 10\}\%", "correct"),
+        ("0 < x < 10%", "0<x<10%", "correct"),
+        (r"x = 30 \div 50\%", "0.006", "incorrect"),
+        ("10 < x > 10%", "x > 0.1", "incorrect"),
+        (r"x = \frac{1}{4}\%", r"x = \frac{1}{4}\%", "correct"),
+        (r"x = \frac{1}{4}\%", "0.25", "incorrect"),
+        (r"1 - 0.9 = 0.1 = 10\%", "10", "incorrect"),
+        (r"x = \sqrt{2}\%", "2", "incorrect"),
+        # Only a parsed relation is rewritten, and long ones don't stop the eval
+        ("1, x > 10%", "(1, x > 10)%", "correct"),
+        ("1, x > 10%", "1, x > 0.1", "incorrect"),
+        ("x = " + "1 + " * 32 + "1/2%", "0.5", "incorrect"),
+    ],
+)
+def test_percentages_in_equations(answer: str, target: str, status: str) -> None:
+    assert _score_answer(answer, (target,)).status == status
+    assert _score_answer(target, (answer,)).status == status
+
+
+def test_percentage_equation_keeps_the_original_answer() -> None:
+    assert _score_answer(r"\boxed{x = 10\%}", ("0.1",)).answer == r"x = 10\%"
 
 
 def test_percentage_is_removed_before_latex_parser(
@@ -415,6 +671,32 @@ def test_constant_tuple_self_match_is_correct() -> None:
 def test_grouped_thousands_are_treated_as_numbers(answer: str, target: str) -> None:
     result = _score_answer(answer, (target,))
     assert result.status == "correct"
+
+
+@pytest.mark.parametrize(
+    "answer,target,status",
+    [
+        (r"\boxed{11010_{2}}", "11010_2", "correct"),
+        (r"\boxed{11010_2}", "11010_{2}", "correct"),
+        (r"\boxed{-221_{3}}", "-221_3", "correct"),
+        (r"\boxed{0.0011_2}", "0.0011_{2}", "correct"),
+        (r"\boxed{141_13}", "141_{13}", "correct"),
+        # the underscore is a base subscript, not Python's digit separator
+        (r"\boxed{110102}", "11010_2", "incorrect"),
+    ],
+)
+def test_base_subscript_with_or_without_braces(
+    answer: str, target: str, status: str
+) -> None:
+    assert _score_answer(answer, (target,)).status == status
+
+
+@pytest.mark.parametrize(
+    "answer,target",
+    [("1_000", "1000"), ("1_000_000", "1000000"), ("1_2_3", "123")],
+)
+def test_underscore_digit_grouping_is_still_a_number(answer: str, target: str) -> None:
+    assert _score_answer(answer, (target,)).status == "correct"
 
 
 @pytest.mark.parametrize(
@@ -827,7 +1109,7 @@ def test_security_payloads_do_not_execute_in_eval(
             for index in range(len(payloads))
         ],
         solver=generate(),
-        scorer=math(),
+        scorer=math(timeout=LOAD_TOLERANT_TIMEOUT),
     )
 
     log = eval(
@@ -843,6 +1125,141 @@ def test_security_payloads_do_not_execute_in_eval(
     assert all(
         sample.score and sample.score.value == INCORRECT for sample in log.samples
     )
+
+
+@pytest.mark.parametrize("fail_on_error", [True, False])
+def test_over_length_output_is_scored_in_eval(
+    tmp_path: Path, fail_on_error: bool
+) -> None:
+    completions = {
+        "correct": r"\boxed{1}",
+        "length": "1 " * (math_module._MAX_COMPLETION_CHARS // 2 + 1),
+    }
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=lambda input, *_: ModelOutput.from_content(
+            "mockllm/model", completions[input[-1].text]
+        ),
+    )
+    log = eval(
+        Task(
+            dataset=[Sample(input=key, target="1") for key in completions],
+            solver=generate(),
+            scorer=math(timeout=LOAD_TOLERANT_TIMEOUT),
+        ),
+        model=model,
+        display="none",
+        log_dir=str(tmp_path),
+        fail_on_error=fail_on_error,
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    assert all(sample.error is None for sample in log.samples)
+    scores = {
+        str(sample.input): sample.scores["math"]
+        for sample in log.samples
+        if sample.scores
+    }
+    assert scores["correct"].value == CORRECT
+    assert scores["length"].value == INCORRECT
+    assert scores["length"].metadata == {"math_scorer_status": "answer_limit"}
+    assert log.results is not None
+    assert log.results.completed_samples == 2
+    assert log.results.scores[0].metrics["accuracy"].value == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize(
+    ("completion", "target", "value"),
+    [
+        (r"\boxed{x = 10\%}", r"10\%", CORRECT),
+        (r"\boxed{10\%}", r"x = 10\%", CORRECT),
+        (r"The area decreased by $1 - 0.9 = 0.1 = 10\%$.", "7", INCORRECT),
+    ],
+)
+def test_percentage_equations_do_not_end_the_eval(
+    tmp_path: Path, completion: str, target: str, value: str
+) -> None:
+    log = eval(
+        Task(
+            dataset=[Sample(input="question", target=target)],
+            solver=generate(),
+            scorer=math(timeout=LOAD_TOLERANT_TIMEOUT),
+        ),
+        model=get_model(
+            "mockllm/model",
+            custom_outputs=[ModelOutput.from_content("mockllm/model", completion)],
+        ),
+        display="none",
+        log_dir=str(tmp_path),
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples and log.samples[0].scores
+    assert log.samples[0].scores["math"].value == value
+
+
+@pytest.mark.parametrize("fail_on_error", [True, False])
+def test_fallback_rejected_candidates_are_scored_in_eval(
+    tmp_path: Path, fail_on_error: bool
+) -> None:
+    completions = {
+        "correct": r"\boxed{42}",
+        "code_shaped": (
+            "We analyse the domain of the function.\n"
+            "Final answer: no solution\n"
+            "the set is open (0, 1)"
+        ),
+        "eager_op": (
+            "To find the determinant we expand along the first row.\n"
+            "Final answer: the matrix is singular\n"
+            r"\det A = 0"
+        ),
+        "oversized_digit": (
+            "Final answer: a repeating decimal\n0."
+            + "3" * (math_module._MAX_DIGIT_RUN + 1)
+        ),
+    }
+    model = get_model(
+        "mockllm/model",
+        custom_outputs=lambda input, *_: ModelOutput.from_content(
+            "mockllm/model", completions[input[-1].text]
+        ),
+    )
+    log = eval(
+        Task(
+            dataset=[Sample(input=key, target="42") for key in completions],
+            solver=generate(),
+            scorer=math(timeout=LOAD_TOLERANT_TIMEOUT),
+        ),
+        model=model,
+        display="none",
+        log_dir=str(tmp_path),
+        fail_on_error=fail_on_error,
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    assert all(sample.error is None for sample in log.samples)
+    scores = {
+        str(sample.input): sample.scores["math"]
+        for sample in log.samples
+        if sample.scores
+    }
+    assert scores["correct"].value == CORRECT
+    expected_answers = {
+        "code_shaped": "no solution",
+        "eager_op": "the matrix is singular",
+        "oversized_digit": "a repeating decimal",
+    }
+    for key, expected_answer in expected_answers.items():
+        assert scores[key].value == INCORRECT
+        assert scores[key].reason is None
+        assert scores[key].answer == expected_answer
+        assert scores[key].metadata == {"math_scorer_status": "incorrect"}
+    assert log.results is not None
+    assert log.results.completed_samples == 4
+    assert log.results.scores[0].metrics["accuracy"].value == pytest.approx(0.25)
 
 
 def test_long_output_extraction_is_bounded() -> None:

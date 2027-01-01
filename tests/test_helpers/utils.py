@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 from random import random
@@ -23,8 +24,9 @@ from inspect_ai import Task, eval, task
 from inspect_ai._util._async import unwrap_exception_group
 from inspect_ai._util.entrypoints import clear_entry_points_state, ensure_entry_points
 from inspect_ai.dataset import Sample
+from inspect_ai.event import ModelEvent
 from inspect_ai.model import ChatMessage, ModelName, ModelOutput
-from inspect_ai.scorer import match
+from inspect_ai.scorer import includes, match
 from inspect_ai.solver import Generate, TaskState, generate, solver
 from inspect_ai.tool import ToolError
 from inspect_ai.util import collect
@@ -75,7 +77,11 @@ def _rearm_pytest_timeout() -> None:
         pass
 
 
-def flaky_retry(max_retries: int, item: pytest.Item | None = None) -> Callable[[F], F]:
+def flaky_retry(
+    max_retries: int,
+    item: pytest.Item | None = None,
+    deadline: float = 800,
+) -> Callable[[F], F]:
     """
     Decorator to retry flaky tests up to max_retries times.
 
@@ -99,6 +105,18 @@ def flaky_retry(max_retries: int, item: pytest.Item | None = None) -> Callable[[
             one added during fixture setup -- fails without retrying: the
             failure is expected, and a flaky pass on a retry would surface as
             a hard ``XPASS(strict)`` failure.
+        deadline: Seconds allowed for all attempts together. No retry starts
+            once it is spent, and the last error is raised. An async attempt
+            still running at the deadline is cancelled, and fails with
+            ``TimeoutError`` even if it absorbs the cancellation and returns.
+            The default sets an 800 s budget for cooperative async test
+            bodies, under the scheduled live-test run's 900 s
+            pytest-timeout, which otherwise kills the xdist worker.
+            Cancellation takes effect at checkpoints; blocking code and
+            shielded cleanup can exceed this budget. Fixture setup and
+            teardown are outside it. A sync attempt cannot be cancelled and
+            runs to completion, so sync retries can still outlast the
+            worker timeout.
 
     Returns:
         Decorated test function that retries on failure
@@ -112,19 +130,43 @@ def flaky_retry(max_retries: int, item: pytest.Item | None = None) -> Callable[[
 
             @functools.wraps(func)
             async def async_wrapper(*args, **kwargs):
+                end = anyio.current_time() + deadline
                 last_exception = None
                 for attempt in range(max_retries + 1):
+                    deadline_scope = anyio.CancelScope(deadline=end)
+                    # kept as the deadline error's cause, so its traceback
+                    # shows where the attempt was blocked
+                    cancelled: BaseException | None = None
                     try:
-                        return await func(*args, **kwargs)
+                        with deadline_scope:
+                            try:
+                                result = await func(*args, **kwargs)
+                            except anyio.get_cancelled_exc_class() as ex:
+                                cancelled = ex
+                                raise
+                        # an attempt can absorb the cancellation (or shield
+                        # it) and still return; past the deadline it fails
+                        if deadline_scope.cancel_called or anyio.current_time() >= end:
+                            raise TimeoutError(
+                                f"flaky_retry deadline of {deadline}s spent "
+                                f"during attempt {attempt + 1}"
+                            ) from cancelled
+                        return result
                     except (Skipped, XFailed):
                         # pytest.skip()/xfail() are deliberate outcomes, not
                         # flakiness -- honor them without retrying
                         raise
                     except (Exception, OutcomeException) as e:
                         last_exception = e
-                        if attempt < max_retries and not expected_to_fail():
+                        if (
+                            attempt < max_retries
+                            and not expected_to_fail()
+                            and not deadline_scope.cancel_called
+                        ):
                             _rearm_pytest_timeout()
-                            continue
+                            # checked last, so no attempt starts past the deadline
+                            if anyio.current_time() < end:
+                                continue
                         raise last_exception
 
             async_wrapper._flaky_retry = True  # type: ignore[attr-defined]
@@ -132,6 +174,7 @@ def flaky_retry(max_retries: int, item: pytest.Item | None = None) -> Callable[[
 
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
+            end = time.monotonic() + deadline
             last_exception = None
             for attempt in range(max_retries + 1):
                 try:
@@ -144,7 +187,9 @@ def flaky_retry(max_retries: int, item: pytest.Item | None = None) -> Callable[[
                     last_exception = e
                     if attempt < max_retries and not expected_to_fail():
                         _rearm_pytest_timeout()
-                        continue
+                        # checked last, so no attempt starts past the deadline
+                        if time.monotonic() < end:
+                            continue
                     raise last_exception
 
         wrapper._flaky_retry = True  # type: ignore[attr-defined]
@@ -651,6 +696,52 @@ def failing_task_deterministic(should_fail: Sequence[bool]) -> Task:
 
 
 @solver
+def failing_once_solver(marker: str, sample_id: int | str):
+    """Fail `sample_id` the first time it runs.
+
+    A `marker` file records the failure, so a retry that reloads the task passes.
+    """
+
+    async def solve(state: TaskState, generate: Generate):
+        if state.sample_id == sample_id and not Path(marker).exists():
+            Path(marker).touch()
+            raise ValueError("Eval failed!")
+        return state
+
+    return solve
+
+
+@task
+def named_scorers_failing_once_task(marker: str) -> Task:
+    """A dict-scored task whose second sample fails on the first attempt only."""
+    return Task(
+        dataset=[
+            Sample(input="Say hello", target="hello", id=1),
+            Sample(input="Say hello", target="hello", id=2),
+        ],
+        solver=[failing_once_solver(marker, sample_id=2), generate()],
+        scorer={"strict": match(), "loose": includes()},
+    )
+
+
+@task
+def changing_named_scorer_failing_once_task(marker: str) -> Task:
+    """As `named_scorers_failing_once_task`, with one score whose scorer changes.
+
+    `primary` is `match()` when the task is first made and `includes()` once the
+    first attempt has failed, as when a task's code changes between runs.
+    """
+    return Task(
+        dataset=[
+            Sample(input="Say hello", target="hello", id=1),
+            Sample(input="Say hello", target="hello", id=2),
+        ],
+        solver=[failing_once_solver(marker, sample_id=2), generate()],
+        scorer={"primary": includes() if Path(marker).exists() else match()},
+    )
+
+
+@solver
 def sleep_for_solver(seconds: int):
     async def solve(state: TaskState, generate: Generate):
         await anyio.sleep(seconds)
@@ -790,6 +881,27 @@ def preserve_process_display_type() -> Generator[None, None, None]:
         _display._process_display_type = saved
 
 
+skip_if_link_followed = pytest.mark.skipif(
+    not hasattr(os, "O_NOFOLLOW"),
+    reason="Windows follows a link at a generated log directory file",
+)
+
+
+def symlink_or_skip(link: Path, target: Path, directory: bool = False) -> None:
+    """Make `link` a symbolic link to `target`.
+
+    Skips the test on Windows when this user may not create links (it takes
+    administrator rights or Developer Mode).
+    """
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+    except OSError as ex:
+        # 1314: a required privilege is not held
+        if sys.platform != "win32" or getattr(ex, "winerror", None) != 1314:
+            raise
+        pytest.skip(f"this Windows user cannot create a symbolic link: {ex}")
+
+
 def written_text(directory: Path) -> str:
     """Everything written beneath `directory` (zip members included)."""
     text: list[str] = []
@@ -804,3 +916,11 @@ def written_text(directory: Path) -> str:
         else:
             text.append(path.read_bytes().decode(errors="replace"))
     return "\n".join(text)
+
+
+def recorded_kind(event: ModelEvent) -> str | None:
+    """A model call's `origin`, or `"utility"` for an agent turn recorded with `ModelEvent.utility` set."""
+    if event.utility:
+        assert event.origin == "agent"
+        return "utility"
+    return event.origin

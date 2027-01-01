@@ -1455,7 +1455,7 @@ def _grade_once(
     *,
     input: str | list[ChatMessage] = "What is 1 + 1?",
     answer: str = "2",
-    target: str = "2",
+    target: str | list[str] = "2",
     metadata: dict[str, Any] | None = None,
 ) -> str:
     messages: list[ChatMessage] = (
@@ -1693,6 +1693,28 @@ def test_chat_history_without_nonce_is_unchanged() -> None:
         "Tool (search) (3f9a1c7e): result\n\nUser (3f9a1c7e): And?\n\n"
         "Assistant (3f9a1c7e): A"
     )
+
+
+_CRITERION_FIELDS = [
+    pytest.param(model_graded_fact, "EXPERT ANSWER", id="fact"),
+    pytest.param(model_graded_qa, "CRITERION", id="qa"),
+]
+
+
+@pytest.mark.parametrize(["scorer_cls", "field"], _CRITERION_FIELDS)
+def test_multiple_targets_are_separated_in_criterion(
+    scorer_cls: Callable[..., Scorer], field: str
+) -> None:
+    prompt = _grade_once(scorer_cls(model=_grader()), target=["Paris", "City of Light"])
+    assert _fields(prompt, _nonce(prompt))[field] == "Paris\nCity of Light"
+
+
+@pytest.mark.parametrize(["scorer_cls", "field"], _CRITERION_FIELDS)
+def test_single_target_criterion_is_unchanged(
+    scorer_cls: Callable[..., Scorer], field: str
+) -> None:
+    prompt = _grade_once(scorer_cls(model=_grader()), target="Paris")
+    assert _fields(prompt, _nonce(prompt))[field] == "Paris"
 
 
 @pytest.fixture

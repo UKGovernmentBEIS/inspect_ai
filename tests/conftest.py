@@ -25,12 +25,19 @@ from typing import TYPE_CHECKING, Any, TextIO
 
 import boto3
 import pytest
+from hypothesis import settings
 from moto.server import ThreadedMotoServer
 
 if TYPE_CHECKING:
     from test_helpers.chunked_corpus import ChunkedCorpus
 
 sys.path.append(os.path.join(os.path.dirname(__file__), "helpers"))
+
+# Property tests run few, fixed examples by default, so the suite stays fast
+# and a run's result doesn't vary; set HYPOTHESIS_PROFILE=long to search harder.
+settings.register_profile("ci", max_examples=25, deadline=None, derandomize=True)
+settings.register_profile("long", max_examples=2000, deadline=None)
+settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "ci"))
 
 
 # ---------------------------------------------------------------------------
@@ -1025,6 +1032,7 @@ def fake_sentinel(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setitem(sys.modules, "inspect_sentinel", fake)
     monkeypatch.setitem(sys.modules, "inspect_sentinel._integration", fake)
     fake.report_version(monkeypatch)
+    fake.host_endpoints.clear()
     yield
     # _dispatch binds the fake's names when it is imported, so forget it: a
     # later import meets the block on inspect_sentinel again
@@ -1127,7 +1135,8 @@ def pytest_collection_modifyitems(config, items):
     # Auto-apply a 5-minute per-attempt timeout to every async test, then
     # flaky_retry(max_retries=3) for tests that hit external services (model
     # providers or Docker). The timeout is wrapped first so it sits inside the
-    # retry — each attempt gets its own fresh budget. The item is passed so the
+    # retry — each attempt gets its own fresh budget, capped by the retry's
+    # total deadline (flaky_retry's default). The item is passed so the
     # retry can honor xfail markers, including ones added during fixture setup
     # (as the sandbox self-check suite does): expected failures run once, and a
     # flaky pass on a retry can't turn into a hard XPASS(strict) failure.
@@ -1153,7 +1162,10 @@ def mock_s3():
     # port (e.g. 19100) caused EADDRINUSE flakes when other tests or leftover
     # workers held it; the prior `time.sleep(1)` was working around that race
     # rather than a server-readiness issue.
-    server = ThreadedMotoServer(port=0, verbose=False)
+    # Bind a loopback address instead of ThreadedMotoServer's 0.0.0.0 default:
+    # get_host_and_port() returns that address for AWS_ENDPOINT_URL, and Windows
+    # refuses connections to 0.0.0.0 (WinError 10049).
+    server = ThreadedMotoServer(ip_address="127.0.0.1", port=0, verbose=False)
     server.start()
     host, port = server.get_host_and_port()
 

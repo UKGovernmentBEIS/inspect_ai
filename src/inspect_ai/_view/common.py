@@ -16,7 +16,7 @@ from fsspec.asyn import AsyncFileSystem  # type: ignore
 from fsspec.core import split_protocol  # type: ignore
 from pydantic import BaseModel
 from s3fs import S3FileSystem  # type: ignore
-from s3fs.core import _error_wrapper, version_id_kw  # type: ignore
+from s3fs.core import _error_wrapper, version_id_kw  # type: ignore  # noqa: PLC2701  # dec-17-2026 baseline
 
 from inspect_ai._eval.evalset import EvalSet
 from inspect_ai._util._async import tg_collect
@@ -433,7 +433,7 @@ async def get_direct_url(path: str) -> str | None:
     try:
         connection = async_connection(path)
         # _url is the async variant of url() (fsspec convention)
-        url: str = await connection._url(path, expires=3600)
+        url: str = await connection._url(path, expires=3600)  # noqa: SLF001  # s3fs's public url() is a sync wrapper that blocks on fsspec's event loop; _url is its async form (fsspec convention)
         return url
     except Exception:
         logger.warning(
@@ -636,7 +636,7 @@ async def stream_log_bytes(
         head = {}
 
     async def _call_and_read() -> AsyncIterable[bytes]:
-        resp = await connection._call_s3(
+        resp = await connection._call_s3(  # noqa: SLF001  # dec-17-2026 baseline
             "get_object",
             Bucket=bucket,
             Key=key,

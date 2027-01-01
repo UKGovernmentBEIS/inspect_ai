@@ -157,6 +157,49 @@ async def test_chatapi_no_retry_on_400() -> None:
 
 
 @pytest.mark.anyio
+async def test_chatapi_status_error_redacts_url_credentials() -> None:
+    client = _client_with_responses([httpx.Response(400, json={"error": "bad"})])
+    with pytest.raises(httpx.HTTPStatusError) as excinfo:
+        await chat_api_request(
+            client,
+            model_name="test-model",
+            url="https://user:USERSECRET@example.invalid/v1/chat?api-key=QUERYSECRET",
+            headers={},
+            json={"input": "hello"},
+        )
+    message = str(excinfo.value)
+    shown = "https://<redacted>@example.invalid/v1/chat?api-key=<redacted>"
+    assert f"Client error '400 Bad Request' for url '{shown}'" in message
+    assert "SECRET" not in message
+    await client.aclose()
+
+
+@pytest.mark.anyio
+async def test_chatapi_status_error_names_a_redirect_location() -> None:
+    # redirects are not followed, so the error says where the server pointed
+    location = "https://user:USERSECRET@other.invalid/v1/chat?api-key=QUERYSECRET&v=2"
+    client = _client_with_responses(
+        [httpx.Response(307, headers={"Location": location})]
+    )
+    with pytest.raises(httpx.HTTPStatusError) as excinfo:
+        await chat_api_request(
+            client,
+            model_name="test-model",
+            url="https://example.invalid/v1/chat",
+            headers={},
+            json={"input": "hello"},
+        )
+    message = str(excinfo.value)
+    shown = "https://<redacted>@other.invalid/v1/chat?api-key=<redacted>&v=2"
+    assert (
+        "Redirect response '307 Temporary Redirect' for url "
+        f"'https://example.invalid/v1/chat'\nRedirect location: '{shown}'\n"
+    ) in message
+    assert "SECRET" not in message
+    await client.aclose()
+
+
+@pytest.mark.anyio
 async def test_chatapi_429_signals_active_controller_with_rate_limit_kind() -> None:
     """End-to-end: before_sleep → report_http_retry → controller.notify_retry.
 
