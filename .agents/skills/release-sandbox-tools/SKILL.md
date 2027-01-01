@@ -48,8 +48,9 @@ Run by a maintainer, for either kind of PR:
 Either way CI builds from the PR's head commit (fork commits are fetchable
 by SHA upstream), and nobody builds release binaries locally.
 
-**When to run:** once the PR is approved and the only failing CI check is
-`slow-tool-tests-release` — it fails at the "Fetch and verify published
+**When to run:** once the PR is approved and the only failing CI checks are
+`slow-tool-tests-release` and `slow-tool-tests-gate`, which fails with it.
+`slow-tool-tests-release` fails at the "Fetch and verify published
 non-dev sandbox-tools binaries" step, either on the `SHA256SUMS` lockstep
 check or with a message naming the missing S3 object, because the bumped
 version's artifacts aren't published (and their digests committed) yet.

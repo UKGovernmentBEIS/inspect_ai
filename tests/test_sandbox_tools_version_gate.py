@@ -5,7 +5,9 @@ The gate lives in `.github/workflows/build.yml` as two `run:` steps: the
 `injectable_paths.txt`, and the `bump` step in `check-version-bump` requires a
 version bump whenever an injectable input changed (and forbids a bump without
 one). These tests extract the real step scripts and run them with bash in a
-throwaway git repo, so they cover the actual shell the gate runs.
+throwaway git repo, so they cover the actual shell the gate runs. The last
+section covers `slow-tool-tests-gate`, the one check that blocks a merge on the
+whole chain.
 
 The regression they pin: a change to a build input that feeds the binary but
 lives outside `src/inspect_sandbox_tools/` (a lockfile, a Dockerfile, the
@@ -18,7 +20,7 @@ provenance `BUILD_INPUTS` set, and excludes the host-side files.
 import ast
 import subprocess
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import pytest
 import yaml
@@ -412,3 +414,67 @@ def test_host_side_files_are_not_injectable() -> None:
     for path in host_side:
         assert (REPO / path).exists(), f"expected {path} to exist in the repo"
         assert path not in injectable, f"{path} must not be an injectable input"
+
+
+# ---------------------------------------------------------------------------
+# slow-tool-tests-gate: the required check for the chain
+# ---------------------------------------------------------------------------
+
+GATE = "slow-tool-tests-gate"
+
+
+def _needs(job: dict[str, Any]) -> list[str]:
+    needs = job.get("needs", [])
+    return [needs] if isinstance(needs, str) else needs
+
+
+def test_merge_gate_always_reports_on_the_whole_chain() -> None:
+    workflow = yaml.safe_load((REPO / ".github/workflows/build.yml").read_text())
+    # A PR, or the release PR's dispatched run, would wait forever for a required
+    # check that never reports. YAML parses the `on` key as True.
+    triggers = workflow[True]
+    assert set(triggers["pull_request"]) == {"branches"}
+    assert "workflow_dispatch" in triggers
+    jobs = workflow["jobs"]
+    gate = jobs[GATE]
+    # A skipped required check passes, so the gate must run whatever happened to
+    # the jobs it needs, and its check name must be the fixed job id.
+    assert gate["if"] == "always()"
+    assert "name" not in gate and "strategy" not in gate
+    # Every job downstream of check-version-bump, plus what leads to it.
+    chain = {"detect-slow", "check-version-bump"}
+    while added := {
+        name
+        for name, job in jobs.items()
+        if name not in chain | {GATE} and (chain - {"detect-slow"}) & set(_needs(job))
+    }:
+        chain |= added
+    assert {"slow-tool-tests-dev", "slow-tool-tests-release"} <= chain
+    assert set(gate["needs"]) == chain
+    step = next(s for s in gate["steps"] if s.get("id") == "gate")
+    # Either would report a failure as a pass.
+    assert "if" not in step
+    for item in [gate, step, *(jobs[name] for name in chain)]:
+        assert "continue-on-error" not in item
+    assert step["env"] == {"RESULTS": "${{ join(needs.*.result, ' ') }}"}
+
+
+@pytest.mark.parametrize(
+    "results, passes",
+    [
+        pytest.param("success success success success", True, id="version-bump"),
+        pytest.param("success success success skipped", True, id="host-side-change"),
+        pytest.param("success skipped skipped skipped", True, id="unrelated-pr"),
+        pytest.param("skipped skipped skipped skipped", True, id="dispatched-run"),
+        pytest.param("success success success failure", False, id="unpublished"),
+        pytest.param("success success failure success", False, id="dev-failed"),
+        pytest.param("success failure skipped skipped", False, id="bump-missing"),
+        pytest.param("failure skipped skipped skipped", False, id="detection-failed"),
+        pytest.param("success success success cancelled", False, id="cancelled"),
+    ],
+)
+def test_merge_gate_result(results: str, passes: bool, tmp_path: Path) -> None:
+    """Results are in `needs` order: detect, bump, dev, release."""
+    gate = _bash(_step_run(GATE, "gate"), tmp_path, {**GIT_ENV, "RESULTS": results})
+    assert (gate.returncode == 0) is passes, gate.stdout + gate.stderr
+    assert ("::error::" in gate.stdout) is not passes
