@@ -88,6 +88,10 @@ def match_str(
     if ignore_case:
         v = v.casefold()
         t = t.casefold()
+    # Decide from the original target whether its minus is attached to a
+    # number. Removing "$", "*" or "," below must not create one, as in
+    # "-$5 million" or "-*5%*", which score as they do without this check.
+    target_attached_minus = re.match(r"[^\w\s]*-\.?[0-9]", t) is not None
     if numeric:
         t = strip_numeric_punctuation(t)
     if numeric and _is_number(t):
@@ -116,14 +120,20 @@ def match_str(
         return normalize_number(number), _numbers_equal(number, t)
     elif ignore_punctuation:
         if numeric:
-            v = _strip_punctuation_keep_sign(v)
-            t = _strip_punctuation_keep_sign(t)
+            v = _strip_punctuation_keep_attached_minus(v)
+            t = _strip_punctuation_keep_attached_minus(t)
+            if not target_attached_minus and re.match(r"-\.?[0-9]", t):
+                t = t[1:]
         else:
             v = strip_punctuation(v)
             t = strip_punctuation(t)
 
     if numeric and t:
-        return answer, _match_text_at_number_boundary(v, t, location)
+        # A unicode minus attached to a number is the same sign as "-".
+        unicode_minus = "[" + "".join(_MINUS_CHARS - {"-"}) + r"](?=\.?[0-9])"
+        return answer, _match_text_at_number_boundary(
+            re.sub(unicode_minus, "-", v), re.sub(unicode_minus, "-", t), location
+        )
 
     # comparisons
     if location == "begin":
@@ -155,23 +165,23 @@ def _match_text_at_number_boundary(
     A target such as "60%" is compared as text, but a plain suffix, prefix or
     substring test would accept "160%" (or "5%" in "25"), so the match may not
     continue a digit run or decimal on the side where the target has a digit.
-    A minus sign directly attached to the number is part of it, so "-5%" and
-    "5%" do not match each other.
+    A minus directly attached to a number is its sign, so "-5%" and "5%" do
+    not match each other. A hyphen after a digit, "%" or degree sign is a
+    range ("40-60%"), not a sign.
     """
     if location == "exact":
         return value == target
-    body = re.escape(target)
-    if re.match(r"-\.?\d", target):
-        # a minus right after a letter, digit, "%" or "°" is a hyphen ("GPT-5",
-        # "40-5%"). The answer may keep a $, € or £ that the target dropped.
-        before = r"(?<![A-Za-z\d%°])"
-        body = "-" + _OPTIONAL_SYMBOL + re.escape(target[1:])
-    elif target[0].isdigit():
-        before = r"(?<!\d)(?<!\d[.,])" + _NO_ATTACHED_MINUS
+    if re.match(r"-\.?[0-9]", target):
+        # the sign must open the number: "GPT-5" and "40-5%" are not "-5%".
+        # The letter class is ASCII so text without spaces, such as CJK,
+        # still reads the minus as a sign.
+        before = r"(?<![A-Za-z0-9_%°])"
     else:
-        before = ""
+        before = r"(?<!\d)(?<!\d[.,])" if target[0].isdigit() else ""
+        if re.match(r"\.?[0-9]", target) or target[0].isdigit():
+            before += r"(?<!^-)(?<![^A-Za-z0-9_%°]-)(?<!-\.)"
     after = r"(?![.,]?\d)" if target[-1].isdigit() else ""
-    pattern = before + body + after
+    pattern = before + re.escape(target) + after
     if location == "begin":
         return re.match(pattern, value) is not None
     elif location == "end":
@@ -180,30 +190,19 @@ def _match_text_at_number_boundary(
         return re.search(pattern, value) is not None
 
 
-_MINUS_TO_ASCII = str.maketrans(dict.fromkeys(_MINUS_CHARS - {"-"}, "-"))
+def _strip_punctuation_keep_attached_minus(s: str) -> str:
+    """Strip enclosing punctuation, keeping a minus attached to a number.
 
-# strip_numeric_punctuation() drops these from a target, so an answer may
-# carry one between the minus and the digits ("-$5 million").
-_OPTIONAL_SYMBOL = r"[$€£]?"
-
-# An unsigned target must not match a number with a minus attached to it.
-# The minus counts only at the start or after a character that cannot end a
-# word or a number, so "40-60%" still matches "60%".
-_NO_ATTACHED_MINUS = "".join(
-    rf"(?<!^-{gap})(?<![^A-Za-z\d%°]-{gap})" for gap in ("", r"\.", "[$€£]")
-)
-
-
-def _strip_punctuation_keep_sign(s: str) -> str:
-    """strip_punctuation(), keeping a minus that directly opens a number."""
-    s = s.translate(_MINUS_TO_ASCII)
+    ``strip_punctuation("-5%")`` would drop the sign along with the other
+    leading punctuation. Only a minus directly before the digits (or the
+    decimal point) is kept, so "- 5%" and "-$5" strip as they always have.
+    """
     stripped = strip_punctuation(s)
-    if stripped[:1].isdigit():
-        leading = s[: len(s) - len(s.lstrip(string.whitespace + string.punctuation))]
-        sign = re.search(r"-[$€£]?\.?\Z", leading)
-        if sign:
-            return sign.group() + stripped
-    return stripped
+    if not stripped or not stripped[0].isdigit():
+        return stripped
+    leading = s[: len(s) - len(s.lstrip(string.whitespace + string.punctuation))]
+    sign = re.search(r"-\.?\Z", leading)
+    return sign.group() + stripped if sign else stripped
 
 
 def _clean_numeric_word(s: str) -> str:
