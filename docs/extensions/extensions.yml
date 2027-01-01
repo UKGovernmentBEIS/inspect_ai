@@ -573,3 +573,9 @@
     Compares the logs of an eval before and after a change and says if something got worse beyond chance, in the whole eval or in one group of samples. While the runs come in, it also says when they are enough.
   author: "[Alessandro Potenza](https://github.com/alepot55)"
   categories: ["Analysis"]
+
+- name: "[Score Audit](https://github.com/kushagrabxkshi/data-quality-checker-ai/tree/main/tools/score_audit)"
+  description: |
+    Compare two saved Inspect runs to see whether the leader changes after excluding unpaired samples, blank references and rows with different inputs, choices or reference answers. Uses recorded binary scores without calling a model.
+  author: "[Kushagra Bakshi](https://github.com/kushagrabxkshi)"
+  categories: ["Analysis"]
