@@ -40,7 +40,14 @@ MAX_TOKENS = 10
 RESPONSES_MAX_TOKENS = 16
 """The Responses API's smallest `max_output_tokens`."""
 
-CAPTURABLE = ("ok", "max_tokens", "model_length", "bad_request", "tool_calls")
+CAPTURABLE = (
+    "ok",
+    "max_tokens",
+    "model_length",
+    "bad_request",
+    "schema_enforcement_failed",
+    "tool_calls",
+)
 
 BAD_REQUEST_WIRES = ("xai-grpc",)
 """Wires whose capture produces a bad request on request (an out-of-range
@@ -51,9 +58,21 @@ TOOL_CALLS_WIRES = ("google-genai",)
 
 BAD_TEMPERATURE = 5.0
 
+SCHEMA_WIRES = ("anthropic-messages",)
+"""Wires with a stop reason for output that does not match the schema."""
+
+UNSATISFIABLE_SCHEMA = {
+    "type": "object",
+    "properties": {"next": {"$ref": "#"}},
+    "required": ["next"],
+    "additionalProperties": False,
+}
+"""Anthropic's documented schema for producing `schema_enforcement_failed`:
+each object must hold another one, so no JSON matches."""
+
 
 def _messages(case: str, context_tokens: int) -> list[dict[str, str]]:
-    if case in ("ok", "bad_request"):
+    if case in ("ok", "bad_request", "schema_enforcement_failed"):
         return [{"role": "user", "content": PROMPT}]
     if case == "max_tokens":
         return [{"role": "user", "content": MAX_TOKENS_PROMPT}]
@@ -212,6 +231,12 @@ def capture_anthropic_messages(
         "messages": _messages(case, context_tokens),
         "max_tokens": MAX_TOKENS if case == "max_tokens" else 256,
     }
+    if case == "schema_enforcement_failed":
+        # a smaller limit can stop the response first
+        request["max_tokens"] = 2048
+        request["output_config"] = {
+            "format": {"type": "json_schema", "schema": UNSATISFIABLE_SCHEMA}
+        }
     try:
         if mode == "streamed":
             with client.messages.with_streaming_response.create(
@@ -548,6 +573,7 @@ STOP_REASONS = {
     ("openai-responses", "max_tokens"): "max_output_tokens",
     ("anthropic-messages", "ok"): "end_turn",
     ("anthropic-messages", "max_tokens"): "max_tokens",
+    ("anthropic-messages", "schema_enforcement_failed"): "schema_enforcement_failed",
     ("google-genai", "ok"): "STOP",
     ("google-genai", "max_tokens"): "MAX_TOKENS",
     ("google-genai", "tool_calls"): "STOP",
@@ -556,7 +582,7 @@ STOP_REASONS = {
     ("xai-grpc", "ok"): "REASON_STOP",
     ("xai-grpc", "max_tokens"): "REASON_MAX_LEN",
 }
-"""The wire stop reason an `ok`, `max_tokens` or `tool_calls` capture must end with."""
+"""The wire stop reason a capture that succeeds with HTTP 200 must end with."""
 
 CAPTURES = {
     "openai-chat": capture_openai_chat,
@@ -613,7 +639,7 @@ def _check_case(wire: str, case: str, fixture: Fixture) -> None:
             raise RuntimeError(
                 "a tool_calls capture calls no tool; nothing was written"
             )
-    elif not WIRES[wire].text(fixture):
+    elif case != "schema_enforcement_failed" and not WIRES[wire].text(fixture):
         raise RuntimeError(f"a {case} capture has no text; nothing was written")
     if WIRES[wire].usage(fixture) is None:
         raise RuntimeError(f"a {case} capture reports no usage; nothing was written")
@@ -637,6 +663,7 @@ def capture(
     if (
         case not in CAPTURABLE
         or (case == "bad_request" and wire not in BAD_REQUEST_WIRES)
+        or (case == "schema_enforcement_failed" and wire not in SCHEMA_WIRES)
         or (case == "tool_calls" and wire not in TOOL_CALLS_WIRES)
     ):
         raise ValueError(f"case {case!r} is not captured on request for {wire}")

@@ -212,6 +212,7 @@ from .._generate_config import GenerateConfig, normalized_batch_config
 from .._model import CompactionNotApplied, ModelAPI, RetryDecision
 from .._model_call import ModelCall, as_error_response
 from .._model_output import (
+    SCHEMA_ENFORCEMENT_FAILED,
     ChatCompletionChoice,
     ModelFallback,
     ModelOutput,
@@ -221,6 +222,7 @@ from .._model_output import (
     StopDetails,
     StopReason,
     collect_stop_details,
+    schema_enforcement_failed,
     sum_usage,
     usage_input_tokens,
 )
@@ -4701,6 +4703,9 @@ async def model_output_from_message(
             input_context_tokens=accounting.input_context_tokens,
             fallback=accounting.fallback,
             metadata=metadata,
+            error=choice.stop_details.explanation
+            if choice.stop_details and schema_enforcement_failed(choice)
+            else None,
             response_id=message.id,
         ),
         pause_turn,
@@ -6060,12 +6065,21 @@ def message_stop_reason(message: Message) -> tuple[StopReason, bool]:
 
 
 def message_stop_details(message: Message) -> StopDetails | None:
-    """Extract refusal detail from an Anthropic `Message.stop_details` (Opus 4.7+).
+    """Detail for a schema enforcement failure or a refusal.
+
+    A schema enforcement failure (models after Claude 5.5) is identified by its
+    stop reason. Refusal detail comes from `Message.stop_details` (Opus 4.7+).
 
     Anthropic reports a single named category (`cyber`/`bio`/`reasoning_extraction`);
     it is mirrored into `categories` so callers can read the list uniformly across
     providers.
     """
+    if message.stop_reason == SCHEMA_ENFORCEMENT_FAILED:
+        return StopDetails(
+            type=SCHEMA_ENFORCEMENT_FAILED,
+            explanation="The response does not match the requested schema and "
+            "should be discarded.",
+        )
     details = getattr(message, "stop_details", None)
     if details is None:
         return None

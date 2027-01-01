@@ -60,4 +60,19 @@ MISSING: list[Missing] = [
     *_missing("grok", "tool_calls", "streamed", "non_streamed"),
 ]
 
-DOES_NOT_APPLY: list[DoesNotApply] = []
+DOES_NOT_APPLY: list[DoesNotApply] = [
+    DoesNotApply(
+        adapter,
+        "schema_enforcement_failed",
+        None,
+        "only the Claude API has this stop reason; Bedrock returns a 400 instead",
+    )
+    for adapter in (
+        "openai",
+        "openai-api",
+        "openai-responses",
+        "google",
+        "bedrock",
+        "grok",
+    )
+]

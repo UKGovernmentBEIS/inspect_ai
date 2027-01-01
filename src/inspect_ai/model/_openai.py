@@ -5,7 +5,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Collection, Iterator, 
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Literal, NamedTuple, TypeAlias, cast
 
 if TYPE_CHECKING:
@@ -110,6 +110,7 @@ from ._model_output import (
     StopReason,
     as_stop_reason,
     collect_stop_details,
+    truncated_stop_reason,
 )
 from ._openai_models import is_gpt_5_model, is_o_series_model, openai_gpt_version
 from ._stream import (
@@ -679,7 +680,7 @@ def openai_chat_choices(choices: list[ChatCompletionChoice]) -> list[Choice]:
         )
         oai_choices.append(
             Choice(
-                finish_reason=openai_finish_reason(choice.stop_reason),
+                finish_reason=openai_finish_reason(truncated_stop_reason(choice)),
                 index=index,
                 message=message,
                 logprobs=ChoiceLogprobs(**choice.logprobs.model_dump())
@@ -1249,32 +1250,47 @@ class ChatCompletionStreamReceipt:
     """Whether any chunk carried output (see `_chunk_has_output()`)."""
 
     usage: CompletionUsage | None = None
-    """The last usage a chunk carried."""
+    """The last non-zero usage a chunk carried, or the last usage if no non-zero usage was reported yet."""
 
     model: str | None = None
     """The last model a chunk named: the model that served the request."""
 
-    def record(self, chunk: ChatCompletionChunk) -> None:
-        """Record a chunk's output, usage and model.
+    _zero_usage_after_usage: bool = field(default=False, init=False, repr=False)
+    _zero_usage_model: str | None = field(default=None, init=False, repr=False)
 
-        Raises:
-            ValueError: If the chunk reports zero usage after an earlier chunk
-                reported usage (an unsupported sequence).
-        """
+    def record(self, chunk: ChatCompletionChunk) -> None:
+        """Record a chunk's output, usage and model."""
         if chunk.model:
             self.model = chunk.model
         if chunk.usage is not None:
-            if usage_reported(model_usage_from_openai(self.usage)) and not (
-                usage_reported(model_usage_from_openai(chunk.usage))
-            ):
-                raise ValueError(
-                    f"A Chat Completions stream from '{chunk.model}' reported "
-                    "usage and then reported zero usage. Inspect does not "
-                    "support streams whose usage goes back to zero."
-                )
-            self.usage = chunk.usage
+            if usage_reported(model_usage_from_openai(chunk.usage)):
+                self.usage = chunk.usage
+                self._zero_usage_after_usage = False
+                self._zero_usage_model = None
+            elif usage_reported(model_usage_from_openai(self.usage)):
+                # Some providers (e.g. Cloudflare) emit an intermediate 0-usage
+                # chunk before a final chunk with the real totals; keep the
+                # prior non-zero usage and validate at stream end instead.
+                self._zero_usage_after_usage = True
+                self._zero_usage_model = chunk.model or self.model
+            else:
+                self.usage = chunk.usage
         if not self.output and _chunk_has_output(chunk):
             self.output = True
+
+    def validate(self) -> None:
+        """Raise if the stream ended with zero usage after reporting usage.
+
+        Raises:
+            ValueError: If a chunk reported zero usage after an earlier chunk
+                reported usage and no subsequent chunk reported non-zero usage.
+        """
+        if self._zero_usage_after_usage:
+            raise ValueError(
+                f"A Chat Completions stream from '{self._zero_usage_model}' reported "
+                "usage and then reported zero usage. Inspect does not "
+                "support streams whose usage goes back to zero."
+            )
 
     def settle(self, output: ModelOutput | Exception) -> None:
         """Settle an output converted from an error that ended this request (see `settle_converted_error()`).
@@ -1410,6 +1426,7 @@ async def openai_chat_completion_stream_final(
         raise NoStreamDataError(
             "Streaming response ended without delivering any chunks."
         )
+    receipt.validate()
     completion: ChatCompletion
     try:
         completion = state.get_final_completion()

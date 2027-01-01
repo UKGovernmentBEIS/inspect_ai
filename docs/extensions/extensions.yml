@@ -250,6 +250,12 @@
   author: "[Platinum](https://www.platinum.dev)"
   categories: ["Sandboxes"]
 
+- name: "[ChronoVM Sandbox](https://chronovm.com/docs/inspect-ai)"
+  description: |
+    Runs each Inspect sample in its own ChronoVM bare-metal Linux KVM microVM with configurable CPU, memory, and template options. Install `chronovm`.
+  author: "[ChronoVM](https://chronovm.com)"
+  categories: ["Sandboxes"]
+
 - name: "[Policy Sandbox](https://github.com/Dedulus/inspect-policy-sandbox)"
   description: |
     Sandbox wrapper that allows fine grained control
@@ -560,4 +566,10 @@
   description: |
     Calibration-aware `@metric` estimators (`inspect-judge-calibration`) for LLM-as-judge evaluations: Rogan-Gladen prevalence correction, calibration-propagated Rogan-Gladen intervals, Prediction-Powered Inference (PPI/PPI++), and clustered bootstrap confidence intervals.
   author: "[Kalif Shear](https://github.com/hiddenlif)"
+  categories: ["Analysis"]
+
+- name: "[agentrial](https://github.com/alepot55/agentrial/blob/main/examples/inspect_gate/README.md)"
+  description: |
+    Compares the logs of an eval before and after a change and says if something got worse beyond chance, in the whole eval or in one group of samples. While the runs come in, it also says when they are enough.
+  author: "[Alessandro Potenza](https://github.com/alepot55)"
   categories: ["Analysis"]

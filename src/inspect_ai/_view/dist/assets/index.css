@@ -932,58 +932,6 @@ button._segment_116ql_10._disabled_116ql_51:hover {
   word-wrap: anywhere !important;
   background: transparent !important;
 }
-._container_1zeje_1 {
-  display: grid;
-  grid-template-columns: 1fr max-content;
-  column-gap: 0.3em;
-  border: solid var(--bs-border-color) 1px;
-  border-radius: var(--bs-border-radius);
-  background-color: var(--inspect-input-background);
-  align-items: center;
-  overflow: hidden;
-}
-
-._container_1zeje_1:focus-within {
-  outline: 2px solid var(--bs-primary);
-  outline-offset: 2px;
-}
-
-._input_1zeje_17 {
-  border: none;
-  outline: none;
-  background: transparent;
-  color: var(--bs-body-color);
-  min-width: 0;
-}
-
-._withIcon_1zeje_25 {
-  grid-template-columns: max-content 1fr max-content;
-}
-
-._icon_1zeje_29 {
-  margin-left: 0.3em;
-}
-
-._clearText_1zeje_33 {
-  padding: 0;
-  border: none;
-  background: none;
-  color: inherit;
-  font: inherit;
-  opacity: 0.6;
-  margin-right: 0.3em;
-}
-
-._clearText_1zeje_33:hover {
-  cursor: pointer;
-}
-
-._clearText_1zeje_33._hidden_1zeje_47:hover {
-  cursor: default;
-}
-._clearText_1zeje_33._hidden_1zeje_47 {
-  opacity: 0;
-}
 ._toolButton_l4xu9_1 {
   background-color: var(--bs-light-border-subtle);
   white-space: nowrap;

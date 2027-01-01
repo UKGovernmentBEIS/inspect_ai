@@ -10,8 +10,8 @@ var import_react = /* @__PURE__ */ __toESM(require_react(), 1);
 * effect: lets stable callbacks (subscriptions, timers, imperative handles)
 * read current state/props without listing them as dependencies.
 */ function useLatestRef(value) {
-	const $ = (0, import_compiler_runtime.c)(2);
-	const ref = (0, import_react.useRef)(value);
+	const $ = import_compiler_runtime.c(2);
+	const ref = import_react.useRef(value);
 	let t0;
 	if ($[0] !== value) {
 		t0 = () => {
@@ -20,7 +20,7 @@ var import_react = /* @__PURE__ */ __toESM(require_react(), 1);
 		$[0] = value;
 		$[1] = t0;
 	} else t0 = $[1];
-	(0, import_react.useLayoutEffect)(t0);
+	import_react.useLayoutEffect(t0);
 	return ref;
 }
 export { useLatestRef as t };

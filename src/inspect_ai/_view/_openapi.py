@@ -18,13 +18,14 @@ class _CustomJsonSchemaGenerator(GenerateJsonSchema):
     - JSON Schema `required` list is determined by nullability, not defaults.
       Non-nullable fields are always required even with defaults (`str = "foo"`
       → required). Nullable fields are never required (`str | None = None`
-      → not required). See design/type-optionality.md for rationale.
+      → not required). `Any` admits `None`, so it counts as nullable (`Any =
+      None` → not required). See design/type-generation-pipeline.md for rationale.
     """
 
     def _is_nullable_schema(self, schema: CoreSchema) -> bool:
         """Check if schema represents a nullable type."""
         schema_type = schema.get("type")
-        if schema_type == "nullable":
+        if schema_type in ("nullable", "any"):
             return True
         if schema_type in (
             "default",

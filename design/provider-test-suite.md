@@ -102,7 +102,8 @@ received. It never reads provider internals.
 | 8 | Prompt too long | non-streamed | `model_length` fixture | an output with `stop_reason="model_length"`; no exception, no retry, one request |
 | 9 | Cut off at max tokens | both | `max_tokens` fixture | an output with `stop_reason="max_tokens"` and the fixture's text and usage; no retry |
 | 10 | Concurrent requests stay separate | both | two concurrent calls, held until both have arrived, one answered `ok` and the other `max_tokens` | one complete `ok` output and one complete `max_tokens` output, in either order |
-| 11 | Tool call | both | `tool_calls` fixture | an output with `stop_reason="tool_calls"` and the call; no exception, no retry, one request |
+| 11 | Output does not match the schema | both | `schema_enforcement_failed` fixture | an output with `stop_reason="unknown"`, `stop_details.type="schema_enforcement_failed"` and an error; no exception, no retry, one request |
+| 12 | Tool call | both | `tool_calls` fixture | an output with `stop_reason="tool_calls"` and the call; no exception, no retry, one request |
 
 "The `ok` output" is the output the provider returns when served the `ok`
 fixture alone, which is first checked against the text, stop reason and

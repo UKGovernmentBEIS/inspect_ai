@@ -31,7 +31,7 @@ from inspect_ai._util.trace import trace_message
 from inspect_ai.tool import ToolChoice, ToolInfo
 
 from ._chat_message import ChatMessage
-from ._model_output import ModelOutput
+from ._model_output import ModelOutput, schema_enforcement_failed
 from ._tool_search_policy import tool_search_tools_policy_cache_key
 
 logger = logging.getLogger(__name__)
@@ -579,7 +579,8 @@ def cache_store(
     Outputs stopped by a provider content filter are never cached: refusal
     retry loops (e.g. `react()`'s `retry_refusals`) re-call generate with
     identical inputs, so a cached refusal would be replayed on every retry
-    instead of giving the model a fresh attempt.
+    instead of giving the model a fresh attempt. Outputs that failed the
+    requested schema are not cached for the same reason.
 
     Outputs that would not read back unchanged (see `_entry_bytes`) are not
     cached, with a warning. The entry is written to a temporary file and
@@ -587,6 +588,9 @@ def cache_store(
     """
     if any(choice.stop_reason == "content_filter" for choice in output.choices):
         trace("Not caching content_filter output: %s", entry.key)
+        return False
+    if any(schema_enforcement_failed(choice) for choice in output.choices):
+        trace("Not caching schema_enforcement_failed output: %s", entry.key)
         return False
 
     filename: Path | None = None

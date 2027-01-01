@@ -343,6 +343,17 @@ async def _model_length(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> Non
     await _no_retry(test, monkeypatch, "model_length")
 
 
+async def _schema_enforcement_failed(
+    test: SuiteTest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = await _no_retry(test, monkeypatch, "unknown")
+    details = output.choices[0].stop_details
+    assert details is not None
+    assert details.type == "schema_enforcement_failed"
+    assert output.error is not None
+    assert output.error == details.explanation
+
+
 async def _max_tokens(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
     with recorded_retries(monkeypatch) as retries:
         outputs, _ = await generate(
@@ -440,5 +451,6 @@ _RUNNERS = {
     "model_length": _model_length,
     "max_tokens": _max_tokens,
     "concurrent": _concurrent,
+    "schema_enforcement_failed": _schema_enforcement_failed,
     "tool_calls": _tool_calls,
 }
