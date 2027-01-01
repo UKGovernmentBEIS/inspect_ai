@@ -50,6 +50,7 @@ from acp.schema import (
 )
 
 from inspect_ai.agent._acp.inspect_ext import (
+    APPROVAL_CARD_FINISHED_META_KEY,
     MESSAGE_ROLE_META_KEY,
     MODEL_EVENT_COMPLETE_META_KEY,
     MODEL_EVENT_PENDING_META_KEY,
@@ -2736,6 +2737,12 @@ class SessionState:
             self.items.append(tc)
             return True
         self._merge_tool_fields(tc, update)
+        meta = getattr(update, "field_meta", None) or {}
+        if meta.get(APPROVAL_CARD_FINISHED_META_KEY):
+            # The server finished an approval's own card, as when the question
+            # behind it closed (see the key). Only that update retires the
+            # prompt: another tool call finishing under the same id doesn't.
+            self._resolve_approval_inner(tc.tool_call_id, cancelled=True)
         return True
 
     def _create_tool_call_state(

@@ -6,6 +6,7 @@ derived signals. No event loop, no pilot.
 
 from __future__ import annotations
 
+import pytest
 from acp.schema import (
     AgentMessageChunk,
     AgentThoughtChunk,
@@ -1723,6 +1724,72 @@ def test_consume_approval_then_tool_start_merges_into_existing_card() -> None:
     assert tc.pending_approval is not None
     # Only one card in items (no duplicate from start).
     assert sum(1 for it in state.items if isinstance(it, ToolCallState)) == 1
+
+
+def _approval_card_finished(tool_call_id: str, status: str) -> SessionNotification:
+    # the update the approval shim finishes an approval's own card with
+    from inspect_ai.agent._acp.inspect_ext import APPROVAL_CARD_FINISHED_META_KEY
+
+    finished = _tool_progress(tool_call_id, status=status)
+    finished.update.field_meta = {APPROVAL_CARD_FINISHED_META_KEY: True}
+    return finished
+
+
+@pytest.mark.parametrize("status", ["completed", "failed"])
+def test_finishing_an_approvals_own_card_retires_its_pending_approval(
+    status: str,
+) -> None:
+    """A card the approval shim finishes no longer asks for a decision.
+
+    ACP can't withdraw a permission request, so a card finished while its
+    approval is still shown, as when the question behind it closed, kept its
+    buttons, and its prompt hid what the finished card says.
+    """
+    import asyncio
+
+    state = SessionState()
+    req = _permission_request("tc-closed")
+    event = asyncio.Event()
+    state.consume_approval_request(_pending(req, event))
+
+    state.consume(_approval_card_finished("tc-closed", status))
+
+    tc = state._tool_calls_by_id["tc-closed"]
+    assert tc.status == status
+    assert tc.pending_approval is None
+    assert tc.last_approval_decision == "cancelled"
+    # the handler parked on the request wakes, and answers that it was cancelled
+    assert event.is_set()
+    lifecycle: str = state.lifecycle
+    assert lifecycle != "approval"
+
+
+@pytest.mark.parametrize("status", ["completed", "failed"])
+def test_a_tool_call_that_ends_leaves_a_pending_approval_under_its_id(
+    status: str,
+) -> None:
+    """One call finishing never answers another's approval.
+
+    Two calls can share an id, as a provider can give the same one in two
+    responses. One of them finishing while the other waits for a person must
+    leave that approval open: retiring it would reject the call with no click.
+    """
+    import asyncio
+
+    state = SessionState()
+    req = _permission_request("tc-shared")
+    event = asyncio.Event()
+    state.consume_approval_request(_pending(req, event))
+
+    # the other call under the id ends, as any tool call does
+    state.consume(_tool_progress("tc-shared", status=status))
+
+    tc = state._tool_calls_by_id["tc-shared"]
+    assert tc.pending_approval is not None
+    assert tc.last_approval_decision is None
+    assert not event.is_set()
+    lifecycle: str = state.lifecycle
+    assert lifecycle == "approval"
 
 
 def test_tool_start_then_approval_attaches_to_existing_card() -> None:
