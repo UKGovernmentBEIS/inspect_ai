@@ -29,7 +29,13 @@ from typing import Any, Literal, NamedTuple
 import httpx
 import httpx2
 import pytest
-from openai import APIError, APIStatusError, BadRequestError, PermissionDeniedError
+from openai import (
+    APIError,
+    APIStatusError,
+    BadRequestError,
+    PermissionDeniedError,
+    UnprocessableEntityError,
+)
 from test_helpers.litellm_proxy.errors import (
     _anthropic_error,
     error_deployments,
@@ -2335,8 +2341,13 @@ def test_litellm_error_model_output(
     if stop_reason == "content_filter":
         assert details is not None and details.type == "refusal"
         assert details.explanation == content
+        assert output.error is None
     else:
         assert details is None
+        assert output.error == content
+        assert "LiteLLM:" not in output.error
+        assert "model=" not in output.error
+        assert "api_base=" not in output.error
 
 
 @pytest.mark.parametrize(
@@ -2531,6 +2542,173 @@ def test_provider_stream_error_xai_refusal() -> None:
     assert grok.handle_stream_error(_permission_denied("Key blocked")) is None
     # as is an xAI-worded 403 for a model that isn't xAI's
     assert _provider().handle_stream_error(_permission_denied(XAI_SAFETY_CHECK)) is None
+
+
+class _FailingAsyncStream:
+    """Minimal async stream context manager that fails on first iteration."""
+
+    def __init__(self, exc: Exception) -> None:
+        self._exc = exc
+
+    async def __aenter__(self) -> "_FailingAsyncStream":
+        return self
+
+    async def __aexit__(self, *_args: object) -> Literal[False]:
+        return False
+
+    def __aiter__(self) -> "_FailingAsyncStream":
+        return self
+
+    async def __anext__(self) -> Any:
+        raise self._exc
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize("route_api", ["chat", "responses"])
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_provider_context_window_preserves_raw_model_call_response(
+    monkeypatch: pytest.MonkeyPatch, route_api: str, streaming: bool
+) -> None:
+    """Context-window errors set clean output.error while preserving raw ModelCall diagnostics."""
+    upstream_text = "prompt is too long: 250000 tokens > 200000 maximum"
+    raw_msg = (
+        "litellm.ContextWindowExceededError: litellm.BadRequestError: "
+        f"AnthropicError - {upstream_text}"
+        "\nmodel=internal/claude api_base=https://internal.proxy.example/v1"
+        "\n\nLiteLLM: model group 'g' failed with the error above. "
+        "No fallback was attempted."
+    )
+    raw_body = {
+        "message": raw_msg,
+        "type": "invalid_request_error",
+        "code": "400",
+    }
+    api = LiteLLMProxyAPI(
+        model_name="openai/gpt-5" if route_api == "responses" else "claude-test",
+        base_url="http://proxy.local/v1",
+        api_key="test-key",
+        responses_api=(route_api == "responses"),
+        stream=streaming,
+        model_info=False,
+    )
+    endpoint = (
+        "http://proxy.local/v1/responses"
+        if route_api == "responses"
+        else "http://proxy.local/v1/chat/completions"
+    )
+    req = httpx2.Request("POST", endpoint)
+
+    if route_api == "chat":
+        if streaming:
+            stream_err = APIError(raw_msg, req, body=raw_body)
+
+            async def _create_chat_stream(**_kwargs: Any) -> Any:
+                return _FailingAsyncStream(stream_err)
+
+            monkeypatch.setattr(
+                api.client.chat.completions, "create", _create_chat_stream
+            )
+        else:
+            bad_req = BadRequestError(
+                f"Error code: 400 - {raw_msg}",
+                response=httpx2.Response(400, request=req),
+                body=raw_body,
+            )
+
+            async def _create_chat(**_kwargs: Any) -> Any:
+                raise bad_req
+
+            monkeypatch.setattr(api.client.chat.completions, "create", _create_chat)
+    else:
+        if streaming:
+            resp_stream_err = OpenAIResponseError("invalid_request_error", raw_msg)
+
+            async def _create_resp_stream(**_kwargs: Any) -> Any:
+                return _FailingAsyncStream(resp_stream_err)
+
+            monkeypatch.setattr(api.client.responses, "create", _create_resp_stream)
+        else:
+            bad_req = BadRequestError(
+                f"Error code: 400 - {raw_msg}",
+                response=httpx2.Response(400, request=req),
+                body=raw_body,
+            )
+
+            async def _create_resp(**_kwargs: Any) -> Any:
+                raise bad_req
+
+            monkeypatch.setattr(api.client.responses, "create", _create_resp)
+
+    result = await api.generate(
+        input=[ChatMessageUser(content="hello")],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+    )
+    assert isinstance(result, tuple)
+    output, model_call = result
+    assert isinstance(output, ModelOutput)
+    assert output.stop_reason == "model_length"
+    assert output.completion == upstream_text
+    assert output.error == upstream_text
+    assert "model=" not in output.error
+    assert "api_base=" not in output.error
+    assert "LiteLLM:" not in output.error
+
+    # Raw diagnostics remain intact on ModelCall.response as on main.
+    serialized_call = model_call.model_dump_json()
+    assert "model=internal/claude" in serialized_call
+    assert "LiteLLM: model group" in serialized_call
+
+
+@skip_if_no_openai_package
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("status_code", [413, 422])
+async def test_provider_responses_preserves_413_and_422_exception_classification(
+    monkeypatch: pytest.MonkeyPatch, streaming: bool, status_code: int
+) -> None:
+    """Responses API 413 and 422 errors keep raising as on main."""
+    api = LiteLLMProxyAPI(
+        model_name="openai/gpt-5",
+        base_url="http://proxy.local/v1",
+        api_key="test-key",
+        responses_api=True,
+        stream=streaming,
+        model_info=False,
+    )
+    req = httpx2.Request("POST", "http://proxy.local/v1/responses")
+    msg = (
+        "litellm.ContextWindowExceededError: AnthropicError - "
+        "prompt is too long: 250000 tokens > 200000 maximum"
+    )
+    body = {"message": msg, "type": "invalid_request_error", "code": str(status_code)}
+    exc: APIStatusError = (
+        UnprocessableEntityError(
+            f"Error code: 422 - {msg}",
+            response=httpx2.Response(422, request=req),
+            body=body,
+        )
+        if status_code == 422
+        else APIStatusError(
+            f"Error code: 413 - {msg}",
+            response=httpx2.Response(413, request=req),
+            body=body,
+        )
+    )
+
+    async def _fail(**_kwargs: Any) -> Any:
+        raise exc
+
+    monkeypatch.setattr(api.client.responses, "create", _fail)
+
+    with pytest.raises(type(exc)) as exc_info:
+        await api.generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+        )
+    assert exc_info.value.status_code == status_code
 
 
 # Upstream errors and refusals through a proxy (`test_helpers.litellm_proxy.errors`):

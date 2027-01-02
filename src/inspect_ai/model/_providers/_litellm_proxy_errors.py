@@ -62,10 +62,12 @@ def litellm_error_model_output(
     """
     lowered = message.lower()
     if any(marker in lowered for marker in CONTEXT_WINDOW_MARKERS):
+        content = upstream_message(message)
         return ModelOutput.from_content(
             model=model_name,
-            content=upstream_message(message),
+            content=content,
             stop_reason="model_length",
+            error=content,
         )
     policy_markers = CONTENT_POLICY_MARKERS + (XAI_REFUSAL_MARKERS if xai else ())
     if any(marker in lowered for marker in policy_markers):

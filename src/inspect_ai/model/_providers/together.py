@@ -142,8 +142,19 @@ class TogetherAIAPI(OpenAICompatibleAPI):
         else:
             content = str(response)
         if "max_new_tokens" in ex.message or "context length" in ex.message:
+            lowered = ex.message.lower()
+            is_context_overflow = "context length" in lowered or (
+                "max_new_tokens" in lowered
+                and any(
+                    marker in lowered
+                    for marker in ("inputs", "input tokens", "prompt", "context")
+                )
+            )
             return ModelOutput.from_content(
-                model=self.model_name, content=content, stop_reason="model_length"
+                model=self.model_name,
+                content=content,
+                stop_reason="model_length",
+                error=content if is_context_overflow else None,
             )
         else:
             return ex
