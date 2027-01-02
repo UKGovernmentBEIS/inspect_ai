@@ -66,6 +66,11 @@ SANDBOX_CONFIGS = [
         skips={
             "test_read_file_as_user": "local sandbox cannot switch users",
             "test_write_file_as_user": "local sandbox cannot switch users",
+            "test_read_file_as_user_not_found": "local sandbox cannot switch users",
+            "test_read_file_as_user_is_directory": "local sandbox cannot switch users",
+            "test_write_file_as_user_is_directory": "local sandbox cannot switch users",
+            "test_write_file_as_user_creates_parent_directories": "local sandbox cannot switch users",
+            "test_read_and_write_file_binary_as_user": "local sandbox cannot switch users",
         },
     ),
     # Default docker-compose runs as root, which can overwrite read-only files.

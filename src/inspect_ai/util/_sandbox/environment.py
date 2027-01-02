@@ -360,7 +360,8 @@ class SandboxEnvironment(abc.ABC):
             write to the specified path.
           IsADirectoryError: If the file exists already and
             is a directory.
-          SandboxUserUnsupportedError: If the requested user is not supported.
+          SandboxUserUnsupportedError: If the requested user is not supported,
+            for example because the sandbox has no such user.
         """
         ...
 
@@ -410,7 +411,8 @@ class SandboxEnvironment(abc.ABC):
           IsADirectoryError: If the file is a directory.
           OutputLimitExceededError: If the file size
             exceeds the limit.
-          SandboxUserUnsupportedError: If the requested user is not supported.
+          SandboxUserUnsupportedError: If the requested user is not supported,
+            for example because the sandbox has no such user.
         """
         ...
 
