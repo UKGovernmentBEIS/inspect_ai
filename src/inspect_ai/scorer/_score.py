@@ -10,6 +10,7 @@ from inspect_ai.util._sandbox._framework_operation import framework_sandbox_oper
 
 from ._metric import Score
 from ._scorer import Scorer, unique_scorer_name
+from ._scorer_with import resolve_scorer_score_names
 from ._target import Target
 
 
@@ -94,9 +95,11 @@ def init_scoring_context(
     from the scorers when it is omitted.
     """
     if scorer_names is None:
-        scorer_names = []
-        for scorer in scorers:
-            scorer_names.append(unique_scorer_name(scorer, scorer_names))
+        scorer_names = resolve_scorer_score_names(scorers)
+        if scorer_names is None:
+            scorer_names = []
+            for scorer in scorers:
+                scorer_names.append(unique_scorer_name(scorer, scorer_names))
     _scorers.set(scorers)
     _scorer_names.set(scorer_names)
     _target.set(target)

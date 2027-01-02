@@ -29,6 +29,7 @@ from inspect_ai._display import display as display_manager
 from inspect_ai._eval.context import init_task_context
 from inspect_ai._eval.loader import (
     load_file_tasks,
+    print_record,
     scorer_from_log_name,
     scorer_from_spec,
 )
@@ -46,6 +47,7 @@ from inspect_ai._util.registry import (
     has_registry_params,
     is_model_dict,
     is_registry_dict,
+    registry_info,
     registry_lookup,
     registry_params,
     registry_unqualified_name,
@@ -106,6 +108,7 @@ from inspect_ai.scorer._reducer import (
     reducer_log_names,
 )
 from inspect_ai.scorer._scorer import ScorerSpec, as_scorer_spec, unique_scorer_name
+from inspect_ai.scorer._scorer_with import resolve_scorer_score_names, scorer_with
 from inspect_ai.solver import TaskState
 from inspect_ai.tool._mcp._config import redacted_mcp_server_names
 from inspect_ai.util._display import (
@@ -119,6 +122,7 @@ from inspect_ai.util._store import init_subtask_store
 
 from .task.hf import HF_SCORER_METADATA, hf_scorer_from_log
 from .task.log import resolve_eval_scorers
+from .task.log import resolve_scorer_metrics as resolve_eval_scorer_metrics
 from .task.results import ScorerInfo, eval_results
 
 logger = logging.getLogger(__name__)
@@ -148,8 +152,8 @@ def score(
 
     Args:
        log (EvalLog): Evaluation log.
-       scorers: List of Scorers to apply to log, or a dict of scorers
-           keyed by score name.
+       scorers: Scorer, list of Scorers, or dict of scorers keyed by score
+           name. Individual scorers may also be named with `scorer_with()`.
        metrics (list[Metric | dict[str, list[Metric]]] | dict[str, list[Metric]] | None):
            Alternative metrics (overrides the metrics provided by the
            specified scorer and log).
@@ -359,8 +363,8 @@ async def score_async(
        log (EvalLog):
          Evaluation log. Only the headers are needed if `samples`
          is passed as well.
-       scorers: Scorers to apply to log, or a dict of scorers
-         keyed by score name.
+       scorers: Scorer, list of Scorers, or dict of scorers keyed by score
+         name. Individual scorers may also be named with `scorer_with()`.
        metrics (list[Metric | dict[str, list[Metric]]] | dict[str, list[Metric]] | None):
          Alternative metrics (overrides the metrics provided by the
          specified scorer and log).
@@ -414,11 +418,9 @@ async def score_async(
         _validate_score_names(list(scorers.keys()), existing)
     else:
         resolved_scorers = resolve_scorer(scorers)
-        score_names = (
-            _generated_score_names(resolved_scorers, existing)
-            if records_names
-            else None
-        )
+        score_names = resolve_scorer_score_names(resolved_scorers, existing=existing)
+        if score_names is None and records_names:
+            score_names = _generated_score_names(resolved_scorers, existing)
 
     action = action or "append"
     reducers = create_reducers(epochs_reducer)
@@ -990,10 +992,12 @@ class LogTaskFileImport:
             return False
         load_file_tasks(self.task_path)
         self.imported = True
-        logger.info(
+        record = escape_control_characters(
             f"Imported task file {self.task_path} (recorded in the log) to load "
             f"metric '{name}'."
         )
+        print_record(record)
+        logger.info(record)
         return True
 
     def missing_metric_error(self, name: str, used_by: str) -> RegistryNameNotFound:
@@ -1188,8 +1192,38 @@ def log_model_record(log: EvalLog) -> str | None:
     )
 
 
+def _canonical_metric_def(
+    definition: EvalMetricDefinition,
+) -> tuple[str, dict[str, Any]]:
+    registered = registry_lookup("metric", definition.name)
+    canonical_name = (
+        registry_info(registered).name if registered is not None else definition.name
+    )
+    return (canonical_name, definition.options or {})
+
+
+def _canonical_metric_defs(metrics: LogMetricDefinitions | None) -> Any:
+    if metrics is None:
+        return None
+    if isinstance(metrics, dict):
+        return {
+            key: [_canonical_metric_def(md) for md in mds]
+            for key, mds in metrics.items()
+        }
+    return [
+        {key: [_canonical_metric_def(md) for md in mds] for key, mds in item.items()}
+        if isinstance(item, dict)
+        else _canonical_metric_def(item)
+        for item in metrics
+    ]
+
+
 def resolve_scorers(
-    log: EvalLog, scorer: str | None = None, scorer_args: dict[str, Any] | None = None
+    log: EvalLog,
+    scorer: str | None = None,
+    scorer_args: dict[str, Any] | None = None,
+    *,
+    resolve_metrics: bool = True,
 ) -> list[Scorer]:
     """
     Create a list of Scorer objects from an evaluation log.
@@ -1199,10 +1233,17 @@ def resolve_scorers(
     falls back to importing the log's task file. Recorded scorers that a
     Hugging Face task built from its `eval.yaml` are rebuilt with the same rules.
 
+    When `resolve_metrics` is `True` (the default), non-HF scorers whose
+    recorded per-scorer metrics differ from their defaults (and from task-level
+    `log.eval.metrics`) have those metrics restored via `scorer_with()`,
+    importing the log's task file if needed to load unregistered metrics.
+
     Args:
         log: EvalLog object containing evaluation configuration and results
-        scorer:: Scorer name (simple name or file.py@name).
+        scorer: Scorer name (simple name or file.py@name).
         scorer_args: Dictionary of scorer arguments
+        resolve_metrics: Whether to restore recorded per-scorer metric overrides
+            onto rebuilt non-HF scorers.
 
     Returns:
         list[Scorer]: List of initialized scorers
@@ -1236,12 +1277,49 @@ def resolve_scorers(
         )
 
     if log.eval.scorers is not None:
-        return [
-            hf_scorer_from_log(log.eval.task, score.name, score.options or {})
-            if (score.metadata or {}).get(HF_SCORER_METADATA) is True
-            else scorer_from_log_name(score.name, task_path, **(score.options or {}))
-            for score in log.eval.scorers
-        ]
+        task_import = LogTaskFileImport(log, trust_log=True, import_task_file=True)
+        task_metrics_canonical = (
+            _canonical_metric_defs(log.eval.metrics)
+            if log.eval.metrics is not None
+            else None
+        )
+        resolved: list[Scorer] = []
+        for score in log.eval.scorers:
+            is_hf = (score.metadata or {}).get(HF_SCORER_METADATA) is True
+            rebuilt = (
+                hf_scorer_from_log(log.eval.task, score.name, score.options or {})
+                if is_hf
+                else scorer_from_log_name(
+                    score.name, task_path, **(score.options or {})
+                )
+            )
+            if resolve_metrics and not is_hf and score.metrics is not None:
+                recorded_canonical = _canonical_metric_defs(score.metrics)
+                # Skip when metrics came from task-level `log.eval.metrics`
+                # (which `score_async()` handles under its own trust/override
+                # rules) or already match the rebuilt scorer's defaults.
+                if (
+                    task_metrics_canonical is None
+                    or recorded_canonical != task_metrics_canonical
+                ) and recorded_canonical != _canonical_metric_defs(
+                    resolve_eval_scorer_metrics(as_scorer_spec(rebuilt).metrics)
+                ):
+                    used_by = f"used by scorer '{score.name}'"
+                    ensure_metrics_registered(
+                        (
+                            (md, used_by)
+                            for md in _flatten_metric_definitions(score.metrics)
+                        ),
+                        task_import,
+                    )
+                    rebuilt = scorer_with(
+                        rebuilt,
+                        metrics=_metrics_from_definitions(
+                            score.metrics, task_import, used_by
+                        ),
+                    )
+            resolved.append(rebuilt)
+        return resolved
 
     # Otherwise, perhaps we can re-create them from the results
     return (

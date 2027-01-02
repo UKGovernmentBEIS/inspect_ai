@@ -40,6 +40,7 @@ from inspect_ai.log._recorders import create_recorder_for_location
 from inspect_ai.log._tamper_evident._supported import check_supported
 from inspect_ai.model._model import Model, get_model
 from inspect_ai.scorer._metric import Metric, MetricSpec
+from inspect_ai.scorer._scorer_with import strip_scorer_score_name
 
 from .common import CommonOptions, common_options, process_common_options
 
@@ -226,7 +227,16 @@ async def score(
     # carried forward from the header. Read the coverage before scoring.
     pre_score_coverage = eval_log.results
 
-    scorers = resolve_scorers(eval_log, scorer, scorer_args)
+    metrics = resolve_metrics(metric)
+
+    action = resolve_action(eval_log, action)
+
+    scorers = resolve_scorers(
+        eval_log,
+        scorer,
+        scorer_args,
+        resolve_metrics=(action == "overwrite" and not metrics),
+    )
     if len(scorers) == 0:
         raise ValueError(
             "Unable to resolve any scorers for this log. Please specify a scorer using the '--scorer' param."
@@ -234,15 +244,15 @@ async def score(
     if override_model is None and (record := log_model_record(eval_log)) is not None:
         print_record(record)
 
-    metrics = resolve_metrics(metric)
-
-    action = resolve_action(eval_log, action)
     # Recorded score names are kept only when overwriting: appending scorers under
-    # names already in the log would collide, so append generates names as before.
-    # An explicit --scorer is not rebuilt from the header and has no recorded name.
+    # names already in the log would collide, so append generates names as before
+    # (stripping any factory-embedded scorer_with() name on header-rebuilt scorers).
+    # An explicit --scorer is not rebuilt from the header and keeps its own name.
     named_scorers = (
         named_scorers_from_log_header(eval_log, scorers)
         if action == "overwrite" and not scorer
+        else [strip_scorer_score_name(s) for s in scorers]
+        if action == "append" and not scorer
         else scorers
     )
     output_file = _resolve_output_file(

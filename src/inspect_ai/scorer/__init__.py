@@ -54,6 +54,7 @@ from ._reducer import (
 )
 from ._score import score
 from ._scorer import Scorer, scorer
+from ._scorer_with import scorer_with
 from ._target import Target
 from ._target_perplexity import target_perplexity
 
@@ -117,6 +118,7 @@ __all__ = [
     "score",
     "score_reducer",
     "scorer",
+    "scorer_with",
     "std",
     "stderr",
     "target_perplexity",

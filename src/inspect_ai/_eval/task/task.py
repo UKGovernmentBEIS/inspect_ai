@@ -60,6 +60,7 @@ from inspect_ai.review._policy import (
 )
 from inspect_ai.scorer import Metric, Scorer
 from inspect_ai.scorer._reducer import ScoreReducers, create_reducers
+from inspect_ai.scorer._scorer_with import resolve_scorer_score_names
 from inspect_ai.solver import Plan, Solver, generate
 from inspect_ai.solver._chain import chain, is_solver_sequence
 from inspect_ai.solver._task_state import TaskState
@@ -148,8 +149,8 @@ class Task:
                 fails during setup (see https://inspect.aisi.org.uk/handling-errors.html).
             scorer: Scorer used to evaluate model output: a scorer, a list of
                 scorers, or a dict of scorers keyed by score name. Scores are
-                named for their dict key, or for their scorer when no dict is
-                passed.
+                named for their dict key, any name set with `scorer_with()`,
+                or for their scorer otherwise.
             metrics: Alternative metrics (overrides the metrics provided by the specified scorer).
             model: Default model for task (Optional, defaults to eval model).
             config: Model generation config for default model (does not apply to model roles)
@@ -318,15 +319,18 @@ class Task:
     def scorer(self) -> list[Scorer] | None:
         """Scorers for the task, as a list whether passed as a list or a dict.
 
-        The list doesn't carry score names. Assign a dict of scorers to name the
-        scores; assigning a scorer or a list of scorers names them for their scorers.
+        The list doesn't carry dict score names (names set with `scorer_with()`
+        stay on the scorer objects themselves). Assign a dict of scorers to
+        name the scores; assigning a scorer or a list of scorers clears any
+        dict names and uses `scorer_with()` or default scorer names.
         """
         return self._scorer
 
     @scorer.setter
     def scorer(self, scorer: "NamedScorers" | None) -> None:
         # A dict names the scores, as in the constructor. Anything else clears
-        # the names: they are positional, so they can't describe another list.
+        # dict names (they are positional, so they can't describe another list),
+        # leaving any names attached via scorer_with().
         named_scorers = resolve_named_scorers(scorer)
         self._scorer = named_scorers.scorers
         self._score_names = named_scorers.score_names
@@ -432,8 +436,8 @@ def task_with(
             fails during setup (see https://inspect.aisi.org.uk/handling-errors.html).
         scorer: Scorer used to evaluate model output: a scorer, a list of
             scorers, or a dict of scorers keyed by score name. Scores are
-            named for their dict key, or for their scorer when no dict is
-            passed.
+            named for their dict key, any name set with `scorer_with()`,
+            or for their scorer otherwise.
         metrics: Alternative metrics (overrides the metrics provided by the specified scorer).
         model: Default model for task (Optional, defaults to eval model).
         config: Model generation config for default model (does not apply to model roles)
@@ -795,10 +799,13 @@ class NamedScorerList(NamedTuple):
 def resolve_named_scorers(scorer: "NamedScorers" | None) -> NamedScorerList:
     """Resolve the scorers for a task, splitting a dict into scorers and score names.
 
-    Raises `ValueError` for a dict key that isn't a non-empty string.
+    Raises `ValueError` for a dict key that isn't a non-empty string, or for
+    duplicate `scorer_with()` score names in a non-dict scorer list.
     """
     if not isinstance(scorer, Mapping):
-        return NamedScorerList(scorers=resolve_scorer(scorer), score_names=None)
+        resolved = resolve_scorer(scorer)
+        resolve_scorer_score_names(resolved)
+        return NamedScorerList(scorers=resolved, score_names=None)
 
     # score.py imports this module, so the shared name check is imported here
     from inspect_ai._eval.score import _validate_score_names
@@ -818,18 +825,18 @@ def _named_scorers(
 
 
 def task_score_names(task: Task) -> list[str] | None:
-    """Score name of each of the task's scorers, if they were passed as a dict.
+    """Score name of each of the task's scorers, if named by a dict or `scorer_with()`.
 
-    Names are in `task.scorer` order. `None` means the scorers were passed as a
-    scorer or list (or there are none), so their score names are generated.
+    Names are in `task.scorer` order. `None` means the scorers have no chosen
+    names (or there are none), so their score names are generated.
 
-    Raises `ValueError` if `task.scorer` was changed in place and no longer has
-    each named scorer in its position, rather than pairing the names with the
-    wrong scorers.
+    Raises `ValueError` if `task.scorer` was changed in place after a dict of
+    scorers was passed and no longer has each named scorer in its position, or
+    if multiple scorers carry the same `scorer_with()` name.
     """
     score_names = task._score_names
     if score_names is None:
-        return None
+        return resolve_scorer_score_names(task.scorer)
     scorers = task.scorer or []
     named = task._score_names_scorers or []
     if len(scorers) != len(named):
@@ -864,6 +871,8 @@ def resolve_scorer_metrics(
     metrics: list[Metric | dict[str, list[Metric]]] | dict[str, list[Metric]] | None,
 ) -> list[Scorer] | None:
     if scorers is not None and metrics is not None:
+        from inspect_ai.scorer._scorer_with import SCORER_METRICS_OVERRIDE
+
         for scorer in scorers:
             scorer_info = registry_info(scorer)
             new_metadata = {**scorer_info.metadata, "metrics": metrics}
@@ -871,4 +880,6 @@ def resolve_scorer_metrics(
                 type=scorer_info.type, name=scorer_info.name, metadata=new_metadata
             )
             set_registry_info(scorer, new_info)
+            if hasattr(scorer, SCORER_METRICS_OVERRIDE):
+                delattr(scorer, SCORER_METRICS_OVERRIDE)
     return scorers
