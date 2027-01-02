@@ -883,6 +883,8 @@ async def _read_in_place(
     for _ in range(READ_IN_PLACE_ATTEMPTS):
         try:
             return await read()
+        except _HeaderLimitError:
+            raise
         except Exception as ex:
             if not is_torn_read(ex):
                 raise
@@ -2198,6 +2200,10 @@ MAX_HEADER_SIZE_ENV = "INSPECT_EVAL_LOG_MAX_HEADER_SIZE"
 DEFAULT_MAX_HEADER_SIZE = 256 * 1024 * 1024
 
 
+class _HeaderLimitError(ValueError):
+    """A log header was not read because of the header size limit."""
+
+
 def _max_header_size() -> int:
     """Largest decompressed size (in bytes) accepted for a log header member.
 
@@ -2213,14 +2219,14 @@ def _max_header_size() -> int:
     except ValueError:
         size = 0
     if size <= 0:
-        raise ValueError(
+        raise _HeaderLimitError(
             f"{MAX_HEADER_SIZE_ENV} must be a positive number of bytes (got '{value}')."
         )
     return size
 
 
-def _header_too_large_error(member: str, max_size: int) -> ValueError:
-    return ValueError(
+def _header_too_large_error(member: str, max_size: int) -> _HeaderLimitError:
+    return _HeaderLimitError(
         f"'{member}' in this log is larger than the {max_size:,} byte limit for "
         f"log headers, so the log was not read. If you trust this log, raise "
         f"the limit with the {MAX_HEADER_SIZE_ENV} environment variable (in bytes)."

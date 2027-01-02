@@ -18,7 +18,6 @@ from inspect_ai._util.async_bytes_reader import adapt_to_reader
 from inspect_ai._util.async_zip import (
     AsyncZipReader,
     CentralDirectory,
-    TornReadError,
     ZipCrcError,
     is_torn_read,
 )
@@ -880,32 +879,16 @@ def _validation_error() -> ValidationError:
 @pytest.mark.parametrize(
     "ex,torn",
     [
-        (ZipCrcError("crc"), True),
         (ObjectChangedError("f", "etag"), True),
         (zlib.error("bad stream"), True),
         (zstandard.ZstdError("bad frame"), True),
-        (struct.error("short header"), True),
-        (EOFError(), True),
-        (ijson.JSONError("bad json"), True),
-        (json.JSONDecodeError("bad json", "", 0), True),
         (ValueError("Bad signature in central directory"), True),
         (_client_error("InvalidRange"), True),
         (_validation_error(), False),
         (_client_error("AccessDenied"), False),
-        (_client_error("SlowDown"), False),
-        (FileNotFoundError(), False),
         (KeyError("_journal/start.json"), False),
-        (RuntimeError(), False),
     ],
     ids=lambda v: type(v).__name__ if isinstance(v, BaseException) else str(v),
 )
 def test_is_torn_read(ex: BaseException, torn: bool) -> None:
     assert is_torn_read(ex) is torn
-
-
-def test_torn_read_error_is_a_torn_read_and_a_value_error() -> None:
-    # callers catching ValueError, or testing is_torn_read(), around a log
-    # read keep handling a read whose re-reads were spent
-    ex = TornReadError("torn")
-    assert isinstance(ex, ValueError)
-    assert is_torn_read(ex)

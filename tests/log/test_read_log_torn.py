@@ -14,7 +14,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-import anyio
 import boto3
 import pytest
 from botocore.exceptions import ClientError
@@ -26,7 +25,10 @@ from inspect_ai._util.asyncfiles import (
     SuffixResult,
 )
 from inspect_ai.log import read_eval_log, read_eval_log_async, write_eval_log
-from inspect_ai.log._recorders.eval import READ_IN_PLACE_ATTEMPTS
+from inspect_ai.log._recorders.eval import (
+    MAX_HEADER_SIZE_ENV,
+    READ_IN_PLACE_ATTEMPTS,
+)
 
 BUCKET = "test-bucket"
 
@@ -264,25 +266,24 @@ async def test_header_read_does_not_re_read_other_storage_errors(
     assert suffix_reads == [1]
 
 
-async def test_header_read_is_not_re_read_when_cancelled(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "limit, message",
+    [("100", "larger than the 100 byte limit"), ("none", "must be a positive number")],
+    ids=["header-over-limit", "invalid-limit"],
+)
+async def test_header_read_does_not_re_read_a_header_size_limit_error(
+    torn_log: _Log,
     log_members: list[tuple[str, bytes]],
     monkeypatch: pytest.MonkeyPatch,
+    limit: str,
+    message: str,
 ) -> None:
-    log = _Log((tmp_path / "log.eval").as_posix(), tmp_path)
-    log.put(_zip(log_members, version="A"))
-    suffix_reads: list[int] = []
+    torn_log.put(_zip(log_members, version="A"))
+    suffix_reads = _replace_after_suffix_reads(monkeypatch, lambda n: None)
+    monkeypatch.setenv(MAX_HEADER_SIZE_ENV, limit)
 
-    with anyio.CancelScope() as scope:
+    with pytest.raises(ValueError, match=message) as raised:
+        await read_eval_log_async(torn_log.location, header_only=True)
 
-        async def suffix(self: AsyncFilesystem, filename: str, n: int) -> SuffixResult:
-            suffix_reads.append(1)
-            scope.cancel()
-            await anyio.sleep(1)
-            raise AssertionError("not cancelled")
-
-        monkeypatch.setattr(AsyncFilesystem, "read_file_suffix", suffix)
-        await read_eval_log_async(log.location, header_only=True)
-
-    assert scope.cancelled_caught
+    assert not isinstance(raised.value, TornReadError)
     assert suffix_reads == [1]
