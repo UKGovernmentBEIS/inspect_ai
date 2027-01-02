@@ -3127,7 +3127,7 @@ async def _task_run_sample_attempt(
         )
         init_transcript(sample_transcript)
         init_subtask_store(state.store)
-        sample_transcript._subscribe_store(on_sample_event_buffered)
+        sample_transcript._subscribe_store(on_sample_event_buffered, sample_buffer=True)
         sample_transcript._subscribe(on_sample_event)
         init_sample_record_writer(sample_record_writer)
         if scorers:

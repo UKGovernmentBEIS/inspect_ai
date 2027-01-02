@@ -20,6 +20,7 @@ import time
 import uuid
 import zipfile
 from collections.abc import Callable, Iterator
+from contextvars import copy_context
 from dataclasses import replace
 from functools import partial, reduce
 from pathlib import Path
@@ -5445,17 +5446,10 @@ def test_task_retry_attempts_after_failed_write_has_no_findings(
     assert report.inconclusive_samples == [], report
 
 
-def test_log_record_during_buffer_write_is_missing_from_store(
+def test_log_record_during_buffer_write_reaches_store(
     evalhost_env: MotoStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Pins https://github.com/UKGovernmentBEIS/inspect_ai/issues/7485.
-
-    A log record emitted while an event is buffered (eg. by a finalizer the
-    garbage collector runs) reaches the .eval file but not the store: the
-    transcript skips a subscriber that is mid-callback. The tamper check then
-    reports one ``event_mismatch``. When that changes, update this test and
-    the issue.
-    """
+    """A finalizer can log during both the original write and the next write."""
     log_sample_event = TaskLogger.log_sample_event
     calls = 0
 
@@ -5463,7 +5457,15 @@ def test_log_record_during_buffer_write_is_missing_from_store(
         nonlocal calls
         calls += 1
         if calls == 4:
-            logging.getLogger("asyncio").error("Unclosed client session")
+            logging.getLogger("asyncio").error("Unclosed client session A")
+        elif calls == 5:
+            worker = threading.Thread(
+                target=copy_context().run,
+                args=(logging.getLogger("asyncio").error, "Unclosed client session B"),
+            )
+            worker.start()
+            worker.join(timeout=5)
+            logging.getLogger("asyncio").error("Unclosed client session C")
         log_sample_event(self, *args, **kwargs)
 
     monkeypatch.setattr(TaskLogger, "log_sample_event", log_during_write)
@@ -5474,14 +5476,17 @@ def test_log_record_during_buffer_write_is_missing_from_store(
         e
         for e in log.samples[0].events
         if isinstance(e, LoggerEvent)
-        and e.message.message.endswith("Unclosed client session")
+        and "Unclosed client session " in e.message.message
     ]
-    assert len(injected) == 1, injected
-    stored = {
+    assert [e.message.message.splitlines()[-1] for e in injected] == [
+        f"Unclosed client session {letter}" for letter in "ABC"
+    ]
+    stored = [
         row.event_id
         for record in _sample_records(evalhost_env, log.eval.eval_id)
         for row in record.rows.events
-    }
-    assert injected[0].uuid and injected[0].uuid not in stored
+        if row.event_id in {e.uuid for e in injected}
+    ]
+    assert stored == [e.uuid for e in injected]
     findings = tamper_check(evalhost_env, tmp_path).findings
-    assert [f.kind for f in findings] == ["event_mismatch"], findings
+    assert findings == [], findings

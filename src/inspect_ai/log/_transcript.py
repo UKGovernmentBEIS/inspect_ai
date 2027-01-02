@@ -1,10 +1,12 @@
 import contextlib
 import os
+import threading
 import weakref
 from collections import ChainMap, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
+from functools import partial
 from logging import getLogger
 from typing import (
     TYPE_CHECKING,
@@ -29,6 +31,7 @@ from inspect_ai.event._base import BaseEvent
 from inspect_ai.event._event import Event
 from inspect_ai.event._info import InfoEvent
 from inspect_ai.event._interrupt import InterruptEvent
+from inspect_ai.event._logger import LoggerEvent
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._sample_init import SampleInitEvent
 from inspect_ai.event._span import SpanBeginEvent
@@ -665,6 +668,12 @@ class Transcript:
         # handling an event, the resulting LoggerEvent should still reach all
         # other subscribers, but not recursively notify the same subscriber.
         self._notifying_subscribers = set()
+        # A worker sharing this transcript can log during a buffer write.
+        # Protect the handoff to the draining thread, never callbacks or I/O.
+        self._recording_lock = threading.RLock()
+        self._recording_thread: int | None = None
+        self._deferred_events: deque[tuple[Callable[[], None], set[int]]] = deque()
+        self._buffer_id: int | None = None
         self._evict_events()
 
     def info(self, data: JsonValue, *, source: str | None = None) -> None:
@@ -747,6 +756,68 @@ class Transcript:
     def _event(self, event: Event) -> None:
         if _events_suppressed.get():
             return
+        self._record(event, self._append_event)
+
+    def _record(self, event: Event, deliver: Callable[[Event], None]) -> None:
+        """Keep buffer writes and transcript appends in the same order.
+
+        A finalizer can log inside a callback. A worker sharing the transcript
+        can also emit an event while the callback waits for it. Neither can
+        block on the current writer. Preserve synchronous re-entry for other
+        events on the same thread.
+        """
+        thread = threading.get_ident()
+        with self._recording_lock:
+            nested = self._recording_thread is not None
+            if nested and (
+                isinstance(event, LoggerEvent) or self._recording_thread != thread
+            ):
+                # Carry the recursion guard through the whole chain. The sample
+                # buffer is a persistence sink and must receive every record.
+                excluded = self._notifying_subscribers.copy()
+                if self._buffer_id is not None:
+                    excluded.discard(self._buffer_id)
+                self._deferred_events.append(
+                    (partial(copy_context().run, deliver, event), excluded)
+                )
+                return
+            self._recording_thread = thread
+        if nested:
+            deliver(event)
+            return
+        try:
+            deliver(event)
+        finally:
+            self._drain_events()
+
+    def _drain_events(self) -> None:
+        failure: Exception | None = None
+        while True:
+            with self._recording_lock:
+                if not self._deferred_events:
+                    self._recording_thread = None
+                    break
+                deliver, excluded = self._deferred_events.popleft()
+            previous = self._notifying_subscribers
+            self._notifying_subscribers = excluded
+            try:
+                try:
+                    deliver()
+                finally:
+                    self._notifying_subscribers = previous
+            except Exception as ex:
+                # Report the first failure after delivering the remaining
+                # records, before a later write can overtake them.
+                if failure is None:
+                    failure = ex
+            except BaseException:
+                with self._recording_lock:
+                    self._recording_thread = None
+                raise
+        if failure is not None:
+            raise failure
+
+    def _append_event(self, event: Event) -> None:
         track_pending = event.uuid is not None
         event_key = self._ensure_event_key(event)
         # Duplicate detection covers RESIDENT events only — tracking every
@@ -824,7 +895,7 @@ class Transcript:
             if self._bounded and self._is_evictable_event_key(event_key):
                 self._evictable_event_ids.append(event_key)
             if notify_subscribers:
-                self._notify_subscribers(event)
+                self._record(event, self._notify_subscribers)
         self._evict_events()
 
     def _add_span(self, event: Event) -> None:
@@ -846,6 +917,9 @@ class Transcript:
     def _event_updated(self, event: Event) -> None:
         if _events_suppressed.get():
             return
+        self._record(event, self._update_event)
+
+    def _update_event(self, event: Event) -> None:
         if self._is_resident(event):
             self._process_event(event)
             self._set_attachment_refs(event)
@@ -1305,7 +1379,10 @@ class Transcript:
         )
 
     def _subscribe_store(
-        self, event_logger: Callable[[Event, Mapping[str, str]], None]
+        self,
+        event_logger: Callable[[Event, Mapping[str, str]], None],
+        *,
+        sample_buffer: bool = False,
     ) -> Callable[[], None]:
         """Subscribe a consumer that keeps its own attachment store.
 
@@ -1316,9 +1393,10 @@ class Transcript:
         the attachments the call references, except ones released since an
         earlier notification of the same call gave them.
         """
-        return self._add_subscription(
-            self._create_subscription(event_logger, stores_attachments=True)
-        )
+        subscription = self._create_subscription(event_logger, stores_attachments=True)
+        if sample_buffer:
+            self._buffer_id = subscription.id
+        return self._add_subscription(subscription)
 
     def _add_subscription(
         self, subscription: _TranscriptSubscription

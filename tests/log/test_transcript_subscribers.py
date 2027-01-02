@@ -1,9 +1,11 @@
 """Tests for the private `Transcript._subscribe` multi-cast API."""
 
 import logging
+import threading
 from unittest.mock import patch
 
 import anyio.to_thread
+import pytest
 
 from inspect_ai._util.constants import SKIP_TRANSCRIPT_DISPATCH
 from inspect_ai.event import Event
@@ -200,6 +202,67 @@ def test_reentrant_duplicate_callback_subscriptions_use_independent_guards() -> 
     tr._event(_info("outer"))
 
     assert seen == ["outer", "inner", "outer", "inner"]
+
+
+def test_subscriber_can_wait_for_worker_recording_an_event() -> None:
+    tr = Transcript()
+    buffered: list[Event] = []
+    completed: list[bool] = []
+
+    def wait_for_worker(_: Event) -> None:
+        worker = threading.Thread(target=tr.info, args=("worker",))
+        worker.start()
+        worker.join(timeout=5)
+        completed.append(not worker.is_alive())
+
+    tr._subscribe_store(lambda event, _: buffered.append(event), sample_buffer=True)
+    tr._subscribe(wait_for_worker)
+    tr.info("outer")
+
+    assert completed == [True]
+    assert _info_data(buffered) == ["outer", "worker"]
+    assert buffered == list(tr.events)
+
+
+def test_deferred_failure_does_not_strand_later_records() -> None:
+    tr = Transcript()
+    record = LoggerEvent(message=LoggingMessage(level="info", message="log", created=1))
+
+    def emit(_: Event) -> None:
+        tr._event(record)
+        tr._event(record)
+        tr._event(LoggerEvent(message=record.message))
+
+    unsubscribe = tr._subscribe(emit)
+    with pytest.raises(ValueError, match="Duplicate event uuid"):
+        tr.info("outer")
+    unsubscribe()
+    tr.info("after")
+    assert [event.event for event in tr.events] == ["info", "logger", "logger", "info"]
+
+
+def test_logging_subscribers_do_not_receive_their_own_deferred_logs() -> None:
+    tr = Transcript()
+    buffered: list[Event] = []
+    tr._subscribe_store(lambda event, _: buffered.append(event), sample_buffer=True)
+    seen: list[str] = []
+
+    def log(name: str) -> None:
+        seen.append(name)
+        if len(seen) < 10:
+            tr._event(
+                LoggerEvent(
+                    message=LoggingMessage(level="info", message=name, created=1)
+                )
+            )
+
+    tr._subscribe(lambda _: log("a"))
+    tr._subscribe(lambda _: log("b"))
+    tr._event(_info("outer"))
+
+    assert seen == ["a", "b", "b", "a"]
+    assert buffered == list(tr.events)
+    assert len(buffered) == 5
 
 
 def test_suppressed_events_are_dropped() -> None:
