@@ -1,8 +1,9 @@
+import re
 import sys
 from asyncio import CancelledError
 from importlib.metadata import version
 from types import TracebackType
-from typing import Callable
+from typing import Callable, cast
 
 from pydantic import BaseModel
 from rich import get_console, print
@@ -61,8 +62,99 @@ def module_max_version_error(feature: str, package: str, max_version: str) -> Ex
     )
 
 
+def _error_code_status_parts(ex: BaseException) -> list[str]:
+    parts: list[str] = []
+    for attr in ("status_code", "code", "status"):
+        value = getattr(ex, attr, None)
+        value = getattr(value, "value", value)
+        if not isinstance(value, (str, int)) or isinstance(value, bool):
+            continue
+        text = str(value).strip()
+        if text and text not in parts:
+            parts.append(text)
+    return parts
+
+
+def _with_code_status(ex: BaseException, text: str) -> str:
+    missing = [
+        part
+        for part in _error_code_status_parts(ex)
+        if not re.search(rf"(?<![A-Za-z0-9_]){re.escape(part)}(?![A-Za-z0-9_])", text)
+    ]
+    if not missing:
+        return text
+    return f"{' '.join(missing)}: {text}"
+
+
 def exception_message(ex: BaseException) -> str:
-    return getattr(ex, "message", repr(ex))
+    """Message for an exception, unwrapping tenacity's ``RetryError``.
+
+    When retries exhaust, the recorded error is the ``RetryError`` wrapper,
+    whose repr (``RetryError(<Future ... raised ClientError>)``) hides the
+    provider error that actually failed the call. Report the underlying
+    exception instead, mirroring ``_retry_exception`` in ``_util/retry.py``.
+    Nested retry layers can wrap a ``RetryError`` in another, so unwrap
+    until a non-``RetryError`` remains. A ``RetryError`` with no cause
+    falls back to its final failed attempt, then to its own repr.
+
+    Provider SDKs may carry the explanation in ``message`` with the code
+    and status as separate attributes (e.g. Google's ``429`` /
+    ``RESOURCE_EXHAUSTED``), and that message may be missing or blank.
+    For an exhausted retry, preserve the code and status alongside the
+    explanation and never return empty text: a missing message otherwise
+    fails saved-error validation and drops the failed sample from
+    ``score_on_error`` scoring. Formatting for ordinary exceptions with
+    a message, or with no provider attributes, is unchanged.
+    """
+    from tenacity import RetryError
+
+    unwrapped = False
+    seen: set[int] = set()
+    while isinstance(ex, RetryError) and id(ex) not in seen:
+        seen.add(id(ex))
+        cause = ex.__cause__
+        if cause is None and ex.last_attempt.done() and not ex.last_attempt.cancelled():
+            cause = ex.last_attempt.exception()
+        if cause is None:
+            break
+        ex = cause
+        unwrapped = True
+
+    if isinstance(ex, RetryError):
+        return repr(ex)
+
+    message = getattr(ex, "message", None)
+    if isinstance(message, str) and message.strip():
+        return _with_code_status(ex, message) if unwrapped else message
+    if message is not None and not isinstance(message, str):
+        if not unwrapped:
+            # e.g. PrerequisiteError's rich renderable; preserve as before.
+            return cast(str, message)
+        if str(message).strip():
+            return _with_code_status(ex, str(message))
+    if not hasattr(ex, "message") and not (
+        unwrapped and (_error_code_status_parts(ex) or getattr(ex, "details", None))
+    ):
+        # Ordinary exception with no provider message attribute: keep the
+        # historical repr formatting exactly.
+        return repr(ex)
+
+    # Missing or blank provider message. The exception's own text usually
+    # still carries the code, status, and details (Google's ClientError
+    # stringifies all three, including quota details); use it, adding any
+    # code/status it omits. Fall back to the repr so the result is never
+    # empty.
+    text = str(ex).strip()
+    if text:
+        return _with_code_status(ex, text) if unwrapped else text
+    parts = _error_code_status_parts(ex)
+    details = getattr(ex, "details", None)
+    if parts:
+        suffix = f": {details}" if details else f": {type(ex).__name__}"
+        return f"{' '.join(parts)}{suffix}"
+    if details:
+        return f"{type(ex).__name__}: {details}"
+    return repr(ex)
 
 
 class PrerequisiteError(Exception):

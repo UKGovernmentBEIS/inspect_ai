@@ -4,6 +4,9 @@ import sys
 from pathlib import Path
 
 import pytest
+from tenacity import Future, RetryError
+
+from inspect_ai._util.error import PrerequisiteError, exception_message
 
 # Extension tests install a startup hook into this interpreter's environment.
 ISOLATE_EXTENSIONS = (
@@ -129,3 +132,105 @@ def test_successful_quiet_eval_stays_silent(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stderr
     assert result.stdout == result.stderr == ""
+
+
+def _retry_error(cause: BaseException, *, chain: bool = True) -> RetryError:
+    attempt: Future = Future(1)
+    attempt.set_exception(cause)
+    error = RetryError(attempt)
+    if chain:
+        error.__cause__ = cause
+    return error
+
+
+def test_exception_message_plain_error_unchanged() -> None:
+    assert exception_message(ValueError("boom")) == "ValueError('boom')"
+    assert exception_message(PrerequisiteError("install x")) == "install x"
+
+
+def test_exception_message_unwraps_retry_error() -> None:
+    error = _retry_error(ValueError("429 RESOURCE_EXHAUSTED: quota exceeded"))
+    message = exception_message(error)
+    assert "429 RESOURCE_EXHAUSTED" in message
+    assert "RetryError" not in message
+
+
+def test_exception_message_unwraps_nested_retry_error() -> None:
+    inner = _retry_error(ValueError("429 RESOURCE_EXHAUSTED"))
+    outer = _retry_error(inner)
+    assert "429 RESOURCE_EXHAUSTED" in exception_message(outer)
+
+
+def test_exception_message_retry_error_without_cause() -> None:
+    error = _retry_error(ValueError("429 RESOURCE_EXHAUSTED"), chain=False)
+    assert "429 RESOURCE_EXHAUSTED" in exception_message(error)
+
+
+class _ProviderClientError(Exception):
+    """Google-shaped provider error: code/status separate from message."""
+
+    def __init__(self, message: str | None) -> None:
+        self.code = 429
+        self.status = "RESOURCE_EXHAUSTED"
+        self.message = message
+        self.details = {
+            "error": {
+                "status": self.status,
+                "details": [
+                    {
+                        "violations": [
+                            {
+                                "quotaMetric": "generativelanguage.googleapis.com/"
+                                "generate_content_free_tier_requests",
+                                "quotaValue": "15",
+                            }
+                        ]
+                    }
+                ],
+            }
+        }
+        super().__init__(f"{self.code} {self.status}. {self.details}")
+
+
+def test_exception_message_retry_preserves_code_status_and_quota() -> None:
+    error = _retry_error(
+        _ProviderClientError("You exceeded your current quota, limit 15/min")
+    )
+    assert exception_message(error) == (
+        "429 RESOURCE_EXHAUSTED: You exceeded your current quota, limit 15/min"
+    )
+
+
+@pytest.mark.parametrize("message", [None, "", "  "])
+def test_exception_message_retry_missing_provider_message(
+    message: str | None,
+) -> None:
+    text = exception_message(_retry_error(_ProviderClientError(message)))
+    assert text.strip()
+    assert "429 RESOURCE_EXHAUSTED" in text
+    assert "quota" in text.lower()
+    assert "RetryError" not in text
+
+
+def test_exception_message_retry_empty_text_fallback_keeps_details() -> None:
+    error = _ProviderClientError(None)
+    error.args = ()
+    text = exception_message(_retry_error(error))
+    assert text.startswith("429 RESOURCE_EXHAUSTED:")
+    assert "quota" in text.lower()
+
+    del error.code, error.status
+    text = exception_message(_retry_error(error))
+    assert "quota" in text.lower()
+
+
+def test_exception_message_retry_code_not_matched_inside_number() -> None:
+    error = _retry_error(_ProviderClientError("limit 14290/min quota exceeded"))
+    assert exception_message(error).startswith("429 RESOURCE_EXHAUSTED:")
+
+
+def test_exception_message_missing_message_is_nonempty() -> None:
+    # ordinary formatting is stable when a message exists, but a missing
+    # message must not produce empty/None saved error text
+    assert exception_message(_ProviderClientError(None)).strip()
+    assert exception_message(_retry_error(ValueError())) == "ValueError()"
