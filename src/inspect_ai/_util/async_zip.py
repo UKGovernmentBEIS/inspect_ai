@@ -6,9 +6,8 @@ stored locally or remotely (e.g., S3) using async range requests.
 
 import struct
 import zlib
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from types import TracebackType
 
 import anyio
 from anyio.abc import ByteReceiveStream
@@ -297,18 +296,15 @@ async def _parse_central_directory(
     return CentralDirectory(entries, cd_loc.etag)
 
 
-class _ZipMemberChunks(AsyncGenerator[bytes, None]):
-    """One iteration over a member's data.
+class _ZipMemberChunks(AsyncIterator[bytes]):
+    """One iteration over a member's data."""
 
-    A class with the async generator interface, not an async generator
-    function, so that each `__anext__` is a plain coroutine. ijson's C parser
-    strands the read it is awaiting when its task is cancelled: the read is
-    never resumed, only closed once the parser is freed. Before Python 3.13
-    that close does not reach an async generator (python/cpython#117714): it
-    stays suspended, holding the read's worker thread limiter token, so the
-    close in `_ZipMemberBytes.__aexit__` fails. A coroutine is unwound on
-    every version.
-    """
+    # Not an async generator, so that each `__anext__` is a plain coroutine.
+    # ijson's C parser strands the read it is awaiting when its task is
+    # cancelled: the read is never resumed, only closed once the parser is
+    # freed. Before Python 3.13 that close does not reach an async generator
+    # (python/cpython#117714): it stays suspended, holding the read's worker
+    # thread limiter token, and the close in `_ZipMemberBytes.__aexit__` fails.
 
     def __init__(self, member: "_ZipMemberBytes") -> None:
         self._member = member
@@ -317,7 +313,7 @@ class _ZipMemberChunks(AsyncGenerator[bytes, None]):
         self._running = False
         self._finished = False
 
-    async def asend(self, value: None) -> bytes:
+    async def __anext__(self) -> bytes:
         if self._running:
             raise RuntimeError("anext(): zip member iteration is already running")
         if self._finished:
@@ -326,7 +322,6 @@ class _ZipMemberChunks(AsyncGenerator[bytes, None]):
         try:
             return await self._read()
         except BaseException:
-            # as for a generator, an iteration that raises is over
             self._finished = True
             raise
         finally:
@@ -361,27 +356,12 @@ class _ZipMemberChunks(AsyncGenerator[bytes, None]):
         with anyio.CancelScope(shield=True):
             await self._stream.aclose()
         member._active_streams.discard(self._stream)
-        # as a finished generator drops its frame: a source may hold the
-        # whole member, and a caller may hold this iteration after its end
         self._stream = None
         # reached only when the stream was consumed to its end: a stream
         # closed early is never treated as verified
         if member._verify is not None:
             _check_crc(member._filename, member._verify, self._crc)
         raise StopAsyncIteration
-
-    async def athrow(
-        self,
-        typ: type[BaseException] | BaseException,
-        val: object = None,
-        tb: TracebackType | None = None,
-        /,
-    ) -> bytes:
-        # nothing to unwind: the stream stays registered for __aexit__
-        self._finished = True
-        if isinstance(val, BaseException):
-            raise val.with_traceback(tb)
-        raise typ
 
 
 class _ZipMemberBytes:
@@ -420,7 +400,7 @@ class _ZipMemberBytes:
             CompressedToUncompressedStream | ByteReceiveStream
         ] = set()
 
-    def __aiter__(self) -> AsyncGenerator[bytes, None]:
+    def __aiter__(self) -> AsyncIterator[bytes]:
         return _ZipMemberChunks(self)
 
     async def __aenter__(self) -> Self:
@@ -429,10 +409,8 @@ class _ZipMemberBytes:
     async def __aexit__(self, *_args: object) -> None:
         error: Exception | None = None
         for stream in list(self._active_streams):
-            # Shielded: a close that yields to a cancelled scope would be
-            # abandoned mid-flight, and a decompressing stream cannot be
-            # closed twice (its aclose() marks itself done before awaiting),
-            # so its file would be left to the finalizer. Untrack only once
+            # Shielded: a decompressing stream cannot be closed twice, so a
+            # cancelled scope must not abandon its close. Untracked only once
             # the close lands.
             with anyio.CancelScope(shield=True):
                 try:

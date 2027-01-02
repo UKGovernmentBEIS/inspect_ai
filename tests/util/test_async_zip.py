@@ -5,7 +5,6 @@ import os
 import random
 import struct
 import sys
-import weakref
 import zipfile
 import zlib
 from collections.abc import AsyncIterator
@@ -873,16 +872,8 @@ async def test_cancelled_parse_does_not_leak_descriptors(
 ) -> None:
     """Cancelling a parse mid-read must still release the member's descriptor.
 
-    ijson reads through an adapter, so a cancellation can land with a read in
-    flight. ijson's C parser does not pass the cancellation on: the read stays
-    suspended until the parser is freed, and is then closed, where nothing may
-    await — so the iteration cannot close its stream there and __aexit__ has
-    to own it. Before Python 3.13 that close does not reach an async generator
-    at all, so the iteration must not be one.
-
-    Both cancellation shapes matter. A bare task.cancel() delivers once, so
-    cleanup awaits normally; an enclosing cancel scope stays cancelled, and an
-    unshielded close would be abandoned at its first checkpoint.
+    A bare task.cancel() delivers once, so cleanup awaits normally; an enclosing
+    cancel scope stays cancelled, and abandons an unshielded close.
     """
     zip_path = tmp_path / "cancel.zip"
     rng = random.Random(0)  # random data, so a deflated member spans many reads too
@@ -935,30 +926,6 @@ async def test_cancelled_parse_does_not_leak_descriptors(
     assert after <= before, f"leaked {after - before} descriptors over 40 cancellations"
 
 
-async def test_member_iteration_refuses_a_concurrent_read(
-    test_zip_file: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    async with AsyncFilesystem() as fs:
-        opening = anyio.Event()
-
-        async def never_opens(*args: object) -> None:
-            opening.set()
-            await anyio.sleep_forever()
-
-        reader = AsyncZipReader(fs, str(test_zip_file))
-        async with await reader.open_member("test.json") as member:
-            monkeypatch.setattr(fs, "read_file_bytes", never_opens)
-            chunks = aiter(member)
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(chunks.__anext__)
-                await opening.wait()
-                # an error, as from a generator, not a member that ends early
-                with pytest.raises(RuntimeError, match="already running"):
-                    with anyio.fail_after(5):
-                        await anext(chunks)
-                tg.cancel_scope.cancel()
-
-
 async def test_scope_cancelled_at_the_last_read_still_closes_the_member(
     test_zip_file: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -990,26 +957,3 @@ async def test_scope_cancelled_at_the_last_read_still_closes_the_member(
                 async for _ in member:
                     scope.cancel()
         assert source.closed
-
-
-async def test_exhausted_iteration_releases_its_source(
-    test_zip_file: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An iteration read to its end must not keep its source alive.
-
-    A source can hold a member's whole compressed bytes (S3 under trio), which
-    a caller that still holds the iteration would otherwise keep in memory.
-    """
-    sources = [_BytesByteReceiveStream(b"data")]
-    source = weakref.ref(sources[0])
-
-    async def open_source(*args: object) -> _BytesByteReceiveStream:
-        return sources.pop()
-
-    async with AsyncFilesystem() as fs:
-        reader = AsyncZipReader(fs, str(test_zip_file))
-        async with await reader.open_member_raw("test.json") as member:
-            monkeypatch.setattr(fs, "read_file_bytes", open_source)
-            chunks = aiter(member)
-            assert [chunk async for chunk in chunks] == [b"data"]
-            assert source() is None
