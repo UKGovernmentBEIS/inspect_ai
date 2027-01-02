@@ -1,7 +1,7 @@
 """Tests for Bedrock structured output (`response_schema`).
 
-Claude on Bedrock honours `output_config.format` (the Converse-API analogue
-of the native Anthropic provider's `output_format`). These tests pin that the
+Claude on Bedrock honours `output_config.format`, the same field the native
+Anthropic provider sends. These tests pin that the
 provider emits it into `additionalModelRequestFields` for Claude, that Ergo
 gets the Converse API's own top-level `outputConfig` instead, and that other
 models fall back gracefully instead of sending an unsupported field.
