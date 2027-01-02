@@ -6,7 +6,7 @@ import sys
 import weakref
 from pathlib import Path
 from types import SimpleNamespace, TracebackType
-from typing import Any, AsyncIterator, Awaitable, Callable, cast
+from typing import Any, AsyncIterator, Awaitable, Callable, Literal, cast
 from uuid import uuid4
 
 import anyio
@@ -23,7 +23,7 @@ from inspect_ai._util.exception import TerminateSampleError
 from inspect_ai.agent import react
 from inspect_ai.dataset import MemoryDataset, Sample
 from inspect_ai.model import ChatMessageTool, ContentText, get_model
-from inspect_ai.solver import solver
+from inspect_ai.solver import generate, solver, use_tools
 from inspect_ai.tool import (
     MCPServer,
     Tool,
@@ -34,7 +34,7 @@ from inspect_ai.tool import (
 )
 from inspect_ai.tool._mcp.tools import MCPToolSourceLocal
 from inspect_ai.tool._tool_call import ToolCallError
-from inspect_ai.tool._tool_def import ToolDef
+from inspect_ai.tool._tool_def import ToolDef, tool_defs
 from inspect_ai.util import sandbox
 from inspect_ai.util._limit import LimitExceededError
 
@@ -262,6 +262,7 @@ def _make_simulated_mcp_client(
     on_initialize: Callable[[int], Awaitable[bool]] | None = None,
     received: list[tuple[int, str]] | None = None,
     on_list_tools: Callable[[int], Awaitable[None]] | None = None,
+    list_tools: list[Any] | None = None,
 ):
     """Build a fake MCP transport context manager.
 
@@ -383,6 +384,11 @@ def _make_simulated_mcp_client(
                             elif root.method == "tools/list":
                                 if on_list_tools is not None:
                                     await on_list_tools(connection)
+                                tools_payload = (
+                                    list_tools
+                                    if list_tools is not None
+                                    else [_mcp_tool(f"connection_{connection}")]
+                                )
                                 await read_stream_writer.send(
                                     SessionMessage(
                                         message=jsonrpc_message(
@@ -391,12 +397,11 @@ def _make_simulated_mcp_client(
                                                 id=root.id,
                                                 result={
                                                     "tools": [
-                                                        _mcp_tool(
-                                                            f"connection_{connection}"
-                                                        ).model_dump(
+                                                        t.model_dump(
                                                             by_alias=True,
                                                             exclude_none=True,
                                                         )
+                                                        for t in tools_payload
                                                     ]
                                                 },
                                             )
@@ -1398,6 +1403,103 @@ async def test_mcp_tools_never_caches() -> None:
     assert seen == ["1", "2", "3"], (
         "each call must get a fresh tool bound to that call's own resolution"
     )
+
+
+def _server_with_undocumented_tools() -> MCPServer:
+    from mcp.types import Tool as MCPTool
+
+    from inspect_ai.tool._mcp._local import MCPServerLocal
+
+    tools = [
+        MCPTool.model_validate(
+            {
+                "name": "add",
+                "description": "Adds two numbers",
+                "inputSchema": {"type": "object", "properties": {}},
+            }
+        ),
+        MCPTool.model_validate(
+            {
+                "name": "get_status",
+                "description": "Returns status",
+                "inputSchema": {"type": "object", "properties": {}},
+            }
+        ),
+        MCPTool.model_validate(
+            {
+                "name": "get_info",
+                "description": "Returns info",
+                "inputSchema": {"type": "object", "properties": {}},
+            }
+        ),
+        MCPTool.model_validate(
+            {
+                "name": "subtract",
+                "inputSchema": {"type": "object", "properties": {}},
+            }
+        ),
+        MCPTool.model_validate(
+            {
+                "name": "multiply",
+                "description": "",
+                "inputSchema": {"type": "object", "properties": {}},
+            }
+        ),
+    ]
+    client = _make_simulated_mcp_client(
+        _answer_tool_call, unexpected_methods=[], list_tools=tools
+    )
+    return MCPServerLocal(client, name="mixed-docs", events=False)
+
+
+@skip_if_no_mcp_package
+async def test_mcp_filter_ignores_excluded_tool_without_description() -> None:
+    """Filtering by exact name succeeds when excluded tools lack descriptions."""
+    server = _server_with_undocumented_tools()
+    defs = await tool_defs(mcp_tools(server, tools=["add"]))
+    assert [d.name for d in defs] == ["add"]
+
+
+@skip_if_no_mcp_package
+async def test_mcp_filter_wildcard_ignores_excluded_tool_without_description() -> None:
+    """Filtering by glob pattern succeeds when excluded tools lack descriptions."""
+    server = _server_with_undocumented_tools()
+    defs = await tool_defs(mcp_tools(server, tools=["get_*"]))
+    assert [d.name for d in defs] == ["get_status", "get_info"]
+
+
+@skip_if_no_mcp_package
+@pytest.mark.parametrize(
+    ("tools_filter", "expected_name"),
+    [
+        (["subtract"], "subtract"),
+        (["sub*"], "subtract"),
+        (["multiply"], "multiply"),
+        ("all", "subtract"),
+    ],
+)
+async def test_mcp_filter_selected_tool_without_description_raises(
+    tools_filter: Literal["all"] | list[str], expected_name: str
+) -> None:
+    """Selected tools without descriptions still fail validation."""
+    server = _server_with_undocumented_tools()
+    with pytest.raises(
+        ValueError,
+        match=f"Description not provided for tool function '{expected_name}'",
+    ):
+        await tool_defs(mcp_tools(server, tools=tools_filter))
+
+
+@skip_if_no_mcp_package
+def test_mcp_filter_eval_with_excluded_undocumented_tool(tmp_path: Path) -> None:
+    """An eval selecting documented MCP tools succeeds despite excluded undocumented tools."""
+    server = _server_with_undocumented_tools()
+    t = Task(
+        dataset=[Sample(input="Compute 2 + 2.")],
+        solver=[use_tools(mcp_tools(server, tools=["add"])), generate()],
+    )
+    log = eval(t, model="mockllm/model", log_dir=str(tmp_path))[0]
+    assert log.status == "success"
 
 
 @skip_if_no_mcp_package

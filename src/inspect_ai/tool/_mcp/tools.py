@@ -1,7 +1,9 @@
 from fnmatch import fnmatch
 from typing import Literal
 
-from inspect_ai.tool._tool_def import ToolDef
+from inspect_ai._util.registry import is_registry_object, registry_info
+from inspect_ai.tool._tool_def import ToolDef, tool_registry_info
+from inspect_ai.tool._tool_description import tool_description
 
 from .._tool import Tool, ToolSource
 from ._types import MCPServer
@@ -58,6 +60,13 @@ class MCPToolSourceLocal(ToolSource):
             if self._tools == "all":
                 return True
             else:
-                return any([fnmatch(ToolDef(tool).name, t) for t in self._tools])
+                name = _tool_name(tool)
+                return any(fnmatch(name, t) for t in self._tools)
 
         return [mcp_tool for mcp_tool in mcp_tools if include_tool(mcp_tool)]
+
+
+def _tool_name(tool: Tool) -> str:
+    if is_registry_object(tool) and registry_info(tool).type == "tool":
+        return tool_description(tool).name or tool_registry_info(tool).name
+    return ToolDef(tool).name
