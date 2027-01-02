@@ -653,6 +653,155 @@ async def test_azureai_output_records_response_id() -> None:
     assert output.response_id == "azure-response"
 
 
+@pytest.mark.parametrize(
+    ("usage", "input_tokens", "cache_read", "reasoning_tokens"),
+    [
+        # the usage Azure AI Foundry reports for gpt-5-mini: cached prompt
+        # tokens are included in prompt_tokens, and reasoning tokens are in
+        # completion_tokens_details
+        (
+            {
+                "prompt_tokens": 4015,
+                "completion_tokens": 74,
+                "total_tokens": 4089,
+                "prompt_tokens_details": {"audio_tokens": 0, "cached_tokens": 3968},
+                "completion_tokens_details": {
+                    "accepted_prediction_tokens": 0,
+                    "audio_tokens": 0,
+                    "reasoning_tokens": 64,
+                    "rejected_prediction_tokens": 0,
+                },
+            },
+            47,
+            3968,
+            64,
+        ),
+        # details absent: usage is passed through as before
+        (
+            {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            10,
+            None,
+            None,
+        ),
+        # explicit zeros stay zero
+        (
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15,
+                "prompt_tokens_details": {"cached_tokens": 0},
+                "completion_tokens_details": {"reasoning_tokens": 0},
+            },
+            10,
+            0,
+            0,
+        ),
+        # details present but the field is missing: unknown, not zero
+        (
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15,
+                "prompt_tokens_details": {"audio_tokens": 0},
+                "completion_tokens_details": {"audio_tokens": 0},
+            },
+            10,
+            None,
+            None,
+        ),
+    ],
+)
+async def test_azureai_output_maps_usage_details(
+    usage: dict[str, Any],
+    input_tokens: int,
+    cache_read: int | None,
+    reasoning_tokens: int | None,
+) -> None:
+    from datetime import datetime, timezone
+
+    from azure.ai.inference.models import (
+        ChatChoice,
+        ChatCompletions,
+        ChatResponseMessage,
+        CompletionsUsage,
+    )
+
+    api = AzureAIAPI(
+        model_name="test-model",
+        base_url="https://example.services.ai.azure.com/models",
+        api_key="test-key",
+        streaming=False,
+    )
+    output = await _generate_with_completion(
+        api,
+        ChatCompletions(
+            id="azure-response",
+            created=datetime(2026, 1, 1, tzinfo=timezone.utc),
+            model="test-model",
+            choices=[
+                ChatChoice(
+                    index=0,
+                    finish_reason="stop",
+                    message=ChatResponseMessage(role="assistant", content="hi"),
+                )
+            ],
+            usage=CompletionsUsage(usage),
+        ),
+    )
+
+    assert output.usage is not None
+    assert output.usage.input_tokens == input_tokens
+    assert output.usage.input_tokens_cache_read == cache_read
+    assert output.usage.reasoning_tokens == reasoning_tokens
+    assert output.usage.output_tokens == usage["completion_tokens"]
+    assert output.usage.total_tokens == usage["total_tokens"]
+
+
+async def test_azureai_streamed_output_maps_usage_details() -> None:
+    class _Stream:
+        def __aiter__(self) -> Any:
+            return _updates(
+                [
+                    _update(
+                        dict(
+                            choices=[
+                                dict(
+                                    index=0,
+                                    delta=dict(role="assistant", content="hi"),
+                                    finish_reason="stop",
+                                )
+                            ],
+                            usage=dict(
+                                prompt_tokens=4015,
+                                completion_tokens=74,
+                                total_tokens=4089,
+                                prompt_tokens_details=dict(cached_tokens=3968),
+                                completion_tokens_details=dict(reasoning_tokens=64),
+                            ),
+                        )
+                    )
+                ]
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    api = AzureAIAPI(
+        model_name="test-model",
+        base_url="https://example.services.ai.azure.com/models",
+        api_key="test-key",
+        streaming=True,
+    )
+    output = await _generate_with_completion(api, _Stream())
+
+    assert output.usage is not None
+    assert output.usage.input_tokens == 47
+    assert output.usage.input_tokens_cache_read == 3968
+    assert output.usage.reasoning_tokens == 64
+    assert output.usage.output_tokens == 74
+    assert output.usage.total_tokens == 4089
+
+
 async def test_azureai_streamed_output_without_id_has_no_response_id() -> None:
     class _Stream:
         def __aiter__(self) -> Any:
@@ -826,6 +975,40 @@ async def test_azureai_real_client_records_response_headers(
         # streamed or not, the reply still arrives whole
         output = result[0] if isinstance(result, tuple) else result
         assert output.completion == "ok"
+
+
+@skip_if_trio
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_azureai_real_client_maps_usage_details(
+    azureai_server: tuple[str, list[tuple[int, str, str]]],
+    monkeypatch: pytest.MonkeyPatch,
+    streaming: bool,
+) -> None:
+    usage = {
+        "prompt_tokens": 4015,
+        "completion_tokens": 74,
+        "total_tokens": 4089,
+        "prompt_tokens_details": {"audio_tokens": 0, "cached_tokens": 3968},
+        "completion_tokens_details": {
+            "audio_tokens": 0,
+            "reasoning_tokens": 64,
+        },
+    }
+    monkeypatch.setitem(globals(), "_REAL_REPLY", {**_REAL_REPLY, "usage": usage})
+    monkeypatch.setitem(
+        globals(), "_REAL_REPLY_CHUNK", {**_REAL_REPLY_CHUNK, "usage": usage}
+    )
+    base_url, script = azureai_server
+    script.append((200, "gateway", "whole"))
+    result = await _generate(_real_api(base_url, streaming))
+    output = result[0] if isinstance(result, tuple) else result
+
+    assert output.usage is not None
+    assert output.usage.input_tokens == 47
+    assert output.usage.input_tokens_cache_read == 3968
+    assert output.usage.reasoning_tokens == 64
+    assert output.usage.output_tokens == 74
+    assert output.usage.total_tokens == 4089
 
 
 @skip_if_trio
