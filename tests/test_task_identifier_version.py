@@ -42,6 +42,9 @@ _EXPECTED_TASK_IDENTIFIERS: dict[int, str] = {
     # dataclass, say) as None, as a plain function already was (the fixture
     # passes one, so its hash is not comparable with 6's).
     7: "tests/test_task_identifier_version.py@version_test_task#3399a575ab4dd588c0f97497323e4dc311096f4bf66bff51b7d1959ea546fed2/mockllm/model/0aaad13031aa6dc235a764210a956e06a8963b4cf9257d3426a73dd5456abaab",
+    # 8 hashes integer cost limits as floats, as recorded in logs. The fixture
+    # now passes 1 instead of 1.5 to exercise this change.
+    8: "tests/test_task_identifier_version.py@version_test_task#3399a575ab4dd588c0f97497323e4dc311096f4bf66bff51b7d1959ea546fed2/mockllm/model/c07d7ffc9dfa5467fec55111959153abdf7d25441d7b447695c097961dad82f5",
 }
 
 
@@ -170,7 +173,7 @@ def test_task_identifier_version_stability():
     )
 
     identifier = _task_identifier(
-        credentials=True, url_credentials=True, mcp_credentials=True
+        credentials=True, url_credentials=True, mcp_credentials=True, cost_limit=1
     )
     assert identifier == _EXPECTED_TASK_IDENTIFIERS[TASK_IDENTIFIER_VERSION], (
         f"Task identifier for version {TASK_IDENTIFIER_VERSION} has changed! "
@@ -220,12 +223,20 @@ def test_task_identifier_without_token_provider_is_unchanged_by_version_7():
     assert identifier == _EXPECTED_TASK_IDENTIFIERS[6]
 
 
+def test_task_identifier_with_float_cost_limit_is_unchanged_by_version_8():
+    identifier = _task_identifier(
+        credentials=True, url_credentials=True, mcp_credentials=True, cost_limit=1.5
+    )
+    assert identifier == _EXPECTED_TASK_IDENTIFIERS[7]
+
+
 def _task_identifier(
     credentials: bool,
     url_credentials: bool,
     mcp_credentials: bool,
     mcp_region: str | None = None,
     token_provider: bool = True,
+    cost_limit: float = 1.5,
 ) -> str:
     return task_identifier(
         _create_resolved_task_with_all_fields(
@@ -238,7 +249,7 @@ def _task_identifier(
             turn_limit=75,
             time_limit=300,
             working_limit=200,
-            cost_limit=1.5,
+            cost_limit=cost_limit,
         ),
     )
 
