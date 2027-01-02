@@ -538,10 +538,13 @@ message matches its rejection patterns:
 - `none`: ``This model does not support `reasoning_effort` value `none`.``
 - `max`: `Invalid reasoning effort.` (names no value)
 
-The native provider sends `xhigh` for `max` and drops `none`.
+The native provider sends `xhigh` for `max` and drops `none`. On Grok 5 it sends
+`high` for both `xhigh` and `max`: xAI documents `max` but not `xhigh` there, and
+`xai_sdk` can't send `max`.
 
 Since December 2026 xAI accepts `max` (checked directly for `grok-4.7`,
-`grok-4.6` and `grok-4.3`), though its documentation and SDK stop at `xhigh`.
+`grok-4.6` and `grok-4.3`), though its SDK and its documentation for those
+models stop at `xhigh`.
 It still answers `Invalid reasoning effort.` for a value it does not know.
 
 **Errors.**
@@ -575,14 +578,16 @@ and removes `strict` from tool schemas on chat. Parallel tool calls work.
 
 1. The Responses API is the default for Grok 4 and later (by family,
    including codenames with `base_model`) when every deployment has the
-   `xai` route and an `api_base` that is unset or an `x.ai` host. It streams
+   `xai` route and an `api_base` that is unset or an `x.ai` or `grok.com` host. It streams
    by default, as on the OpenAI route (§9).
 2. Both rejection wordings are recognized (`_litellm_proxy_reasoning_effort`).
    "Invalid reasoning effort." names no value, so it counts as rejecting the
    value sent. `none` is dropped, with the usual warning (verified live on
    both paths). `max` was lowered to `xhigh` the same way until xAI began
    accepting it; the provider now sends `xhigh` for `max` up front
-   (`_mapped_effort`), as the native provider does, with no warning.
+   (`_mapped_effort`), as the native provider does, with no warning. On Grok 5
+   it sends `max` unchanged and `high` for `xhigh` (from xAI's docs, not run
+   live).
 3. `input_too_large` is a context window marker, `upstream_message` reads
    `{"error": "<string>"}` bodies (preferring a sibling `message`), and
    `safety_check` / "can't help with that request" are content policy
@@ -945,7 +950,7 @@ requests use the recorded result without a failed attempt. Rejections are
 fast 400s (LiteLLM's before any upstream call). `supports_max_reasoning_effort()`
 is true, so `max` is sent rather than lowered by the family check (which only
 recognizes OpenAI models, and would lower Claude's `max`). Grok is the
-exception: its `max` is sent as `xhigh` (see Grok above).
+exception: before Grok 5, its `max` is sent as `xhigh` (see Grok above).
 
 **Limitation.** LiteLLM refuses effort entirely for models its map does not
 mark as reasoning models (e.g. grok-3-mini, and any unknown model on the
@@ -1111,7 +1116,7 @@ excluded until verified. Responses to the OpenAI route streams by default
 (#43010 affects Anthropic only).
 
 The same default applies to Grok 4 and later on the `xai` route with an
-unset or `x.ai` `api_base`, whose Responses requests LiteLLM also passes to
+unset, `x.ai` or `grok.com` `api_base`, whose Responses requests LiteLLM also passes to
 the vendor's API unconverted (see "Grok"). A mix of routes gets no default.
 
 Verified live (gpt-5-mini, gpt-5.5, gpt-6-astra): encrypted reasoning

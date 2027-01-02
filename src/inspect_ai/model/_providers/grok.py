@@ -5,6 +5,7 @@ import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from copy import copy
+from logging import getLogger
 from typing import Any, Literal, cast
 
 import anyio
@@ -44,6 +45,7 @@ from inspect_ai._util.content import (
 )
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.images import inline_media_data_uri
+from inspect_ai._util.logger import warn_once
 from inspect_ai.log._samples import sample_active, set_active_model_event_call
 from inspect_ai.model._call_tools import parse_tool_call
 from inspect_ai.model._chat_message import (
@@ -95,6 +97,8 @@ from .._model_output import (
 from ._first_party import FRONTIER_MODELS
 from ._grok_batch import GrokBatcher
 from ._grok_cache import GROK_CONV_ID_HEADER
+
+logger = getLogger(__name__)
 
 XAI_API_KEY = "XAI_API_KEY"
 XAI_BASE_URL = "XAI_BASE_URL"
@@ -273,6 +277,9 @@ class GrokAPI(ModelAPI):
             or family == "grok-4-latest"
             or family.startswith("grok-4-0709")
         )
+
+    def is_grok_5(self) -> bool:
+        return "grok-5" in self.model_family()
 
     def is_at_least_grok_4(self) -> bool:
         """Grok 4 or greater, including future versions and codename models."""
@@ -666,7 +673,7 @@ class GrokAPI(ModelAPI):
             gconfig["response_format"] = "json_object"
 
         # grok-3-mini and grok-4-or-later variants (4-fast, 4.1, 4.20, 4.3,
-        # 4.5, 4.6, 4.7, plus future/codename models) accept reasoning_effort.
+        # 4.5, 4.6, 4.7, 5, plus future/codename models) accept reasoning_effort.
         # The *original* grok-4 reasons but rejects the parameter and must be
         # excluded.
         if config.reasoning_effort is not None and (
@@ -679,6 +686,18 @@ class GrokAPI(ModelAPI):
                 case "medium":
                     gconfig["reasoning_effort"] = "medium"
                 case "high":
+                    gconfig["reasoning_effort"] = "high"
+                case "xhigh" | "max" if self.is_grok_5():
+                    # Grok 5 documents low/medium/high/max: `high` is the highest
+                    # level at or below xhigh, and no xai_sdk release (as of
+                    # 1.21) can send max
+                    # https://docs.grok.com/developers/grok-5-beta
+                    if config.reasoning_effort == "max":
+                        warn_once(
+                            logger,
+                            "The xai_sdk package cannot send 'max' reasoning effort; sending 'high' for model "
+                            f"{self.service_model_name()}.",
+                        )
                     gconfig["reasoning_effort"] = "high"
                 case "xhigh" | "max":
                     # passthrough is safe: the service downgrades xhigh to

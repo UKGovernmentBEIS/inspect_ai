@@ -988,6 +988,8 @@ def _route_provider(
         ([_route_row("xai/grok-4.7")], True),
         ([_route_row("xai/grok-4-1-fast-reasoning")], True),
         ([_route_row("xai/grok-4.7", api_base="https://api.x.ai/v1")], True),
+        ([_route_row("xai/grok-5-beta", api_base="https://api.grok.com/v1")], True),
+        ([_route_row("xai/grok-5-beta", api_base="https://notgrok.com/v1")], False),
         ([_route_row("xai/sherlock-think", base_model="xai/grok-4.7")], True),
         ([_route_row("xai/grok-3-mini")], False),
         ([_route_row("xai/grok-4.7", api_base=VLLM_BASE)], False),
@@ -3209,12 +3211,22 @@ def test_litellm_proxy_gemini_effort(
 
 
 @pytest.mark.parametrize(
-    "effort,sent", [("max", "xhigh"), ("xhigh", "xhigh"), ("none", "none")]
+    "alias,effort,sent",
+    [
+        # Grok 4 models document no level above `xhigh`
+        ("xai/grok-4.7", "max", "xhigh"),
+        ("xai/grok-4.7", "xhigh", "xhigh"),
+        # Grok 5 documents `max` but not `xhigh`
+        ("xai/grok-5-beta", "max", "max"),
+        ("xai/grok-5-beta", "xhigh", "high"),
+        ("xai/grok-5-beta", "high", "high"),
+        # `none` is dropped only once xAI rejects it
+        ("xai/grok-4.7", "none", "none"),
+        ("xai/grok-5-beta", "none", "none"),
+    ],
 )
-def test_litellm_proxy_grok_effort(effort: Effort, sent: str) -> None:
-    # xAI accepts `max` but documents no level above `xhigh`; `none` is
-    # dropped only once xAI rejects it
-    assert _gemini_request("xai/grok-4.7", effort) == (sent, None)
+def test_litellm_proxy_grok_effort(alias: str, effort: Effort, sent: str) -> None:
+    assert _gemini_request(alias, effort) == (sent, None)
 
 
 def test_litellm_proxy_gemini_budget_yields_to_extra_body() -> None:

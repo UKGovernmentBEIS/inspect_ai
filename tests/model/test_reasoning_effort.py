@@ -1320,6 +1320,32 @@ def test_grok_effort_mapping(model_name, effort, expected) -> None:
 @pytest.mark.parametrize(
     "effort,expected",
     [
+        ("none", None),
+        ("minimal", "low"),
+        ("low", "low"),
+        ("medium", "medium"),
+        ("high", "high"),
+        ("xhigh", "high"),
+        ("max", "high"),
+    ],
+)
+def test_grok_5_effort_mapping(effort, expected) -> None:
+    """Grok 5 has no xhigh, and xai_sdk can't send its max."""
+    from unittest.mock import patch
+
+    from inspect_ai.model._providers.grok import GrokAPI
+
+    api = GrokAPI(model_name="grok-5-beta", api_key="test-key")
+    with patch("inspect_ai.model._providers.grok.warn_once") as mock_warn:
+        gconfig = api._grok_params(GenerateConfig(reasoning_effort=effort))
+    assert gconfig.get("reasoning_effort") == expected
+    # only max is a level the model takes and the request loses
+    assert mock_warn.called == (effort == "max")
+
+
+@pytest.mark.parametrize(
+    "effort,expected",
+    [
         ("minimal", "low"),
         ("low", "low"),
         ("medium", "medium"),

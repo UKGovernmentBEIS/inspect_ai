@@ -133,7 +133,7 @@ def is_xai_api_base(api_base: str | None) -> bool:
     if api_base is None:
         return True
     host = urlparse(api_base).hostname or ""
-    return host == "x.ai" or host.endswith(".x.ai")
+    return host in ("x.ai", "grok.com") or host.endswith((".x.ai", ".grok.com"))
 
 
 def is_meta_api_base(api_base: str | None) -> bool:
