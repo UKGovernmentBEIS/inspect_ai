@@ -23,10 +23,12 @@ from inspect_ai.dataset import Sample
 from inspect_ai.log._bundle import (
     _copy_viewer_to_log_dir,
     _insert_content_security_policy,
+    _output_path,
     _prepare_viewer,
     bundle_log_dir,
     copy_log_files,
     embed_log_dir,
+    move_output,
 )
 from inspect_ai.scorer import match
 
@@ -56,10 +58,10 @@ def test_s3_bundle(mock_s3) -> None:
     # ensure files are what we expect
     expected_exact = ["index.html", "assets", "logs", "logs/listing.json"]
     for exp in expected_exact:
-        assert s3_fs.exists(os.path.join(output_dir, exp))
+        assert s3_fs.exists(f"{output_dir}/{exp}")
 
     # asset filenames
-    assets = s3_fs.ls(os.path.join(output_dir, "assets"))
+    assets = s3_fs.ls(f"{output_dir}/assets")
     asset_names = [os.path.basename(a.name) for a in assets]
     assert "index.js" in asset_names
     assert "index.css" in asset_names
@@ -124,16 +126,16 @@ def test_s3_embed(mock_s3) -> None:
     # ensure viewer files are present directly in the log dir
     viewer_expected = ["index.html", "assets", "robots.txt", "listing.json"]
     for exp in viewer_expected:
-        assert s3_fs.exists(os.path.join(log_dir, exp))
+        assert s3_fs.exists(f"{log_dir}/{exp}")
 
     # asset filenames
-    assets = s3_fs.ls(os.path.join(log_dir, "assets"))
+    assets = s3_fs.ls(f"{log_dir}/assets")
     asset_names = [os.path.basename(a.name) for a in assets]
     assert "index.js" in asset_names
     assert "index.css" in asset_names
 
     # ensure old viewer/ subdirectory was not created
-    assert not s3_fs.exists(os.path.join(log_dir, "viewer"))
+    assert not s3_fs.exists(f"{log_dir}/viewer")
 
 
 def test_embed() -> None:
@@ -223,6 +225,62 @@ def test_bundle_copies_nested_log_names(memory_fs: Any, tmp_path: Path) -> None:
 
     assert (bundle_logs / "sub" / _LOG_NAME).read_bytes() == b"log"
     assert (bundle_logs / "sub" / "eval-set.json").read_bytes() == b"{}"
+
+
+@pytest.fixture
+def viewer_files(tmp_path: Path) -> Path:
+    viewer = tmp_path / "viewer"
+    (viewer / "assets" / "fonts").mkdir(parents=True)
+    (viewer / "index.html").write_bytes(b"html")
+    (viewer / "assets" / "index.js").write_bytes(b"js")
+    (viewer / "assets" / "fonts" / "icons.woff").write_bytes(b"font")
+    return viewer
+
+
+@pytest.mark.parametrize(
+    "output_dir,expected",
+    [
+        ("s3://bucket/site", "s3://bucket/site/assets/index.js"),
+        ("s3://bucket/site/", "s3://bucket/site/assets/index.js"),
+        ("s3://bucket", "s3://bucket/assets/index.js"),
+        ("memory://", "memory://assets/index.js"),
+    ],
+)
+def test_output_path_converts_windows_separators(
+    monkeypatch: pytest.MonkeyPatch, output_dir: str, expected: str
+) -> None:
+    monkeypatch.setattr(os, "sep", "\\")
+    assert _output_path(output_dir, "assets\\index.js", "/") == expected
+
+
+@pytest.mark.parametrize("output_dir", ["memory://site", "memory://site/"])
+def test_move_output_writes_remote_paths_with_forward_slashes(
+    memory_fs: Any, viewer_files: Path, output_dir: str
+) -> None:
+    move_output(str(viewer_files), output_dir, lambda _: None)
+
+    assert sorted(memory_fs.store) == [
+        "/site/assets/fonts/icons.woff",
+        "/site/assets/index.js",
+        "/site/index.html",
+    ]
+
+
+def test_copy_viewer_writes_remote_paths_with_forward_slashes(
+    memory_fs: Any, viewer_files: Path
+) -> None:
+    memory_fs.pipe(f"/logs/{_LOG_NAME}", b"log")
+
+    _copy_viewer_to_log_dir(
+        str(viewer_files), "memory://logs", filesystem("memory://logs")
+    )
+
+    assert sorted(memory_fs.store) == [
+        f"/logs/{_LOG_NAME}",
+        "/logs/assets/fonts/icons.woff",
+        "/logs/assets/index.js",
+        "/logs/index.html",
+    ]
 
 
 def test_bundle_leaves_out_logs_in_excluded_dirs(
