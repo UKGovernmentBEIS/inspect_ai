@@ -2,6 +2,8 @@ import asyncio
 import functools
 import io
 import os
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1822,6 +1824,301 @@ async def test_s3_client_pool_fits_the_copy_limit() -> None:
         await client.__aexit__(None, None, None)
 
 
+def _set_aws_env(monkeypatch: pytest.MonkeyPatch, endpoint_url: str) -> None:
+    for key in list(os.environ):
+        if key.startswith("FSSPEC_S3"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("AWS_ENDPOINT_URL", endpoint_url)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "aws-env-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-env-secret")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    # the sync client uses boto3's default session, which caches the
+    # credentials it first resolved; start each test from a fresh one
+    monkeypatch.setattr(boto3, "DEFAULT_SESSION", None)
+
+
+def test_s3_sync_clients_use_fsspec_endpoint_over_aws_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_aws_env(monkeypatch, "http://aws-env.example:1111")
+    monkeypatch.setitem(
+        fsspec.config.conf, "s3", {"endpoint_url": "http://fsspec.example:2222"}
+    )
+    fs = AsyncFilesystem()
+    assert fs.s3_client().meta.endpoint_url == "http://fsspec.example:2222"
+    assert fs._s3_final_client().meta.endpoint_url == "http://fsspec.example:2222"
+    # explicit s3_options win over the fsspec configuration
+    explicit = AsyncFilesystem(s3_options={"endpoint_url": "http://explicit.example"})
+    assert explicit.s3_client().meta.endpoint_url == "http://explicit.example"
+    # a configured region applies, but an explicit region_name wins over it
+    configured = {"config_kwargs": {"region_name": "eu-west-1"}}
+    assert AsyncFilesystem(s3_options=configured).s3_client().meta.region_name == (
+        "eu-west-1"
+    )
+    assert (
+        AsyncFilesystem(region_name="us-west-2", s3_options=configured)
+        .s3_client()
+        .meta.region_name
+        == "us-west-2"
+    )
+
+
+@skip_if_trio
+async def test_s3_async_clients_use_fsspec_endpoint_over_aws_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_aws_env(monkeypatch, "http://aws-env.example:1111")
+    monkeypatch.setitem(
+        fsspec.config.conf, "s3", {"endpoint_url": "http://fsspec.example:2222"}
+    )
+    fs = AsyncFilesystem()
+    try:
+        client = await fs.s3_client_async()
+        assert client.meta.endpoint_url == "http://fsspec.example:2222"
+        final = await fs._s3_final_client_async()
+        assert final.meta.endpoint_url == "http://fsspec.example:2222"
+    finally:
+        await fs.close()
+
+
+def test_s3_client_uses_fsspec_env_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    # fsspec reads FSSPEC_S3_* once at import, so set it before the
+    # subprocess starts, as a user's shell would
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("FSSPEC_S3", "AWS_"))
+    }
+    env.update(
+        FSSPEC_S3_ENDPOINT_URL="http://fsspec-env.example:2222",
+        AWS_ENDPOINT_URL="http://aws-env.example:1111",
+        AWS_ACCESS_KEY_ID="aws-env-key",
+        AWS_SECRET_ACCESS_KEY="aws-env-secret",
+        AWS_DEFAULT_REGION="us-east-1",
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from inspect_ai._util.asyncfiles import AsyncFilesystem;"
+            "print(AsyncFilesystem().s3_client().meta.endpoint_url)",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.strip() == "http://fsspec-env.example:2222"
+
+
+def test_s3_client_fsspec_config_wins_over_late_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # an FSSPEC_S3_* variable set after fsspec was imported is ignored by
+    # s3fs, so the native client must ignore it too and use the config
+    _set_aws_env(monkeypatch, "http://aws-env.example:1111")
+    monkeypatch.setitem(
+        fsspec.config.conf, "s3", {"endpoint_url": "http://fsspec.example:2222"}
+    )
+    monkeypatch.setenv("FSSPEC_S3_ENDPOINT_URL", "http://late-env.example:3333")
+    fs = AsyncFilesystem()
+    assert fs.s3_client().meta.endpoint_url == "http://fsspec.example:2222"
+
+
+def test_s3_client_uses_fsspec_config_kwargs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_aws_env(monkeypatch, "http://aws-env.example:1111")
+    monkeypatch.setitem(
+        fsspec.config.conf,
+        "s3",
+        {
+            "endpoint_url": "http://m:9000",
+            "config_kwargs": {
+                "s3": {"addressing_style": "path"},
+                "region_name": "eu-west-1",
+            },
+        },
+    )
+    client = AsyncFilesystem().s3_client()
+    assert client.meta.endpoint_url == "http://m:9000"
+    assert client.meta.region_name == "eu-west-1"
+    assert client.meta.config.s3 == {"addressing_style": "path"}
+
+
+def test_s3_client_without_fsspec_config_keeps_express_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # no fsspec configuration must not force signature_version=s3v4 onto
+    # the native client: S3 Express buckets need the CreateSession flow
+    _set_aws_env(monkeypatch, "http://aws-env.example:1111")
+    monkeypatch.delenv("AWS_ENDPOINT_URL")
+    monkeypatch.setitem(fsspec.config.conf, "s3", {})
+    client = AsyncFilesystem().s3_client()
+    seen: list[str] = []
+
+    def stop(request: Any, **kwargs: Any) -> None:
+        seen.append(request.url)
+        raise RuntimeError("stop before send")
+
+    client.meta.events.register("before-send.s3.*", stop)
+    with pytest.raises(RuntimeError, match="stop before send"):
+        client.get_object(Bucket="foo--use1-az4--x-s3", Key="k.eval")
+    assert seen and seen[0].endswith("/?session")
+
+
+def test_s3_sync_client_keeps_boto3_default_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_aws_env(monkeypatch, "http://aws-env.example:1111")
+    monkeypatch.setitem(fsspec.config.conf, "s3", {})
+    boto3.setup_default_session(
+        aws_access_key_id="appkey",
+        aws_secret_access_key="appsecret",
+        region_name="eu-west-1",
+    )
+    client = AsyncFilesystem().s3_client()
+    assert client.meta.region_name == "eu-west-1"
+    assert client._request_signer._credentials.access_key == "appkey"
+
+
+def test_s3_client_without_fsspec_config_uses_aws_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_aws_env(monkeypatch, "http://aws-env.example:1111")
+    monkeypatch.setitem(fsspec.config.conf, "s3", {})
+    fs = AsyncFilesystem()
+    client = fs.s3_client()
+    assert client.meta.endpoint_url == "http://aws-env.example:1111"
+    assert client._request_signer._credentials.access_key == "aws-env-key"
+
+
+def _write_aws_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = tmp_path / "aws-config"
+    credentials = tmp_path / "aws-credentials"
+    config.write_text("[profile inspect-test]\nregion = eu-west-1\n")
+    credentials.write_text(
+        "[inspect-test]\n"
+        "aws_access_key_id = profile-key\n"
+        "aws_secret_access_key = profile-secret\n"
+    )
+    for key in (
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_DEFAULT_REGION",
+        "AWS_REGION",
+        "AWS_ENDPOINT_URL",
+        "AWS_PROFILE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    for key in list(os.environ):
+        if key.startswith("FSSPEC_S3"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(config))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(credentials))
+    monkeypatch.setitem(fsspec.config.conf, "s3", {"profile": "inspect-test"})
+
+
+def test_s3_sync_client_uses_fsspec_profile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _write_aws_profile(tmp_path, monkeypatch)
+    client = AsyncFilesystem().s3_client()
+    assert client.meta.region_name == "eu-west-1"
+    assert client._request_signer._credentials.access_key == "profile-key"
+
+
+@skip_if_trio
+async def test_s3_async_client_uses_fsspec_profile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _write_aws_profile(tmp_path, monkeypatch)
+    fs = AsyncFilesystem()
+    try:
+        client = await fs.s3_client_async()
+        assert client.meta.region_name == "eu-west-1"
+        assert client._request_signer._credentials.access_key == "profile-key"
+    finally:
+        await fs.close()
+
+
+def test_s3_anonymous_wins_over_fsspec_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_aws_env(monkeypatch, "http://aws-env.example:1111")
+    monkeypatch.setitem(
+        fsspec.config.conf,
+        "s3",
+        {"anon": True, "key": "fsspec-key", "secret": "fsspec-secret"},
+    )
+    from botocore import UNSIGNED
+
+    client = AsyncFilesystem().s3_client()
+    assert client.meta.config.signature_version is UNSIGNED
+    assert client._request_signer._credentials is None
+
+
+async def test_s3_requester_pays_sent_on_native_requests(
+    mock_s3: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for key in list(os.environ):
+        if key.startswith("FSSPEC_S3"):
+            monkeypatch.delenv(key)
+    monkeypatch.setitem(fsspec.config.conf, "s3", {"requester_pays": True})
+    url = f"{S3_BUCKET}/requester-pays/object.txt"
+    seen: list[tuple[str, Any]] = []
+
+    def record(request: Any, **kwargs: Any) -> None:
+        seen.append((request.method, request.headers.get("x-amz-request-payer")))
+
+    async with AsyncFilesystem() as fs:
+        clients = [fs.s3_client()]
+        if current_async_backend() == "asyncio":
+            clients.append(await fs.s3_client_async())
+        for client in clients:
+            client.meta.events.register("before-send.s3.*", record)
+        await fs.write_file(url, b"payload")
+        assert await fs.read_file(url) == b"payload"
+        assert await fs.exists(url)
+        listed = [name async for name in fs.iter_files(S3_BUCKET, recursive=True)]
+        assert url in listed
+        await fs.delete_file(url)
+
+    # every native request that accepts RequestPayer carries it, on both
+    # the sync and async clients; none is sent without it
+    assert seen
+    assert all(payer in (b"requester", "requester") for _, payer in seen)
+    assert {method for method, _ in seen} >= {"PUT", "GET", "HEAD", "DELETE"}
+
+
+async def test_s3_no_requester_pays_without_fsspec_config(
+    mock_s3: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for key in list(os.environ):
+        if key.startswith("FSSPEC_S3"):
+            monkeypatch.delenv(key)
+    monkeypatch.setitem(fsspec.config.conf, "s3", {})
+    url = f"{S3_BUCKET}/no-requester-pays/object.txt"
+    seen: list[Any] = []
+
+    def record(request: Any, **kwargs: Any) -> None:
+        seen.append(request.headers.get("x-amz-request-payer"))
+
+    async with AsyncFilesystem() as fs:
+        fs.s3_client().meta.events.register("before-send.s3.*", record)
+        if current_async_backend() == "asyncio":
+            client = await fs.s3_client_async()
+            client.meta.events.register("before-send.s3.*", record)
+        await fs.write_file(url, b"payload")
+        assert await fs.read_file(url) == b"payload"
+        await fs.delete_file(url)
+
+    assert seen
+    assert all(payer is None for payer in seen)
+
+
 @pytest.mark.parametrize(
     "head",
     [
@@ -2864,9 +3161,7 @@ def _patch_client_factory(
 ) -> list[_FakeS3Client]:
     created: list[_FakeS3Client] = []
 
-    async def fake_create(
-        anonymous: bool = False, region_name: str | None = None
-    ) -> _FakeS3Client:
+    async def fake_create(**kwargs: Any) -> _FakeS3Client:
         client = _FakeS3Client()
         created.append(client)
         return client

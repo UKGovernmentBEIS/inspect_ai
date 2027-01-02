@@ -22,7 +22,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Mapping
 
 from .asyncfiles import AsyncFilesystem
 
@@ -105,10 +105,16 @@ def _ensure_patched() -> None:
     _orig_create_s3_client_async = AsyncFilesystem._create_s3_client_async
 
     async def _wrapped(
-        anonymous: bool = False, region_name: str | None = None, max_attempts: int = 10
+        anonymous: bool = False,
+        region_name: str | None = None,
+        max_attempts: int = 10,
+        s3_options: Mapping[str, Any] | None = None,
     ) -> Any:
         client = await _orig_create_s3_client_async(
-            anonymous=anonymous, region_name=region_name, max_attempts=max_attempts
+            anonymous=anonymous,
+            region_name=region_name,
+            max_attempts=max_attempts,
+            s3_options=s3_options,
         )
         if _current_stats is not None:
             _attach_hooks(client, _current_stats)

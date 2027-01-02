@@ -60,6 +60,7 @@ from inspect_ai._util._async import current_async_backend, tg_collect
 from inspect_ai._util.constants import HTTP
 from inspect_ai._util.error import WriteConflictError
 from inspect_ai._util.file import (
+    DEFAULT_FS_OPTIONS,
     FileInfo,
     FileSystem,
     file,
@@ -908,6 +909,163 @@ class _RetiredClient(NamedTuple):
     retired_at: float
 
 
+class _S3ClientOptions(NamedTuple):
+    """The s3fs storage options a native S3 client is built from."""
+
+    anonymous: bool
+    requester_pays: bool
+    profile: str | None
+    client_kwargs: dict[str, Any]
+    config_kwargs: dict[str, Any]
+
+
+def _s3_option_flag(value: Any) -> bool:
+    # fsspec config files (INI) and FSSPEC_S3_* environment variables carry
+    # strings, so "false" must not read as true.
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return bool(value)
+
+
+def _resolve_s3_options(
+    explicit: Mapping[str, Any] | None = None,
+) -> _S3ClientOptions:
+    """Resolve the s3fs storage options for a native S3 client.
+
+    Merges the same sources the fsspec/s3fs path (`filesystem()`) sees, in
+    the same precedence: the fsspec config ``s3`` section first (which
+    already reflects the ``FSSPEC_S3_*`` environment as of fsspec import,
+    exactly as s3fs sees it), then `DEFAULT_FS_OPTIONS` (which s3fs
+    receives as explicit kwargs via `default_fs_options`, so it wins over
+    config), then `explicit` options from the caller. With no fsspec S3
+    configuration the result carries no endpoint, profile, credentials, or
+    signature version, so botocore falls back to the AWS environment and
+    shared config exactly as before (including S3 Express session
+    signing).
+    """
+    import fsspec.config  # type: ignore[import-untyped]  # fsspec ships no type stubs
+
+    merged: dict[str, Any] = dict(fsspec.config.conf.get("s3") or {})
+    # DEFAULT_FS_OPTIONS directly, not default_fs_options(): the latter
+    # refuses s3 under trio (where the native client is the supported
+    # path) and adds fsspec-only cache flags. Its config_kwargs
+    # (signature_version=s3v4, for s3fs) is dropped: forcing s3v4 on the
+    # native client breaks S3 Express CreateSession signing for users
+    # with no fsspec configuration, and the shallow update would replace
+    # a configured config_kwargs wholesale. A config_kwargs from the
+    # fsspec config or explicit options is honored as-is.
+    defaults = dict(DEFAULT_FS_OPTIONS.get("s3", {}))
+    defaults.pop("config_kwargs", None)
+    merged.update(defaults)
+    if explicit:
+        merged.update(explicit)
+
+    client_kwargs: dict[str, Any] = {}
+    if isinstance(merged.get("client_kwargs"), Mapping):
+        client_kwargs.update(merged["client_kwargs"])
+    config_kwargs: dict[str, Any] = {}
+    if isinstance(merged.get("config_kwargs"), Mapping):
+        config_kwargs.update(merged["config_kwargs"])
+
+    # Fold the top-level s3fs options into client_kwargs, where a value
+    # already present in client_kwargs wins (it is the more specific
+    # spelling, as in s3fs's create_client call).
+    endpoint_url = merged.get("endpoint_url")
+    if endpoint_url is not None:
+        client_kwargs.setdefault("endpoint_url", endpoint_url)
+    for client_key, option_keys in (
+        ("aws_access_key_id", ("key", "username")),
+        ("aws_secret_access_key", ("secret", "password")),
+        ("aws_session_token", ("token",)),
+    ):
+        for option_key in option_keys:
+            if merged.get(option_key) is not None:
+                client_kwargs.setdefault(client_key, merged[option_key])
+                break
+    if merged.get("use_ssl") is not None:
+        client_kwargs.setdefault("use_ssl", _s3_option_flag(merged["use_ssl"]))
+    # A region in config_kwargs would override the client's region_name
+    # in botocore, so route it through client_kwargs where an explicit
+    # AsyncFilesystem region_name still wins.
+    config_region = config_kwargs.pop("region_name", None)
+    if config_region is not None:
+        client_kwargs.setdefault("region_name", config_region)
+
+    profile = merged.get("profile") or client_kwargs.pop("profile", None)
+    return _S3ClientOptions(
+        anonymous=_s3_option_flag(merged.get("anon", False)),
+        requester_pays=_s3_option_flag(merged.get("requester_pays", False)),
+        profile=str(profile) if profile else None,
+        client_kwargs=client_kwargs,
+        config_kwargs=config_kwargs,
+    )
+
+
+def _s3_client_kwargs(
+    options: _S3ClientOptions, anonymous: bool, region_name: str | None
+) -> dict[str, Any]:
+    """Botocore `create_client` kwargs for `options`.
+
+    An explicit `region_name` wins over the options; anonymous requests
+    drop any configured credentials so UNSIGNED signing is not undermined
+    by a profile or static keys. Absent values are omitted rather than
+    passed as None, so botocore still reads the AWS environment (e.g.
+    ``AWS_ENDPOINT_URL``) and the selected profile.
+    """
+    kwargs = dict(options.client_kwargs)
+    if region_name is not None:
+        kwargs["region_name"] = region_name
+    if anonymous:
+        for key in (
+            "aws_access_key_id",
+            "aws_secret_access_key",
+            "aws_session_token",
+        ):
+            kwargs.pop(key, None)
+    return {key: value for key, value in kwargs.items() if value is not None}
+
+
+def _s3_config_kwargs(
+    options: _S3ClientOptions, anonymous: bool, max_attempts: int
+) -> dict[str, Any]:
+    """Botocore `Config` kwargs: configured values under Inspect's fixed ones."""
+    from botocore import UNSIGNED
+
+    kwargs = dict(options.config_kwargs)
+    kwargs.update(
+        max_pool_connections=50,
+        retries={"max_attempts": max_attempts, "mode": "adaptive"},
+        # Disable boto3 1.36+ default integrity checksums.
+        # The AwsChunkedWrapper body framing is buggy under
+        # concurrent multipart uploads and intermittently
+        # produces IncompleteBody from S3. See GH-3858.
+        request_checksum_calculation="when_required",
+        response_checksum_validation="when_required",
+    )
+    if anonymous:
+        kwargs["signature_version"] = UNSIGNED
+    return kwargs
+
+
+def _apply_requester_pays(client: Any) -> None:
+    """Send ``RequestPayer=requester`` on every operation that accepts it.
+
+    Injected through the botocore event system rather than at each call
+    site, so get/head/list/put/multipart and transfer-manager operations
+    are all covered, and operations whose input shape has no
+    ``RequestPayer`` member are left untouched. An explicit
+    ``RequestPayer`` from a caller is kept.
+    """
+
+    def add_request_payer(params: dict[str, Any], model: Any, **kwargs: Any) -> None:
+        if model.input_shape is not None and "RequestPayer" in (
+            model.input_shape.members
+        ):
+            params.setdefault("RequestPayer", "requester")
+
+    client.meta.events.register("provide-client-params.s3", add_request_payer)
+
+
 class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
     """Interface for reading/writing files that uses different interfaces depending on context
 
@@ -926,12 +1084,19 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
         anonymous: bool = False,
         region_name: str | None = None,
         client_ttl: float | None = None,
+        s3_options: Mapping[str, Any] | None = None,
     ) -> None:
         """Initialize the filesystem.
 
         Args:
             anonymous: Use unsigned (anonymous) S3 requests.
             region_name: AWS region for the S3 client.
+            s3_options: s3fs storage options (e.g. ``endpoint_url``,
+                ``profile``, ``requester_pays``) for the native S3
+                clients, overriding the fsspec S3 configuration they
+                otherwise resolve from (see `_resolve_s3_options`), so
+                native reads and writes go to the same endpoint with
+                the same credentials as the fsspec/s3fs path.
             client_ttl: Recreate the cached async S3 client when it is older
                 than this many seconds, so that externally rotated static
                 credentials (e.g. tooling that rewrites ~/.aws/credentials)
@@ -944,6 +1109,7 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
         self._anonymous = anonymous
         self._region_name = region_name
         self._client_ttl = client_ttl
+        self._s3_options = s3_options
         self._s3_client: Any | None = None
         self._s3_client_final: Any | None = None
         self._s3_client_async: Any | None = None
@@ -2087,7 +2253,9 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
     def s3_client(self) -> Any:
         if self._s3_client is None:
             self._s3_client = self._create_s3_client(
-                anonymous=self._anonymous, region_name=self._region_name
+                anonymous=self._anonymous,
+                region_name=self._region_name,
+                s3_options=self._s3_options,
             )
 
         return self._s3_client
@@ -2099,29 +2267,36 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
                 anonymous=self._anonymous,
                 region_name=self._region_name,
                 max_attempts=0,
+                s3_options=self._s3_options,
             )
         return self._s3_client_final
 
     @staticmethod
     def _create_s3_client(
-        anonymous: bool = False, region_name: str | None = None, max_attempts: int = 10
+        anonymous: bool = False,
+        region_name: str | None = None,
+        max_attempts: int = 10,
+        s3_options: Mapping[str, Any] | None = None,
     ) -> Any:
         import boto3
-        from botocore import UNSIGNED
         from botocore.config import Config
 
-        config = Config(
-            max_pool_connections=50,
-            retries={"max_attempts": max_attempts, "mode": "adaptive"},
-            # Disable boto3 1.36+ default integrity checksums.
-            # The AwsChunkedWrapper body framing is buggy under
-            # concurrent multipart uploads and intermittently
-            # produces IncompleteBody from S3. See GH-3858.
-            request_checksum_calculation="when_required",
-            response_checksum_validation="when_required",
-            **({"signature_version": UNSIGNED} if anonymous else {}),
-        )
-        return boto3.client("s3", config=config, region_name=region_name)
+        options = _resolve_s3_options(s3_options)
+        anonymous = anonymous or options.anonymous
+        config = Config(**_s3_config_kwargs(options, anonymous, max_attempts))
+        kwargs = _s3_client_kwargs(options, anonymous, region_name)
+        # Without a configured profile, keep boto3's default session so
+        # setup_default_session() credentials/region still apply, as
+        # before; a configured profile needs its own session.
+        if options.profile:
+            client = boto3.Session(profile_name=options.profile).client(
+                "s3", config=config, **kwargs
+            )
+        else:
+            client = boto3.client("s3", config=config, **kwargs)
+        if options.requester_pays:
+            _apply_requester_pays(client)
+        return client
 
     async def s3_client_async(self) -> Any:
         def expired() -> bool:
@@ -2153,6 +2328,7 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
                     client = await self._create_s3_client_async(
                         anonymous=self._anonymous,
                         region_name=self._region_name,
+                        s3_options=self._s3_options,
                     )
                     self._s3_client_async = client
                     self._s3_client_async_created = time.monotonic()
@@ -2174,6 +2350,7 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
                     anonymous=self._anonymous,
                     region_name=self._region_name,
                     max_attempts=0,
+                    s3_options=self._s3_options,
                 )
             return self._s3_client_final_async
 
@@ -2223,27 +2400,26 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
 
     @staticmethod
     async def _create_s3_client_async(
-        anonymous: bool = False, region_name: str | None = None, max_attempts: int = 10
+        anonymous: bool = False,
+        region_name: str | None = None,
+        max_attempts: int = 10,
+        s3_options: Mapping[str, Any] | None = None,
     ) -> Any:
         from aiobotocore.config import AioConfig
-        from aiobotocore.session import get_session
-        from botocore import UNSIGNED
+        from aiobotocore.session import AioSession, get_session
 
-        session = get_session()
-        config = AioConfig(
-            max_pool_connections=50,
-            retries={"max_attempts": max_attempts, "mode": "adaptive"},
-            # Disable boto3 1.36+ default integrity checksums.
-            # The AwsChunkedWrapper body framing is buggy under
-            # concurrent multipart uploads and intermittently
-            # produces IncompleteBody from S3. See GH-3858.
-            request_checksum_calculation="when_required",
-            response_checksum_validation="when_required",
-            **({"signature_version": UNSIGNED} if anonymous else {}),
+        options = _resolve_s3_options(s3_options)
+        anonymous = anonymous or options.anonymous
+        session = (
+            AioSession(profile=options.profile) if options.profile else get_session()
         )
-        return await session.create_client(
-            "s3", config=config, region_name=region_name
+        config = AioConfig(**_s3_config_kwargs(options, anonymous, max_attempts))
+        client = await session.create_client(
+            "s3", config=config, **_s3_client_kwargs(options, anonymous, region_name)
         ).__aenter__()
+        if options.requester_pays:
+            _apply_requester_pays(client)
+        return client
 
 
 async def _s3_info_async(client: Any, filename: str) -> FileInfo:
