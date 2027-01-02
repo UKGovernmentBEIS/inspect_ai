@@ -78,6 +78,17 @@ class CloudFlareAPI(OpenAICompatibleAPI):
         # cloudflare signals context window overflow via 403 or 413
         if ex.status_code in (403, 413):
             content = str(ex)
+            if "context window limit" not in content and isinstance(ex.body, dict):
+                # newer openai versions only include the body in str(ex)
+                # when it has a single message field; cloudflare nests the
+                # message under "errors", so look there too
+                errors = ex.body.get("errors")
+                if isinstance(errors, list):
+                    content = " ".join(
+                        str(error.get("message", ""))
+                        for error in errors
+                        if isinstance(error, dict)
+                    )
             if "context window limit" in content:
                 return ModelOutput.from_content(
                     self.model_name, content=content, stop_reason="model_length"
