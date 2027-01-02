@@ -699,6 +699,10 @@ class OpenAIAPI(ModelAPI):
         name = self.model_family()
         return "gpt" in name
 
+    def is_gpt_oss(self) -> bool:
+        name = self.model_family()
+        return "gpt-oss" in name
+
     @override
     async def aclose(self) -> None:
         await self.client.close()

@@ -38,6 +38,7 @@ from .._openai import (
 )
 from .._openai_models import TopEffort, cap_reasoning_effort
 from .._openai_responses import reasoning_effort_to_send, reasons_at_effort
+from .._reasoning import clamp_reasoning_effort_to_low_medium_high
 from .util.hooks import HttpxHooks
 
 if TYPE_CHECKING:
@@ -227,14 +228,28 @@ def completion_params_completions(
     if "parallel_tool_calls" in params.keys() and openai_api.is_o_series():
         del params["parallel_tool_calls"]
 
-    # remove reasoning_effort if not supported
+    # remove reasoning_effort if not supported (gpt-oss takes it)
     if "reasoning_effort" in params.keys() and (
-        openai_api.is_gpt() and not openai_api.is_gpt_5()
+        openai_api.is_gpt()
+        and not openai_api.is_gpt_5()
+        and not openai_api.is_gpt_oss()
     ):
         del params["reasoning_effort"]
+        warn_once(
+            logger,
+            f"Model '{openai_api.service_model_name()}' does not support 'reasoning_effort'; ignoring it.",
+        )
 
     effort = params.pop("reasoning_effort", None)
-    if effort is not None:
+    if effort is not None and openai_api.is_gpt_oss():
+        clamped = clamp_reasoning_effort_to_low_medium_high(effort)
+        if clamped is None:
+            warn_once(
+                logger,
+                f"Model '{openai_api.service_model_name()}' does not accept reasoning_effort='none'; omitting it and the server default applies.",
+            )
+        effort = clamped
+    elif effort is not None:
         effort = reasoning_effort_to_send(
             openai_api, openai_api.service_model_name(), effort
         )
