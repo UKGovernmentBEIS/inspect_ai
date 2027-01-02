@@ -23,7 +23,7 @@ from inspect_ai.model import (
     ModelRole,
 )
 from inspect_ai.model._model import get_model, init_active_model, init_model_roles
-from inspect_ai.model._model_output import ModelOutput, StopDetails
+from inspect_ai.model._model_output import ModelOutput, StopDetails, StopReason
 from inspect_ai.scorer import (
     CORRECT,
     INCORRECT,
@@ -533,20 +533,24 @@ def test_model_graded_answer_set_on_grade_parse_failure():
 
 @pytest.mark.parametrize("text", ["", "I can't help with that."])
 @pytest.mark.parametrize(
-    "details,named",
+    "stop_reason,details,named",
     [
-        (StopDetails(type="refusal", category="cyber"), ", category cyber"),
-        (None, ""),
+        (
+            "content_filter",
+            StopDetails(type="refusal", category="cyber"),
+            ", category cyber",
+        ),
+        ("content_filter", None, ""),
+        ("stop", StopDetails(type="refusal"), ""),
     ],
 )
 def test_model_graded_explanation_names_grader_refusal(
-    text: str, details: StopDetails | None, named: str
+    text: str, stop_reason: StopReason, details: StopDetails | None, named: str
 ) -> None:
     # a refusal by a fallback model reports that model, not the one requested
     refusal = ModelOutput.from_content(
-        "fallback-model", text, stop_reason="content_filter"
+        "fallback-model", text, stop_reason=stop_reason, stop_details=details
     )
-    refusal.choices[0].stop_details = details
     grader = get_model("mockllm/model", custom_outputs=[refusal])
     task = Task(
         scorer=model_graded_qa(model=grader),

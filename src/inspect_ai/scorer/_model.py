@@ -381,8 +381,11 @@ def _model_graded_qa_single(
             )
         else:
             explanation = f"Grade not found in model output: {result.completion}"
-            if result.stop_reason == "content_filter":
-                stop = result.choices[0].stop_details
+            stop = result.choices[0].stop_details
+            # OpenAI reports an explicit refusal with a "stop" stop reason
+            if result.stop_reason == "content_filter" or (
+                stop and stop.type == "refusal"
+            ):
                 category = (
                     f", category {stop.category}" if stop and stop.category else ""
                 )
