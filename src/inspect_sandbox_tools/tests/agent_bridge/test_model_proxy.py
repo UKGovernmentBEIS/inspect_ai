@@ -26,6 +26,20 @@ from openai.types.responses import (
     ResponseOutputText,
 )
 
+# Streamed values long enough to arrive in more than one delta.
+MCP_CALL_ARGUMENTS = '{"city": "San Francisco", "units": "celsius", "days": 3}'
+CODE_INTERPRETER_CODE = (
+    "import math\nprint(round(math.sqrt(2), 3))\nprint(sum(range(10)))\n"
+)
+# Reasoning as the host's `reasoning_to_think_tag()` puts it in a message.
+THINK_TAG = (
+    '<think signature="sig_abc">\n'
+    "<summary>Added the numbers and checked the sum.</summary>\n"
+    "First I add two and two to get four. Then I check the sum by counting.\n"
+    "</think>"
+)
+THINK_ANSWER = "The sum is 4."
+
 
 @pytest.fixture
 async def http_server() -> AsyncGenerator[tuple[AsyncHTTPServer, str], None]:
@@ -986,8 +1000,40 @@ async def proxy_server() -> AsyncGenerator[tuple[AsyncHTTPServer, str], None]:
                         "total_tokens": 30,
                     },
                 }
+            elif "test_think_message" in str(input_data):
+                # Reasoning as the host serializes it: a `<think>` message
+                # ahead of the answer message
+                return {
+                    "id": "resp_think_message",
+                    "object": "response",
+                    "created_at": 1234567890,
+                    "model": json_data.get("model", "gpt-4o"),
+                    "output": [
+                        {
+                            "id": f"msg_{i}",
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "output_text",
+                                    "text": text,
+                                    "annotations": [],
+                                    "logprobs": [],
+                                }
+                            ],
+                            "status": "completed",
+                        }
+                        for i, text in enumerate([THINK_TAG, THINK_ANSWER])
+                    ],
+                    "usage": {
+                        "input_tokens": 20,
+                        "output_tokens": 30,
+                        "total_tokens": 50,
+                    },
+                }
             elif "test_mcp_call" in str(input_data):
-                # Return an McpCall
+                # Return an McpCall as the host serializes it
+                # (`McpCall.model_dump(mode="json")`)
                 return {
                     "id": "resp_mcp_call",
                     "object": "response",
@@ -997,11 +1043,36 @@ async def proxy_server() -> AsyncGenerator[tuple[AsyncHTTPServer, str], None]:
                         {
                             "id": "mcp_call_1",
                             "type": "mcp_call",
-                            "call_id": "call_mcp123",
-                            "function": {
-                                "name": "mcp_function",
-                                "arguments": '{"param": "value"}',
-                            },
+                            "name": "get_forecast",
+                            "server_label": "weather",
+                            "arguments": MCP_CALL_ARGUMENTS,
+                            "output": "Sunny, 21C",
+                            "error": None,
+                            "approval_request_id": None,
+                            "status": "completed",
+                        }
+                    ],
+                    "usage": {
+                        "input_tokens": 20,
+                        "output_tokens": 10,
+                        "total_tokens": 30,
+                    },
+                }
+            elif "test_code_interpreter_call" in str(input_data):
+                # Return a ResponseCodeInterpreterToolCall as the host
+                # serializes it (`model_dump(mode="json")`)
+                return {
+                    "id": "resp_code_interpreter_call",
+                    "object": "response",
+                    "created_at": 1234567890,
+                    "model": json_data.get("model", "gpt-4o"),
+                    "output": [
+                        {
+                            "id": "ci_1",
+                            "type": "code_interpreter_call",
+                            "code": CODE_INTERPRETER_CODE,
+                            "container_id": "cntr_1",
+                            "outputs": [{"type": "logs", "logs": "1.414\n45\n"}],
                             "status": "completed",
                         }
                     ],
@@ -1532,6 +1603,225 @@ async def test_model_proxy_responses_streaming_lifecycle_output_is_empty(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompt", "expected"),
+    [
+        # Long enough to stream in several deltas.
+        ("Hello streaming! " * 8, [f"You said: {'Hello streaming! ' * 8}"]),
+        ("test_think_message: add two and two", [THINK_TAG, THINK_ANSWER]),
+    ],
+    ids=["text", "think_message"],
+)
+async def test_model_proxy_responses_stream_snapshots_hold_each_text_once(
+    proxy_server: tuple[AsyncHTTPServer, str],
+    prompt: str,
+    expected: list[str],
+) -> None:
+    """The SDK's text snapshot grows by each delta and ends as the text (#6077).
+
+    `output_item.added` must not already hold the text the deltas then stream,
+    or the snapshot reads the text twice. Reasoning streams this way too, as
+    a `<think>` message.
+    """
+    _server, base_url = proxy_server
+    client = AsyncOpenAI(base_url=f"{base_url}/v1", api_key="test")
+
+    streamed: dict[int, str] = {}
+    deltas = 0
+    async with client.responses.stream(model="gpt-4o", input=prompt) as stream:
+        async for event in stream:
+            if event.type == "response.output_text.delta":
+                streamed[event.output_index] = (
+                    streamed.get(event.output_index, "") + event.delta
+                )
+                deltas += 1
+                assert event.snapshot == streamed[event.output_index]
+        final = await stream.get_final_response()
+
+    assert deltas > len(expected)
+    assert [streamed[i] for i in sorted(streamed)] == expected
+    assert final.output_text == "".join(expected)
+
+
+@pytest.mark.asyncio
+async def test_model_proxy_responses_stream_snapshots_hold_arguments_once(
+    proxy_server: tuple[AsyncHTTPServer, str],
+) -> None:
+    """The SDK's arguments snapshot grows by each delta and ends as the arguments (#6077)."""
+    _server, base_url = proxy_server
+    client = AsyncOpenAI(base_url=f"{base_url}/v1", api_key="test")
+    tool = FunctionToolParam(
+        type="function",
+        name="get_weather",
+        description="Get the current weather",
+        parameters={"type": "object", "properties": {"location": {"type": "string"}}},
+        strict=False,
+    )
+
+    streamed = ""
+    async with client.responses.stream(
+        model="gpt-4o", input="What's the weather?", tools=[tool]
+    ) as stream:
+        async for event in stream:
+            if event.type == "response.function_call_arguments.delta":
+                streamed += event.delta
+                assert event.snapshot == streamed
+        final = await stream.get_final_response()
+
+    assert json.loads(streamed) == {"location": "San Francisco"}
+    call = final.output[0]
+    assert call.type == "function_call"
+    assert json.loads(call.arguments) == {"location": "San Francisco"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_body", "item_type", "streamed_field", "empty"),
+    [
+        ({"input": "Hello streaming!"}, "message", "content", []),
+        (
+            {"input": "test_web_search: dispatch me"},
+            "function_call",
+            "arguments",
+            "",
+        ),
+        (
+            {"input": "test_custom_tool_call: dispatch me"},
+            "custom_tool_call",
+            "input",
+            "",
+        ),
+        ({"input": "test_mcp_call: dispatch me"}, "mcp_call", "arguments", ""),
+        (
+            {"input": "test_code_interpreter_call: dispatch me"},
+            "code_interpreter_call",
+            "code",
+            "",
+        ),
+    ],
+)
+async def test_model_proxy_responses_added_item_leaves_streamed_content_empty(
+    proxy_server: tuple[AsyncHTTPServer, str],
+    request_body: dict[str, Any],
+    item_type: str,
+    streamed_field: str,
+    empty: Any,
+) -> None:
+    """On the wire, `output_item.added` leaves out what the deltas stream (#6077).
+
+    Clients that append deltas to the added item otherwise hold everything
+    twice; `output_item.done` still carries the finished item.
+    """
+    _server, base_url = proxy_server
+
+    async with ClientSession() as session:
+        async with session.post(
+            f"{base_url}/v1/responses",
+            json={"model": "gpt-4o", "stream": True, **request_body},
+        ) as response:
+            assert response.status == 200
+            body = await response.text()
+
+    events = _parse_sse_events(body)
+    added = [
+        e["item"]
+        for e in events
+        if e["type"] == "response.output_item.added" and e["item"]["type"] == item_type
+    ]
+    done = [
+        e["item"]
+        for e in events
+        if e["type"] == "response.output_item.done" and e["item"]["type"] == item_type
+    ]
+    completed = events[-1]["response"]["output"][0]
+
+    assert len(added) == 1 and len(done) == 1
+    assert added[0][streamed_field] == empty
+    assert added[0]["id"] == done[0]["id"] == completed["id"]
+    assert done[0][streamed_field] == completed[streamed_field]
+    assert done[0][streamed_field] != empty
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("prompt", "item_type", "field", "event_prefix", "expected"),
+    [
+        (
+            "test_web_search: dispatch me",
+            "function_call",
+            "arguments",
+            "response.function_call_arguments",
+            '{"query": "latest AI news"}',
+        ),
+        (
+            "test_custom_tool_call: dispatch me",
+            "custom_tool_call",
+            "input",
+            "response.custom_tool_call_input",
+            "custom tool input payload",
+        ),
+        (
+            "test_mcp_call: dispatch me",
+            "mcp_call",
+            "arguments",
+            "response.mcp_call_arguments",
+            MCP_CALL_ARGUMENTS,
+        ),
+        (
+            "test_code_interpreter_call: dispatch me",
+            "code_interpreter_call",
+            "code",
+            "response.code_interpreter_call_code",
+            CODE_INTERPRETER_CODE,
+        ),
+    ],
+    ids=["function_call", "custom_tool_call", "mcp_call", "code_interpreter_call"],
+)
+async def test_model_proxy_responses_streamed_field_deltas_rebuild_the_value(
+    proxy_server: tuple[AsyncHTTPServer, str],
+    prompt: str,
+    item_type: str,
+    field: str,
+    event_prefix: str,
+    expected: str,
+) -> None:
+    """A tool call's streamed field starts empty and its deltas rebuild it (#6077).
+
+    With `output_item.added` cleared, clients assembling the stream get the
+    value only from the deltas, so they must add up to it, and both terminal
+    events must still carry all of it.
+    """
+    _server, base_url = proxy_server
+
+    async with ClientSession() as session:
+        async with session.post(
+            f"{base_url}/v1/responses",
+            json={"model": "gpt-4o", "stream": True, "input": prompt},
+        ) as response:
+            assert response.status == 200
+            body = await response.text()
+
+    events = _parse_sse_events(body)
+    added = next(
+        e["item"]
+        for e in events
+        if e["type"] == "response.output_item.added" and e["item"]["type"] == item_type
+    )
+    deltas = [e["delta"] for e in events if e["type"] == f"{event_prefix}.delta"]
+    field_done = [e for e in events if e["type"] == f"{event_prefix}.done"]
+    item_done = [
+        e["item"]
+        for e in events
+        if e["type"] == "response.output_item.done" and e["item"]["type"] == item_type
+    ]
+
+    assert added[field] == ""
+    assert "".join(deltas) == expected
+    assert len(field_done) == 1 and field_done[0][field] == expected
+    assert len(item_done) == 1 and item_done[0][field] == expected
+
+
+@pytest.mark.asyncio
 async def test_model_proxy_responses_web_search(
     proxy_server: tuple[AsyncHTTPServer, str],
 ) -> None:
@@ -1650,14 +1940,10 @@ async def test_model_proxy_responses_mcp_call(
     # Check the MCP call output
     output_item = response.output[0]
     assert output_item.type == "mcp_call"
-    assert hasattr(output_item, "function")
-    # The function field might be a dict
-    if isinstance(output_item.function, dict):
-        assert output_item.function["name"] == "mcp_function"
-        assert json.loads(output_item.function["arguments"]) == {"param": "value"}
-    else:
-        assert output_item.function.name == "mcp_function"
-        assert json.loads(output_item.function.arguments) == {"param": "value"}
+    assert output_item.name == "get_forecast"
+    assert output_item.server_label == "weather"
+    assert output_item.arguments == MCP_CALL_ARGUMENTS
+    assert output_item.output == "Sunny, 21C"
 
 
 @pytest.mark.asyncio
