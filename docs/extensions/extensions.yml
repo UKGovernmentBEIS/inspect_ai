@@ -573,3 +573,9 @@
     Compares the logs of an eval before and after a change and says if something got worse beyond chance, in the whole eval or in one group of samples. While the runs come in, it also says when they are enough.
   author: "[Alessandro Potenza](https://github.com/alepot55)"
   categories: ["Analysis"]
+
+- name: "[AgentGate](https://github.com/romit-23/AgentGate/blob/main/docs/inspect.md)"
+  description: |
+    Compares two logs of the same task sample by sample (`agentgate inspect-compare`) and fails a CI step if the score dropped by more than a limit you set and the 95% confidence interval is below zero. By default it refuses logs whose scorer, recorded grader or samples differ. It gives no verdict when too many samples errored or have no score, or when counting them as zero would change the verdict.
+  author: "[Romit Addagatla](https://github.com/romit-23)"
+  categories: ["Analysis"]
