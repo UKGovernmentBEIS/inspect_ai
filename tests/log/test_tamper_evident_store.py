@@ -64,8 +64,13 @@ from inspect_ai import (
 from inspect_ai._cli.log import log_command
 from inspect_ai._cli.log_tamper_check import CHECKED, tamper_check_command
 from inspect_ai._cli.score import score_command as score_cli_command
-from inspect_ai._control.cancel import cancel_task
-from inspect_ai._control.eval_state import get_eval_states
+from inspect_ai._control.cancel import cancel_sample, cancel_task
+from inspect_ai._control.eval_state import (
+    EvalState,
+    clear_all_eval_states,
+    get_eval_states,
+)
+from inspect_ai._control.requeue import requeue_sample
 from inspect_ai._eval.score import (
     ScoreAction,
     _get_updated_events,
@@ -192,6 +197,7 @@ from inspect_ai.solver import (
 )
 from inspect_ai.tool import Tool, ToolCall, ToolChoice, ToolInfo, bash, tool
 from inspect_ai.util import sandbox
+from inspect_ai.util._display import init_display_type
 
 # ---------------------------------------------------------------- fixtures
 
@@ -5061,6 +5067,205 @@ async def test_cancel_during_eval_closing_write_has_no_findings(
     assert report.findings == []
 
 
+class RequeueCase(NamedTuple):
+    failing_calls: int
+    """How many of s0's first solver calls raise."""
+    requeues: int
+    retry_on_error: int = 0
+    cancel_first: bool = False
+    """Cancel s0's first call from the control channel instead of failing it."""
+
+
+@solver
+def requeue_probe(case: RequeueCase, release: anyio.Event, calls: list[str]) -> Solver:
+    """Fails or parks s0's first calls as ``case`` says; holds every other call until ``release``."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        state = await generate(state)
+        calls.append(str(state.sample_id))
+        call = calls.count("s0")
+        if state.sample_id == "s0":
+            if case.cancel_first and call == 1:
+                await anyio.sleep_forever()
+            if call <= case.failing_calls:
+                raise RuntimeError(f"call {call} fails")
+        with anyio.fail_after(60):
+            await release.wait()
+        return state
+
+    return solve
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(RequeueCase(failing_calls=1, requeues=1), id="errored"),
+        pytest.param(
+            RequeueCase(failing_calls=0, requeues=1, cancel_first=True),
+            id="cancelled",
+        ),
+        pytest.param(RequeueCase(failing_calls=2, requeues=2), id="requeue_of_requeue"),
+        pytest.param(
+            RequeueCase(failing_calls=3, requeues=1, retry_on_error=1),
+            id="retry_on_error",
+        ),
+    ],
+)
+async def test_requeued_sample_has_no_findings(
+    evalhost_env: MotoStore, tmp_path: Path, case: RequeueCase
+) -> None:
+    """A sample requeued from the control channel writes a new attempt.
+
+    The requeued run's attempts follow the earlier runs' in the store, so
+    the eval succeeds and the tamper check compares the last closed attempt.
+    """
+    clear_all_eval_states()
+    init_display_type("none")
+    release = anyio.Event()
+    calls: list[str] = []
+    task = Task(
+        dataset=[Sample(id="s0", input="hi"), Sample(id="s1", input="hi")],
+        solver=requeue_probe(case, release, calls),
+    )
+    logs: list[EvalLog] = []
+
+    async def wait_for(done: Callable[[], bool]) -> None:
+        with anyio.fail_after(60):
+            while not done():
+                await anyio.sleep(0.01)
+
+    def state() -> EvalState:
+        (current,) = get_eval_states()
+        return current
+
+    async def requeue_s0() -> None:
+        requeued = await requeue_sample(state().eval_id, "s0", 1)
+        assert requeued is not None and requeued["ok"], requeued
+
+    async with anyio.create_task_group() as tg:
+
+        async def run_eval() -> None:
+            logs.extend(
+                await eval_async(
+                    task,
+                    model="mockllm/model",
+                    log_dir=str(tmp_path),
+                    ctl_server=False,
+                    fail_on_error=False,
+                    retry_on_error=case.retry_on_error,
+                    max_samples=2,
+                    tamper_evident_store=evalhost_env.url,
+                )
+            )
+
+        tg.start_soon(run_eval)
+        if case.cancel_first:
+            await wait_for(lambda: calls.count("s0") == 1)
+            cancelled = await cancel_sample(state().eval_id, "s0", 1, action="cancel")
+            assert cancelled is not None and cancelled["ok"], cancelled
+            await wait_for(lambda: state().cancelled == 1)
+            await requeue_s0()
+        for _ in range(case.requeues - case.cancel_first):
+            await wait_for(lambda: bool(get_eval_states()) and state().errored == 1)
+            await requeue_s0()
+        release.set()
+
+    clear_all_eval_states()
+    (log,) = logs
+    assert log.status == "success", log.error
+    log = await read_eval_log_async(log.location)
+    assert log.samples is not None
+    (s0,) = [s for s in log.samples if s.id == "s0"]
+    assert s0.error is None
+    closing = EvalClosingRecord.model_validate_json(
+        evalhost_env.read(f"{log.eval.eval_id}/{CLOSING}")
+    )
+    attempts = [a.attempt for a in closing.samples if a.sample_id == "s0"]
+    assert attempts == list(range(1, case.failing_calls + case.cancel_first + 2))
+    report = await anyio.to_thread.run_sync(tamper_check, evalhost_env, tmp_path)
+    assert report.findings == [], report
+    assert report.inconclusive_samples == [], report
+    assert report.samples_compared == 2, report
+
+
+async def test_requeued_sample_keeps_events_through_earlier_flush(
+    evalhost_env: MotoStore, tmp_path: Path
+) -> None:
+    """A flush queued by a sample's errored run leaves its requeued run's events.
+
+    With six samples the log buffer is two, so the errored s0 waits in the
+    flush queue until s1 completes, which happens while s0's requeued run is
+    held after its model call.
+    """
+    clear_all_eval_states()
+    init_display_type("none")
+    s0_held = anyio.Event()
+    release = anyio.Event()
+    calls: list[str] = []
+
+    @solver
+    def hold_requeued_run() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            state = await generate(state)
+            calls.append(str(state.sample_id))
+            with anyio.fail_after(60):
+                if state.sample_id == "s0":
+                    if calls.count("s0") == 1:
+                        raise RuntimeError("first run fails")
+                    s0_held.set()
+                    await release.wait()
+                elif state.sample_id == "s1":
+                    await s0_held.wait()
+                else:
+                    await release.wait()
+            return state
+
+        return solve
+
+    task = Task(
+        dataset=[Sample(id=f"s{i}", input="hi") for i in range(6)],
+        solver=hold_requeued_run(),
+    )
+    logs: list[EvalLog] = []
+
+    def state() -> EvalState:
+        (current,) = get_eval_states()
+        return current
+
+    async def wait_for(done: Callable[[], bool]) -> None:
+        with anyio.fail_after(60):
+            while not done():
+                await anyio.sleep(0.01)
+
+    async with anyio.create_task_group() as tg:
+
+        async def run_eval() -> None:
+            logs.extend(
+                await eval_async(
+                    task,
+                    model="mockllm/model",
+                    log_dir=str(tmp_path),
+                    ctl_server=False,
+                    fail_on_error=False,
+                    tamper_evident_store=evalhost_env.url,
+                )
+            )
+
+        tg.start_soon(run_eval)
+        await wait_for(lambda: bool(get_eval_states()) and state().errored == 1)
+        requeued = await requeue_sample(state().eval_id, "s0", 1)
+        assert requeued is not None and requeued["ok"], requeued
+        await wait_for(lambda: state().completed == 1)
+        release.set()
+
+    clear_all_eval_states()
+    (log,) = logs
+    assert log.status == "success", log.error
+    report = await anyio.to_thread.run_sync(tamper_check, evalhost_env, tmp_path)
+    assert report.findings == [], report
+    assert report.samples_compared == 6, report
+
+
 def test_writer_events_stay_out_of_the_sample(
     evalhost_env: MotoStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -5217,9 +5422,7 @@ async def test_writes_overlap_and_wait_for_earlier_numbers(
     db = SampleBufferDatabase(location=str(tmp_path / "x.eval"), db_dir=tmp_path)
     gated = _GatedPut(fail)
     monkeypatch.setattr("inspect_ai.log._tamper_evident._writer.put", gated)
-    writer = EvalRecordWriter(S3Store("s3://b/p"), "e", "n").sample_writer(
-        db, "s", 1, 1
-    )
+    writer = EvalRecordWriter(S3Store("s3://b/p"), "e", "n").sample_writer(db, "s", 1)
 
     def record_event(event_id: str) -> None:
         db.insert_sample_rows(

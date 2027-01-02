@@ -55,6 +55,7 @@ from inspect_ai.log._recorders.buffer.database import DbPhase, SampleBufferDatab
 from inspect_ai.log._recorders.eval import ComposePrefixInvariantError, EvalRecorder
 from inspect_ai.log._recorders.json import JSONRecorder
 from inspect_ai.log._recorders.recorder import Recorder, SampleRecordKey
+from inspect_ai.log._recorders.types import SampleEvent
 from inspect_ai.model import GenerateConfig, ModelOutput, get_model
 from inspect_ai.model._chat_message import ChatMessageUser
 
@@ -243,6 +244,8 @@ class _FlushBufferDB:
         self.removed.extend(samples)
         self.removed_samples.set()
 
+    remove_completed_samples = remove_samples
+
     def cleanup(self) -> None:
         pass
 
@@ -421,6 +424,54 @@ async def test_task_logger_flush_removes_only_snapshot_pending_samples(
     assert recorder.flush_count == 1
     assert logger.flush_pending == expected_pending
     assert buffer_db.removed == [("sample", 1)]
+
+
+@pytest.mark.anyio
+async def test_task_logger_flush_keeps_requeued_run_events(tmp_path: Path) -> None:
+    """A flush in progress for a completed run leaves a requeued run's buffer rows.
+
+    The sample is requeued while the flush writes the log: the re-run takes
+    over the buffer rows (``remove_sample``, then ``start_sample``) and logs a
+    model event before the flush removes its completed samples.
+    """
+    recorder = _FlushRecorder()
+    recorder.allow_flush = anyio.Event()
+    buffer_db = SampleBufferDatabase(str(tmp_path / "requeue.eval"), db_dir=tmp_path)
+    logger = _flush_logger(flush_buffer=10, buffer_db=buffer_db, recorder=recorder)
+    summary = EvalSampleSummary(id="sample", epoch=1, input="question", target="answer")
+    buffer_db.start_sample(summary)
+
+    try:
+        async with _running_stale_flush_timer(logger, start=False):
+            await logger.complete_sample(_sample(), flush=True)
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(logger._flush_pending_samples)
+                await recorder.flush_started.wait()
+                logger.remove_sample("sample", 1)
+                buffer_db.start_sample(summary)
+                buffer_db.log_events(
+                    [
+                        SampleEvent(
+                            id="sample",
+                            epoch=1,
+                            event=ModelEvent(
+                                model="test",
+                                input=[ChatMessageUser(content="hello")],
+                                tools=[],
+                                tool_choice="auto",
+                                config=GenerateConfig(),
+                                output=ModelOutput.from_content("test", "response"),
+                            ),
+                        )
+                    ]
+                )
+                recorder.allow_flush.set()
+
+        assert logger.flush_pending == []
+        data = buffer_db.get_sample_data("sample", 1)
+        assert data is not None and len(data.events) == 1
+    finally:
+        buffer_db.cleanup()
 
 
 @pytest.mark.anyio

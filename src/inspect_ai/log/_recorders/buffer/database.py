@@ -640,6 +640,21 @@ class SampleBufferDatabase(SampleBuffer):
         if ready:
             self._remove_samples_now(ready)
 
+    def remove_completed_samples(self, samples: list[tuple[str | int, int]]) -> None:
+        """Remove the samples whose run in the buffer has completed.
+
+        A flush queued by a sample's completed run can finish after a
+        requeued run of the sample has taken over its buffer rows; those
+        rows belong to the running re-run and stay.
+        """
+        self.remove_samples(
+            [
+                (sample_id, epoch)
+                for sample_id, epoch in samples
+                if (str(sample_id), epoch) in self._completed_samples
+            ]
+        )
+
     def _remove_samples_now(self, samples: list[tuple[str, int]]) -> None:
         # short circuit no samples
         if len(samples) == 0:
