@@ -107,7 +107,6 @@ def read():
     return Task(
         dataset=[Sample(input="Please read the file 'foo.txt'")],
         solver=[use_tools([read_file()]), generate()],
-        scorer=match(),
         sandbox="local",
     )
 
@@ -134,7 +133,6 @@ def write():
             use_tools([write_file()]),
             generate(),
         ],
-        scorer=match(),
         sandbox="local",
     )
 

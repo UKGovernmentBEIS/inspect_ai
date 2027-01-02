@@ -82,6 +82,24 @@ def record_to_sample_fn(
                     f"sample_fields=FieldSpec({spec})."
                 )
 
+        warned_target = False
+
+        def warn_missing_target_field(record: DatasetRecord) -> None:
+            # warn (once per dataset) when the field spec names a target field
+            # that isn't there. Targets are optional, so a record without the
+            # default field is not a mistake.
+            nonlocal warned_target
+            if (
+                not warned_target
+                and sample_fields.target != FieldSpec.target
+                and sample_fields.target not in record
+            ):
+                warned_target = True
+                logger.warning(
+                    f"A dataset record has no '{sample_fields.target}' field to read the "
+                    "target from, so its sample has a blank target."
+                )
+
         def record_to_sample(record: DatasetRecord) -> Sample:
             # collect metadata if specified
             metadata: dict[str, Any] | None = None
@@ -140,6 +158,7 @@ def record_to_sample_fn(
             # them (they can run code and read host files, so a dataset can't
             # provide them unless the task author opts in)
             warn_unmapped_sandbox_fields(record)
+            warn_missing_target_field(record)
 
             # return sample
             return Sample(
