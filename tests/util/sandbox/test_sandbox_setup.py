@@ -10,10 +10,10 @@ import pytest
 from pydantic import BaseModel
 from test_helpers.utils import skip_if_no_docker, skip_if_trio
 
-from inspect_ai import SampleSource, Task, enqueue_sample, eval, eval_async
+from inspect_ai import SampleSource, Task, enqueue_sample, eval, eval_async, task_with
 from inspect_ai._eval.loader import resolve_task_sandbox
 from inspect_ai._eval.run import SandboxManager
-from inspect_ai._eval.task.constants import TASK_RUN_DIR_ATTR
+from inspect_ai._eval.task.constants import TASK_MODULE_DIR_ATTR, TASK_RUN_DIR_ATTR
 from inspect_ai._eval.task.sandbox import TaskSandboxEnvironment
 from inspect_ai.dataset import Sample
 from inspect_ai.log import EvalConfig, EvalSample
@@ -522,6 +522,13 @@ def _task_in(directory: Path, **kwargs: Any) -> Task:
     return task
 
 
+def _package_task_in(directory: Path, name: str = "probe_task", **kwargs: Any) -> Task:
+    """A task from an installed package: no run dir, configs beside its module."""
+    task = Task(name=name, **kwargs)
+    setattr(task, TASK_MODULE_DIR_ATTR, directory.as_posix())
+    return task
+
+
 def _same_dir(path: str | None, directory: Path) -> bool:
     return path is not None and Path(path).resolve() == directory.resolve()
 
@@ -672,9 +679,10 @@ async def test_task_config_only_in_launch_directory_resolves_there(
     assert (Path(call.cwd) / "compose.yaml").read_text() == "launch"
 
 
+@pytest.mark.parametrize("kind", ["run_dir", "package"])
 @pytest.mark.parametrize("route", ["seed", "added"])
 async def test_sample_configs_resolve_against_the_task_directory(
-    dirs: Dirs, route: str
+    dirs: Dirs, route: str, kind: str
 ) -> None:
     """Relative sample configs reach task_init and sample_init as task-directory paths.
 
@@ -682,7 +690,9 @@ async def test_sample_configs_resolve_against_the_task_directory(
     `ComposeConfig` build context (`"."`, or omitted) becomes the task
     directory; a relative compose file becomes the task directory's file,
     whose contents are unchanged. Covered for a seed sample and for samples
-    a `SampleSource` adds while the task runs.
+    a `SampleSource` adds while the task runs, and both for a task with a
+    run dir and for a task from an installed package (no run dir), whose
+    task directory is its module's directory.
     """
     for directory in dirs:
         (directory / "Dockerfile").write_text(f"FROM {directory.name}\n")
@@ -718,7 +728,8 @@ async def test_sample_configs_resolve_against_the_task_directory(
             [Sample(id="seed", input="seed")], sample_complete=add_all
         )
 
-    task = _task_in(dirs.task, dataset=dataset)
+    make_task = _task_in if kind == "run_dir" else _package_task_in
+    task = make_task(dirs.task, dataset=dataset)
     with anyio.fail_after(60):
         [log] = await eval_async(task, model="mockllm/model")
     assert log.status == "success", log.error
@@ -734,6 +745,89 @@ async def test_sample_configs_resolve_against_the_task_directory(
         received = [c.config for c in ProbeState.hooks(hook)]
         assert sorted(map(repr, received)) == sorted(map(repr, expected)), hook
     assert (dirs.task / "compose.yaml").read_text() == "name: task\n"
+
+
+@pytest.mark.parametrize("route", ["declared", "eval", "task_with"])
+@pytest.mark.parametrize("has_launch_file", [True, False])
+async def test_package_task_caller_sandbox_resolves_against_the_launch_directory(
+    dirs: Dirs, route: str, has_launch_file: bool
+) -> None:
+    """A caller's relative sandbox config names the launch directory's file.
+
+    The package task declares `compose.yaml`, and both its module
+    directory and the launch directory hold a different `compose.yaml`.
+    The task's own declaration resolves against its module directory; an
+    override passed to `eval(sandbox=...)` (as CLI `--sandbox` is) or set
+    with `task_with()` resolves against the launch directory, even when
+    the launch file is missing and a same-named package file exists.
+    """
+    (dirs.task / "compose.yaml").write_text("name: task\n")
+    if has_launch_file:
+        (dirs.launch / "compose.yaml").write_text("name: launch\n")
+    spec = SandboxEnvironmentSpec("setup_probe", "compose.yaml")
+    task = _package_task_in(dirs.task, dataset=[Sample(input="x")], sandbox=spec)
+
+    eval_sandbox: SandboxEnvironmentSpec | None = None
+    expected_dir = dirs.launch
+    if route == "declared":
+        expected_dir = dirs.task
+    elif route == "eval":
+        eval_sandbox = spec
+    else:
+        task = task_with(task, sandbox=("setup_probe", "compose.yaml"))
+
+    with anyio.fail_after(60):
+        [log] = await eval_async(task, model="mockllm/model", sandbox=eval_sandbox)
+    assert log.status == "success", log.error
+
+    # The probe accepts an unresolved string, unlike a provider that opens
+    # the file. Verify that neither hook substitutes the existing package file.
+    expected = (
+        (expected_dir / "compose.yaml").as_posix()
+        if route == "declared" or has_launch_file
+        else "compose.yaml"
+    )
+    for hook in ["task_init", "sample_init"]:
+        [call] = ProbeState.hooks(hook)
+        assert call.config == expected, hook
+        if route != "declared" and not has_launch_file:
+            assert _same_dir(call.cwd, dirs.launch), hook
+            assert not (dirs.launch / expected).exists(), hook
+
+
+@pytest.mark.parametrize("config", [None, "compose.yaml", '{"image": "python:3.12"}'])
+async def test_package_tasks_sharing_a_config_set_up_once(
+    tmp_path: Path, dirs: Dirs, config: str | None
+) -> None:
+    """Installed package tasks that resolve to one config share its setup.
+
+    Two package tasks with different module directories declare the same
+    sandbox, and neither module directory holds a config file, so both
+    resolve to the same config in the same (launch) directory. As the
+    provider contract promises, task_init and task_cleanup run once.
+    """
+    if config == "compose.yaml":
+        (dirs.launch / "compose.yaml").write_text("name: launch\n")
+    tasks = []
+    for name in ["apps", "usaco"]:
+        module_dir = tmp_path / name
+        module_dir.mkdir()
+        tasks.append(
+            _package_task_in(
+                module_dir,
+                name=name,
+                dataset=[Sample(input="x")],
+                sandbox=SandboxEnvironmentSpec("setup_probe", config),
+            )
+        )
+
+    with anyio.fail_after(60):
+        logs = await eval_async(tasks, model="mockllm/model")
+    assert [log.status for log in logs] == ["success", "success"]
+
+    assert [c.config for c in ProbeState.hooks("task_init")] == [config]
+    assert [c.config for c in ProbeState.hooks("task_cleanup")] == [config]
+    assert [c.config for c in ProbeState.hooks("sample_init")] == [config, config]
 
 
 # --- resolve_config_paths ------------------------------------------------------

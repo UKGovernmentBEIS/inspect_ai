@@ -138,7 +138,7 @@ from .task.sandbox import (
 )
 from .task.task import Task, task_score_names
 from .task.task_source import TaskSource
-from .task.util import resolve_task_sample_ids, task_run_dir
+from .task.util import resolve_task_sample_ids, task_run_dir, task_sandbox_dir
 
 if TYPE_CHECKING:
     from inspect_sentinel._integration import HostEndpoints
@@ -1625,7 +1625,7 @@ class SandboxManager:
                     task.sandbox,
                     sample,
                     task.task.name,
-                    task_dir=task_run_dir(task.task, self._launch_dir),
+                    task_dir=task_sandbox_dir(task.task, self._launch_dir),
                 )
                 if spec is None:
                     continue

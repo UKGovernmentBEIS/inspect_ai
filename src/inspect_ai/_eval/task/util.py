@@ -16,7 +16,9 @@ from inspect_ai.model import ChatMessage, ChatMessageUser
 from ..task import Task
 from .constants import (
     TASK_FILE_ATTR,
+    TASK_MODULE_DIR_ATTR,
     TASK_RUN_DIR_ATTR,
+    TASK_SANDBOX_FROM_CALLER_ATTR,
 )
 
 logger = getLogger(__name__)
@@ -43,6 +45,45 @@ def task_run_dir(task: Task, default: str | None = None) -> str:
     return getattr(
         task, TASK_RUN_DIR_ATTR, default if default is not None else os.getcwd()
     )
+
+
+def task_sandbox_dir(task: Task, default: str | None = None) -> str:
+    """The directory that relative sandbox config paths resolve against.
+
+    This is the task's run dir when it has one. A task from an installed
+    package has no run dir (it runs in the launch directory), so its sandbox
+    configs resolve against the directory of the module that defines it.
+    Otherwise the fallback is used.
+
+    Args:
+       task: The task.
+       default: Fallback directory for a task with neither a run dir nor a
+          module dir (the current working directory when omitted).
+    """
+    run_dir = getattr(task, TASK_RUN_DIR_ATTR, None)
+    if run_dir is not None:
+        return cast(str, run_dir)
+    return getattr(
+        task, TASK_MODULE_DIR_ATTR, default if default is not None else os.getcwd()
+    )
+
+
+def task_declared_sandbox_dir(task: Task, default: str | None = None) -> str:
+    """The directory that relative paths in `Task.sandbox` resolve against.
+
+    A sandbox the task declares itself resolves like its other sandbox
+    configs (see `task_sandbox_dir()`). A sandbox a caller set with
+    `task_with()` resolves against the task's run dir, which for a task
+    from an installed package is the launch directory.
+
+    Args:
+       task: The task.
+       default: Fallback directory (the current working directory when
+          omitted).
+    """
+    if getattr(task, TASK_SANDBOX_FROM_CALLER_ATTR, False):
+        return task_run_dir(task, default)
+    return task_sandbox_dir(task, default)
 
 
 def task_file(task: Task, relative: bool = False) -> str | None:

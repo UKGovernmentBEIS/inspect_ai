@@ -12,7 +12,12 @@ from typing_extensions import TypeGuard
 
 from inspect_ai._eval.task.images import InputMediaPolicy
 from inspect_ai._eval.task.resolved import ResolvedTask
-from inspect_ai._eval.task.util import split_spec, task_file, task_run_dir
+from inspect_ai._eval.task.util import (
+    split_spec,
+    task_declared_sandbox_dir,
+    task_file,
+    task_run_dir,
+)
 from inspect_ai._util.decorator import parse_decorators
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.logger import warn_once
@@ -509,8 +514,18 @@ def resolve_task_args(task: Task) -> dict[str, Any]:
 def resolve_task_sandbox(
     task: Task, sandbox: SandboxEnvironmentType | None
 ) -> SandboxEnvironmentSpec | None:
+    # relative configs resolve against the directory of whoever supplied
+    # them: an eval-level override (CLI --sandbox, eval(sandbox=...)) against
+    # the task's run dir (the launch directory for an installed package
+    # task), and the task's own sandbox against its sandbox dir (the module
+    # directory for an installed package task, unless set with task_with())
+    caller_dir = task_run_dir(task)
+    declared_dir = task_declared_sandbox_dir(task)
+
     # do the resolution
-    resolved_sandbox = resolve_sandbox_environment(sandbox) or task.sandbox
+    override = resolve_sandbox_environment(sandbox)
+    resolved_sandbox = override or task.sandbox
+    config_dir = caller_dir if override is not None else declared_dir
 
     # a bare override of the task's own sandbox type keeps the task's config,
     # as resolve_sandbox() does for a sample and task of the same type
@@ -521,6 +536,7 @@ def resolve_task_sandbox(
         and resolved_sandbox.type == task.sandbox.type
     ):
         resolved_sandbox = task.sandbox
+        config_dir = declared_dir
 
     # if we have a sandbox with no config, see if there are implcit
     # config files available for the provider
@@ -534,10 +550,9 @@ def resolve_task_sandbox(
             )
             config_files = config_files_fn()
 
-            # probe for them in task src dir
-            src_dir = task_run_dir(task)
+            # probe for them in the config dir
             for config_file in config_files:
-                config_file_path = os.path.join(src_dir, config_file)
+                config_file_path = os.path.join(config_dir, config_file)
                 if os.path.isfile(config_file_path):
                     resolved_sandbox = SandboxEnvironmentSpec(
                         resolved_sandbox.type, config_file
@@ -554,6 +569,7 @@ def resolve_task_sandbox(
                     resolved_sandbox = SandboxEnvironmentSpec(
                         resolved_sandbox.type, task.sandbox.config
                     )
+                    config_dir = declared_dir
                 elif task.sandbox.config is not None:
                     config_text = (
                         f"configuration '{task.sandbox.config}'"
@@ -597,7 +613,7 @@ def resolve_task_sandbox(
 
         resolved_sandbox = SandboxEnvironmentSpec(
             resolved_sandbox.type,
-            resolve_config_paths(resolved_sandbox.config, task_run_dir(task)),
+            resolve_config_paths(resolved_sandbox.config, config_dir),
         )
 
     # return resolved sandbox
