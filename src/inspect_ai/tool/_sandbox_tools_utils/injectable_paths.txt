@@ -17,6 +17,10 @@ src/inspect_sandbox_tools
 :(exclude)src/inspect_sandbox_tools/design
 :(exclude,glob)src/inspect_sandbox_tools/**/*.md
 #
+# The module the agent bridge proxy shares with inspect_ai, which the build
+# copies into the package.
+src/inspect_ai/agent/_bridge/_wire.py
+#
 # The build files under _sandbox_tools_utils that the builders read: the two
 # builder images, their pinned conda and Python inputs, and the build scripts
 # that run inside/around the containers (plus their same-directory imports).

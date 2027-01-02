@@ -21,7 +21,8 @@ RESPONSIBILITIES:
 BUILD WORKFLOW:
 1. build_within_container.py creates Docker container with PyInstaller environment
 2. Repository mounted at /inspect_ai, this script executed inside container
-3. Source copied to /tmp/inspect_sandbox_tools-copy for safe building
+3. Source copied to /tmp/inspect_sandbox_tools-copy for safe building, with
+   the wire module it shares with inspect_ai (agent/_bridge/_wire.py) added
 4. Package installed via pip to ensure all dependencies available
 5. PyInstaller creates a --onedir bundle, which is tarred into the artifact
 6. Final tar artifact placed at /inspect_ai/src/inspect_ai/binaries/<filename>
@@ -48,8 +49,15 @@ else:
 # Directory where this build script is located
 SCRIPT_DIR = Path(__file__).parent.resolve()
 
-# Entry point for the tool support executable
-ENTRY_POINT = "src/inspect_sandbox_tools/src/inspect_sandbox_tools/_cli/main.py"
+# Entry point for the tool support executable, in the staged copy of the package:
+# PyInstaller resolves the package's modules from the entry script's own tree, and
+# only the staged copy holds the shared wire module.
+ENTRY_POINT = "src/inspect_sandbox_tools/_cli/main.py"
+
+# Module inspect_ai shares with the package: its path in the repository, and the
+# path in the staged copy that the package imports it from.
+WIRE_SOURCE = "src/inspect_ai/agent/_bridge/_wire.py"
+WIRE_TARGET = "src/inspect_sandbox_tools/_agent_bridge/wire.py"
 
 # Temporary directory where collected libraries will be staged before bundling
 BUILD_LIBS = SCRIPT_DIR / "build_libs"
@@ -85,14 +93,6 @@ def main() -> None:
     executable_name = args.output_filename
     print(f"\nBuilding portable executable for {executable_name}...\n")
 
-    # Determine entry point (resolve relative to current working directory)
-    entrypoint = Path(ENTRY_POINT)
-    if not entrypoint.is_absolute():
-        entrypoint = Path.cwd() / entrypoint
-    entrypoint = entrypoint.resolve()  # Convert to absolute path
-
-    print(f"Using entry point: {entrypoint}")
-
     # Determine output directory and path
     output_dir = Path("/inspect_ai/src/inspect_ai/binaries")
 
@@ -101,7 +101,8 @@ def main() -> None:
 
     print(f"Output will be: {output_path}")
 
-    _prepare_build_environment()
+    entrypoint = _prepare_build_environment() / ENTRY_POINT
+    print(f"Using entry point: {entrypoint}")
 
     build_bundled_executable(
         entrypoint=entrypoint,
@@ -135,14 +136,18 @@ def _parse_args() -> BuildArgs:
     )
 
 
-def _prepare_build_environment() -> None:
+def _prepare_build_environment() -> Path:
     """
     Prepare the build environment by copying source and installing package.
 
     This matches the workflow from build_executable.py:
     1. Copy /inspect_ai/src/inspect_sandbox_tools to /tmp/inspect_sandbox_tools-copy
-    2. Change to the copy directory
-    3. Install the package (its locked deps are already in the image)
+    2. Copy the shared wire module into the copy
+    3. Change to the copy directory
+    4. Install the package (its locked deps are already in the image)
+
+    Returns:
+        The staged copy's directory.
     """
     # Container paths (matching build_executable.py)
     repo_dir = Path("/inspect_ai")
@@ -164,6 +169,7 @@ def _prepare_build_environment() -> None:
 
     # Make a copy into /tmp to avoid mutating the mounted repo
     shutil.copytree(source_dir, copy_dir, ignore=shutil.ignore_patterns(".venv"))
+    shutil.copyfile(repo_dir / WIRE_SOURCE, copy_dir / WIRE_TARGET)
 
     # Change to the copy directory
     os.chdir(copy_dir)
@@ -181,6 +187,8 @@ def _prepare_build_environment() -> None:
     # --no-deps skips checking the lock against the package's requirements (e.g.
     # a raised version floor without a re-lock); fail the build instead.
     subprocess.run([sys.executable, "-m", "pip", "check"], check=True)
+
+    return copy_dir
 
 
 if __name__ == "__main__":

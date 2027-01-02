@@ -17,6 +17,7 @@ provenance `BUILD_INPUTS` set, and excludes the host-side files.
 
 import ast
 import subprocess
+import sys
 from pathlib import Path
 from typing import NamedTuple
 
@@ -34,6 +35,8 @@ from test_sandbox_tools_release import (
 
 UTILS = "src/inspect_ai/tool/_sandbox_tools_utils"
 V_PATH = f"{UTILS}/sandbox_tools_version.txt"
+# Copied into the package by build_executable.py.
+WIRE = "src/inspect_ai/agent/_bridge/_wire.py"
 INJECTABLE_PATHS = f"{UTILS}/injectable_paths.txt"
 
 BASE_VERSION = "36"
@@ -48,6 +51,7 @@ SEED_FILES = [
     f"{UTILS}/conda-arm64.lock",
     f"{UTILS}/build_executable.py",
     f"{UTILS}/sandbox.py",
+    WIRE,
     "src/inspect_sandbox_tools/pyproject.toml",
     "src/inspect_sandbox_tools/src/inspect_sandbox_tools/foo.py",
     "src/inspect_sandbox_tools/tests/x.py",
@@ -157,6 +161,7 @@ INJECTABLE_BUILD_FILES = [
     f"{UTILS}/Dockerfile.pyinstaller.musl",
     f"{UTILS}/conda-amd64.lock",
     f"{UTILS}/build_executable.py",
+    WIRE,
     "src/inspect_sandbox_tools/pyproject.toml",
 ]
 
@@ -412,3 +417,29 @@ def test_host_side_files_are_not_injectable() -> None:
     for path in host_side:
         assert (REPO / path).exists(), f"expected {path} to exist in the repo"
         assert path not in injectable, f"{path} must not be an injectable input"
+
+
+@pytest.mark.parametrize(
+    ("job", "area"), [("changes", "sandbox_tools"), ("detect-slow", "tools")]
+)
+def test_ci_path_filters_cover_the_wire_module(job: str, area: str) -> None:
+    """A change confined to the shared wire module still runs the sandbox-tools jobs."""
+    workflow = yaml.safe_load((REPO / ".github/workflows/build.yml").read_text())
+    filters: dict[str, list[str]] = {}
+    for step in workflow["jobs"][job]["steps"]:
+        if "filters" in step.get("with", {}):
+            filters.update(yaml.safe_load(step["with"]["filters"]))
+    assert WIRE in filters[area]
+
+
+def test_wire_module_is_valid_in_the_sandbox_tools_package() -> None:
+    """The binary has Python 3.10 and none of inspect_ai or its dependencies."""
+    tree = ast.parse((REPO / WIRE).read_text(), feature_version=(3, 10))
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0 and node.module, "relative import"
+            imported.add(node.module.split(".")[0])
+    assert imported <= sys.stdlib_module_names

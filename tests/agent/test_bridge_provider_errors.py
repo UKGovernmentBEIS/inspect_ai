@@ -9,7 +9,6 @@ extractors, and the `service.py` wrapper that turns an exception into a
 
 from __future__ import annotations
 
-import ast
 from collections.abc import Awaitable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -27,7 +26,6 @@ from test_helpers.service_dispatch import (
     dispatching_service,
 )
 
-import inspect_ai
 from inspect_ai import Task, eval
 from inspect_ai._sentinel._sidecar._endpoint import SentinelProxyError
 from inspect_ai._sentinel._sidecar._lookup import (
@@ -46,6 +44,7 @@ from inspect_ai.agent._bridge._errors import (
     ResponseFilterError,
     provider_error_payload,
 )
+from inspect_ai.agent._bridge._wire import _ANTHROPIC_ERROR_TYPES
 from inspect_ai.agent._bridge.sandbox import bridge as sandbox_bridge_module
 from inspect_ai.agent._bridge.sandbox import host_tool as host_tool_module
 from inspect_ai.agent._bridge.sandbox import service as bridge_service
@@ -216,22 +215,6 @@ async def test_anthropic_stream_error_is_normalized_for_retry(
     assert bool(api.should_retry(exc_info.value)) is retry
 
 
-def _dict_literal(source: Path, name: str) -> dict[int, str]:
-    """Read the module-level `{int: str}` literal named `name` in `source`."""
-    tree = ast.parse(source.read_text(encoding="utf-8"))
-    for node in tree.body:
-        if not isinstance(node, ast.Assign):
-            continue
-        targets = [target.id for target in node.targets if isinstance(target, ast.Name)]
-        if name in targets:
-            literal = ast.literal_eval(node.value)
-            assert isinstance(literal, dict), f"{name} in {source} is not a dict"
-            return {int(status): str(kind) for status, kind in literal.items()}
-    raise AssertionError(
-        f"{name} not found in {source}; the table was renamed or moved"
-    )
-
-
 def test_every_recognized_error_type_survives_the_proxy_round_trip() -> None:
     """An error type the provider decodes must come back out of the proxy unchanged.
 
@@ -242,35 +225,17 @@ def test_every_recognized_error_type_survives_the_proxy_round_trip() -> None:
     a type the host recognizes but the proxy cannot invert degrades to `api_error`,
     reclassifying a client error (a 409 conflict) as a server one.
 
-    The proxy ships in `inspect_sandbox_tools`, a separate distribution that
-    deliberately does not depend on `inspect_ai`, so neither side can import the
-    other's table. Reading its literal is therefore the only way to hold the two
-    halves together in one assertion, and it is worth holding: iterating the
-    provider's own table means the next status added there fails here until the
-    proxy learns it.
+    The proxy takes its error bodies from the `_wire` module it shares with
+    inspect_ai. Iterating the provider's own table means the next status added
+    there fails here until the shared table learns it.
     """
-    proxy_source = (
-        Path(inspect_ai.__file__).parents[1]
-        / "inspect_sandbox_tools"
-        / "src"
-        / "inspect_sandbox_tools"
-        / "_agent_bridge"
-        / "proxy.py"
-    )
-    if not proxy_source.is_file():
-        pytest.skip(
-            f"no sibling inspect_sandbox_tools source at {proxy_source} (not a "
-            "src-layout checkout)"
-        )
-    proxy_types = _dict_literal(proxy_source, "_ANTHROPIC_ERROR_TYPES")
-
     lost: dict[str, str] = {}
     for error_type, status in _ANTHROPIC_ERROR_TYPE_STATUS.items():
         ex = _normalize_stream_error(_anthropic_stream_error(error_type, "x"))
         assert not isinstance(ex, _UnclassifiedStreamError), error_type
         derived = status_code_of(ex)
         assert derived == status, f"{error_type} derived {derived}, expected {status}"
-        returned = proxy_types.get(derived, "api_error")
+        returned = _ANTHROPIC_ERROR_TYPES.get(derived, "api_error")
         if returned != error_type:
             lost[error_type] = returned
 
@@ -284,7 +249,7 @@ def test_every_recognized_error_type_survives_the_proxy_round_trip() -> None:
     # and a type dropped from the provider table goes unnoticed above.
     unproduced = {
         status: kind
-        for status, kind in proxy_types.items()
+        for status, kind in _ANTHROPIC_ERROR_TYPES.items()
         if kind not in _ANTHROPIC_ERROR_TYPE_STATUS
         or _ANTHROPIC_ERROR_TYPE_STATUS[kind] != status
     }

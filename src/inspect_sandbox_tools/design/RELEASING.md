@@ -64,7 +64,9 @@ flow and every failure with its recovery, see
 
 ### 1. Make code changes
 
-Edit source code under `src/inspect_sandbox_tools/`.
+Edit source code under `src/inspect_sandbox_tools/`, or
+`src/inspect_ai/agent/_bridge/_wire.py`, the module the model proxy shares with
+inspect_ai (the build copies it into the package as `_agent_bridge/wire.py`).
 
 ### 2. Bump the version
 
@@ -128,8 +130,9 @@ the guarantee is about build inputs, not commits: `slow-tool-tests-release`
 verifies each published object's attestation, checks the attesting run
 succeeded on its first attempt (a re-run's result can come from a different
 attempt than the one that signed the binaries), reads the built commit from its title, and fails unless the build
-inputs at that commit match the PR's. The build inputs are whole directories,
-since the build scripts run with their own directory first on `sys.path`:
+inputs at that commit match the PR's. The build inputs are the shared module
+`src/inspect_ai/agent/_bridge/_wire.py` and whole directories, since the build
+scripts run with their own directory first on `sys.path`:
 `src/inspect_sandbox_tools/` (except `design/` and `tests/`, which the wheel
 never contains), `src/inspect_ai/tool/_sandbox_tools_utils/`
 (except `SHA256SUMS`), and `src/inspect_ai/binaries/` (gitignored, so normally
@@ -161,10 +164,11 @@ A change to anything that feeds the built binary must be paired with a version
 bump in the same PR; `check-version-bump` enforces this. The bump-triggering
 set is the git pathspecs in
 `src/inspect_ai/tool/_sandbox_tools_utils/injectable_paths.txt` — the injectable
-source under `src/inspect_sandbox_tools/` (minus docs/design/tests) plus the
-build files listed below. One file, read by both the CI gate and the runtime
-install-state check (`_check_main_divergence` in `sandbox.py`). So a change to a
-build file alone — a lockfile, a Dockerfile, or a security re-lock of
+source under `src/inspect_sandbox_tools/` (minus docs/design/tests), the shared
+`src/inspect_ai/agent/_bridge/_wire.py`, and the build files listed below. One
+file, read by both the CI gate and the runtime install-state check
+(`_check_main_divergence` in `sandbox.py`). So a change to a build
+file alone — a lockfile, a Dockerfile, or a security re-lock of
 `requirements.txt` — is released like any other content change: bump, publish,
 and commit the digests in the same PR. (This set is narrower than `BUILD_INPUTS`
 above, which also covers host-side files such as `sandbox.py` that must not force
