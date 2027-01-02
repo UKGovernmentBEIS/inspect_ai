@@ -34,7 +34,7 @@ from urllib.parse import urlparse
 
 import anyio
 import anyio.to_thread
-from anyio import AsyncFile, EndOfStream, open_file
+from anyio import AsyncFile, EndOfStream
 from anyio.abc import ByteReceiveStream
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from botocore.exceptions import ClientError, ResponseStreamingError
@@ -64,7 +64,9 @@ from inspect_ai._util.file import (
     FileSystem,
     file,
     filesystem,
+    local_file_name,
     local_path,
+    open_local_file,
     to_uri,
 )
 from inspect_ai._util.nofollow import temp_name
@@ -238,7 +240,9 @@ class _AnyIOFileByteReceiveStream(ByteReceiveStream):
     async def receive(self, max_bytes: int = 65536) -> bytes:
         """Receive up to max_bytes from the file."""
         if self._file is None:
-            self._file = await open_file(self._filename, "rb")
+            self._file = anyio.wrap_file(
+                await anyio.to_thread.run_sync(open_local_file, self._filename)
+            )
             await self._file.seek(self._start)
 
         limit = (
@@ -1064,7 +1068,7 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
         fsw = filesystem(filename)
         if fsw.is_local():
             return await anyio.to_thread.run_sync(
-                _local_read_file_info, local_path(filename)
+                _local_read_file_info, local_file_name(filename)
             )
         if _is_async_remote(fsw):
             path = fsw.fs._strip_protocol(filename)
@@ -1129,7 +1133,9 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
             fs = filesystem(filename)
             if fs.is_local():
                 # If local, use AnyIO's async/chunking file reading support
-                return _AnyIOFileByteReceiveStream(local_path(filename), start, end)
+                return _AnyIOFileByteReceiveStream(
+                    local_file_name(filename), start, end
+                )
             if _is_async_remote(fs):
                 path = fs.fs._strip_protocol(filename)
                 # as the file object's `seek` does; `_cat_file` would read a suffix
@@ -1175,7 +1181,7 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
             fsw = filesystem(filename)
             if fsw.is_local():
                 return await anyio.to_thread.run_sync(
-                    _read_local_range, local_path(filename), start, end
+                    _read_local_range, local_file_name(filename), start, end
                 )
             # a negative or empty range keeps `read_file_bytes`'s checks
             if _is_async_remote(fsw) and start >= 0 and (end is None or end > start):
@@ -1256,7 +1262,7 @@ class AsyncFilesystem(AbstractAsyncContextManager["AsyncFilesystem"]):
                 await stream.aclose()
         elif (fsw := filesystem(filename)).is_local():
             await anyio.to_thread.run_sync(
-                _copy_local_file_into, local_path(filename), dest, chunk_size
+                _copy_local_file_into, local_file_name(filename), dest, chunk_size
             )
         elif _is_async_remote(fsw):
             path = fsw.fs._strip_protocol(filename)
@@ -2307,7 +2313,7 @@ def _s3_file_content(data: bytes, response: dict[str, Any]) -> FileContent:
 
 
 def _local_read_file_info(path: str) -> FileContent:
-    with open(path, "rb") as f:
+    with open_local_file(path) as f:
         mtime = os.fstat(f.fileno()).st_mtime * 1000
         return FileContent(data=f.read(), etag=None, mtime=mtime)
 
@@ -2881,7 +2887,7 @@ def _read_local_range(path: str, start: int, end: int | None) -> bytes:
     """Blocking local range read for ``read_file_bytes_fully`` — run in a worker thread."""
     remaining = None if end is None else max(0, end - start)
     chunks: list[bytes] = []
-    with open(path, "rb") as f:
+    with open_local_file(path) as f:
         f.seek(start)
         while remaining != 0:
             anyio.from_thread.check_cancelled()
@@ -2897,7 +2903,7 @@ def _read_local_range(path: str, start: int, end: int | None) -> bytes:
 
 def _copy_local_file_into(path: str, dest: BinaryIO, chunk_size: int) -> None:
     """Blocking local copy for ``read_file_into`` — run in a worker thread."""
-    with open(path, "rb") as src:
+    with open_local_file(path) as src:
         while True:
             anyio.from_thread.check_cancelled()
             chunk = src.read(chunk_size)

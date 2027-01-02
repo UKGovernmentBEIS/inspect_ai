@@ -22,6 +22,7 @@ from typing import (
     Callable,
     Iterator,
     Literal,
+    NamedTuple,
     TextIO,
     cast,
     overload,
@@ -47,6 +48,7 @@ from inspect_ai._util.error import (
     WriteConflictError,
     pip_dependency_error,
 )
+from inspect_ai._util.nofollow import Directory, UnsafePathError
 from inspect_ai._util.redact import redact_url
 from inspect_ai._util.trace import trace_message
 
@@ -128,6 +130,18 @@ def open_file(
     # (then a GetBucketLocation, then a CreateBucket, as each one fails)
     if url_protocol(file) == "s3":
         options.setdefault("auto_mkdir", False)
+
+    if (
+        local_files_confined()
+        and mode in ("r", "rt", "rb")
+        and filesystem(file).is_local()
+    ):
+        return fsspec.core.OpenFile(
+            _ConfinedLocalFiles(),
+            local_file_name(file),
+            mode=mode,
+            encoding=encoding,
+        )
 
     # open the file and return the stream
     return fsspec.open(file, mode=mode, encoding=encoding, **options)
@@ -647,6 +661,124 @@ def refuse_http_redirects() -> Iterator[None]:
         yield
     finally:
         _refuse_http_redirects.reset(token)
+
+
+class _LocalFilesScope(NamedTuple):
+    dir: str
+    only: str | None
+
+
+_local_files_scope: ContextVar[_LocalFilesScope | None] = ContextVar(
+    "_local_files_scope", default=None
+)
+
+
+@contextmanager
+def confine_local_files(dir: str, only: str | None = None) -> Iterator[None]:
+    """Refuse to use local files outside `dir` in this context.
+
+    Applies to `open_local_file()`, `remove_local_file()`, `open_file()` and
+    `file()` in read modes, `AsyncFilesystem` reads, and in-place edits of a
+    log's header. Other writes and directory listings are not covered. The
+    file is resolved and then opened one path component at a time without
+    following links, so a link put in the path after an earlier check cannot
+    redirect it. Links that stay inside `dir` keep working. Anything else
+    raises `UnsafePathError`. `dir` itself is trusted and may be a link.
+
+    With `only`, the one log file of that name in `dir` can be used, along
+    with its shared sample buffer, and nothing else in `dir`.
+    """
+    token = _local_files_scope.set(_LocalFilesScope(dir, only))
+    try:
+        yield
+    finally:
+        _local_files_scope.reset(token)
+
+
+def local_files_confined() -> bool:
+    """Whether `confine_local_files()` is active in this context."""
+    return _local_files_scope.get() is not None
+
+
+def local_file_name(file: str) -> str:
+    """The local path that `file` names, for a file that is about to be used.
+
+    Within `confine_local_files()` this is the name access checks see, with
+    no further percent-decoding. Otherwise it is `local_path()`.
+    """
+    if local_files_confined():
+        return str(filesystem(file).fs._strip_protocol(file))
+    return local_path(file)
+
+
+def open_local_file(path: str, *, update: bool = False) -> BinaryIO:
+    """Open a local file for reading, within `confine_local_files()` if active.
+
+    With `update`, an existing file is opened for reading and writing.
+    """
+    scope = _local_files_scope.get()
+    if scope is None:
+        return open(path, "r+b" if update else "rb")
+    root = os.path.realpath(scope.dir)
+    rel = _confined_rel(root, os.path.realpath(path), path, scope.only)
+    with Directory(root) as directory:
+        return directory.open_file(rel, update=update)
+
+
+def replace_confined_file(path: str, data: bytes, fsync: bool) -> None:
+    """Atomically replace an existing local file inside `confine_local_files()`."""
+    scope = _local_files_scope.get()
+    if scope is None:
+        raise RuntimeError("confine_local_files() is not active")
+    root = os.path.realpath(scope.dir)
+    rel = _confined_rel(root, os.path.realpath(path), path, scope.only)
+    with Directory(root) as directory:
+        directory.replace_file(rel, data, fsync=fsync)
+
+
+def remove_local_file(path: str) -> None:
+    """Remove a local file, within `confine_local_files()` if active.
+
+    A link is removed itself, not its target.
+    """
+    scope = _local_files_scope.get()
+    if scope is None:
+        os.remove(path)
+        return
+    root = os.path.realpath(scope.dir)
+    # resolve the directory only: the entry removed can itself be a link
+    parent, name = os.path.split(os.path.abspath(path))
+    resolved = os.path.join(os.path.realpath(parent), name)
+    with Directory(root) as directory:
+        directory.remove_file(_confined_rel(root, resolved, path, scope.only))
+
+
+def _confined_rel(root: str, resolved: str, path: str, only: str | None) -> str:
+    try:
+        rel = os.path.relpath(resolved, root)
+    except ValueError:  # different drives on Windows
+        rel = os.pardir
+    if rel == os.curdir or rel.split(os.sep)[0] == os.pardir:
+        raise UnsafePathError(f"Refusing to use {path}: it is outside {root}.")
+    if only is not None:
+        buffer = os.path.join(".buffer", os.path.splitext(only)[0], "")
+        if os.path.normcase(rel) != os.path.normcase(only) and not os.path.normcase(
+            rel
+        ).startswith(os.path.normcase(buffer)):
+            raise UnsafePathError(f"Refusing to use {path}: only {only} is served.")
+    return rel.replace(os.sep, "/")
+
+
+class _ConfinedLocalFiles:
+    """The part of a filesystem that `fsspec.core.OpenFile` uses, for reads only."""
+
+    def open(self, path: str, mode: str = "rb") -> BinaryIO:
+        if mode != "rb":
+            raise ValueError(f"Unsupported mode: {mode}")
+        return open_local_file(path)
+
+    def unstrip_protocol(self, path: str) -> str:
+        return f"file://{path}"
 
 
 def _is_chained_http_url(file: str) -> bool:

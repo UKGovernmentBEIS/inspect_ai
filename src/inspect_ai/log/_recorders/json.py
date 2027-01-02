@@ -17,7 +17,15 @@ from inspect_ai._util.constants import (
     get_deserializing_context,
 )
 from inspect_ai._util.error import EvalError
-from inspect_ai._util.file import absolute_file_path, file, filesystem, local_path
+from inspect_ai._util.file import (
+    absolute_file_path,
+    file,
+    filesystem,
+    local_file_name,
+    local_files_confined,
+    local_path,
+    replace_confined_file,
+)
 from inspect_ai._util.json import (
     is_ijson_float_overflow_error,
     is_ijson_int_overflow_error,
@@ -434,11 +442,18 @@ class JSONRecorder(FileRecorder):
 
         with trace_action(logger, "Log Write", location):
             if fs.is_local():
-                await write_local_snapshot(
-                    location,
-                    fsync,
-                    partial(atomic_write_bytes, local_path(location), log_bytes, fsync),
-                )
+                if local_files_confined():
+                    writer = partial(
+                        replace_confined_file,
+                        local_file_name(location),
+                        log_bytes,
+                        fsync,
+                    )
+                else:
+                    writer = partial(
+                        atomic_write_bytes, local_path(location), log_bytes, fsync
+                    )
+                await write_local_snapshot(location, fsync, writer)
             else:
                 with file(location, "wb") as f:
                     f.write(log_bytes)

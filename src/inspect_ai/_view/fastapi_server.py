@@ -36,10 +36,12 @@ from inspect_ai._util.constants import DEFAULT_SERVER_HOST, DEFAULT_VIEW_PORT
 from inspect_ai._util.error import WriteConflictError
 from inspect_ai._util.file import (
     HTTPRedirectError,
+    confine_local_files,
     filesystem,
     refuse_http_redirects,
 )
 from inspect_ai._util.local_server import get_machine_ip
+from inspect_ai._util.nofollow import UnsafePathError
 from inspect_ai.log import EvalLog
 from inspect_ai.log._edit import LogUpdate
 from inspect_ai.log._file import read_eval_log_headers_async
@@ -190,6 +192,11 @@ def view_server_app(
         if _redirect_error(exc) is not None:
             return _redirect_refused_response(exc)
         return Response(status_code=HTTP_404_NOT_FOUND)
+
+    @app.exception_handler(UnsafePathError)
+    async def _unsafe_path(_request: Request, exc: UnsafePathError) -> Response:
+        logger.warning(f"Log request refused: {exc}")
+        return Response(status_code=HTTP_403_FORBIDDEN)
 
     @app.exception_handler(HTTPRedirectError)
     async def _redirect_refused(_request: Request, exc: HTTPRedirectError) -> Response:
@@ -786,6 +793,32 @@ class RefuseHttpRedirectsMiddleware:
             await self.app(scope, receive, send)
 
 
+class ConfineLocalFilesMiddleware:
+    """Make every local file a request reads or deletes stay inside `dir`.
+
+    `OnlyDirAccessPolicy` checks a path before it is used, and the path can
+    change in between. Pure ASGI, so the setting reaches the route handler
+    and its streamed response body.
+
+    With `only`, the one log file of that name in `dir` is served.
+    """
+
+    def __init__(self, app: ASGIApp, dir: str, only: str | None = None) -> None:
+        self.app = app
+        self.dir = dir
+        self.only = only
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # scout keeps files of its own outside the log directory
+        if scope["type"] == "http" and scope["path"].removeprefix(
+            scope.get("root_path", "")
+        ).startswith("/scout/"):
+            await self.app(scope, receive, send)
+            return
+        with confine_local_files(self.dir, self.only):
+            await self.app(scope, receive, send)
+
+
 class _InspectStaticFiles(StaticFiles):
     """StaticFiles with no-cache headers to avoid stale assets."""
 
@@ -913,6 +946,18 @@ def standalone_view_app(
         show_shards=show_shards,
         trust_content=trust_content,
     )
+
+    if network_policy.authorization is None:
+        log_fs = filesystem(log_dir)
+        if log_fs.is_local():
+            confined_dir, only = log_fs.fs._strip_protocol(log_dir), None
+            # The log directory can name a single log file. Resolve it now, not
+            # in the middleware, which is only created at the first request: a
+            # link put at its name after startup is then refused.
+            resolved = os.path.realpath(confined_dir)
+            if os.path.isfile(resolved):
+                confined_dir, only = os.path.split(resolved)
+            api.add_middleware(ConfineLocalFilesMiddleware, dir=confined_dir, only=only)
 
     @api.get("/dist")
     async def api_dist() -> dict[str, str]:

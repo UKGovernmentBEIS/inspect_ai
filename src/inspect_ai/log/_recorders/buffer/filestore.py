@@ -29,7 +29,15 @@ from inspect_ai._util.asyncfiles import (
     s3_bucket_and_key,
 )
 from inspect_ai._util.constants import DEFAULT_LOG_SHARED, EVAL_LOG_FORMAT
-from inspect_ai._util.file import FileSystem, basename, dirname, filesystem, open_file
+from inspect_ai._util.file import (
+    FileSystem,
+    basename,
+    dirname,
+    filesystem,
+    local_files_confined,
+    open_file,
+    open_local_file,
+)
 from inspect_ai._util.json import to_json_safe, to_json_str_safe
 from inspect_ai._util.nofollow import open_dir, same_entry, write_via_temp
 from inspect_ai._util.zipfile import zipfile_compress_kwargs
@@ -578,8 +586,13 @@ class SampleBufferFilestore(SampleBuffer):
     ) -> Samples | Literal["NotModified"] | None:
         # get the etag on the filestore
         try:
-            info = self._fs.info(self._manifest_file())
-            fs_etag = info.etag or f"{info.mtime}{info.size}"
+            if self._fs.is_local() and local_files_confined():
+                with open_local_file(self._manifest_file()) as f:
+                    st = os.fstat(f.fileno())
+                fs_etag = f"{st.st_mtime * 1000}{st.st_size}"
+            else:
+                info = self._fs.info(self._manifest_file())
+                fs_etag = info.etag or f"{info.mtime}{info.size}"
         except FileNotFoundError:
             return None
 

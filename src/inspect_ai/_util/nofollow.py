@@ -19,10 +19,11 @@ import os
 import secrets
 import stat
 import sys
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import TracebackType
-from typing import BinaryIO
+from typing import BinaryIO, cast
 
 _DIR_FD = os.name == "posix"
 """Use directory handles and ``O_NOFOLLOW`` (POSIX); otherwise ``lstat`` checks."""
@@ -85,11 +86,20 @@ def same_entry(parent: int, name: str, fd: int) -> bool:
     return os.path.samestat(current, os.fstat(fd))
 
 
-def write_via_temp(dir_fd: int, name: str, data: bytes, mode: int = 0o666) -> None:
+def write_via_temp(
+    dir_fd: int,
+    name: str,
+    data: bytes,
+    mode: int = 0o666,
+    *,
+    keep_mode: int | None = None,
+    fsync: bool = False,
+) -> None:
     """Replace ``name`` in ``dir_fd`` with ``data`` (POSIX).
 
     Written to an exclusively created temporary file in the same directory,
     then renamed over ``name``. A link at ``name`` is replaced, not followed.
+    ``keep_mode`` sets the exact mode, whatever the umask.
     """
     temp = temp_name()
     fd = os.open(
@@ -98,11 +108,38 @@ def write_via_temp(dir_fd: int, name: str, data: bytes, mode: int = 0o666) -> No
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
+            if keep_mode is not None:
+                os.fchmod(stream.fileno(), keep_mode)
+            if fsync:
+                stream.flush()
+                os.fsync(stream.fileno())
         os.replace(temp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        if fsync:
+            _sync_dir(dir_fd)
     except BaseException:
         with suppress(FileNotFoundError):
             os.unlink(temp, dir_fd=dir_fd)
         raise
+
+
+def _sync_dir(dir_fd: int) -> None:
+    """Flush the entries of the directory open as ``dir_fd`` to disk (POSIX).
+
+    A directory that cannot be read, or a filesystem that cannot sync one, is
+    not an error. A failed sync is.
+    """
+    try:
+        # dir_fd can be open for search only, which cannot be synced
+        readable = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=dir_fd)
+    except PermissionError:
+        return
+    try:
+        os.fsync(readable)
+    except OSError as ex:
+        if ex.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+            raise
+    finally:
+        os.close(readable)
 
 
 def ensure_dir(path: str | Path, *, private: bool = False) -> None:
@@ -192,15 +229,16 @@ class Directory:
     ) -> None:
         self.close()
 
-    def open_file(self, rel: str) -> BinaryIO:
-        """Open the regular file at ``rel`` for reading.
+    def open_file(self, rel: str, *, update: bool = False) -> BinaryIO:
+        """Open the regular file at ``rel`` for reading, or with ``update`` for both.
 
         ``rel`` is ``/``-separated and relative to this directory. A link at
         any component, or anything but a regular file at the end, raises
         :class:`UnsafePathError`. A missing file raises ``FileNotFoundError``.
         """
         *dirs, name = _parts(rel)
-        flags = os.O_RDONLY | _BINARY
+        flags = (os.O_RDWR if update else os.O_RDONLY) | _BINARY
+        mode = "r+b" if update else "rb"
         if self._fd is None:
             self._check()
             path = self.path
@@ -217,7 +255,7 @@ class Directory:
             if not os.path.samestat(os.fstat(fd), st):
                 os.close(fd)
                 raise UnsafePathError(f"{path} was replaced while it was opened.")
-            return os.fdopen(fd, "rb")
+            return cast(BinaryIO, os.fdopen(fd, mode))
         opened: list[int] = []
         try:
             current = self._fd
@@ -246,7 +284,7 @@ class Directory:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             os.close(fd)
             raise _refused(path, "regular file")
-        return os.fdopen(fd, "rb")
+        return cast(BinaryIO, os.fdopen(fd, mode))
 
     def create_file(self, name: str, mode: int = 0o666) -> BinaryIO:
         """Create ``name`` for writing; fail if any entry, a link included, has that name."""
@@ -298,6 +336,81 @@ class Directory:
             os.unlink(self.path / name)
         else:
             os.unlink(name, dir_fd=self._fd)
+
+    def remove_file(self, rel: str) -> None:
+        """Remove the entry at ``rel``, following no link along it.
+
+        ``rel`` is ``/``-separated and relative to this directory. A link at
+        its last component is removed itself, not its target; a link above
+        that raises :class:`UnsafePathError`.
+        """
+        *dirs, name = _parts(rel)
+        with self._descend(dirs) as (path, fd):
+            if fd is None:
+                os.unlink(path / name)
+            else:
+                os.unlink(name, dir_fd=fd)
+
+    def replace_file(self, rel: str, data: bytes, *, fsync: bool = False) -> None:
+        """Replace the regular file at ``rel`` with ``data``, keeping its mode.
+
+        ``rel`` is as for :meth:`remove_file`. The data is written to a
+        temporary file beside it and renamed into place.
+        """
+        *dirs, name = _parts(rel)
+        with self._descend(dirs) as (path, fd):
+            st = (
+                os.lstat(path / name)
+                if fd is None
+                else os.stat(name, dir_fd=fd, follow_symlinks=False)
+            )
+            if is_link(st) or not stat.S_ISREG(st.st_mode):
+                raise _refused(path / name, "regular file")
+            if fd is None:
+                with Directory(path) as parent:
+                    parent.write_file(name, data)
+            else:
+                write_via_temp(
+                    fd,
+                    name,
+                    data,
+                    st.st_mode & 0o777,
+                    keep_mode=stat.S_IMODE(st.st_mode),
+                    fsync=fsync,
+                )
+
+    @contextmanager
+    def _descend(self, dirs: list[str]) -> Iterator[tuple[Path, int | None]]:
+        """The directory reached through ``dirs``, refusing a link at each.
+
+        The handle is ``None`` on Windows, where each name is only checked.
+        """
+        path = self.path
+        if self._fd is None:
+            self._check()
+            for part in dirs:
+                path = path / part
+                st = os.lstat(path)
+                if is_link(st) or not stat.S_ISDIR(st.st_mode):
+                    raise _refused(path, "directory")
+            yield path, None
+            return
+        opened: list[int] = []
+        try:
+            current = self._fd
+            for part in dirs:
+                path = path / part
+                try:
+                    current = open_dir(part, parent=current)
+                except OSError as ex:
+                    if ex.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise _refused(path, "directory") from ex
+                    raise
+                opened.append(current)
+            yield path, current
+        finally:
+            for handle in opened:
+                os.close(handle)
 
     def _check(self) -> None:
         """Without a handle, confirm the path still names the directory opened."""
