@@ -14,5 +14,10 @@ class InfoEvent(BaseEvent):
     source: str | None = Field(default=None)
     """Optional source for info event."""
 
-    data: JsonValue
-    """Data provided with event."""
+    data: JsonValue = None
+    """Data provided with event.
+
+    Defaults to None so events round-trip through log serialization,
+    which writes with exclude_none=True (a None data is omitted from
+    the written JSON and must not fail validation on read).
+    """
