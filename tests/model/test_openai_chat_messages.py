@@ -595,3 +595,12 @@ async def test_assistant_internal_indentation_round_trip() -> None:
         [{"role": "assistant", "content": serialized}]
     )
     assert restored.content == original.content
+
+
+async def test_assistant_null_tool_calls() -> None:
+    """A bridge-returned assistant message replayed with tool_calls=null parses."""
+    [message] = await messages_from_openai(
+        [{"role": "assistant", "content": "one", "tool_calls": None}]
+    )
+    assert isinstance(message, ChatMessageAssistant)
+    assert message.tool_calls is None

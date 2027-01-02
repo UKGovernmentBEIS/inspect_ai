@@ -881,7 +881,7 @@ async def messages_from_openai(
                 content.insert(0, reasoning)
 
             # return message
-            if "tool_calls" in message:
+            if message.get("tool_calls"):
                 tool_calls: list[ToolCall] = []
                 for call in message["tool_calls"]:
                     # TODO: For now, we don't yet support "custom" tool calls
