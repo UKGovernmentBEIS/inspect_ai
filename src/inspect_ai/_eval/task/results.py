@@ -674,6 +674,9 @@ def is_metric_deprecated(metric: Metric) -> TypeGuard[MetricDeprecated]:
         return False
 
 
+_GLOB_CHARS = frozenset("*?[")
+
+
 def resolve_glob_metric_keys(
     metrics: dict[str, list[Metric]], base_score: Score
 ) -> dict[str, list[Metric]]:
@@ -692,9 +695,11 @@ def resolve_glob_metric_keys(
     for metric_key, metric_list in metrics.items():
         # compile the key as a glob into a regex and use that to match keys
         key_glob_re = re.compile(fnmatch.translate(metric_key))
+        matched = False
 
         for score_key in base_score.value.keys():
             if key_glob_re.match(score_key):
+                matched = True
                 # The key matched, so either create a new entry for it and add metrics
                 # or add metrics to the existing key
                 resolved_metrics.setdefault(score_key, [])
@@ -709,6 +714,12 @@ def resolve_glob_metric_keys(
                     if metric_id not in existing_metrics:
                         resolved_metrics[score_key].append(metric)
                         existing_metrics.append(metric_id)
+
+        # Keep a literal key the base score lacks, so scorers_from_metric_dict
+        # reports it as missing instead of silently dropping its metrics
+        # (e.g. a misspelled key). Only globs may match nothing.
+        if not matched and not _GLOB_CHARS.intersection(metric_key):
+            resolved_metrics.setdefault(metric_key, []).extend(metric_list)
     return resolved_metrics
 
 
