@@ -5,6 +5,7 @@ import anyio.to_thread
 from typing_extensions import override
 
 from inspect_ai._util.async_zip import AsyncZipReader
+from inspect_ai._util.asyncfiles import s3_bucket_and_key
 from inspect_ai._util.file import filesystem
 from inspect_ai._util.log_layout import eval_log_name
 
@@ -82,6 +83,8 @@ class FileRecorder(Recorder):
 
         # initialise filesystem
         self.fs = filesystem(log_dir, fs_options if fs_options is not None else {})
+        if self.fs.is_s3():
+            s3_bucket_and_key(log_dir)
         self.fs.mkdir(self.log_dir, exist_ok=True)
 
     def is_local(self) -> bool:
@@ -176,4 +179,7 @@ class FileRecorder(Recorder):
         )
 
     def _log_file_path(self, eval: EvalSpec) -> str:
-        return f"{self.log_dir}{self.fs.sep}{self._log_file_key(eval)}{self.suffix}"
+        path = f"{self.log_dir}{self.fs.sep}{self._log_file_key(eval)}{self.suffix}"
+        if self.fs.is_s3():
+            s3_bucket_and_key(path)
+        return path

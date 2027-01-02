@@ -53,6 +53,7 @@ from inspect_ai._util.asyncfiles import (
     ComposeSource,
     ComposeSourceChangedError,
     is_s3_filename,
+    s3_bucket_and_key,
 )
 from inspect_ai._util.atomic_write import atomic_write
 from inspect_ai._util.compression import DecompressedSizeError
@@ -564,10 +565,12 @@ class EvalRecorder(FileRecorder):
         header_only: bool = False,
     ) -> str | None:
         fs = filesystem(location)
-        if fs.is_s3() and (if_match_etag is not None or header_only):
-            return await cls._write_log_s3(
-                location, log, if_match_etag, header_only=header_only
-            )
+        if fs.is_s3():
+            if if_match_etag is not None or header_only:
+                return await cls._write_log_s3(
+                    location, log, if_match_etag, header_only=header_only
+                )
+            s3_bucket_and_key(location)
 
         # Standard write using the recorder (so we get all of the extra streams)
         return await _write_eval_log_with_recorder(
@@ -796,12 +799,7 @@ async def _write_eval_log_with_recorder(
 
 def _s3_bucket_and_key(location: str) -> tuple[str, str]:
     """Extract S3 bucket and key from an S3 URL."""
-    from urllib.parse import urlparse
-
-    parsed = urlparse(location)
-    bucket = parsed.netloc
-    key = parsed.path.lstrip("/")
-    return bucket, key
+    return s3_bucket_and_key(location)
 
 
 async def _s3_put_object(

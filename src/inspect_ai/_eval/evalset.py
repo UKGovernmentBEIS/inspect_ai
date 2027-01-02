@@ -78,6 +78,7 @@ from inspect_ai._sentinel._config import (
     sentinel_host_endpoints,
 )
 from inspect_ai._util._async import run_coroutine
+from inspect_ai._util.asyncfiles import s3_bucket_and_key
 from inspect_ai._util.azure import call_with_azure_auth_fallback
 from inspect_ai._util.dotenv import init_dotenv
 from inspect_ai._util.error import PrerequisiteError
@@ -1033,6 +1034,8 @@ def eval_set(
 
     # ensure log_dir
     fs = filesystem(log_dir)
+    if fs.is_s3():
+        s3_bucket_and_key(log_dir)
     fs.mkdir(log_dir, exist_ok=True)
 
     # selection (worker) mode: run only the selected tasks through the ordinary

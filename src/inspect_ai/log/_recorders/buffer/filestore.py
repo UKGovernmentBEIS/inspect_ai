@@ -784,7 +784,7 @@ class SampleBufferFilestore(SampleBuffer):
     async def _read_file(self, path: str, fs: AsyncFilesystem | None) -> bytes:
         if is_s3_filename(path):
             s3 = self._fs.fs
-            if s3.split_path(path)[:2] != s3_bucket_and_key(path):
+            if s3.split_path(path)[:2] != s3_bucket_and_key(path, for_comparison=True):
                 return await _s3fs_cat(s3, path)
         if fs is not None:
             return await fs.read_file(path)
@@ -824,6 +824,8 @@ async def cleanup_sample_buffer_filestores(log_dir: str) -> None:
     # for each buffer dir, confirm there is a running .eval file
     # (remove the buffer dir if there is no .eval or the eval is finished)
     for log_buffer in log_buffers:
+        if fs.is_s3() and ("#" in log_buffer.name or "?" in log_buffer.name):
+            continue
         try:
             name = (
                 Path(log_buffer.name).name if local_posix else basename(log_buffer.name)

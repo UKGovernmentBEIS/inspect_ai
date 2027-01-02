@@ -52,7 +52,7 @@ def check_s3_location(location: str, error: type[Exception] = ValueError) -> Non
     """
     if not is_s3_filename(location):
         return
-    bucket, key = s3_bucket_and_key(location)
+    bucket, key = s3_bucket_and_key(location, for_comparison=True)
     if f"s3://{bucket}/{key}" != location:
         raise error(
             f"{location} cannot be used: S3 would read it as s3://{bucket}/{key}. "

@@ -10,7 +10,7 @@ from typing import Any, Iterator, Literal, NamedTuple
 from pydantic import ValidationError
 
 from inspect_ai._util.async_zip import AsyncZipReader
-from inspect_ai._util.asyncfiles import AsyncFilesystem
+from inspect_ai._util.asyncfiles import AsyncFilesystem, s3_bucket_and_key
 from inspect_ai._util.constants import get_deserializing_context
 from inspect_ai._util.error import EvalError
 from inspect_ai._util.zip_common import ZipEntry
@@ -166,9 +166,11 @@ async def write_recovered_eval_log(
         The written EvalLog (header only, samples on disk).
     """
     from inspect_ai._eval.task.results import eval_results
-    from inspect_ai._util.file import dirname
+    from inspect_ai._util.file import dirname, filesystem
     from inspect_ai.scorer._metric import SampleScore
 
+    if filesystem(output).is_s3():
+        s3_bucket_and_key(output)
     output_dir = dirname(output)
     recorder = EvalRecorder(output_dir)
 
