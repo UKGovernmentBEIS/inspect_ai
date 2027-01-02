@@ -2,7 +2,13 @@ import pytest
 from test_helpers.utils import simple_task_state
 
 from inspect_ai.scorer import Target
-from inspect_ai.scorer._classification import exact, f1, max_exact_score, max_f1_score
+from inspect_ai.scorer._classification import (
+    _tokenize,
+    exact,
+    f1,
+    max_exact_score,
+    max_f1_score,
+)
 from inspect_ai.scorer._metric import CORRECT, INCORRECT
 
 
@@ -353,3 +359,89 @@ def test_minus_after_a_word_and_nested_brackets_splits_as_before():
     assert max_exact_score("((-40))", ["-40"]) == 1.0
     assert max_exact_score("((-40))", ["40"]) == 0.0
     assert max_exact_score("x is ([-40])", ["x is -40"]) == 1.0
+
+
+@pytest.mark.parametrize(
+    "answer,target",
+    [
+        ("1e-5", "0.00001"),
+        ("1e-05", "0.00001"),
+        ("1.5e-3", "0.0015"),
+        ("1.5E-3", "0.0015"),
+        ("1.6e-19", "0.00000000000000000016"),
+        ("6.626e-34", "6.626E-34"),
+        ("1e+3", "1000"),
+        ("-1.5e-3", "-0.0015"),
+        ("(1e-5)", "0.00001"),
+        ("1e-5.", "0.00001"),
+    ],
+)
+def test_negative_exponent_matches_its_decimal_form(answer: str, target: str):
+    assert max_exact_score(answer, [target]) == 1.0
+    assert max_f1_score(answer, [target]) == 1.0
+    assert max_exact_score(f"x is {answer}", [f"x is {target}"]) == 1.0
+
+
+@pytest.mark.parametrize(
+    "answer,target",
+    [
+        # the mantissa keeps its decimal point, so these differ by 10x to 1000x
+        ("1.5e-3", "15e-3"),
+        ("1.6e-19", "16e-19"),
+        ("6.626e-34", "6626e-34"),
+        ("1e-5", "1e-4"),
+        ("-1.5e-3", "1.5e-3"),
+    ],
+)
+def test_negative_exponent_does_not_match_a_different_number(answer: str, target: str):
+    assert max_exact_score(answer, [target]) == 0.0
+    assert max_f1_score(answer, [target]) == 0.0
+
+
+def test_hyphen_between_numbers_in_scientific_notation_still_separates_them():
+    assert max_exact_score("1e-3-2e-3", ["0.001-0.002"]) == 1.0
+    assert max_f1_score("1e-3-2e-3", ["0.001-0.002"]) == 1.0
+    # only the second endpoint differs: no exact match, half the tokens agree
+    assert max_exact_score("1e-3-2e-3", ["0.001-0.0002"]) == 0.0
+    assert max_f1_score("1e-3-2e-3", ["0.001-0.0002"]) == 0.5
+    assert max_exact_score("x-1e-3", ["x 0.001"]) == 1.0
+
+
+@pytest.mark.anyio
+async def test_exact_and_f1_accept_a_negative_exponent_for_its_decimal_form():
+    state = simple_task_state(model_output="1.5e-3")
+    assert (await exact()(state, Target(["0.0015"]))).text == CORRECT
+    assert (await f1()(state, Target(["0.0015"]))).text == "1.0"
+    assert (await exact()(state, Target(["15e-3"]))).text == INCORRECT
+    assert (await f1()(state, Target(["15e-3"]))).text == "0.0"
+
+
+@pytest.mark.parametrize(
+    "answer,target",
+    [
+        # a unit or decimal glued to the exponent: not a number, so the hyphen
+        # separates as before and a negative exponent never equals a positive one
+        ("5e-3m", "5e3m"),
+        ("1.5e-3kg", "1.5e3kg"),
+        ("1e-6s", "1e6s"),
+        ("1e-3.5", "1e35"),
+    ],
+)
+def test_exponent_followed_by_a_unit_does_not_become_a_positive_exponent(
+    answer: str, target: str
+):
+    assert max_exact_score(answer, [target]) == 0.0
+    assert max_f1_score(answer, [target]) == 0.0
+    assert max_exact_score("5e-3m", ["5e 3m"]) == 1.0
+
+
+def test_long_digit_run_before_a_hyphen_tokenizes_in_linear_time():
+    # a quadratic mantissa pattern took seconds on a model-sized digit run
+    assert _tokenize("1" * 50_000 + "-5") == ["1" * 50_000, "5"]
+
+
+def test_hyphen_after_an_e_that_is_not_an_exponent_still_splits():
+    assert max_exact_score("5e-mail", ["5e mail"]) == 1.0
+    assert max_exact_score("e-5", ["e 5"]) == 1.0
+    assert max_exact_score("type2e-3", ["type2e 3"]) == 1.0
+    assert max_exact_score("3-5", ["3 5"]) == 1.0
