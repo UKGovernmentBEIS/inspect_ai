@@ -138,7 +138,7 @@ from inspect_ai.util._limit import (
     token_limit_fields,
 )
 
-from .eval import eval, eval_init, eval_resolve_tasks
+from .eval import eval, eval_init, eval_resolve_tasks, evals_cancelled
 from .eval_set_manifest import (
     INSPECT_EVAL_SET_CAPTURE,
     EvalSetCaptureScan,
@@ -1999,11 +1999,6 @@ def all_evals_succeeded(logs: list[EvalLog]) -> bool:
         for log in logs
         if log.eval.dataset.name != HANDLE_DATASET_NAME
     )
-
-
-# filter for determining when we are done
-def evals_cancelled(logs: list[EvalLog]) -> bool:
-    return any([log.status == "cancelled" for log in logs])
 
 
 # return last value if we get to the end

@@ -5859,6 +5859,36 @@ def test_eval_set_run_missing_a_requested_task_is_cancelled(
             )
 
 
+def test_eval_set_cancelled_after_successful_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Interruption after the only task wrote success still ends the run."""
+    from inspect_ai._util.background import background_task_group
+    from inspect_ai.hooks import _hooks
+
+    task_end = _hooks.emit_task_end
+
+    async def interrupt_after_write(*args: Any, **kwargs: Any) -> None:
+        await task_end(*args, **kwargs)
+        tg = background_task_group()
+        assert tg is not None
+        tg.cancel_scope.cancel()
+        await anyio.sleep_forever()
+
+    monkeypatch.setattr(_hooks, "emit_task_end", interrupt_after_write)
+    with pytest.raises(KeyboardInterrupt):
+        eval_set(
+            Task(dataset=[Sample(input="x")], name="completed_task"),
+            log_dir=str(tmp_path),
+            model="mockllm/model",
+            display="none",
+            ctl_server=False,
+        )
+
+    (log_info,) = list_eval_logs(str(tmp_path))
+    assert read_eval_log(log_info.name).status == "success"
+
+
 def _cancel_queued_through_ctl(target: str, ran: list[str], name: str) -> Task:
     """A task that cancels the queued task ``target`` through the control channel."""
     from test_helpers.ctl import ctl_task_directive, ctl_tasks

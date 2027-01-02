@@ -17,6 +17,7 @@ from pydantic import (
 from typing_extensions import Unpack
 
 from inspect_ai import Epochs, eval, eval_retry
+from inspect_ai._eval.eval import evals_cancelled
 from inspect_ai._eval.evalset import eval_set
 from inspect_ai._eval.handoff import (
     LaunchHandoff,
@@ -2450,10 +2451,17 @@ def eval_exec(
     else:
         params["log_header_only"] = True  # cli invocation doesn't need full log
         if json_output:
-            _eval_exec_json(lambda: (True, eval(**params)))
+            _eval_exec_json(lambda: (True, _interrupt_on_cancelled(eval(**params))))
         else:
-            eval(**params)
+            _interrupt_on_cancelled(eval(**params))
         return True
+
+
+def _interrupt_on_cancelled(logs: list[EvalLog]) -> list[EvalLog]:
+    """Exit non-zero on interruption, even if the run returned only partial logs."""
+    if evals_cancelled(logs):
+        raise KeyboardInterrupt
+    return logs
 
 
 def _eval_exec_json(
@@ -3157,6 +3165,6 @@ def eval_retry_command(
             )
 
         if json_output:
-            _eval_exec_json(lambda: (True, run_retry()))
+            _eval_exec_json(lambda: (True, _interrupt_on_cancelled(run_retry())))
         else:
-            run_retry()
+            _interrupt_on_cancelled(run_retry())

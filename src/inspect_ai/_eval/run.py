@@ -812,15 +812,12 @@ async def _run_task(
                     task_cancel.close(
                         ended_in_error=result is not None and result.status == "error"
                     )
-                    # published before the TaskSource is notified, so a run
-                    # cancellation landing there still ends a fed record with
-                    # it (its handle's result()); an ordinary record keeps the
-                    # run's existing return on cancellation
-                    if (
-                        result is not None
-                        and options.record is not None
-                        and options.record.channel is not None
-                    ):
+                    # published before the TaskSource is notified and before
+                    # the attempt's task group is joined, so a run
+                    # cancellation landing in either place still ends the
+                    # record with the log the attempt produced (a fed task's
+                    # handle result, or the cancelled log eval() returns)
+                    if result is not None and options.record is not None:
                         options.record.log = result
                     if abandoned:
                         run_returned = True
@@ -973,7 +970,6 @@ async def dispatch_tasks(
     # attempts counted against max_tasks, and every attempt running
     in_flight = 0
     attempts = 0
-    cancelled = False
     source_done = task_source is None
 
     def record_options(record: TaskRecord) -> TaskRunOptions:
@@ -1107,7 +1103,6 @@ async def dispatch_tasks(
 
                     async def settle(run: TaskRunResult) -> None:
                         """Decide on a retry and publish it, or end the record."""
-                        nonlocal cancelled
                         result = run.log
 
                         # a drain/cancel abandoned this queued retry between the
@@ -1136,7 +1131,7 @@ async def dispatch_tasks(
                         # it ends or retries only this task.
                         retry = False
                         if result is None or result.status == "cancelled":
-                            cancelled = True
+                            queue.run_cancelled = True
                         elif run.cancel_type == "retry":
                             log.info(
                                 f"Task '{options.task.name}' was cancelled with retry "
@@ -1342,13 +1337,11 @@ async def dispatch_tasks(
                             run = await _run_task(options, task_cancel, task_scope)
                         await settle(run)
                     except BaseException:
-                        # a log a fed attempt wrote before the exception (a run
-                        # cancellation after its final write) is its handle's
-                        # result
-                        if (
-                            record.channel is not None
-                            and options.logger.finished_log is not None
-                        ):
+                        # keep a log the attempt wrote before the exception (a
+                        # run cancellation after its final write) so the
+                        # dispatcher returns it (for a fed task, as its
+                        # handle's result)
+                        if options.logger.finished_log is not None:
                             record.log = options.logger.finished_log
                         with anyio.CancelScope(shield=True):
                             if not options.logger.finished:
@@ -1381,8 +1374,9 @@ async def dispatch_tasks(
                         # re-reading the live `ctl config --max-tasks` override
                         # each iteration (a set fires the dispatch wakers, so a
                         # raise reaches a waiting dispatcher immediately)
-                        while not cancelled and in_flight < effective_max_tasks(
-                            parallel
+                        while (
+                            not queue.run_cancelled
+                            and in_flight < effective_max_tasks(parallel)
                         ):
                             record = pick_balanced()
                             if record is None:
@@ -1392,7 +1386,7 @@ async def dispatch_tasks(
                                 break
                             start_attempt(record, counted=True)
 
-                        if cancelled:
+                        if queue.run_cancelled:
                             break
 
                         # a task cancelled while queued starts at once,
@@ -1449,6 +1443,11 @@ async def dispatch_tasks(
                     queue.close()
                     queue.end_unstarted()
                     reporter_scope.cancel()
+        except anyio.get_cancelled_exc_class():
+            # The task screen absorbs run cancellation to return partial logs.
+            # It can arrive between tasks, when every written log is a success.
+            queue.run_cancelled = True
+            raise
         finally:
             queue.screen_open = False
             remove_dispatch_waker(queue.wake.set)

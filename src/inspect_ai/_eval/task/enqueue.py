@@ -175,6 +175,8 @@ class RunQueue:
         """Every task name of the run, for resolving `task:id` sample selectors."""
         self.wake = Wake()
         """Rung by every phase change and addition."""
+        self.run_cancelled = False
+        """The run was interrupted, even if no task wrote a cancelled log."""
         self.screen_open = False
         """Set while the dispatcher is inside the task screen."""
         self.pending: list[TaskRecord] = []

@@ -1268,6 +1268,7 @@ async def _eval_async_inner(
                         **kwargs,
                     )
                 )
+            logs.run_cancelled = queue.run_cancelled
 
             # keep-alive: after the body, park while the control / ACP
             # servers are still up so `inspect ctl` can read state and
@@ -2081,7 +2082,7 @@ async def eval_retry_async(
 
     # eval them in turn
     supplied_model_args = resolve_args(model_args)
-    eval_logs: list[EvalLog] = []
+    eval_logs = EvalLogs()
     for i, eval_log in enumerate(retry_eval_logs):
         # don't start another retry once the caller is cancelled (under trio
         # a Ctrl-C leaves the scope cancelled after the interrupted eval)
@@ -2300,95 +2301,108 @@ async def eval_retry_async(
         )
 
         # run the eval
-        retried_log = (
-            await eval_async(
-                tasks=PreviousTask(
-                    id=task_id,
-                    task=task,
-                    task_args=task_args,
-                    model=None,
-                    model_roles=None,
-                    sandbox=resolve_task_file_sandbox(
-                        eval_log.eval.task_file, eval_log.eval.sandbox
-                    ),
-                    log=eval_log,
-                    log_info=None,
-                ),
-                model=model,
-                model_roles=retry_model_roles,
+        retried_logs = await eval_async(
+            tasks=PreviousTask(
+                id=task_id,
+                task=task,
                 task_args=task_args,
-                sandbox=eval_log.eval.sandbox,
-                sandbox_cleanup=sandbox_cleanup,
-                sandbox_prebuilt=sandbox_prebuilt,
-                solver=solver,
-                scanner=scanner,
-                scan_id=retry_scan_id,
-                tags=tags,
-                metadata=metadata,
-                approval=approval,
-                review=review,
-                sentinel=sentinel,
-                sentinel_proxy=retry_sentinel_proxy,
-                tamper_evident_store=tamper_evident_store,
-                sentinel_endpoints=retry_sentinel_endpoints,
-                notification=notification,
-                log_level=log_level,
-                log_level_transcript=log_level_transcript,
-                log_dir=log_dir,
-                log_format=log_format,
-                limit=limit,
-                sample_id=sample_id,
-                sample_shuffle=sample_shuffle,
-                epochs=epochs,
-                fail_on_error=fail_on_error,
-                continue_on_fail=continue_on_fail,
-                retry_on_error=retry_on_error,
-                score_on_error=score_on_error,
-                debug_errors=debug_errors,
-                message_limit=message_limit,
-                token_limit=token_limit,
-                turn_limit=turn_limit,
-                time_limit=time_limit,
-                working_limit=working_limit,
-                cost_limit=cost_limit,
-                model_cost_config=model_cost_config,
-                max_samples=retry_max_samples,
-                max_dataset_memory=max_dataset_memory,
-                max_tasks=max_tasks,
-                max_subprocesses=max_subprocesses,
-                max_sandboxes=max_sandboxes,
-                log_samples=log_samples,
-                log_realtime=log_realtime,
-                log_images=log_images,
-                log_model_api=log_model_api,
-                log_refusals=log_refusals,
-                log_buffer=log_buffer,
-                log_shared=log_shared,
-                log_convert=log_convert,
-                log_convert_dir=log_convert_dir,
-                score=score,
-                score_display=score_display,
-                checkpoint=checkpoint,
-                acp_server=acp_server,
-                ctl_server=ctl_server,
-                **dict(config),
-            )
-        )[0]
+                model=None,
+                model_roles=None,
+                sandbox=resolve_task_file_sandbox(
+                    eval_log.eval.task_file, eval_log.eval.sandbox
+                ),
+                log=eval_log,
+                log_info=None,
+            ),
+            model=model,
+            model_roles=retry_model_roles,
+            task_args=task_args,
+            sandbox=eval_log.eval.sandbox,
+            sandbox_cleanup=sandbox_cleanup,
+            sandbox_prebuilt=sandbox_prebuilt,
+            solver=solver,
+            scanner=scanner,
+            scan_id=retry_scan_id,
+            tags=tags,
+            metadata=metadata,
+            approval=approval,
+            review=review,
+            sentinel=sentinel,
+            sentinel_proxy=retry_sentinel_proxy,
+            tamper_evident_store=tamper_evident_store,
+            sentinel_endpoints=retry_sentinel_endpoints,
+            notification=notification,
+            log_level=log_level,
+            log_level_transcript=log_level_transcript,
+            log_dir=log_dir,
+            log_format=log_format,
+            limit=limit,
+            sample_id=sample_id,
+            sample_shuffle=sample_shuffle,
+            epochs=epochs,
+            fail_on_error=fail_on_error,
+            continue_on_fail=continue_on_fail,
+            retry_on_error=retry_on_error,
+            score_on_error=score_on_error,
+            debug_errors=debug_errors,
+            message_limit=message_limit,
+            token_limit=token_limit,
+            turn_limit=turn_limit,
+            time_limit=time_limit,
+            working_limit=working_limit,
+            cost_limit=cost_limit,
+            model_cost_config=model_cost_config,
+            max_samples=retry_max_samples,
+            max_dataset_memory=max_dataset_memory,
+            max_tasks=max_tasks,
+            max_subprocesses=max_subprocesses,
+            max_sandboxes=max_sandboxes,
+            log_samples=log_samples,
+            log_realtime=log_realtime,
+            log_images=log_images,
+            log_model_api=log_model_api,
+            log_refusals=log_refusals,
+            log_buffer=log_buffer,
+            log_shared=log_shared,
+            log_convert=log_convert,
+            log_convert_dir=log_convert_dir,
+            score=score,
+            score_display=score_display,
+            checkpoint=checkpoint,
+            acp_server=acp_server,
+            ctl_server=ctl_server,
+            **dict(config),
+        )
+
+        # a run-level cancellation (ctrl+c) can end the retry before it writes
+        # a log: stop retrying rather than indexing an empty result
+        if not retried_logs:
+            eval_logs.run_cancelled = True
+            break
+        retried_log = retried_logs[0]
 
         # add it to our results
         eval_logs.append(retried_log)
+
+        # don't start another retry once this one was cancelled by the run
+        if evals_cancelled(retried_logs):
+            eval_logs.run_cancelled = True
+            break
 
     # Clean up recovered files only for retries that succeeded. On failure,
     # the recovered file serves as a safety net with samples that would
     # otherwise be lost.
     for idx, recovered_file in recovered_files.items():
+        if idx >= len(eval_logs):
+            # the retry loop stopped before this log (run cancelled)
+            continue
         if eval_logs[idx].status == "success":
             try:
                 filesystem(recovered_file).rm(recovered_file)
             except Exception:
                 pass
 
-    return EvalLogs(eval_logs)
+    return eval_logs
 
 
 def eval_init(
@@ -2581,10 +2595,20 @@ def init_eval_display(
     return max_tasks, max_samples
 
 
+def evals_cancelled(logs: list[EvalLog]) -> bool:
+    """Whether the run was interrupted, including before a log was started."""
+    return (isinstance(logs, EvalLogs) and logs.run_cancelled) or any(
+        log.status == "cancelled" for log in logs
+    )
+
+
 # A list of eval logs is returned from eval(). We've already displayed
 # all of the output we need to to though, so we make the return
 # value 'invisible'
 class EvalLogs(list[EvalLog]):
+    run_cancelled: bool = False
+    """Run-level cancellation is independent of individual task outcomes."""
+
     def _ipython_display_(self) -> None:
         pass
 
