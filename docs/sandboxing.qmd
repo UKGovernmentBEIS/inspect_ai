@@ -256,7 +256,9 @@ The default Docker sandbox and several examples use mutable image tags. A tag su
 
 Providing a `compose.yaml` is not strictly required, as Inspect will automatically generate one as needed. The generated Compose configuration sets `network_mode: none`, which prevents network access at container runtime.
 
-Supplying a custom Compose configuration — whether a Compose file or `ComposeConfig` — *replaces* the generated configuration rather than extending it, including its `network_mode: none`. Docker Compose's default is a project-scoped network with outbound Internet access, so include `network_mode: none` in your own configuration unless the evaluation requires networking.
+The generated Compose configuration also limits each container to 1 CPU (`cpus: 1.0`) and 2 GB of memory (`mem_limit: 2g`). These limits apply when you provide no configuration or only a `Dockerfile`. To use different limits, provide your own Compose configuration (see [Container Resources](#container-resources)). Docker's documentation describes [how these limits behave](https://docs.docker.com/engine/containers/resource_constraints/). Rootless Docker may need [extra setup](https://docs.docker.com/engine/security/rootless/tips/#limiting-resources) to apply them.
+
+Supplying a custom Compose configuration — whether a Compose file or `ComposeConfig` — *replaces* the generated configuration rather than extending it, including its `network_mode: none` and resource limits. Docker Compose's default is a project-scoped network with outbound Internet access, so include `network_mode: none` in your own configuration unless the evaluation requires networking.
 
 If the evaluation does need network access, omit `network_mode` — that provides outbound access while keeping the project's network isolated (`network_mode: bridge` would instead join Docker's shared built-in bridge, so prefer omitting it). When services only need to communicate with each other, use an [internal network](https://docs.docker.com/reference/compose-file/networks/#internal), which allows service-to-service traffic without external connectivity.
 
@@ -518,7 +520,7 @@ Creating and executing code within Docker containers can be expensive both in te
 
 ### Container Resources
 
-Use a `compose.yaml` file to limit the resources consumed by each running container. For example:
+The Compose configuration that Inspect generates when you don't provide one limits each container to 1 CPU and 2 GB of memory. Use a `compose.yaml` file to set your own limits on the resources consumed by each running container. For example:
 
 ``` {.yaml filename="compose.yaml"}
 services:
