@@ -939,9 +939,15 @@ def test_grouped_mapping_metric_for_dict_scorer_in_eval() -> None:
     assert {m.name: m.value for m in metrics.values()} == pytest.approx(expected)
 
 
-def test_grouped_rejects_unreduced_metric() -> None:
-    with pytest.raises(ValueError, match='frequency\\(\\).*scores="unreduced"'):
-        grouped(frequency(), "category")
+def test_grouped_unreduced_metric() -> None:
+    """End-to-end coverage with epochs is in test_categorical.py."""
+    scores = [
+        SampleScore(score=Score(value=value), sample_metadata={"category": category})
+        for value, category in [("C", "a"), ("I", "a"), ("C", "b")]
+    ]
+    assert _apply(grouped(frequency(), "category"), scores) == pytest.approx(
+        {"all-C": 2 / 3, "all-I": 1 / 3, "a-C": 0.5, "a-I": 0.5, "b-C": 1.0}
+    )
 
 
 def test_grouped_mapping_metric_rejects_duplicate_names() -> None:

@@ -9,6 +9,7 @@ from .._metric import (
     Value,
     ValueToFloat,
     metric,
+    wrap_metric_scores,
 )
 
 logger = getLogger(__name__)
@@ -45,6 +46,11 @@ def aggregate(
     returns `NaN` rather than calling `agg([])` (which most built-in metrics
     would raise on). This matches the `Score.unscored()` / NaN sentinel used
     elsewhere in the framework.
+
+    The aggregated metric receives the scores `agg` declares with
+    `@metric(scores=...)`: for a `scores="unreduced"` metric (e.g.
+    `frequency()`), every epoch's scores, so a missing key is handled
+    per epoch.
 
     Args:
        key: Field to extract from each sample's dict-valued `Score.value`.
@@ -155,4 +161,4 @@ def aggregate(
 
         return agg_protocol(extracted)
 
-    return aggregate_metric
+    return wrap_metric_scores(aggregate_metric, agg)

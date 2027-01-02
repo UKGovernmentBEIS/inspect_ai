@@ -32,6 +32,9 @@ def metric_scores(metric: Metric) -> MetricScores:
     )
 ```
 
+(See "Wrapper Metrics" below for the fallback used by `grouped()` and
+`aggregate()`.)
+
 ```python
 def metric(..., scores: MetricScores = "auto"):
     metadata = {} if scores == "auto" else {METRIC_SCORES: scores}
@@ -56,6 +59,21 @@ def _frequency(...) -> Metric:
 
 This preserves `--no-epochs-reducer` for existing metrics, because existing
 metrics are `auto`.
+
+## Wrapper Metrics
+
+`grouped()` and `aggregate()` pass the scores they receive to another metric,
+so they have no mode of their own. An instance reports the mode of the metric
+it wraps (`wrap_metric_scores()`), and `metric_scores()` returns that when
+the instance's registry metadata declares no mode. A declared `"reduced"` or
+`"unreduced"` takes precedence, so a `@metric(scores="unreduced")` factory
+that returns `grouped(...)` keeps its declaration. `"auto"` is not recorded,
+so it is the same as omitting the mode. The mode is derived when the wrapper is
+constructed, so it is rebuilt with the metric on recompute and is not recorded
+in the log. Nested wrappers resolve from the inside out.
+
+The mode stays per instance: `grouped(frequency(), ...)` runs once over the raw
+epoch scores, and `grouped(accuracy(), ...)` runs once per reducer.
 
 ## Result Computation Shape
 

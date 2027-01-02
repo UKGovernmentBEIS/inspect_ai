@@ -632,10 +632,42 @@ configured ``ScoreReducer``. ``"unreduced"``: one score per sample per epoch
 METRIC_SCORES = "scores"
 
 
+WRAPPED_METRIC_SCORES = "__metric_scores_wrapped__"
+
+
 def metric_scores(metric: Metric) -> MetricScores:
-    """Read the declared ``scores`` mode for a metric instance."""
-    mode = registry_info(metric).metadata.get(METRIC_SCORES, "auto")
+    """Read the ``scores`` mode for a metric instance.
+
+    This is the mode its `@metric` decorator declares. Where that is omitted
+    or ``"auto"``, a metric that wraps another (see `wrap_metric_scores()`) has the mode of
+    the metric it wraps.
+    """
+    mode = registry_info(metric).metadata.get(METRIC_SCORES)
+    if mode is None:
+        mode = getattr(metric, WRAPPED_METRIC_SCORES, "auto")
     return cast(MetricScores, mode)
+
+
+def wrap_metric_scores(metric: Metric, wrapped: Metric) -> Metric:
+    """Give `metric` the ``scores`` mode of the metric it wraps.
+
+    A metric that passes the scores it receives on to another metric (e.g.
+    `grouped()`) has no mode of its own: the wrapped metric decides whether
+    it needs reduced scores. A wrapped metric that was not created by
+    `@metric` reads as ``"auto"``. ``"reduced"`` or ``"unreduced"`` declared by
+    the `@metric` decorator that tags `metric` takes precedence; ``"auto"`` is
+    not recorded, so it does not.
+
+    Args:
+      metric: Metric that calls `wrapped` on the scores it receives.
+      wrapped: Metric whose mode `metric` reports.
+
+    Returns:
+      `metric`.
+    """
+    if is_registry_object(wrapped):
+        setattr(metric, WRAPPED_METRIC_SCORES, metric_scores(wrapped))
+    return metric
 
 
 @overload

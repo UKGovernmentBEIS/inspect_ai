@@ -7,16 +7,25 @@ import pytest
 
 from inspect_ai import Epochs, Task, eval
 from inspect_ai.dataset import Sample
-from inspect_ai.log import read_eval_log, recompute_metrics, write_eval_log
+from inspect_ai.log import (
+    EvalLog,
+    edit_score,
+    read_eval_log,
+    recompute_metrics,
+    write_eval_log,
+)
 from inspect_ai.scorer import (
     Metric,
     Score,
+    ScoreEdit,
     Scorer,
     Target,
     Value,
     accuracy,
+    aggregate,
     categorical,
     frequency,
+    grouped,
     scorer,
 )
 from inspect_ai.scorer._metric import (
@@ -556,3 +565,270 @@ def test_score_repeated_append_same_scorer_recompute_round_trip() -> None:
     assert [s.name for s in reloaded.results.scores] == ["match", "match1", "match2"]
     assert all(s.scored_samples == 8 for s in reloaded.results.scores)
     assert _metrics_snapshot(reloaded) == before
+
+
+# ---------------------------------------------------------------------------
+# grouped() and aggregate() around a metric that declares scores=...
+# ---------------------------------------------------------------------------
+
+_CI = ["C", "I"]
+
+
+def _group_value(state: TaskState) -> str:
+    """Category a is C in epochs 1-2 and b in epoch 1, so every reducer differs."""
+    correct = state.epoch <= (2 if state.metadata["cat"] == "a" else 1)
+    return "C" if correct else "I"
+
+
+@scorer(metrics=[accuracy(), grouped(frequency(categories=_CI), "cat")])
+def _grouped_frequency_scorer() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value=_group_value(state))
+
+    return score
+
+
+@scorer(
+    metrics=[
+        aggregate("k", accuracy()),
+        aggregate("k", frequency(categories=_CI)),
+        grouped(aggregate("k", frequency(categories=_CI)), "cat", all=False),
+    ]
+)
+def _aggregate_frequency_scorer() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value={"k": _group_value(state)})
+
+    return score
+
+
+def _group_task(scorer: Scorer, epochs: int | Epochs) -> Task:
+    return Task(
+        dataset=[
+            Sample(input="q", id=id, metadata={"cat": cat})
+            for id, cat in enumerate("aab")
+        ],
+        scorer=scorer,
+        epochs=epochs,
+    )
+
+
+def _result_rows(log: EvalLog) -> list[tuple[str, str | None, dict[str, float]]]:
+    assert log.results is not None
+    return [
+        (s.name, s.reducer, {k: v.value for k, v in s.metrics.items()})
+        for s in log.results.scores
+    ]
+
+
+def test_wrapper_metric_reports_wrapped_scores_mode() -> None:
+    @metric(scores="reduced")
+    def reduced_count() -> Metric:
+        def compute(scores: list[SampleScore]) -> float:
+            return float(len(scores))
+
+        return compute
+
+    def undecorated(scores: list[SampleScore]) -> float:
+        return float(len(scores))
+
+    assert metric_scores(grouped(frequency(), "cat")) == "unreduced"
+    assert metric_scores(aggregate("k", frequency())) == "unreduced"
+    assert metric_scores(grouped(aggregate("k", frequency()), "cat")) == "unreduced"
+    assert metric_scores(aggregate("k", grouped(frequency(), "cat"))) == "unreduced"
+    assert metric_scores(grouped(reduced_count(), "cat")) == "reduced"
+    assert metric_scores(aggregate("k", reduced_count())) == "reduced"
+    assert metric_scores(grouped(accuracy(), "cat")) == "auto"
+    assert metric_scores(aggregate("k", accuracy())) == "auto"
+    assert metric_scores(grouped(undecorated, "cat")) == "auto"
+
+
+def test_declared_scores_mode_takes_precedence_over_wrapped() -> None:
+    @metric(scores="unreduced")
+    def unreduced_by_cat() -> Metric:
+        return grouped(accuracy(), "cat")
+
+    @metric
+    def frequency_by_cat() -> Metric:
+        return grouped(frequency(), "cat")
+
+    @metric(scores="reduced")
+    def reduced_frequency_by_cat() -> Metric:
+        return grouped(frequency(), "cat")
+
+    # "auto" is not recorded, so it is the same as declaring no mode
+    @metric(scores="auto")
+    def auto_frequency_by_cat() -> Metric:
+        return grouped(frequency(), "cat")
+
+    assert metric_scores(unreduced_by_cat()) == "unreduced"
+    assert metric_scores(reduced_frequency_by_cat()) == "reduced"
+    assert metric_scores(auto_frequency_by_cat()) == "unreduced"
+    assert metric_scores(frequency_by_cat()) == "unreduced"
+
+
+@pytest.mark.parametrize(
+    "epochs,reducers",
+    [
+        pytest.param(3, ["mean"], id="default-reducer"),
+        pytest.param(Epochs(3, "mode"), ["mode"], id="mode"),
+        pytest.param(Epochs(3, ["mean", "max"]), ["mean", "max"], id="two-reducers"),
+        pytest.param(Epochs(3, []), [], id="no-reducer"),
+    ],
+)
+def test_grouped_unreduced_metric_receives_epoch_scores(
+    epochs: int | Epochs, reducers: list[str]
+) -> None:
+    with tempfile.TemporaryDirectory() as log_dir:
+        log = eval(
+            _group_task(_grouped_frequency_scorer(), epochs),
+            model="mockllm/model",
+            log_dir=log_dir,
+            display="none",
+        )[0]
+        assert log.status == "success"
+        assert log.results is not None
+
+        # one row for each reducer, then one for the grouped metric
+        assert [s.reducer for s in log.results.scores] == [*reducers, None]
+        score = _score_by_reducer(log, "_grouped_frequency_scorer", None)
+        assert score.scored_samples == 9
+        grouped_values = {
+            name: m.value for name, m in score.metrics.items() if name != "accuracy"
+        }
+        assert grouped_values == pytest.approx(
+            {
+                "all-C": 5 / 9,
+                "all-I": 4 / 9,
+                "a-C": 4 / 6,
+                "a-I": 2 / 6,
+                "b-C": 1 / 3,
+                "b-I": 2 / 3,
+            }
+        )
+        assert ("accuracy" in score.metrics) == (not reducers)
+
+        saved = read_eval_log(log.location)
+        recompute_metrics(saved)
+        assert _result_rows(saved) == _result_rows(log)
+
+        # sample 0 (category a) scored I in epoch 3
+        edit_score(saved, 0, "_grouped_frequency_scorer", ScoreEdit(value="C"), epoch=3)
+        edited = _score_by_reducer(saved, "_grouped_frequency_scorer", None)
+        assert edited.metrics["all-C"].value == pytest.approx(6 / 9)
+        assert edited.metrics["a-C"].value == pytest.approx(5 / 6)
+        assert edited.metrics["b-C"].value == pytest.approx(1 / 3)
+
+
+def test_grouped_unreduced_metric_single_epoch() -> None:
+    with tempfile.TemporaryDirectory() as log_dir:
+        log = eval(
+            _group_task(_grouped_frequency_scorer(), 1),
+            model="mockllm/model",
+            log_dir=log_dir,
+            display="none",
+        )[0]
+        assert log.status == "success"
+
+        # the reduced row comes first, labeled, and supplies the headline
+        assert log.results is not None
+        assert [s.reducer for s in log.results.scores] == ["mean", None]
+        assert log.results.headline is not None
+        assert log.results.headline.metric == "accuracy"
+
+        score = _score_by_reducer(log, "_grouped_frequency_scorer", None)
+        assert score.scored_samples == 3
+        assert {name: m.value for name, m in score.metrics.items()} == pytest.approx(
+            {"all-C": 1, "all-I": 0, "a-C": 1, "a-I": 0, "b-C": 1, "b-I": 0}
+        )
+
+        saved = read_eval_log(log.location)
+        recompute_metrics(saved)
+        assert _result_rows(saved) == _result_rows(log)
+
+        edit_score(saved, 0, "_grouped_frequency_scorer", ScoreEdit(value="I"))
+        edited = _score_by_reducer(saved, "_grouped_frequency_scorer", None)
+        assert edited.metrics["all-C"].value == pytest.approx(2 / 3)
+        assert edited.metrics["a-C"].value == pytest.approx(1 / 2)
+
+
+def test_aggregate_unreduced_metric_receives_epoch_scores() -> None:
+    with tempfile.TemporaryDirectory() as log_dir:
+        log = eval(
+            _group_task(_aggregate_frequency_scorer(), Epochs(3, "mode")),
+            model="mockllm/model",
+            log_dir=log_dir,
+            display="none",
+        )[0]
+        assert log.status == "success"
+
+        # aggregate("k", accuracy()) still receives the mode of each sample
+        reduced = _score_by_reducer(log, "_aggregate_frequency_scorer", "mode")
+        assert {name: m.value for name, m in reduced.metrics.items()} == pytest.approx(
+            {"aggregate": 2 / 3}
+        )
+        assert reduced.scored_samples == 3
+
+        unreduced = _score_by_reducer(log, "_aggregate_frequency_scorer", None)
+        assert unreduced.scored_samples == 9
+        assert {
+            name: m.value for name, m in unreduced.metrics.items()
+        } == pytest.approx(
+            {
+                "C": 5 / 9,
+                "I": 4 / 9,
+                "a-C": 4 / 6,
+                "a-I": 2 / 6,
+                "b-C": 1 / 3,
+                "b-I": 2 / 3,
+            }
+        )
+
+        saved = read_eval_log(log.location)
+        recompute_metrics(saved)
+        assert _result_rows(saved) == _result_rows(log)
+
+        edit_score(
+            saved,
+            0,
+            "_aggregate_frequency_scorer",
+            ScoreEdit(value={"k": "C"}),
+            epoch=3,
+        )
+        edited = _score_by_reducer(saved, "_aggregate_frequency_scorer", None)
+        assert edited.metrics["C"].value == pytest.approx(6 / 9)
+        assert edited.metrics["a-C"].value == pytest.approx(5 / 6)
+
+
+@pytest.mark.parametrize("wrapper", ["grouped", "aggregate"])
+def test_no_reducer_rejects_wrapped_reduced_metric_for_repeated_samples(
+    wrapper: str,
+) -> None:
+    from inspect_ai._eval.task.results import (
+        ScorerInfo,
+        compute_eval_scores_for_views,
+    )
+
+    @metric(scores="reduced")
+    def reduced_count() -> Metric:
+        def compute(scores: list[SampleScore]) -> float:
+            return float(len(scores))
+
+        return compute
+
+    wrapped = (
+        grouped(reduced_count(), "cat")
+        if wrapper == "grouped"
+        else aggregate("k", reduced_count())
+    )
+    with pytest.raises(ValueError, match="epoch reduction is disabled"):
+        compute_eval_scores_for_views(
+            [
+                SampleScore(sample_id=1, score=Score(value={"k": 1})),
+                SampleScore(sample_id=1, score=Score(value={"k": 0})),
+            ],
+            [wrapped],
+            "x",
+            ScorerInfo(name="x", metrics=[wrapped]),
+            [],
+        )
