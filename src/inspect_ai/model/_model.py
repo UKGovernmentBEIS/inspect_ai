@@ -3241,12 +3241,13 @@ class ModelRefusalError(Exception):
         """Model that refused."""
         self.role = role
         """Model role, if the model was resolved via a role."""
-        super().__init__(_model_refusal_message(output, model, role))
+        super().__init__(model_refusal_message(output, model, role))
 
 
-def _model_refusal_message(
+def model_refusal_message(
     output: ModelOutput, model: str, role: str | None, max_completion: int = 200
 ) -> str:
+    """Describe a refusal: who refused, the category if known, and the refusal text."""
     details = [model]
     if role:
         details.append(f"role {role}")
@@ -3256,7 +3257,8 @@ def _model_refusal_message(
     completion = output.completion.strip()
     if len(completion) > max_completion:
         completion = completion[:max_completion].rstrip() + "..."
-    return f"Model refusal ({', '.join(details)}): {completion}"
+    refusal = f"Model refusal ({', '.join(details)})"
+    return f"{refusal}: {completion}" if completion else refusal
 
 
 async def _refused_or_complete(

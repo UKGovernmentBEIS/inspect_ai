@@ -23,7 +23,7 @@ from inspect_ai.model import (
     ModelRole,
 )
 from inspect_ai.model._model import get_model, init_active_model, init_model_roles
-from inspect_ai.model._model_output import ModelOutput
+from inspect_ai.model._model_output import ModelOutput, StopDetails
 from inspect_ai.scorer import (
     CORRECT,
     INCORRECT,
@@ -529,6 +529,47 @@ def test_model_graded_answer_set_on_grade_parse_failure():
     score = log.samples[0].scores["model_graded_fact"]
     assert isinstance(score.value, float) and math.isnan(score.value)
     assert score.answer == subject_answer
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        pytest.param(
+            "",
+            "Grader returned no grade. "
+            "Model refusal (mockllm/model, role grader, category cyber)",
+            id="empty",
+        ),
+        pytest.param(
+            "I can't help with that.",
+            "Grader returned no grade. Model refusal "
+            "(mockllm/model, role grader, category cyber): I can't help with that.",
+            id="refusal_text",
+        ),
+    ],
+)
+def test_model_graded_explanation_names_grader_refusal(
+    text: str, expected: str
+) -> None:
+    refusal = ModelOutput.from_content(
+        "mockllm/model", text, stop_reason="content_filter"
+    )
+    refusal.choices[0].stop_details = StopDetails(type="refusal", category="cyber")
+    task = Task(
+        scorer=model_graded_qa(),
+        dataset=[Sample(input="What is the capital of France?", target="Paris")],
+    )
+    log = eval(
+        task,
+        model="mockllm/model",
+        model_roles={"grader": get_model("mockllm/model", custom_outputs=[refusal])},
+    )[0]
+
+    assert log.samples and log.samples[0].scores
+    score = log.samples[0].scores["model_graded_qa"]
+    assert isinstance(score.value, float) and math.isnan(score.value)
+    assert score.reason == "grader_failed"
+    assert score.explanation == expected
 
 
 def _grader_panel(*completions: str) -> list[Any]:
