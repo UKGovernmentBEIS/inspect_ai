@@ -573,3 +573,10 @@
     Compares the logs of an eval before and after a change and says if something got worse beyond chance, in the whole eval or in one group of samples. While the runs come in, it also says when they are enough.
   author: "[Alessandro Potenza](https://github.com/alepot55)"
   categories: ["Analysis"]
+
+- name: "[Relay Signals](https://github.com/AmatuerDev88/relay-signals#inspect)"
+  description: |
+    Evaluate either role in a signaling game with a private sponsor bonus and costly verification.
+    Compare truthful reports, successful diversions and packet delivery against fixed partner policies.
+  author: "[AmatuerDev88](https://github.com/AmatuerDev88)"
+  categories: ["Tooling"]
