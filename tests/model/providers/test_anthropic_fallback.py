@@ -542,29 +542,54 @@ def test_refusal_hint_emitted(hint_warnings: list[str]) -> None:
 
 
 @pytest.mark.parametrize(
-    "model_name,target",
+    "model_name,category,target",
     [
-        ("claude-fable-5", "claude-opus-4-8"),
-        ("claude-opus-5", "claude-opus-4-8"),
-        ("claude-opus-5-5", "claude-opus-4-8"),
-        ("claude-opus-5-6", "claude-opus-4-8"),
-        # Sonnet 5.5 and 5.6 reject `claude-opus-4-8` as a target
-        ("claude-sonnet-5-5", "claude-sonnet-5"),
-        ("claude-sonnet-5-6", "claude-sonnet-5"),
-        # no target is known for Mythos or a release this provider doesn't list
-        ("claude-mythos-5", None),
-        ("claude-mythos-5-1", None),
-        ("claude-mythos-5-2", None),
-        ("claude-saga-5", None),
-        ("claude-saga-6", None),
+        ("claude-fable-5", "cyber", "claude-opus-4-8"),
+        ("claude-fable-5", "bio", "claude-opus-5"),
+        ("claude-fable-5-1", "frontier_llm", "claude-opus-5"),
+        ("claude-fable-5-2", "cyber", "claude-opus-4-8"),
+        ("claude-fable-5-2", "cryptanalysis", "claude-fable-5-1"),
+        ("claude-opus-5", "cyber", "claude-opus-4-8"),
+        ("claude-opus-5-5", "cyber", "claude-opus-4-8"),
+        ("claude-opus-5-5", "bio", "claude-opus-5"),
+        ("claude-opus-5-5", "cryptanalysis", "claude-opus-5"),
+        ("claude-opus-5-5", "frontier_llm", "claude-opus-5"),
+        ("claude-opus-5-6", "cyber", "claude-opus-4-8"),
+        ("claude-opus-5-6", "bio", "claude-opus-5"),
+        ("claude-opus-5-6", "cryptanalysis", "claude-opus-5-5"),
+        ("claude-opus-5-6", "frontier_llm", "claude-opus-5-5"),
+        ("claude-sonnet-5-5", "cyber", "claude-sonnet-5"),
+        ("claude-sonnet-5-5", "frontier_llm", "claude-sonnet-5"),
+        ("claude-sonnet-5-6", "cyber", "claude-sonnet-5"),
+        ("claude-sonnet-5-6", "bio", "claude-sonnet-5-5"),
+        ("claude-sonnet-5-6", "cryptanalysis", "claude-sonnet-5-5"),
+        ("claude-sonnet-5-6", "frontier_llm", "claude-sonnet-5"),
+        # no model is recommended for the category, or it isn't known
+        ("claude-opus-5", "bio", None),
+        ("claude-sonnet-5-5", "bio", None),
+        ("claude-opus-5-6", "a_new_category", None),
+        ("claude-opus-5-6", None, None),
+        # no recommendation is known for Mythos or a release this provider doesn't list
+        ("claude-mythos-5", "cyber", None),
+        ("claude-mythos-5-1", "cyber", None),
+        ("claude-mythos-5-2", "cyber", None),
+        ("claude-saga-5", "cyber", None),
+        ("claude-saga-6", "cyber", None),
     ],
 )
-def test_refusal_hint_names_a_target_the_model_permits(
-    model_name: str, target: str | None, hint_warnings: list[str]
+def test_refusal_hint_names_the_model_recommended_for_the_category(
+    model_name: str,
+    category: str | None,
+    target: str | None,
+    hint_warnings: list[str],
 ) -> None:
     api = AnthropicAPI(model_name=model_name, api_key="test-key")
     _warn_refusal_without_fallback(
-        api, GenerateConfig(), _refusal_output(_refusal_details(), model=model_name)
+        api,
+        GenerateConfig(),
+        _refusal_output(
+            StopDetails(type="refusal", category=category), model=model_name
+        ),
     )
     assert len(hint_warnings) == 1
     if target is None:

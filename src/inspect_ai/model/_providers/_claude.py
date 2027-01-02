@@ -6,7 +6,8 @@ stated once. Everything here is a pure function of the model name and the
 """
 
 import re
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from typing import Literal, NamedTuple, TypeAlias, assert_never
 
 from .._generate_config import GenerateConfig
@@ -210,8 +211,12 @@ class ComputerUse:
 class Fallback:
     """The release accepts the `fallbacks` param."""
 
-    target: str | None = None
-    """A model the release permits as a fallback target, if one is known."""
+    recommended: Mapping[str, str] = field(default_factory=dict)
+    """The model Anthropic recommends for each refusal category.
+
+    A category that is missing has no recommended model. Empty if the
+    release's recommendations aren't known.
+    """
 
 
 @dataclass(frozen=True)
@@ -396,15 +401,21 @@ _CLAUDE_4_UNLISTED = replace(
 # reject `disabled` with a 400. A Claude 5 name with no row of its own is
 # assumed to do the same.
 # Claude 5 added server-side fallback; Sonnet 5 and Haiku 5.5 don't offer it.
-# Each release permits its own targets: Opus 4.8 for Fable and Opus 5 to 5.6,
-# and Sonnet 5 for Sonnet 5.5 and 5.6, which reject Opus 4.8. No target is
-# assumed for Mythos, which is unverified, or for a Claude 5 line this table
-# doesn't list.
+# The recommended fallbacks are the ones Claude Code uses, from
+# https://code.claude.com/docs/en/model-config#automatic-model-fallback. None
+# are assumed for Mythos, which that table leaves out, or for a Claude 5 line
+# this table doesn't list.
 # The toolset is GA for Fable and Mythos, so they use it where it is offered.
 _CLAUDE_5 = replace(
     _CLAUDE_4_8,
     thinking=AdaptiveOnly(off=None),
-    fallback=Fallback("claude-opus-4-8"),
+    fallback=Fallback(
+        {
+            "cyber": "claude-opus-4-8",
+            "bio": "claude-opus-5",
+            "frontier_llm": "claude-opus-5",
+        }
+    ),
     computer=_TOOLSET_DEFAULT,
 )
 _SONNET_5 = replace(
@@ -418,6 +429,7 @@ _SONNET_5 = replace(
 _OPUS_5 = replace(
     _CLAUDE_5,
     thinking=AdaptiveOnly(Off("disabled", "high")),
+    fallback=Fallback({"cyber": "claude-opus-4-8"}),
     computer=_TOOLSET_ACCEPTED,
 )
 # the 5.5 releases reject `computer_20251124` on the Claude API and Vertex,
@@ -425,6 +437,14 @@ _OPUS_5 = replace(
 # choice; Haiku 5.5 takes one.
 _OPUS_5_5 = replace(
     _CLAUDE_5,
+    fallback=Fallback(
+        {
+            "cyber": "claude-opus-4-8",
+            "bio": "claude-opus-5",
+            "cryptanalysis": "claude-opus-5",
+            "frontier_llm": "claude-opus-5",
+        }
+    ),
     computer=_TOOLSET_ONLY,
     binding=ThinkingBinding(on_bedrock=True),
     forced_tool_choice=False,
@@ -434,7 +454,7 @@ _OPUS_5_5 = replace(
 _SONNET_5_5 = replace(
     _CLAUDE_5,
     thinking=AdaptiveOnly(Off("between_tools", "high")),
-    fallback=Fallback("claude-sonnet-5"),
+    fallback=Fallback({"cyber": "claude-sonnet-5", "frontier_llm": "claude-sonnet-5"}),
     computer=_TOOLSET_ONLY,
     binding=ThinkingBinding(on_bedrock=True),
     forced_tool_choice=False,
@@ -443,9 +463,30 @@ _SONNET_5_5 = replace(
 # and Foundry offer them the toolset. Sonnet 5.6 also rejects `between_tools`:
 # thinking can't be turned off.
 _TOOLSET_5_6 = replace(_TOOLSET_ONLY, toolset_on_foundry=True, toolset_on_bedrock=True)
-_OPUS_5_6 = replace(_OPUS_5_5, computer=_TOOLSET_5_6)
+_OPUS_5_6 = replace(
+    _OPUS_5_5,
+    fallback=Fallback(
+        {
+            "cyber": "claude-opus-4-8",
+            "bio": "claude-opus-5",
+            "cryptanalysis": "claude-opus-5-5",
+            "frontier_llm": "claude-opus-5-5",
+        }
+    ),
+    computer=_TOOLSET_5_6,
+)
 _SONNET_5_6 = replace(
-    _SONNET_5_5, thinking=AdaptiveOnly(off=None), computer=_TOOLSET_5_6
+    _SONNET_5_5,
+    thinking=AdaptiveOnly(off=None),
+    fallback=Fallback(
+        {
+            "cyber": "claude-sonnet-5",
+            "bio": "claude-sonnet-5-5",
+            "cryptanalysis": "claude-sonnet-5-5",
+            "frontier_llm": "claude-sonnet-5",
+        }
+    ),
+    computer=_TOOLSET_5_6,
 )
 _HAIKU_5_5 = replace(
     _OPUS_5,
@@ -462,9 +503,18 @@ _FABLE_5_1 = replace(
 # offers it the toolset. Mythos 5.2 is documented alike but keeps the Mythos
 # 5.1 handling until that is verified live.
 _FABLE_5_2 = replace(
-    _FABLE_5_1, computer=replace(_TOOLSET_ONLY, toolset_on_foundry=True)
+    _FABLE_5_1,
+    fallback=Fallback(
+        {
+            "cyber": "claude-opus-4-8",
+            "bio": "claude-opus-5",
+            "cryptanalysis": "claude-fable-5-1",
+            "frontier_llm": "claude-opus-5",
+        }
+    ),
+    computer=replace(_TOOLSET_ONLY, toolset_on_foundry=True),
 )
-# Mythos and a Claude 5 line this table doesn't list get no fallback target
+# Mythos and a Claude 5 line this table doesn't list get no recommended fallback
 _CLAUDE_5_NO_TARGET = replace(_CLAUDE_5, fallback=Fallback())
 _MYTHOS_5_1 = replace(_FABLE_5_1, fallback=Fallback())
 # a Claude 5 line this table doesn't list is assumed to bind thinking blocks,
