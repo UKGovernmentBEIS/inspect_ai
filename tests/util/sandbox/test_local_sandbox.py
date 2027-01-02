@@ -70,6 +70,30 @@ async def test_local_exec_requires_current_user(
         sandbox.directory.cleanup()
 
 
+async def test_local_exec_missing_executable_returns_failed_result() -> None:
+    sandbox = LocalSandboxEnvironment()
+    try:
+        result = await sandbox.exec(["inspect-no-such-executable", "arg"])
+        assert not result.success
+        assert result.returncode == 127
+        assert result.stdout == ""
+        assert "inspect-no-such-executable" in result.stderr
+
+        # a missing or non-directory cwd and a non-executable file still raise
+        with pytest.raises(FileNotFoundError):
+            await sandbox.exec(["true"], cwd="no-such-dir")
+        with pytest.raises(FileNotFoundError):
+            await sandbox.exec(["true"], cwd="/inspect-no-such-dir")
+        await sandbox.write_file("not-a-dir", "x")
+        with pytest.raises(NotADirectoryError):
+            await sandbox.exec(["true"], cwd="not-a-dir")
+        await sandbox.write_file("not-executable", "#!/bin/sh\n")
+        with pytest.raises(PermissionError):
+            await sandbox.exec(["./not-executable"])
+    finally:
+        sandbox.directory.cleanup()
+
+
 async def test_local_sandbox_scopes_server_dir_per_instance() -> None:
     sandbox_a = LocalSandboxEnvironment()
     sandbox_b = LocalSandboxEnvironment()
