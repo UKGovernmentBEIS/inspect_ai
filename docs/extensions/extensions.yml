@@ -573,3 +573,9 @@
     Compares the logs of an eval before and after a change and says if something got worse beyond chance, in the whole eval or in one group of samples. While the runs come in, it also says when they are enough.
   author: "[Alessandro Potenza](https://github.com/alepot55)"
   categories: ["Analysis"]
+
+- name: "[Deep Evaluator](https://github.com/saraghorayeb29/deep-evaluator)"
+  description: |
+    Trace-level pairwise evaluation and code-change attribution for coding agent harnesses. Adapts Inspect `.eval` and `.json` logs (stripping scores, targets, and headers for blinding) and uses a two-stage agentic judge on the Claude Agent SDK or Codex CLI to compare two releases and isolate the Git diff behind a behavioural regression.
+  author: "[Sara Ghorayeb](https://github.com/saraghorayeb29)"
+  categories: ["Analysis"]
