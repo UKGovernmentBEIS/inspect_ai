@@ -898,6 +898,22 @@ async def model_proxy_server(
             },
         }
 
+    def _anthropic_thread_unsupported() -> dict[str, Any]:
+        """Anthropic's documented error, for a request that continues a message thread.
+
+        Mirrors `_reject_thread` in `inspect_ai.agent._bridge.anthropic_api_impl`;
+        keep the two in sync. The proxy answers itself because a streamed reply
+        has sent its 200 before the host is asked, and the SDK resends the full
+        conversation only for an error response that carries this error code.
+        """
+        body = _anthropic_error_body(
+            400,
+            "message threads are not supported by the agent bridge; send the full "
+            "conversation in 'messages' without 'thread'",
+        )
+        body["error"]["details"] = {"error_code": "thread_unsupported_request"}
+        return {"status": 400, "body": body}
+
     def _google_missing_model() -> dict[str, Any]:
         return {
             "status": 400,
@@ -1891,6 +1907,8 @@ async def model_proxy_server(
                 return _anthropic_missing_param("model")
             if json_body.get("messages") is None:
                 return _anthropic_missing_param("messages")
+            if json_body.get("thread") not in (None, {"type": "create"}):
+                return _anthropic_thread_unsupported()
             stream = json_body.get("stream", False)
 
             if stream:

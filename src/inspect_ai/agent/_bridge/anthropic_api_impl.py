@@ -6,6 +6,8 @@ from logging import getLogger
 from os import PathLike
 from typing import IO, Any, Literal, cast
 
+import httpx2
+from anthropic import BadRequestError
 from anthropic.types import (
     BrowserStateBlockParam,
     ContentBlock,
@@ -126,6 +128,8 @@ async def inspect_anthropic_api_request_impl(
     *,
     beta: bool = False,
 ) -> Message | BetaMessage:
+    _reject_thread(json_data)
+
     # resolve model
     bridge_model_name = str(json_data["model"])
     routing = resolve_bridge_model(
@@ -256,6 +260,44 @@ async def inspect_anthropic_api_request_impl(
     await bridge._track_state(messages, output, [transported])
 
     return message
+
+
+def _reject_thread(json_data: dict[str, Any]) -> None:
+    """Refuse a request that continues a message thread.
+
+    The bridge has no threads to continue, and a request that continues one
+    holds only the new messages, so generating from it would drop the earlier
+    turns. A request that starts a thread holds the whole conversation, so it is
+    answered. Any other `thread` value is refused, as earlier turns may be missing.
+
+    The error is the one Anthropic documents for a request that can't use
+    threads. By default, `beta.messages.tool_runner()` answers it by sending the
+    full conversation without `thread`; `beta.messages.thread()` raises it.
+
+    A sandboxed agent gets the same answer from the model proxy
+    (`_anthropic_thread_unsupported` in `inspect_sandbox_tools`); keep the two in
+    sync.
+    """
+    if json_data.get("thread", None) in (None, {"type": "create"}):
+        return
+    message = (
+        "message threads are not supported by the agent bridge; send the full "
+        "conversation in 'messages' without 'thread'"
+    )
+    raise BadRequestError(
+        message,
+        response=httpx2.Response(
+            400, request=httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+        ),
+        body={
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": message,
+                "details": {"error_code": "thread_unsupported_request"},
+            },
+        },
+    )
 
 
 def debug_log(caption: str, o: Any) -> None:

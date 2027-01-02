@@ -447,7 +447,7 @@
       "count": 11
     },
     "noqa:SLF001": {
-      "count": 3
+      "count": 4
     }
   },
   "src/inspect_ai/agent/_bridge/responses_impl.py": {
