@@ -1,9 +1,10 @@
 import random
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import anyio
 import pytest
+from test_helpers.checkpoint import resume_checkpoint
 from test_helpers.utils import failing_solver_deterministic, skip_if_github_action
 
 from inspect_ai import Task, eval, eval_async
@@ -226,6 +227,66 @@ async def test_retry_on_error_resumes_for_scoring(tmp_path: Path) -> None:
     assert log.samples[0].error is None
     assert log.samples[0].error_retries is not None
     assert len(log.samples[0].error_retries) == 2
+
+
+@pytest.mark.slow
+async def test_retry_on_error_resume_reads_checkpoint_file_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resume reads the selected checkpoint file once, at selection."""
+    resuming = False
+    reads: list[str] = []
+    reads_at_entry: list[int] = []
+
+    def remember(path: object) -> None:
+        if resuming and str(path).endswith("/ckpt-00001.json"):
+            reads.append(str(path))
+
+    read_file = AsyncFilesystem.read_file
+    read_bytes = Path.read_bytes
+
+    async def counted_read_file(
+        self: AsyncFilesystem, filename: str, *args: Any, **kwargs: Any
+    ) -> bytes:
+        remember(filename)
+        return await read_file(self, filename, *args, **kwargs)
+
+    def counted_read_bytes(self: Path) -> bytes:
+        remember(self)
+        return read_bytes(self)
+
+    monkeypatch.setattr(AsyncFilesystem, "read_file", counted_read_file)
+    monkeypatch.setattr(Path, "read_bytes", counted_read_bytes)
+
+    @solver
+    def fails_once_after_checkpoint() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            nonlocal resuming
+            async with checkpointer() as cp:
+                if cp.attempt == "initial":
+                    await cp.checkpoint()
+                    resuming = True
+                    raise RuntimeError("fails after checkpoint 1")
+                reads_at_entry.append(len(reads))
+                assert cp.attempt == "resume"
+            return state
+
+        return solve
+
+    log = (
+        await eval_async(
+            Task(
+                solver=fails_once_after_checkpoint(),
+                checkpoint=CheckpointConfig(retention="retain"),
+            ),
+            model="mockllm/model",
+            retry_on_error=1,
+            log_dir=str(tmp_path / "logs"),
+        )
+    )[0]
+
+    assert log.status == "success"
+    assert reads_at_entry == [1]
 
 
 def test_no_retry_on_error():
@@ -475,7 +536,7 @@ async def test_retry_with_committed_checkpoint_keeps_destination(
     async def fake_resolve(
         eval_dir: str | None, sample_id: int | str, epoch: int
     ) -> ResumeCheckpoint:
-        return ResumeCheckpoint(attempt="resume")
+        return resume_checkpoint("resume")
 
     monkeypatch.setattr(
         "inspect_ai._eval.task.run.delete_sample_checkpoints_dir", fake_delete

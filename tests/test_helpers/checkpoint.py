@@ -2,12 +2,16 @@
 
 import contextlib
 from collections.abc import AsyncIterator, Callable
-from typing import Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from pydantic import BaseModel, TypeAdapter
 from pydantic_core import to_jsonable_python
 
 from inspect_ai.util import ResumeReport
+
+if TYPE_CHECKING:
+    from inspect_ai.util._checkpoint._layout.schemas import Checkpoint
+    from inspect_ai.util._checkpoint.checkpointer import ResumeCheckpoint
 
 T = TypeVar("T")
 
@@ -85,3 +89,38 @@ class RecordingCheckpointer:
             f"expected {type(initial_value).__name__}"
         )
         return restored
+
+
+def resume_checkpoint(
+    attempt: Literal["initial", "resume", "resume_for_scoring"] = "resume",
+    checkpoint: "Checkpoint | None" = None,
+) -> "ResumeCheckpoint":
+    """A `ResumeCheckpoint` for `checkpoint` (a placeholder checkpoint by default)."""
+    from datetime import datetime, timezone
+
+    from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
+        checkpoint_digest,
+        checkpoint_file_bytes,
+    )
+    from inspect_ai.util._checkpoint._layout.schemas import (
+        Checkpoint,
+        CommittedCheckpoint,
+        SnapshotDetails,
+    )
+    from inspect_ai.util._checkpoint.checkpointer import ResumeCheckpoint
+
+    checkpoint = checkpoint or Checkpoint(
+        checkpoint_id=1,
+        trigger="manual",
+        turn=1,
+        created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        duration_ms=0,
+        size_bytes=0,
+        host=SnapshotDetails(snapshot_id="0" * 64, size_bytes=0, duration_ms=0),
+    )
+    return ResumeCheckpoint(
+        attempt=attempt,
+        checkpoint=CommittedCheckpoint(
+            checkpoint, checkpoint_digest(checkpoint_file_bytes(checkpoint))
+        ),
+    )

@@ -49,6 +49,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from logging import getLogger
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import anyio
 from pydantic import JsonValue
@@ -56,7 +57,7 @@ from shortuuid import uuid as shortuuid
 
 from inspect_ai._util._async import tg_collect
 from inspect_ai._util.asyncfiles import get_async_filesystem
-from inspect_ai._util.file import file, local_path
+from inspect_ai._util.file import local_path
 from inspect_ai._util.trace import trace_action, trace_message
 from inspect_ai.event._checkpoint import CheckpointEvent
 from inspect_ai.event._event import Event
@@ -77,8 +78,6 @@ from ._layout import host_context
 from ._layout._paths import sample_dir_segment
 from ._layout.eval_checkpoints_dir import eval_checkpoints_dir
 from ._layout.sample_checkpoints_dir import (
-    checkpoint_file_id,
-    checkpoint_file_name,
     ensure_restic_config,
     ensure_sample_checkpoints_dir,
     scan_committed_checkpoints,
@@ -119,7 +118,22 @@ from .checkpointer import ResumeCheckpoint
 from .config import ResolvedCheckpointConfig
 from .sandbox_paths import resolve_sandbox_backup_paths
 
+if TYPE_CHECKING:
+    from inspect_ai.log._tamper_evident import SampleRecordWriter
+
 logger = getLogger(__name__)
+
+
+def store_record_writer() -> SampleRecordWriter | None:
+    """The sample's tamper-evident store writer (None without a store).
+
+    Imported here, not at module load: the store's package imports the
+    sample buffer, whose import chain loads this module.
+    """
+    from inspect_ai.log._tamper_evident._writer import sample_record_writer
+
+    return sample_record_writer()
+
 
 # Bounds for the restored host context tree (see `restore_repo`). The entry
 # bound covers every node restic lists: the context dir's ancestor
@@ -279,6 +293,15 @@ async def hydrate(
         + (f"resume ({resume_checkpoint.attempt})" if resume_checkpoint else "fresh"),
     )
 
+    # Recorded before anything is restored: a resume the tamper-evident
+    # store checks stops here, and a crash later still leaves the record.
+    store_writer = store_record_writer()
+    if resume_checkpoint and store_writer is not None:
+        await store_writer.resume(
+            resume_checkpoint.checkpoint.checkpoint.checkpoint_id,
+            resume_checkpoint.checkpoint.digest,
+        )
+
     # Phase 1: synchronous prologue. After this completes, every Phase 2
     # function can read the password from <sample_root>/restic/restic-config.json
     # and reach restic on the host.
@@ -337,15 +360,19 @@ async def hydrate(
     # committed checkpoint records it. ``_hydrate_host`` /
     # ``_hydrate_sandbox`` drop those below so restore materializes the
     # committed snapshot.
+    # The restore uses only the checkpoint resume detection read
+    # (`ResumeCheckpoint.checkpoint`). The scan of the others serves
+    # orphan discards, which keep what they record; a later file that
+    # appeared since detection is not committed for this resume.
     committed_checkpoints: list[Checkpoint] = []
     latest_checkpoint: Checkpoint | None = None
     latest_committed_id: int | None = None
     if resume_checkpoint:
-        committed_checkpoints = await scan_committed_checkpoints(sample_root)
-        # Resume detection parsed a committed checkpoint in this directory.
-        assert committed_checkpoints
-        latest_checkpoint = committed_checkpoints[-1]
+        latest_checkpoint = resume_checkpoint.checkpoint.checkpoint
         latest_committed_id = latest_checkpoint.checkpoint_id
+        committed_checkpoints = await scan_committed_checkpoints(
+            sample_root, below=latest_committed_id
+        ) + [latest_checkpoint]
 
     # Phase 2: host + sandboxes in parallel. Host work runs alongside
     # the per-sandbox fan-out; each sandbox's work is independent of
@@ -426,7 +453,6 @@ async def hydrate(
             restic_password=restic_config.restic_password,
             sample_root=sample_root,
             context_dir=sample_context_dir,
-            latest_committed_id=latest_committed_id,
             action=action,
         )
 
@@ -480,7 +506,6 @@ async def _hydrate_host(
     restic_password: str,
     sample_root: str,
     context_dir: str,
-    latest_committed_id: int | None,
     action: str,
 ) -> _HostHydrationResult:
     if resume is None:
@@ -490,16 +515,17 @@ async def _hydrate_host(
 
     # Resume: the repo is already in the sample root (the startup copy
     # put it there; for remote destinations the staging pull above).
-    if latest_committed_id is not None:
-        await drop_orphan_snapshots(
-            host_restic, host_repo, restic_password, latest_committed_id
-        )
+    checkpoint = resume.checkpoint.checkpoint
+    await drop_orphan_snapshots(
+        host_restic, host_repo, restic_password, checkpoint.checkpoint_id
+    )
     with trace_action(logger, action, "host restore"):
         await restore_repo(
             host_restic,
             host_repo,
             restic_password,
             context_dir,
+            snapshot_id=checkpoint.host.snapshot_id,
             max_files=_HOST_CONTEXT_MAX_FILES,
             max_bytes=_HOST_CONTEXT_MAX_BYTES,
         )
@@ -510,12 +536,11 @@ async def _hydrate_host(
         partial(
             _load_host_state,
             context_dir,
-            sample_root,
-            latest_committed_id,
+            checkpoint,
             parent_span_id,
         )
     )
-    result = _push_host_state(result, sample_root, latest_committed_id)
+    result = _push_host_state(result, checkpoint.checkpoint_id)
     return result
 
 
@@ -555,10 +580,11 @@ async def _hydrate_sandbox(
     Call order per the Protocol contract: ``setup`` on both paths, then
     on resume ``discard_orphans`` (keep exactly the snapshots some
     committed checkpoint records for this sandbox) → ``restore``
-    (materialize the latest committed snapshot into the fresh sandbox,
-    scoped to this attempt's capture paths). A sandbox no committed
-    checkpoint records is an error: the host can vouch for nothing in
-    its storage area, so there is no snapshot to restore. The retry
+    (materialize the snapshot the resumed checkpoint records into the
+    fresh sandbox, scoped to this attempt's capture paths). A sandbox the
+    resumed checkpoint does not record is an error, before anything
+    touches the sandbox: the restore takes nothing from another
+    checkpoint, so the checkpoint's digest covers all of it. The retry
     startup copy already replicated the storage area into this attempt
     (see ``_resume_copy``).
 
@@ -578,6 +604,12 @@ async def _hydrate_sandbox(
     home = paths.home
     owner: int | None = None
     if resume is not None:
+        checkpoint = resume.checkpoint.checkpoint
+        if name not in checkpoint.sandboxes:
+            raise RuntimeError(
+                f"resume: checkpoint {checkpoint.checkpoint_id} records no snapshot "
+                f"for sandbox {name!r}; refusing to restore it from another checkpoint"
+            )
         if home is not None:
             owner = await home_owner_uid(env, home, label=label)
         roots = RestoreRoots.from_include(paths.include, label=label)
@@ -587,12 +619,9 @@ async def _hydrate_sandbox(
     if resume is None:
         return
 
+    # ends with the resumed checkpoint's snapshot (`hydrate` builds the
+    # list so), which discards keep and restore uses
     committed = committed_snapshots_for(committed_checkpoints, name)
-    if not committed:
-        raise RuntimeError(
-            f"resume: no committed checkpoint records a snapshot for sandbox "
-            f"{name!r}; refusing to restore an unrecorded snapshot into it"
-        )
     await strategy.discard_orphans(committed, ctx)
     with trace_action(logger, action, f"sandbox {name} restore"):
         await strategy.restore(env, paths, committed[-1].details, ctx)
@@ -621,8 +650,7 @@ async def _inherit_restic_config(sample_root: str, resume_source: str) -> Restic
 
 def _load_host_state(
     context_dir: str,
-    sample_root: str,
-    latest_committed_id: int | None,
+    checkpoint: Checkpoint,
     parent_span_id: str | None,
 ) -> _HostHydrationResult:
     """Read restored host context and prepare resume state.
@@ -638,22 +666,16 @@ def _load_host_state(
     # Synthesize the trailing `CheckpointEvent`. By construction
     # (working.md §8a) the event for the latest committed checkpoint
     # is never in its own `events.json` — it's emitted after that
-    # fire's host context was written. Rebuild from the checkpoint
-    # file (already known to parse via `scan_latest_committed_id`) so
-    # the rehydrated transcript matches a live one.
-    # `latest_committed_id` is `None` only in degenerate resume cases
-    # that the validation below will surface; skip synthesis there.
+    # fire's host context was written. Rebuild it from the checkpoint
+    # the resume restores, so the rehydrated transcript matches a live one.
     rehydrated_events = list(ctx.condensed_events)
-    if latest_committed_id is not None:
-        synthesized = _synthesize_trailing_checkpoint_event(
-            sample_root, latest_committed_id
-        )
-        # Constructing the event here stamps `current_span_id()` — the
-        # *resuming* session's span, which lives outside the `prior_run`
-        # wrap and would dangle the checkpoint under the current agent
-        # instead of nesting it as a peer of the other restored checkpoints.
-        synthesized.span_id = _checkpoint_parent_span_id(rehydrated_events)
-        rehydrated_events.append(synthesized)
+    synthesized = _synthesize_trailing_checkpoint_event(checkpoint)
+    # Constructing the event here stamps `current_span_id()` — the
+    # *resuming* session's span, which lives outside the `prior_run`
+    # wrap and would dangle the checkpoint under the current agent
+    # instead of nesting it as a peer of the other restored checkpoints.
+    synthesized.span_id = _checkpoint_parent_span_id(rehydrated_events)
+    rehydrated_events.append(synthesized)
 
     rehydrated_events = materialize_pooled_events(
         rehydrated_events, ctx.msg_pool, ctx.call_pool
@@ -680,7 +702,6 @@ def _load_host_state(
 
 def _push_host_state(
     result: _HostHydrationResult,
-    sample_root: str,
     latest_committed_id: int | None,
 ) -> _HostHydrationResult:
     """Push restored host state into loop-owned Transcript and Store."""
@@ -701,7 +722,7 @@ def _push_host_state(
     for key, value in result.store.items():
         state.store.set(key, value)
 
-    _validate_resume_state(result.condensed_events, sample_root, latest_committed_id)
+    _validate_resume_state(result.condensed_events, latest_committed_id)
     return result
 
 
@@ -847,21 +868,15 @@ def _reparent_into_wrap(event: Event, tail_span_ids: set[str], wrap_id: str) -> 
     return event.model_copy(update={"span_id": wrap_id})
 
 
-def _synthesize_trailing_checkpoint_event(
-    sample_root: str, latest_committed_id: int
-) -> CheckpointEvent:
-    """Reconstruct the `CheckpointEvent` for the most recently committed checkpoint file.
+def _synthesize_trailing_checkpoint_event(checkpoint: Checkpoint) -> CheckpointEvent:
+    """Reconstruct the `CheckpointEvent` for the checkpoint a resume restores.
 
     The live emit happens after `write_host_context` and therefore
     never lands in its own fire's `events.json`. On resume we rebuild
-    the event from `ckpt-{N:05d}.json` (already validated parseable
-    by `scan_latest_committed_id`) so the rehydrated transcript is
-    indistinguishable from a live one — same content, same
-    timestamp.
+    the event from the checkpoint resume detection read, so the
+    rehydrated transcript is indistinguishable from a live one — same
+    content, same timestamp.
     """
-    checkpoint_path = f"{sample_root}/{checkpoint_file_name(latest_committed_id)}"
-    with file(checkpoint_path, "r") as f:
-        checkpoint = Checkpoint.model_validate_json(f.read())
     return CheckpointEvent.from_details(checkpoint).model_copy(
         update={"timestamp": checkpoint.created_at}
     )
@@ -898,7 +913,6 @@ def _checkpoint_parent_span_id(events: list[Event]) -> str | None:
 
 def _validate_resume_state(
     events: list[Event],
-    sample_root: str,
     latest_committed_id: int | None,
 ) -> None:
     """Sanity-check the loaded events for the expected resume shape.
@@ -928,25 +942,6 @@ def _validate_resume_state(
 
     Runs by default while the checkpoint code stabilizes.
     """
-    sample_dir = Path(local_path(sample_root))
-    checkpoint_ids: list[int] = []
-    for checkpoint_file in sample_dir.glob("ckpt-*.json"):
-        filename_id = checkpoint_file_id(checkpoint_file.name)
-        if filename_id is None:
-            continue
-
-        try:
-            checkpoint = Checkpoint.model_validate_json(checkpoint_file.read_bytes())
-        except (ValueError, OSError):
-            continue
-        if checkpoint.checkpoint_id != filename_id:
-            raise RuntimeError(
-                f"[hydrate.validate] checkpoint file id mismatch for "
-                f"{checkpoint_file.name}: filename id {filename_id}, "
-                f"content id {checkpoint.checkpoint_id}"
-            )
-        checkpoint_ids.append(filename_id)
-
     # Walk events: collect checkpoint + prior_run span_begins,
     # CheckpointEvents, and all span_ends (span_end has no type attr —
     # pair by id).
@@ -1062,11 +1057,6 @@ def _validate_resume_state(
         )
 
     expected_checkpoint_ids = list(range(1, expected_span_count + 1))
-    if expected_span_count > 0 and expected_span_count not in checkpoint_ids:
-        raise RuntimeError(
-            f"[hydrate.validate] latest committed checkpoint file "
-            f"ckpt-{expected_span_count:05d}.json is missing or unparseable"
-        )
 
     if expected_span_count != len(checkpoint_events):
         raise RuntimeError(

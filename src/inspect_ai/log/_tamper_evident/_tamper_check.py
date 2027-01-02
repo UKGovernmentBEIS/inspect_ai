@@ -36,6 +36,7 @@ from inspect_ai._util._async import run_coroutine
 from inspect_ai._util.async_zip import AsyncZipReader
 from inspect_ai._util.asyncfiles import AsyncFilesystem
 from inspect_ai.event import Event
+from inspect_ai.event._checkpoint import CheckpointEvent
 from inspect_ai.log._condense import mark_attachments_resolved
 from inspect_ai.log._file import (
     list_eval_logs,
@@ -53,16 +54,21 @@ from inspect_ai.log._recorders.eval import (
 )
 from inspect_ai.log._recorders.streaming import materialize_streaming_sample
 
+from ._lineage import LineageEntry, check_resume
 from ._records import (
+    CHECKPOINT,
     CLOSING,
     RESCORES,
+    RESUME,
     START,
     STORE_VERSION,
+    CheckpointRecord,
     EvalClosingRecord,
     RescoreClosingRecord,
     RescoreRef,
     RescoreSampleRecord,
     RescoreStartRecord,
+    ResumeRecord,
     SampleClosingRecord,
     SampleRecord,
     StartRecord,
@@ -87,6 +93,9 @@ FindingKind = Literal[
     "unstored_sample",
     "missing_rescore",
     "rescore_mismatch",
+    "checkpoint_mismatch",
+    "checkpoint_rollback",
+    "checkpoint_unrecorded",
 ]
 
 
@@ -141,7 +150,9 @@ class TamperCheckReport(BaseModel):
     inconclusive_samples: list[str] = []
     """Samples (``<eval-id>/<sample-id>.<epoch>``) that stopped before
     completion (no closed attempt in their eval), or are ``not_logged``, that
-    no later retry of the eval closed. Not findings."""
+    no later retry of the eval closed; and samples with a resume that only
+    the records of an earlier eval the checker cannot read could check.
+    Not findings."""
     prior_without_file: dict[str, list[str]] = {}
     """Evals with no .eval file, with the later evals that name each one as
     their prior eval. Listed, not findings: eval_set's ``retry_cleanup``
@@ -152,7 +163,14 @@ class TamperCheckReport(BaseModel):
     a rescore is a claim by whoever could add to the store."""
 
 
-_EvalRecord = StartRecord | SampleRecord | SampleClosingRecord | EvalClosingRecord
+_EvalRecord = (
+    StartRecord
+    | SampleRecord
+    | SampleClosingRecord
+    | EvalClosingRecord
+    | CheckpointRecord
+    | ResumeRecord
+)
 _RescoreRecord = RescoreStartRecord | RescoreSampleRecord | RescoreClosingRecord
 
 
@@ -160,6 +178,16 @@ class _FinalAttempt(NamedTuple):
     closing: SampleClosingRecord
     events: list[Event]
     """Rebuilt from the records."""
+
+
+class _AttemptCheckpoints(NamedTuple):
+    """One sample attempt's checkpoint records and resume record."""
+
+    attempt: int
+    checkpoints: list[LineageEntry]
+    """In record order. Confirmed by the attempt's own stored
+    ``CheckpointEvent`` with the same checkpoint and host snapshot ids."""
+    resume: ResumeRecord | None
 
 
 class _StoredEval(NamedTuple):
@@ -185,6 +213,8 @@ class _StoredEval(NamedTuple):
     """For an eval whose records are not checked: the samples with a
     readable sample closing record with the start record's nonce. They
     settle a stopped sample of an earlier eval (``_closed_by_retry``)."""
+    checkpoints: dict[str, list[_AttemptCheckpoints]] = {}
+    """Each sample's attempts, by attempt number, by ``<sample-id>.<epoch>``."""
 
 
 class _StoredRescore(NamedTuple):
@@ -325,6 +355,8 @@ def tamper_check_store(store: TamperEvidentStore, log_dir: str) -> TamperCheckRe
         ]
     )
     findings.extend(f for r in rescores.values() for f in r.findings)
+    resumes = [_check_resume(stored, *ref) for ref in _resumes(stored)]
+    findings.extend(r for r in resumes if isinstance(r, Finding))
 
     unsettled = {
         *(
@@ -360,9 +392,14 @@ def tamper_check_store(store: TamperEvidentStore, log_dir: str) -> TamperCheckRe
             eval_id for eval_id, e in stored.items() if eval_id in e.stopped
         ),
         inconclusive_samples=sorted(
-            f"{eval_id}/{sample_part}"
-            for eval_id, sample_part in unsettled
-            if not _closed_by_retry(stored, eval_id, sample_part)
+            {
+                *(
+                    f"{eval_id}/{sample_part}"
+                    for eval_id, sample_part in unsettled
+                    if not _closed_by_retry(stored, eval_id, sample_part)
+                ),
+                *(r for r in resumes if isinstance(r, str)),
+            }
         ),
         prior_without_file={
             eval_id: c.named_by
@@ -491,6 +528,7 @@ def _read_eval(
     # the eval closing record names every attempt that started, also one
     # stopped before its first record
     final_attempts: dict[str, _FinalAttempt] = {}
+    checkpoints: dict[str, list[_AttemptCheckpoints]] = defaultdict(list)
     for sample_part, attempt in sorted(attempts.keys() | listed):
         records = attempts.get((sample_part, attempt), {})
         prefix = f"{eval_id}/{sample_part}/{attempt}"
@@ -512,6 +550,9 @@ def _read_eval(
                 prefix,
             )
             return _unchecked_eval(findings, start, keys, stored)
+        attempt_checkpoints = _attempt_checkpoints(int(attempt), records, events)
+        if attempt_checkpoints.checkpoints or attempt_checkpoints.resume:
+            checkpoints[sample_part].append(attempt_checkpoints)
         closing = records.get(CLOSING)
         if closing is None:
             stopped.append(prefix)
@@ -545,7 +586,113 @@ def _read_eval(
         final_attempts,
         prior_eval_id,
         nonce,
+        checkpoints={
+            sample_part: sorted(attempts, key=lambda a: a.attempt)
+            for sample_part, attempts in checkpoints.items()
+        },
     )
+
+
+def _attempt_checkpoints(
+    attempt: int, records: Mapping[str, _EvalRecord], events: list[Event]
+) -> _AttemptCheckpoints:
+    committed = {
+        (e.checkpoint_id, e.host.snapshot_id)
+        for e in events
+        if isinstance(e, CheckpointEvent)
+    }
+    resume = records.get(RESUME)
+    return _AttemptCheckpoints(
+        attempt,
+        [
+            LineageEntry(
+                r.checkpoint_id,
+                r.digest,
+                (r.checkpoint_id, r.host_snapshot_id) in committed,
+            )
+            for r in sorted(
+                (r for r in records.values() if isinstance(r, CheckpointRecord)),
+                key=lambda r: r.number,
+            )
+        ],
+        resume if isinstance(resume, ResumeRecord) else None,
+    )
+
+
+def _resumes(evals: Mapping[str, _StoredEval]) -> Iterator[tuple[str, str, int]]:
+    """``(eval id, sample part, attempt)`` of each resume record of a checked eval."""
+    for eval_id, stored in evals.items():
+        for sample_part, attempts in stored.checkpoints.items():
+            for attempt in attempts:
+                if attempt.resume is not None:
+                    yield eval_id, sample_part, attempt.attempt
+
+
+def _check_resume(
+    evals: Mapping[str, _StoredEval], eval_id: str, sample_part: str, attempt: int
+) -> Finding | str | None:
+    """Check one resume against the sample's lineage.
+
+    The lineage is the checkpoint records of the eval's earlier attempts of
+    the sample and of each eval its prior-eval chain leads to, oldest first.
+
+    Returns:
+       A finding, the sample (``<eval-id>/<sample-id>.<epoch>``) when only
+       an eval whose records are not checked could decide, or None.
+    """
+    chain = list(_prior_evals(evals, eval_id))
+    lineage: list[LineageEntry | None] = []
+    for chain_id in reversed(chain):
+        stored = evals[chain_id]
+        if _unchecked(stored):
+            lineage.append(None)
+            continue
+        lineage.extend(
+            entry
+            for earlier in stored.checkpoints.get(sample_part, [])
+            if chain_id != eval_id or earlier.attempt < attempt
+            for entry in earlier.checkpoints
+        )
+    resume = next(
+        a.resume
+        for a in evals[eval_id].checkpoints[sample_part]
+        if a.attempt == attempt
+    )
+    assert resume is not None
+    key = f"{eval_id}/{sample_part}/{attempt}"
+    restored = f"Resumed from checkpoint {resume.checkpoint_id}"
+    match check_resume(lineage, resume.checkpoint_id, resume.digest):
+        case None:
+            return None
+        case "unknown":
+            return f"{eval_id}/{sample_part}"
+        case "rollback":
+            return Finding(
+                kind="checkpoint_rollback",
+                eval_id=eval_id,
+                key=key,
+                message=f"{restored}, older than a later checkpoint whose commit "
+                "the store confirmed: a later checkpoint was deleted or "
+                "corrupted (storage loss gives this finding too).",
+            )
+        case "mismatch":
+            unrecorded = evals[chain[-1]].prior_eval_id
+            if unrecorded is not None and unrecorded not in evals:
+                return Finding(
+                    kind="checkpoint_unrecorded",
+                    eval_id=eval_id,
+                    key=key,
+                    message=f"{restored}, which no record checks: the prior eval "
+                    f"{unrecorded} has no records in the store (it ran without "
+                    "the store, or its id was changed in the prior log).",
+                )
+            return Finding(
+                kind="checkpoint_mismatch",
+                eval_id=eval_id,
+                key=key,
+                message=f"{restored}, whose digest no checkpoint record of the "
+                "sample has: the checkpoint was changed.",
+            )
 
 
 def _unchecked_eval(
@@ -1076,6 +1223,14 @@ def _record_type(key: str) -> type[_EvalRecord] | None:
             return EvalClosingRecord
         case [_, _, attempt, "closing"] if attempt.isdecimal():
             return SampleClosingRecord
+        case [_, _, attempt, "resume"] if attempt.isdecimal():
+            return ResumeRecord
+        case [_, _, attempt, last] if (
+            attempt.isdecimal()
+            and last.startswith(f"{CHECKPOINT}-")
+            and last.removeprefix(f"{CHECKPOINT}-").isdecimal()
+        ):
+            return CheckpointRecord
         case [_, _, attempt, seq] if attempt.isdecimal() and seq.isdigit():
             return SampleRecord
         case _:

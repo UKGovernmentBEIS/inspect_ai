@@ -34,6 +34,8 @@ All keys are under the store prefix:
 <eval-id>/start
 <eval-id>/closing
 <eval-id>/<sample-id>.<epoch>/<attempt>/<seq>
+<eval-id>/<sample-id>.<epoch>/<attempt>/checkpoint-<n>
+<eval-id>/<sample-id>.<epoch>/<attempt>/resume
 <eval-id>/<sample-id>.<epoch>/<attempt>/closing
 rescores/<eval-id>/<rescore-id>/start
 rescores/<eval-id>/<rescore-id>/<sample-id>.<epoch>
@@ -43,7 +45,8 @@ rescores/<eval-id>/<rescore-id>/closing
 The records are JSON models in `src/inspect_ai/log/_tamper_evident/_records.py`.
 Each record holds the eval's nonce, a secret that the eval makes at start and
 keeps only in memory, and `version`, the store format version that wrote it
-(`STORE_VERSION`, now 1).
+(`STORE_VERSION`, now 2: version 2 added the checkpoint and resume records,
+and every record a version 2 host writes says 2).
 
 Compatibility: the checker reads every store format version from 1 to its
 own `STORE_VERSION`, record by record, so one store (and one rescore chain)
@@ -62,7 +65,16 @@ version 1 records and their `.eval` file
 - `SampleRecord`: one attempt's sample buffer rows since its previous record
   (events, attachments, message and call pools), with its sequence number.
 - `SampleClosingRecord`: the number of sample records the attempt wrote, and
-  the sample's scores.
+  the sample's scores. Checkpoint and resume records are not counted.
+- `CheckpointRecord` (`checkpoint-<n>`, `n` = 1, 2, ... in the attempt):
+  written before a checkpoint commit, with the checkpoint id, the SHA-256
+  of the checkpoint file's bytes (`digest`) and the host snapshot id. The
+  file names the host restic snapshot and each sandbox's restic snapshot
+  or archive SHA-256, and restic checks that a snapshot hashes to its id,
+  so the digest covers the whole checkpoint.
+- `ResumeRecord` (`resume`): the checkpoint id and digest that a resume
+  selected, written before anything is restored. It does not show that the
+  restore succeeded.
 - `EvalClosingRecord`: the eval's status, stats and results, every sample
   attempt the eval started (`samples`), and `logged`, the
   `<sample-id>.<epoch>` of each sample in its `.eval` file when the eval
@@ -92,8 +104,8 @@ the docs table. It runs at five points, each with the settings known there:
   write: `log_format` (`.eval` only), `log_samples` and `log_realtime` (the
   records come from the sample buffer), `sentinel` and `sentinel_proxy`.
 - Each task, when `RunQueue.add` configures it (`configure_task` in
-  `_eval/run.py`), before it runs or writes to the store: its merged
-  checkpoint config and its own `sentinel`. Every task enters the run
+  `_eval/run.py`), before it runs or writes to the store: its own
+  `sentinel`. Every task enters the run
   there: the seed tasks, a task held from a run-start hook, and a task
   that `enqueue_task()` or a `TaskSource` adds. A refusal raises at the
   call that added the task; what happens next depends on the caller's error
@@ -117,11 +129,8 @@ the solver caught it, and `close()` raises it whatever `fail_on_error` and
 `fail_on_error`. A task retry (`task_retry_attempts`, or an `eval_set()`
 retry, 10 by default) runs the eval again, and the bridge refuses it again.
 
-`Sample(checkpoint=...)` is not checked: it cannot turn checkpointing on.
-
 The refused setups are the ones that an honest run cannot pass: a `.json` log
-is not read by the checker, a resumed sample's restored state is not
-checked, bridged host tools and the sentinel update events after a
+is not read by the checker, bridged host tools and the sentinel update events after a
 boundary stored them (`late_event_version`), and an in-process agent's tool
 calls have no boundary of their own.
 
@@ -131,6 +140,47 @@ boundary before it: the response that asked for it is stored at the next
 model request or at the sample end. A `.json` copy of a store-run log that
 `write_eval_log()` or `inspect log convert` writes, rescored with the store
 or not, is not checked, and the `.eval` file still is.
+
+### Checkpoints
+
+A fire runs: capture, `SampleRecordWriter.checkpoint()` (the record,
+awaited), commit (`write_checkpoint_file`), `CheckpointEvent`,
+`SampleRecordWriter.committed()` (the boundary write that stores the
+event). The checkpoint file is written from the bytes that were hashed
+(`checkpoint_file_bytes`). A crash leaves at worst a record with no stored
+event; a commit never lacks a record. `_fire` tolerates a failed fire, but
+re-raises when the store writer has failed, so a failed or cancelled record
+put stops the sample at once, as any failed write does (the puts are
+shielded, `_put_kept`).
+
+A resume reads the checkpoint file once (`scan_latest_committed`, which
+returns the parsed checkpoint and the digest of the bytes read). That one
+read gives the `ResumeRecord`, the scoring mode, the host restore (by the
+full snapshot id; `restore_repo` refuses `latest` and prefixes), each
+sandbox restore (a sandbox the file does not list is refused) and the
+synthesized trailing `CheckpointEvent`, the resume validation and the
+first span name. The orphan scan reads only the files with lower ids.
+`hydrate()` writes the record before Phase 1. When the agent enters
+`checkpointer()` again in the same attempt after a failed hydrate, the same
+id and digest write no second record.
+
+Same-process check: `CheckpointLineage`, on the `TaskLogger` and kept
+across `reinit()`, holds what this logger wrote (confirmed by its
+`committed()` call) and restored (confirmed), by sample. So
+`retry_on_error`, task retries and `eval_set()` immediate retries check a
+resume before they restore it. A sample the logger has neither written nor
+restored has no lineage, and its first resume is recorded and not checked
+(`eval_retry()`, a later `eval_set()` call). A failed check is kept as a
+failed write (`SampleRecordWriter.resume()`): no retry, and the eval stops.
+The refused checkpoint never enters the lineage, so each immediate retry
+stops again.
+
+`check_resume` (`log/_tamper_evident/_lineage.py`) is the one rule, used by
+the eval host and the checker: no entry with the restored id and digest is
+`mismatch`; a confirmed entry after the last match is `rollback` (storage
+that lost the file gives the same answer; no record tells the two apart),
+also with an unreadable eval between them; otherwise an unreadable eval
+after the last match is `unknown`.
 
 ### Start
 
@@ -365,6 +415,21 @@ resolved in full, and compares JSON text (`_same_json`), so NaN equals NaN
 and `1` differs from `true`. It finds `.eval` samples by summary and by zip
 member name, so a member added under a new name is reported, whether or
 not the name is one the eval writes.
+
+Checkpoint checks, for each `resume` record of a checked eval: the lineage
+is the checkpoint records of the sample's earlier attempts in the eval and
+of each eval along its prior-eval chain, oldest first (an eval whose records
+are not checked stands as unknown). A record is confirmed only by a
+`CheckpointEvent` with the same checkpoint and host snapshot ids in its own
+attempt's stored events; a replayed or synthesized event in a later attempt
+confirms nothing in it.
+
+- `checkpoint_mismatch`: no record has the resumed id and digest.
+- `checkpoint_rollback`: a confirmed record comes after the last match.
+- `checkpoint_unrecorded`: a mismatch where the oldest eval of the chain
+  names a prior eval that the store does not have (it ran without the
+  store, or its id was changed in the prior log).
+- An unknown result makes the sample inconclusive.
 
 These lines are listed before the count and do not change the exit code:
 `stopped`, `not_logged`, `inconclusive`, `prior_without_file`,
@@ -611,11 +676,13 @@ not yet known whether the path gives a finding.
 | Serialization fallback in `log_sample` (content nested about 250 deep: tool call arguments, `store().set()`, sample or score metadata) | `_eval/task/run.py` (`log_sample`, `sample_serialization_fallback`) | `event_mismatch`; with sample or score metadata about 251 deep, an eval error (the closing record cannot be written) | none |
 | Deep tool call arguments with bounded transcripts (`INSPECT_TRANSCRIPT_BOUNDED`, events evicted; arguments nested 235 to 245 deep) | `_tamper_evident/_tamper_check.py` (`rebuild_events`), `log/_condense.py` (`MAX_JSON_VALUE_DEPTH`) | `event_mismatch` in the model event's `call`: the rebuild replaces content nested past `MAX_JSON_VALUE_DEPTH` with `<max nesting depth exceeded>`, and the streaming `.eval` write keeps it. The same run with bounded transcripts off gives no finding | none: one manual run (MockLLM, 60 tool calls; 234 gives no finding) |
 | Failed store write, at each boundary of each supported setup | `_tamper_evident/_writer.py`, `_eval/task/run.py` | nothing: the eval stops and the sample is inconclusive; for the eval closing record, the eval is inconclusive; a rescore stops | `test_supported_setup_failed_write_stops_or_is_inconclusive`, `test_failed_write_stops_eval_whatever_fail_on_error` |
-| Unsupported setup (`log_format="json"`, `log_samples` or `log_realtime` off, checkpoints, sentinel, bridged tools) | `log/_tamper_evident/_supported.py` | refused with one error | `test_unsupported_setup_refused` |
+| Unsupported setup (`log_format="json"`, `log_samples` or `log_realtime` off, sentinel, bridged tools) | `log/_tamper_evident/_supported.py` | refused with one error | `test_unsupported_setup_refused` |
 | Cancel (control, during the eval closing write, while a hook waits, during a sample closing write) | `_control/cancel.py:211` | nothing; lists `stopped` or `not_logged` | `test_eval_retry_after_cancel_*`, `test_eval_stopped_while_hook_waits_lists_stopped`, `test_cancel_during_eval_closing_write_has_no_findings` |
 | Host crash, no recovery | none | nothing; lists `stopped`, `not_logged` | `test_eval_host_crash_lists_stopped` |
 | Crash recovery: `eval_retry`, `eval_set`, `inspect log recover` | `_eval/eval.py:1770`, `_eval/evalset.py:1688`, `_cli/log.py:347`, `log/_recover/_api.py:129` | nothing when the recovered file is removed (an `eval_retry` that succeeds; `eval_set` with `retry_cleanup`, whether the retry succeeds or fails); `unstored_sample` (and the eval `stopped`) when it stays | `test_eval_retry_of_crashed_log` |
 | `eval_retry` | `_eval/eval.py:1349` | nothing | `test_eval_retry_has_no_findings` |
+| Checkpoint resume (each retry path, a scoring-only resume, a resume with no checkpoint of its own, a crash before or after a commit) | `util/_checkpoint/hydrate.py`, `checkpointer_impl.py` | nothing | `test_supported_setup_has_no_findings` (`checkpoint_*` rows), `test_checkpoint_*_has_no_findings`, `test_checkpoint_resume_records_name_each_commit` |
+| Changed or rolled-back checkpoint file | the checkpoint dir | the same process stops the eval; `checkpoint_mismatch` or `checkpoint_rollback` | `test_checkpoint_edited_*`, `test_checkpoint_rollback_stops_in_process_resume`, `test_checkpoint_refused_stops_every_immediate_retry` |
 | `task_retry_attempts` | `_eval/task/` | nothing; after a failed write stops the first eval, its attempt is listed as `stopped` and the retry settles the sample | `test_supported_setup_has_no_findings`, `test_task_retry_attempts_after_failed_write_has_no_findings` |
 | `eval_set` retry | `_eval/evalset.py` | nothing; lists `prior_without_file` with `retry_cleanup` | `test_supported_setup_has_no_findings`, `test_eval_set_retry_without_cleanup_has_no_findings`, `test_eval_set_narrower_retry_has_no_findings`, `test_eval_set_limited_feed_retry_has_no_findings` |
 | Rescore with the store | `_eval/score.py:259` | nothing | `test_rescore_has_no_findings`, `test_eval_retry_of_rescored_log_has_no_findings`, `tests/_cli/test_score.py` |
@@ -1033,8 +1100,12 @@ If-None-Match policy can only be checked on real AWS.
 - The `--tamper-evident-store` flag of `inspect eval`: it is passed through
   and type-checked, but no test runs a CLI eval with it. The rescore tests
   run `inspect score --tamper-evident-store`.
-- Large model inputs. The sentinel, bridged tools and checkpoints are
-  refused with the store, so no test runs them with it.
+- Large model inputs. The sentinel and bridged tools are refused with the
+  store, so no test runs them with it.
+- Checkpoints with a remote checkpoints location and the S3 store in one
+  test: the S3 store's fixture points the AWS environment at a moto server
+  whose eval host keys may only put. The S3 location runs with the HTTP
+  store.
 - The cross-account setup in the user docs.
 - The known gaps in [Paths that write or change a log](#paths-that-write-or-change-a-log),
   each expected to give nothing: `uninvalidate_samples()`, the viewer's

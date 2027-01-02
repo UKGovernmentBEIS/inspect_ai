@@ -11,6 +11,7 @@ of the snapshot's recorded modes or extended attributes.
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import sys
@@ -46,6 +47,17 @@ async def _init_repo(tmp_path: Path) -> tuple[Path, str]:
     return restic, repo
 
 
+async def _latest_snapshot_id(restic: Path, repo: str) -> str:
+    """The full id of the repo's newest snapshot (what a checkpoint would record)."""
+    proc = await anyio.run_process(
+        [str(restic), "-r", repo, "snapshots", "--json", "latest"],
+        env=restic_env(PASSWORD),
+        check=True,
+    )
+    [snapshot] = json.loads(proc.stdout)
+    return str(snapshot["id"])
+
+
 def _mode(path: Path) -> int:
     return stat.S_IMODE(os.lstat(path).st_mode)
 
@@ -72,27 +84,45 @@ async def test_restore_lands_context_files_directly_in_target(tmp_path: Path) ->
 
     target = tmp_path / "restored"
     await restore_repo(
-        restic, repo, PASSWORD, str(target), max_files=MAX_FILES, max_bytes=MAX_BYTES
+        restic,
+        repo,
+        PASSWORD,
+        str(target),
+        snapshot_id=await _latest_snapshot_id(restic, repo),
+        max_files=MAX_FILES,
+        max_bytes=MAX_BYTES,
     )
 
     assert _tree(target) == {"store.json": '{"k": 1}', "events.json": "[]"}
 
 
-async def test_restore_picks_latest_snapshot(tmp_path: Path) -> None:
+async def test_restore_uses_recorded_snapshot_not_newer_one(tmp_path: Path) -> None:
+    """A snapshot added after the recorded one is never restored in its place.
+
+    The checkpoint file names the full snapshot id, so a newer snapshot
+    written into the copied repo (a forged later state) is not ``latest``
+    for the restore.
+    """
     restic, repo = await _init_repo(tmp_path)
     source = tmp_path / "sample" / "context"
     source.mkdir(parents=True)
     (source / "store.json").write_text('{"fire": 1}')
+    recorded = await run_backup(restic, repo, PASSWORD, str(source), "ckpt-00001")
+    (source / "store.json").write_text('{"forged": true}')
     await run_backup(restic, repo, PASSWORD, str(source), "ckpt-00001")
-    (source / "store.json").write_text('{"fire": 2}')
-    await run_backup(restic, repo, PASSWORD, str(source), "ckpt-00002")
 
     target = tmp_path / "restored"
     await restore_repo(
-        restic, repo, PASSWORD, str(target), max_files=MAX_FILES, max_bytes=MAX_BYTES
+        restic,
+        repo,
+        PASSWORD,
+        str(target),
+        snapshot_id=recorded.snapshot_id,
+        max_files=MAX_FILES,
+        max_bytes=MAX_BYTES,
     )
 
-    assert (target / "store.json").read_text() == '{"fire": 2}'
+    assert _tree(target) == {"store.json": '{"fire": 1}'}
 
 
 async def test_restore_follows_source_path_across_attempts(tmp_path: Path) -> None:
@@ -116,7 +146,13 @@ async def test_restore_follows_source_path_across_attempts(tmp_path: Path) -> No
 
     target = tmp_path / "restored"
     await restore_repo(
-        restic, repo, PASSWORD, str(target), max_files=MAX_FILES, max_bytes=MAX_BYTES
+        restic,
+        repo,
+        PASSWORD,
+        str(target),
+        snapshot_id=await _latest_snapshot_id(restic, repo),
+        max_files=MAX_FILES,
+        max_bytes=MAX_BYTES,
     )
 
     assert _tree(target) == {"store.json": '{"attempt": 2}'}
@@ -139,7 +175,13 @@ async def test_restore_handles_relative_backup_source(
 
     target = tmp_path / "restored"
     await restore_repo(
-        restic, repo, PASSWORD, str(target), max_files=MAX_FILES, max_bytes=MAX_BYTES
+        restic,
+        repo,
+        PASSWORD,
+        str(target),
+        snapshot_id=await _latest_snapshot_id(restic, repo),
+        max_files=MAX_FILES,
+        max_bytes=MAX_BYTES,
     )
 
     assert _tree(target) == {"store.json": '{"rel": true}'}
@@ -166,7 +208,13 @@ async def test_restore_handles_legacy_relative_rooted_snapshot(tmp_path: Path) -
 
     target = tmp_path / "restored"
     await restore_repo(
-        restic, repo, PASSWORD, str(target), max_files=MAX_FILES, max_bytes=MAX_BYTES
+        restic,
+        repo,
+        PASSWORD,
+        str(target),
+        snapshot_id=await _latest_snapshot_id(restic, repo),
+        max_files=MAX_FILES,
+        max_bytes=MAX_BYTES,
     )
 
     assert _tree(target) == {"store.json": '{"legacy": true}'}
@@ -201,6 +249,7 @@ async def test_restore_refuses_snapshot_with_symlinks(tmp_path: Path) -> None:
             repo,
             PASSWORD,
             str(target),
+            snapshot_id=await _latest_snapshot_id(restic, repo),
             max_files=MAX_FILES,
             max_bytes=MAX_BYTES,
         )
@@ -238,6 +287,7 @@ async def test_restore_refuses_snapshot_with_special_mode_file(
             repo,
             PASSWORD,
             str(target),
+            snapshot_id=await _latest_snapshot_id(restic, repo),
             max_files=MAX_FILES,
             max_bytes=MAX_BYTES,
         )
@@ -272,7 +322,13 @@ async def test_restore_replaces_recorded_modes(tmp_path: Path) -> None:
     target.mkdir()
     target.chmod(0o777)
     await restore_repo(
-        restic, repo, PASSWORD, str(target), max_files=MAX_FILES, max_bytes=MAX_BYTES
+        restic,
+        repo,
+        PASSWORD,
+        str(target),
+        snapshot_id=await _latest_snapshot_id(restic, repo),
+        max_files=MAX_FILES,
+        max_bytes=MAX_BYTES,
     )
 
     assert _tree(target) == {
@@ -316,7 +372,13 @@ async def test_restic_leaves_scratch_dir_mode_alone(
     monkeypatch.setattr(ops, "_adopt_restored_tree", record_then_adopt)
     target = tmp_path / "restored"
     await restore_repo(
-        restic, repo, PASSWORD, str(target), max_files=MAX_FILES, max_bytes=MAX_BYTES
+        restic,
+        repo,
+        PASSWORD,
+        str(target),
+        snapshot_id=await _latest_snapshot_id(restic, repo),
+        max_files=MAX_FILES,
+        max_bytes=MAX_BYTES,
     )
 
     assert scratch_modes == [0o700]
@@ -366,7 +428,13 @@ async def test_restore_does_not_reapply_extended_attributes(tmp_path: Path) -> N
 
     target = tmp_path / "restored"
     await restore_repo(
-        restic, repo, PASSWORD, str(target), max_files=MAX_FILES, max_bytes=MAX_BYTES
+        restic,
+        repo,
+        PASSWORD,
+        str(target),
+        snapshot_id=await _latest_snapshot_id(restic, repo),
+        max_files=MAX_FILES,
+        max_bytes=MAX_BYTES,
     )
 
     assert (target / "store.json").read_text() == "{}"
@@ -394,7 +462,13 @@ async def test_restore_empties_target_before_restoring(tmp_path: Path) -> None:
     (target / "leftover").mkdir()
     (target / "leftover" / "x.tmp").write_text("x")
     await restore_repo(
-        restic, repo, PASSWORD, str(target), max_files=MAX_FILES, max_bytes=MAX_BYTES
+        restic,
+        repo,
+        PASSWORD,
+        str(target),
+        snapshot_id=await _latest_snapshot_id(restic, repo),
+        max_files=MAX_FILES,
+        max_bytes=MAX_BYTES,
     )
 
     assert _tree(target) == {"store.json": '{"committed": true}'}
@@ -423,6 +497,7 @@ async def test_restore_refuses_symlinked_target(tmp_path: Path) -> None:
             repo,
             PASSWORD,
             str(target),
+            snapshot_id=await _latest_snapshot_id(restic, repo),
             max_files=MAX_FILES,
             max_bytes=MAX_BYTES,
         )
@@ -431,16 +506,17 @@ async def test_restore_refuses_symlinked_target(tmp_path: Path) -> None:
     assert _tree(elsewhere) == {"keep.txt": "host file"}
 
 
-async def test_restore_rejects_empty_repo(tmp_path: Path) -> None:
-    """``restic ls latest`` exits non-zero on a repo with no snapshot."""
+async def test_restore_rejects_missing_snapshot(tmp_path: Path) -> None:
+    """``restic ls <id>`` exits non-zero on a repo without that snapshot."""
     restic, repo = await _init_repo(tmp_path)
 
-    with pytest.raises(RuntimeError, match="no snapshot"):
+    with pytest.raises(RuntimeError, match="listing snapshot"):
         await restore_repo(
             restic,
             repo,
             PASSWORD,
             str(tmp_path / "restored"),
+            snapshot_id="0" * 64,
             max_files=MAX_FILES,
             max_bytes=MAX_BYTES,
         )
@@ -462,6 +538,7 @@ async def test_restore_refuses_multi_path_snapshot(tmp_path: Path) -> None:
             repo,
             PASSWORD,
             str(tmp_path / "restored"),
+            snapshot_id=await _latest_snapshot_id(restic, repo),
             max_files=MAX_FILES,
             max_bytes=MAX_BYTES,
         )

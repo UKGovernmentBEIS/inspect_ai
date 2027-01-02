@@ -8,7 +8,6 @@ from inspect_ai._util.error import PrerequisiteError
 if TYPE_CHECKING:
     from inspect_ai._sentinel._config import SentinelProxy, Sentinels
     from inspect_ai.tool._mcp._tools_bridge import BridgedToolsSpec
-    from inspect_ai.util._checkpoint.config import ResolvedCheckpointConfig
 
 SUPPORTED_SETUPS_DOCS = (
     "https://inspect.aisi.org.uk/tamper-evident-logs.html#supported-setups"
@@ -20,7 +19,6 @@ def check_supported(
     log_format: Literal["eval", "json"] = "eval",
     log_samples: bool | None = True,
     log_realtime: bool | None = True,
-    checkpoint: "ResolvedCheckpointConfig | None" = None,
     sentinel: "Sentinels | None" = None,
     sentinel_proxy: "SentinelProxy | None" = "off",
     bridged_tools: "Sequence[BridgedToolsSpec] | None" = None,
@@ -40,7 +38,6 @@ def check_supported(
        log_format: The eval's log format.
        log_samples: The eval's `log_samples` (None is on).
        log_realtime: The eval's `log_realtime` (None is on).
-       checkpoint: The task's checkpoint config, merged with the eval's.
        sentinel: The eval's or the task's sentinel.
        sentinel_proxy: The eval's `sentinel_proxy` (None is off).
        bridged_tools: A `sandbox_agent_bridge()`'s `bridged_tools`.
@@ -56,7 +53,6 @@ def check_supported(
         ("log_format", log_format == "eval", 'log_format "eval"'),
         ("log_samples", log_samples is not False, "log_samples on"),
         ("log_realtime", log_realtime is not False, "log_realtime on"),
-        ("checkpoint", checkpoint is None, "no checkpointing (eval or task)"),
         ("sentinel", not sentinel, "no sentinel"),
         ("sentinel_proxy", sentinel_proxy in (None, "off"), 'sentinel_proxy "off"'),
         (

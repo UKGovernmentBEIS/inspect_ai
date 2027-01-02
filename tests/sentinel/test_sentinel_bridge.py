@@ -20,7 +20,7 @@ from checkpoint.test_checkpointer import (
 )
 from pydantic import JsonValue, TypeAdapter, ValidationError
 from pydantic_core import to_json
-from test_helpers.checkpoint import RecordingCheckpointer
+from test_helpers.checkpoint import RecordingCheckpointer, resume_checkpoint
 from test_helpers.container_work import container_work
 from test_helpers.limits import priced_models, with_usage
 from test_helpers.utils import (
@@ -116,7 +116,7 @@ from inspect_ai.tool._tool_params import ToolParam, ToolParams
 from inspect_ai.util import sandbox
 from inspect_ai.util._checkpoint import Manual
 from inspect_ai.util._checkpoint._layout.host_context import read as read_host_context
-from inspect_ai.util._checkpoint.checkpointer import Checkpointer, ResumeCheckpoint
+from inspect_ai.util._checkpoint.checkpointer import Checkpointer
 from inspect_ai.util._checkpoint.config import ResolvedCheckpointConfig
 from inspect_ai.util._limit import LimitExceededError, cost_limit
 from inspect_ai.util._span import span
@@ -4129,9 +4129,7 @@ def real_checkpointer(
     return _CountingCheckpointer(
         config=ResolvedCheckpointConfig(trigger=Manual()),
         hydration=hydration,
-        resume_checkpoint=None
-        if agent_state is None
-        else ResumeCheckpoint(attempt="resume"),
+        resume_checkpoint=None if agent_state is None else resume_checkpoint("resume"),
     )
 
 

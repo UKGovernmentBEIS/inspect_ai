@@ -18,6 +18,7 @@ The optional ``_<retry>`` suffix on the dir name is omitted until
 
 from __future__ import annotations
 
+import hashlib
 import re
 import secrets
 import shutil
@@ -33,7 +34,7 @@ from inspect_ai._util.file import local_path
 
 from .._async_fs import async_mkdir
 from ._paths import sample_dir_segment
-from .schemas import Checkpoint, ResticConfig
+from .schemas import Checkpoint, CommittedCheckpoint, ResticConfig
 from .staging_dir import clear_sample_staging_dir, restic_config_path, restic_dir
 
 logger = getLogger(__name__)
@@ -136,6 +137,17 @@ async def scan_latest_committed_checkpoint(
 ) -> Checkpoint | None:
     """Return the highest checkpoint whose checkpoint file parses cleanly.
 
+    See :func:`scan_latest_committed` for the commit-point contract.
+    """
+    committed = await scan_latest_committed(sample_checkpoints_dir)
+    return committed.checkpoint if committed is not None else None
+
+
+async def scan_latest_committed(
+    sample_checkpoints_dir: str,
+) -> CommittedCheckpoint | None:
+    """Return the highest checkpoint whose checkpoint file parses cleanly, with its digest.
+
     Walks ``ckpt-NNNNN.json`` files in the sample dir from highest N
     to lowest; the first whose contents validate as a
     :class:`Checkpoint` is the commit point. A torn-write checkpoint
@@ -147,12 +159,12 @@ async def scan_latest_committed_checkpoint(
     ids = await _list_checkpoint_ids(sample_checkpoints_dir)
     for n in sorted(ids, reverse=True):
         try:
-            checkpoint = await _read_checkpoint_file(sample_checkpoints_dir, n)
+            committed = await _read_checkpoint_file(sample_checkpoints_dir, n)
         except FileNotFoundError:
             # Preserve latest-only scanning's tolerance for a concurrent delete.
             continue
-        if checkpoint is not None:
-            return checkpoint
+        if committed is not None:
+            return committed
     if ids:
         # checkpoint files present but none parse: callers treat the dir
         # as holding nothing committed, and that should not pass silently
@@ -165,8 +177,12 @@ async def scan_latest_committed_checkpoint(
     return None
 
 
-async def scan_committed_checkpoints(sample_checkpoints_dir: str) -> list[Checkpoint]:
+async def scan_committed_checkpoints(
+    sample_checkpoints_dir: str, below: int | None = None
+) -> list[Checkpoint]:
     """Return every checkpoint whose file parses cleanly, in ascending id order.
+
+    With ``below``, only files with a smaller id are read.
 
     Same commit-point contract as :func:`scan_latest_committed_checkpoint`
     (a torn-write file is silently skipped); the last element is that
@@ -179,17 +195,20 @@ async def scan_committed_checkpoints(sample_checkpoints_dir: str) -> list[Checkp
     """
     ids = await _list_checkpoint_ids(sample_checkpoints_dir)
     committed: list[Checkpoint] = []
-    for n in sorted(ids):
-        checkpoint = await _read_checkpoint_file(sample_checkpoints_dir, n)
-        if checkpoint is not None:
-            committed.append(checkpoint)
+    for n in sorted(i for i in ids if below is None or i < below):
+        read = await _read_checkpoint_file(sample_checkpoints_dir, n)
+        if read is not None:
+            committed.append(read.checkpoint)
     return committed
 
 
 async def _read_checkpoint_file(
     sample_checkpoints_dir: str, n: int
-) -> Checkpoint | None:
+) -> CommittedCheckpoint | None:
     """Read ``ckpt-NNNNN.json``; ``None`` if its contents don't validate.
+
+    The checkpoint is parsed from the same bytes its digest is taken of.
+    A file whose content id is not its name's id raises ``RuntimeError``.
 
     Only a parse/validation failure is the torn-write case the commit
     point contract skips. An I/O error (a throttled or reset remote GET)
@@ -202,9 +221,15 @@ async def _read_checkpoint_file(
         f"{sample_checkpoints_dir}/{checkpoint_file_name(n)}"
     )
     try:
-        return Checkpoint.model_validate_json(raw)
+        checkpoint = Checkpoint.model_validate_json(raw)
     except ValidationError:
         return None
+    if checkpoint.checkpoint_id != n:
+        raise RuntimeError(
+            f"checkpoint file id mismatch for {checkpoint_file_name(n)}: "
+            f"filename id {n}, content id {checkpoint.checkpoint_id}"
+        )
+    return CommittedCheckpoint(checkpoint, checkpoint_digest(raw))
 
 
 async def delete_sample_checkpoints_dir(
@@ -281,8 +306,12 @@ async def write_checkpoint_file(
     *,
     sample_checkpoints_dir: str,
     checkpoint: Checkpoint,
+    data: bytes | None = None,
 ) -> str:
     """Write ``ckpt-NNNNN.json`` for this checkpoint. Returns the path.
+
+    ``data`` is :func:`checkpoint_file_bytes` of ``checkpoint`` when the
+    caller has already serialized it (to hash those bytes).
 
     Non-atomic on purpose. Per ``checkpointing-working.md`` §4d, the
     commit point is "checkpoint file that parses": resume globs
@@ -292,8 +321,28 @@ async def write_checkpoint_file(
     the file starts.
     """
     path = f"{sample_checkpoints_dir}/{checkpoint_file_name(checkpoint.checkpoint_id)}"
-    await _write_model_json(path, checkpoint)
+    await get_async_filesystem().write_file(
+        path, data if data is not None else checkpoint_file_bytes(checkpoint)
+    )
     return path
+
+
+def checkpoint_file_bytes(checkpoint: Checkpoint) -> bytes:
+    """The bytes :func:`write_checkpoint_file` writes for ``checkpoint``.
+
+    Deterministic, so the digest a fire stores before the commit is the
+    digest of the file the commit writes.
+    """
+    return _model_json_bytes(checkpoint)
+
+
+def checkpoint_digest(data: bytes) -> str:
+    """SHA-256 (hex) of a checkpoint file's bytes.
+
+    The bytes, not the parsed model: a newer schema that adds a defaulted
+    field reads the same file to the same digest.
+    """
+    return hashlib.sha256(data).hexdigest()
 
 
 async def _list_checkpoint_ids(sample_dir: str) -> list[int]:
@@ -331,6 +380,8 @@ async def _write_model_json(path: str, model: BaseModel) -> None:
     opt-in fields (e.g. ``SnapshotDetails.files``) out of the file when
     unset — no other field is ever ``None``.
     """
-    await get_async_filesystem().write_file(
-        path, model.model_dump_json(indent=2, exclude_none=True).encode()
-    )
+    await get_async_filesystem().write_file(path, _model_json_bytes(model))
+
+
+def _model_json_bytes(model: BaseModel) -> bytes:
+    return model.model_dump_json(indent=2, exclude_none=True).encode()

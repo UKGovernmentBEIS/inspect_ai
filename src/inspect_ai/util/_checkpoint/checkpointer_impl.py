@@ -75,6 +75,8 @@ from ._layout.host_context import (
     STORE,
 )
 from ._layout.sample_checkpoints_dir import (
+    checkpoint_digest,
+    checkpoint_file_bytes,
     scan_latest_committed_id,
     write_checkpoint_file,
 )
@@ -89,7 +91,7 @@ from .checkpointer import (
     ResumeCheckpoint,
 )
 from .config import ResolvedCheckpointConfig
-from .hydrate import HydrationResult, hydrate
+from .hydrate import HydrationResult, hydrate, store_record_writer
 
 logger = getLogger(__name__)
 
@@ -318,6 +320,13 @@ class _EnteredCheckpointer:
         self._restic_password = hydration.restic_password
         self._sandbox_sessions = hydration.sandbox_sessions
         self._resume_checkpoint = resume_checkpoint
+        # The latest checkpoint id committed for this sample, once known,
+        # so naming the next span needs no checkpoint file read.
+        self._committed_id: int | None = (
+            resume_checkpoint.checkpoint.checkpoint.checkpoint_id
+            if resume_checkpoint is not None
+            else None
+        )
         self._restored = restored
         self._agent_state: dict[str, Any] = (
             hydration.host.agent_state if hydration.host.agent_state is not None else {}
@@ -412,7 +421,11 @@ class _EnteredCheckpointer:
         # `checkpoint 1`; on resume of an attempt with M prior commits,
         # opens `checkpoint M+1`. A sample that ends without firing
         # leaves an unclosed span at whatever id was about to fire next.
-        next_id = await _scan_next_checkpoint_id(self._sample_root)
+        next_id = (
+            self._committed_id + 1
+            if self._committed_id is not None
+            else await _scan_next_checkpoint_id(self._sample_root)
+        )
         return f"checkpoint {next_id}"
 
     def track(
@@ -487,6 +500,11 @@ class _EnteredCheckpointer:
             async with self._checkpoint_lock:
                 await self._fire_once(trigger, metadata=metadata, final=final)
         except Exception as err:
+            # a failed tamper-evident store write is not a tolerated
+            # checkpoint failure: the sample stops now
+            store_writer = store_record_writer()
+            if store_writer is not None and store_writer.failed:
+                raise
             self._consecutive_failures += 1
             self._record_fire_failure(trigger, err)
             max_failures = self._config.max_consecutive_failures
@@ -618,10 +636,23 @@ class _EnteredCheckpointer:
                     sandboxes=sandbox_infos,
                 )
 
+                # the tamper-evident record comes before the commit, so no
+                # committed checkpoint lacks one
+                checkpoint_bytes = checkpoint_file_bytes(checkpoint)
+                store_writer = store_record_writer()
+                if store_writer is not None:
+                    await store_writer.checkpoint(
+                        checkpoint.checkpoint_id,
+                        checkpoint_digest(checkpoint_bytes),
+                        checkpoint.host.snapshot_id,
+                    )
+
                 await write_checkpoint_file(
                     sample_checkpoints_dir=self._sample_root,
                     checkpoint=checkpoint,
+                    data=checkpoint_bytes,
                 )
+                self._committed_id = checkpoint.checkpoint_id
 
                 # Remote destination: ship the new staging-dir files (restic
                 # repo additions + checkpoint file) to the destination. The
@@ -640,6 +671,10 @@ class _EnteredCheckpointer:
                 # events.json. On resume, hydrate synthesizes the trailing
                 # event from the latest checkpoint file (working.md §8a).
                 transcript()._event(CheckpointEvent.from_details(checkpoint))
+                if store_writer is not None:
+                    await store_writer.committed(
+                        checkpoint.checkpoint_id, checkpoint.host.snapshot_id
+                    )
 
             finally:
                 # Reopen even if checkpointing fails after closing the prior

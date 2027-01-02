@@ -241,6 +241,7 @@ async def test_prune_after_upload_retry(
             str(downloaded / repo.relative_to(staging)),
             "pwd",
             str(target),
+            snapshot_id=summary.snapshot_id,
             max_files=100,
             max_bytes=1024,
         )

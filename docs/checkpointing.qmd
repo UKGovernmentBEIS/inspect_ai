@@ -304,6 +304,10 @@ When checkpointing is enabled, each sample proceeds as follows:
 
 Crashed cycles that didn't reach step 3 leave orphan snapshots with no checkpoint file; resume discards them automatically.
 
+A resume reads the latest checkpoint file once, and restores the host snapshot and each sandbox snapshot that this file names, by full snapshot id. A newer snapshot in the same repository is not restored in its place, and a sandbox that the file does not list is refused.
+
+With [tamper-evident logs](tamper-evident-logs.qmd) on, each sample also records the digest of each checkpoint file in the tamper-evident store before the commit, and each resume records the checkpoint it selected, before it restores anything. A retry in the same process (`retry_on_error`, task retries and `eval_set()` immediate retries) refuses a checkpoint file that was changed, or an older checkpoint than the latest committed one, and stops the eval. `inspect log tamper-check` reports a changed checkpoint file for any retry, including `eval_retry()`, which resumes without the check, within the limits in [Checkpoints](tamper-evident-logs.qmd#checkpoints). Storage that lost a committed checkpoint file gives the same result as a deleted one. Changed snapshot data makes the restore fail, and the checker does not report it, since the checkpoint file is unchanged.
+
 ## Custom Agents {#custom-agents}
 
 A custom agent participates in checkpointing by entering a `checkpointer()` context and calling `tick()` at each turn boundary.

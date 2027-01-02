@@ -15,11 +15,12 @@ While an eval runs, each sample writes its events to a *tamper-evident store*: a
 
 -   Before each model call sends its request.
 -   Before each set of tool calls starts.
+-   With checkpointing on, before each checkpoint commit, and before a resume restores a checkpoint.
 -   At the end of the sample, after scoring.
 
 At each of these points the sample waits until the store confirms the write. Model and tool calls after the sample is logged (for example in a scanner or an `on_sample_end` hook) write nothing to the store. Later, you can use the `inspect log tamper-check` command to compare the `.eval` files with the tamper-evident store and report each difference.
 
-The store protects two things: each sample's events, and the set of samples in the `.eval` files. It does not protect anything else in the log, for example the metrics, the eval header, the sample summaries, metadata or tags. If the checker finds no evidence of tampering, a score or a metric can still be changed (see [What Is Not Protected](#what-is-not-protected)).
+The store protects each sample's events, the set of samples in the `.eval` files, and, with checkpointing on, the checkpoints that samples resume from. It does not protect anything else in the log, for example the metrics, the eval header, the sample summaries, metadata or tags. If the checker finds no evidence of tampering, a score or a metric can still be changed (see [What Is Not Protected](#what-is-not-protected)).
 
 Below we'll cover what tamper-evident logs do and don't protect, how to set up the tamper-evident store, and how to run evals and check their logs for evidence of tampering.
 
@@ -30,6 +31,8 @@ Tamper-evident logs protect against the following:
 -   **Edits to a finished log.** If someone changes a sample's events (its score events included), deletes or adds a sample, or replaces the `.eval` file with the file of another eval, `inspect log tamper-check` will report it. Putting back a copy of the same file from before a rescore is not reported (see [What Is Not Protected](#what-is-not-protected)). The original events remain in the tamper-evident store.
 
 -   **Edits by a compromised eval process.** Events that the store confirmed before the compromise can't be changed. If the process changes them in its local copy, the `.eval` file will no longer match the store.
+
+-   **Changed checkpoints.** Before a sample commits a checkpoint, it records the SHA-256 digest of the checkpoint file. The file names each snapshot it restores by restic snapshot id or archive SHA-256, so the digest covers the whole checkpoint. A resume records the checkpoint it selected before it restores anything; the record does not show that the restore succeeded. The checker reports a resume of a checkpoint that no record of the sample has (`checkpoint_mismatch`), and a resume of an older checkpoint than the latest one whose commit the store confirmed (`checkpoint_rollback`). A retry in the same process checks the checkpoint before it restores it, and stops the eval instead (see [Checkpoints](#checkpoints)). Changed snapshot data (in a restic repository or a sandbox archive) makes the restore fail, because the restore checks the data against the snapshot that the file names; the checker does not report it, because the checkpoint file is unchanged.
 
 -   **Lost samples.** Each sample attempt writes a closing record at its end. The eval closing record lists each sample in the `.eval` file when the eval finished. Each one must still be in it (`missing_sample`), and the file must have no other sample (`unstored_sample`), including a sample member that the eval would never write (Inspect reads every `samples/*.json` member of the file, but the eval writes only `samples/<id>_epoch_<epoch>.json`). For a retry, the list includes the samples that it copied from the earlier eval's log. A sample that has a closing record, but is not in the `.eval` file and not in the list, is `not_logged` and inconclusive, not a finding (see [What Is Not Protected](#what-is-not-protected) below).
 
@@ -53,9 +56,15 @@ There are also a number of things that tamper-evident logs do not protect agains
 
 -   **A reused sample from before a rescore.** If a retry was not rescored, a sample that it reused from an earlier eval can be replaced with that eval's copy from before or after one of the eval's rescores, and the checker finds nothing.
 
+-   **The first resume of a sample in a new process.** `eval_retry()`, an `eval_set()` retry of an earlier run (or a later `eval_set()` call), and a task retry of a sample that the earlier eval never started all resume from a checkpoint that this process neither wrote nor restored. The sample resumes from the checkpoint, changed or not (a change can also make the resume fail), and only the checker reports a change.
+
+-   **A retry source swapped as a whole.** A retry takes its prior eval id from the earlier log's header, and its checkpoints from the folder next to that log. Changing the header alone gives a finding (`checkpoint_mismatch`, or `checkpoint_unrecorded` for an eval id that the store does not have). Changing the header and also copying in the checkpoints of a sample with the same id and epoch, from any eval in the store, gives no checkpoint finding: the retry continues that eval's run (which can be of another task), or skips a later retry in a chain. Samples that a retry reuses have the same limit.
+
+-   **Checkpoints removed as a whole.** If someone deletes a sample's checkpoint folder, or deletes or corrupts every checkpoint file in it, the sample starts again from the beginning, and the checker finds nothing. A rollback between a commit and the write that confirms it is also not reported.
+
 -   **A deleted `.eval` file of an eval that a later eval names.** This shows up as a `prior_without_file` line rather than a finding. Note that eval-host keys can forge such a later eval.
 
--   **Everything except the events and the set of samples.** The checker checks each sample's events and which samples the `.eval` file has. It does not check other fields. For example, someone can change a sample's `scores` field (but not its score events), the sample summaries, the eval's status, stats, results and metrics, the eval spec and plan, metadata, tags, the score reductions, invalidation, `log_updates`, or the eval's error, and the checker finds nothing.
+-   **Everything except the events, the set of samples and the checkpoints.** The checker checks each sample's events, which samples the `.eval` file has, and the checkpoints that resumes selected. It does not check other fields. For example, someone can change a sample's `scores` field (but not its score events), the sample summaries, the eval's status, stats, results and metrics, the eval spec and plan, metadata, tags, the score reductions, invalidation, `log_updates`, or the eval's error, and the checker finds nothing.
 
 -   **Logs in the `.json` format.** The checker reads only `.eval` files. It ignores a `.json` log in the log directory, so it finds nothing in a `.json` copy of a log with edited scores.
 
@@ -318,6 +327,8 @@ The store location is a bucket and an optional prefix (`s3://<bucket>/<prefix>`)
 │   │   └── <attempt>/
 │   │       ├── 1                  # one record per write: 1, 2, 3, ...
 │   │       ├── 2
+│   │       ├── checkpoint-1       # before each checkpoint commit: 1, 2, ...
+│   │       ├── resume             # before a resume restores a checkpoint
 │   │       └── closing            # written at the end of the attempt
 │   └── closing                    # written after the .eval file is finished
 └── rescores/
@@ -381,7 +392,7 @@ The store supports the setups in the Supported column of this table. Some of the
 | Sandboxed agents | `sandbox_agent_bridge()` with no `bridged_tools` | `sandbox_agent_bridge(bridged_tools=...)` |
 | In-process agents | | `agent_bridge()` (and `bridge()`, which uses it): the agent runs its own tools in the Inspect process, outside `execute_tools()` |
 | Retries | `retry_on_error`, `task_retry_attempts`, `eval_retry()` and `eval_set()` retries | |
-| Checkpoints | No checkpointing | `checkpoint` on the eval or the task |
+| Checkpoints | `checkpoint` on the eval or the task, or none. With a weaker guarantee for the first resume of a sample in a new process (see [Checkpoints](#checkpoints)) | |
 | Sentinel | No sentinel | `sentinel` on the eval or the task, and `sentinel_proxy` other than `"off"` |
 | Rescoring | `inspect score` and `score()` with the store location, with `append` or `overwrite`, from and to a `.eval` file | `inspect score` from or to a `.json` file, and `score()` of a log read from a `.json` file |
 
@@ -420,6 +431,23 @@ A sample that a retry reuses from the earlier eval is not written again. Rather,
 When using `retry_on_error`, the failed attempt keeps its records in the store and has no closing record. The checker lists it as `stopped` and does not report it as a finding. A failed write to the store is never retried (see [Errors and Cancellation](#errors-and-cancellation)).
 
 By default, `eval_set()` deletes the `.eval` file of a failed attempt after its retry (the `retry_cleanup` option). The checker lists the failed attempt's eval as `prior_without_file` rather than as a finding. It still uses that eval's records to check the samples that the retry reused.
+
+### Checkpoints
+
+With checkpointing on, each sample attempt writes a `checkpoint-<n>` record before each checkpoint commit, with the checkpoint's id, the SHA-256 digest of the checkpoint file and the host snapshot id. Right after the commit, the sample writes its new events, including the `CheckpointEvent`. That stored event confirms the commit. A resume reads the checkpoint file once, writes a `resume` record with its id and digest, and then restores only the snapshots that this file names: the host snapshot by its full restic id (never the newest snapshot in the repository), and each sandbox by the snapshot the file lists for it. A sandbox that the file does not list is refused.
+
+How a resume is checked depends on the retry:
+
+-   **`retry_on_error`, `task_retry_attempts` and `eval_set()` immediate retries.** These run in the process that wrote or restored the sample's checkpoints. Before anything is restored, the retry checks the checkpoint file against the checkpoints that this run recorded or restored for the sample. If no checkpoint has the file's id and digest, or a later checkpoint whose commit this run confirmed would be passed over, the eval stops with an error that names the sample and the checkpoint, as for a failed write (see [Errors and Cancellation](#errors-and-cancellation)). Each immediate retry checks the same file and stops again. The checker reports the `resume` record.
+-   **`eval_retry()`, an `eval_set()` retry of an earlier run, and the first resume of a sample that this process has not run.** The retry writes the `resume` record and resumes without a check. The checker compares the record with the sample's checkpoint records in the earlier evals.
+
+The checker builds each sample's list of checkpoints from the records of the earlier attempts in the eval, and of each earlier eval that the retry chain names, oldest first. A checkpoint record whose `CheckpointEvent` the store has is confirmed. A record with no stored event (the process stopped between the record and the commit, or between the commit and the write) is neither required nor a rollback. The checker reports:
+
+-   `checkpoint_mismatch` if no record has the resumed checkpoint's id and digest,
+-   `checkpoint_rollback` if a confirmed checkpoint comes after the resumed one. Storage that lost a confirmed checkpoint file gives the same finding, and so does a run that stops the eval for it: no record tells a lost file from a deleted one.
+-   `checkpoint_unrecorded` if the earlier eval that the retry names has no records in the store. The earlier eval ran without the store, or its id was changed in the earlier log. Turning the store on for a retry of an eval that ran without it always gives this finding.
+
+A resume that only an earlier eval whose records the checker cannot read could decide makes the sample inconclusive.
 
 ### Rescoring
 
@@ -547,7 +575,7 @@ Evidence of tampering detected.
 
 To see the original events of a sample, you can read its records from the tamper-evident store. See [Store Layout](#store-layout) for the keys.
 
-Each record is a JSON object with a `version` field: the store format version of the Inspect that wrote it (currently 1). The checker reads records of every version from 1 to its own, so you can check older records with a newer Inspect, also when one store or one rescore chain holds records of several versions. If a record has a later version than your Inspect reads, the command reports an `unreadable_record` finding that names the record and its version: upgrade Inspect to check it. Anyone who can add to the store can also add such a record.
+Each record is a JSON object with a `version` field: the store format version of the Inspect that wrote it (currently 2; version 2 added the checkpoint records). The checker reads records of every version from 1 to its own, so you can check older records with a newer Inspect, also when one store or one rescore chain holds records of several versions. If a record has a later version than your Inspect reads, the command reports an `unreadable_record` finding that names the record and its version: upgrade Inspect to check it. Anyone who can add to the store can also add such a record.
 
 ### Output Reference
 
@@ -557,7 +585,7 @@ The following lines are listed in the output but are not findings, and do not ch
 |------------------------|------------------------------------|------------------------------------|
 | `stopped` | The store has no closing record for this eval, sample attempt or rescore (`rescores/<eval-id>/<rescore-id>`). A cancel, an error in another sample, a crash, a retry, or the attempt's own failed write to the store (the eval's error names it) cuts a run short. A compromised host can also stop writing. The checker still checks each record that the eval or attempt wrote. It does not compare a stopped attempt's events with the `.eval` file. An eval with no closing record, and a sample with a stopped attempt and no closed attempt in its eval, count as inconclusive. An eval is listed only on its `stopped` line. | Make sure that you know why the run stopped. If you do not, treat what the eval or attempt did as not checked. |
 | `not_logged` | The sample attempt wrote its closing record, but the sample is not in the `.eval` file, and the eval closing record does not list it (or the eval has no closing record). The sample counts as inconclusive. | Expected if the eval host crashed or was killed (Inspect writes samples to the `.eval` file in groups), if the eval was cancelled or stopped on an error, or if the sample's closing write failed. Otherwise, someone may have deleted the sample from the file. |
-| `inconclusive` | A sample in the store that stopped before completion (it has a `stopped` attempt and no closed attempt in its eval), or a `not_logged` sample. A sample that a later retry of the eval closed is not listed. | Make sure that you know why the run stopped. If you do not, treat the sample as not checked. |
+| `inconclusive` | A sample in the store that stopped before completion (it has a `stopped` attempt and no closed attempt in its eval), or a `not_logged` sample. A sample that a later retry of the eval closed is not listed. Also a sample with a resume that only an earlier eval whose records the checker cannot read could check. | Make sure that you know why the run stopped. If you do not, treat the sample as not checked. |
 | `prior_without_file` | No `.eval` file has this eval id, and a later eval names this eval as its prior eval. `eval_set()` deletes such files after a retry (`retry_cleanup`). | Make sure that you ran the later eval as a retry of this eval. Eval-host keys can forge the later eval, so a deleted `.eval` file can also show this way. |
 | `rescored` | The store has a rescore of this eval, with the arrival time the store reports for the rescore's start record and its action (`append` or `overwrite`). | Make sure that you know who ran each rescore. Anyone with the eval's nonce and add rights to the store can write one. |
 | `original_results` | The results in the eval's closing record, before any rescore. | Compare them with the rescored results. |
@@ -582,6 +610,9 @@ The following lines are findings. Each finding makes the command exit with 1:
 | `event_mismatch` | A sample's events differ from the events rebuilt from the store (after the rescores that the sample names, if any: the message says `after rescores`). The message names the first event that differs, and a diff of that event follows it. When the only difference is events added or removed at the end, the message gives the two event counts and has no diff. | `inspect score` without the store location (even when the scores stay the same), `inspect log exclude`, `inspect log zero` and `edit_score()` (which add a score edit event), and a warning logged from a worker thread during the sample, cause this in an honest run. So does a run with bounded transcripts (`INSPECT_TRANSCRIPT_BOUNDED`) that moves events out of memory, when tool call arguments are nested about 235 to 245 levels deep: the events rebuilt from the store replace the most deeply nested content of the model event's `call` with `<max nesting depth exceeded>`, and the `.eval` file keeps it. Otherwise, someone changed the events. |
 | `missing_rescore` | A sample names a rescore that is not in the store, that has no readable start record (an `unreadable_record` or `missing_start` finding names the rescore's records), that has no record of the sample, or that rescores another eval (one that the sample's copy did not come through). The sample is not compared. | If an `unreadable_record` finding names a record of the rescore, follow the advice for that finding first. Otherwise, treat the sample as changed. |
 | `rescore_mismatch` | The samples of a `.eval` file name different latest rescores of the eval. A rescore rescores every sample. | Someone replaced a sample with a copy from before or after a rescore. |
+| `checkpoint_mismatch` | A resume selected a checkpoint whose id and digest no checkpoint record of the sample has, in its eval or in the earlier evals of its retry chain. | Treat the checkpoint as changed. |
+| `checkpoint_rollback` | A resume selected a checkpoint older than a later checkpoint whose commit the store confirmed. | Treat the later checkpoint as deleted or corrupted. Storage that lost the checkpoint file causes this too. |
+| `checkpoint_unrecorded` | A resume selected a checkpoint from an earlier eval that has no records in the store. | A retry, with the store, of an eval that ran without it causes this. Otherwise, treat the checkpoint as not checked: someone may have changed the eval id in the earlier log. |
 
 ## Limitations
 

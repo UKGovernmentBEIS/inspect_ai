@@ -23,9 +23,12 @@ from __future__ import annotations
 import contextlib
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Callable, Literal, Protocol, TypeVar
+from typing import TYPE_CHECKING, Callable, Literal, Protocol, TypeVar
 
 from inspect_ai.util._checkpoint.report import ResumeReport
+
+if TYPE_CHECKING:
+    from inspect_ai.util._checkpoint._layout.schemas import CommittedCheckpoint
 
 T = TypeVar("T")
 
@@ -42,6 +45,14 @@ class ResumeCheckpoint:
     """
 
     attempt: Literal["initial", "resume", "resume_for_scoring"]
+
+    checkpoint: CommittedCheckpoint
+    """The checkpoint file detection read, which the whole resume restores.
+
+    Read once: the digest the tamper-evident store records, the attempt
+    above, the host and sandbox snapshots and the trailing
+    ``CheckpointEvent`` all come from this one read.
+    """
 
 
 class Checkpointer(Protocol):
