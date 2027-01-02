@@ -225,16 +225,11 @@ def test_sample_source_cancelled_before_completion_log_keeps_total_samples(
     completes, and the interrupt lands there: the log must finalize as
     cancelled, carry no results, and still count both accepted runs.
     """
-    import os
     import signal
-    import threading
-    import time
 
     from inspect_ai import eval as inspect_eval
 
     seen: set[str] = set()
-    both_parked = threading.Event()
-    eval_returned = threading.Event()
 
     @solver(name="enqueue_then_park")
     def enqueue_then_park() -> Solver:
@@ -246,21 +241,15 @@ def test_sample_source_cancelled_before_completion_log_keeps_total_samples(
                 enqueue_sample(Sample(id="next0", input="q"))
             seen.add(str(state.sample_id))
             if len(seen) >= 2:
-                both_parked.set()
+                # ctrl+c once both runs are started: the SIGINT handler runs
+                # inside raise_signal() and only schedules the cancel, which
+                # lands in the sleep below. One SIGINT only: a second one is a
+                # hard interrupt that can stop the cancelled log's write.
+                signal.raise_signal(signal.SIGINT)
             await anyio.sleep(30)
             return state
 
         return solve
-
-    def send_sigint() -> None:
-        both_parked.wait(60)
-        time.sleep(0.5)
-        while not eval_returned.is_set():
-            os.kill(os.getpid(), signal.SIGINT)
-            eval_returned.wait(3)
-
-    sigint_thread = threading.Thread(target=send_sigint, daemon=True)
-    sigint_thread.start()
 
     class _EnqueueSeed(SampleSource):
         def initial_samples(self) -> list[Sample]:
@@ -280,9 +269,6 @@ def test_sample_source_cancelled_before_completion_log_keeps_total_samples(
         )
     except KeyboardInterrupt:
         pass
-    finally:
-        eval_returned.set()
-    sigint_thread.join(timeout=5)
 
     log_files = list_eval_logs(str(tmp_path))
     assert len(log_files) == 1

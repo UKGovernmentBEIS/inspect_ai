@@ -1,10 +1,7 @@
 """Tests for task cancellation via the cancel button during eval_set runs."""
 
-import os
 import signal
 import tempfile
-import threading
-import time
 import traceback
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
@@ -702,9 +699,6 @@ def test_external_interrupt_with_pending_resolution_logs_cancelled(
     from inspect_ai._control.eval_state import get_eval_states
     from inspect_ai.log import list_eval_logs, read_eval_log
 
-    resolution_pending = threading.Event()
-    eval_returned = threading.Event()
-
     @solver(name="stamp_resolution_solver")
     def stamp_resolution_solver():
         async def solve(state: TaskState, generate: Generate) -> TaskState:
@@ -714,35 +708,15 @@ def test_external_interrupt_with_pending_resolution_logs_cancelled(
             # this sample — the pending-graceful-resolution state (e.g. a
             # `--score` cancel stalled on a hung sample/scorer)
             eval_state.task_cancel.request("score")
-            resolution_pending.set()
+            # ctrl+c with the resolution still pending. The SIGINT handler
+            # runs inside raise_signal() and only schedules the cancel, which
+            # lands in the sleep below. One SIGINT only: a second one is a
+            # hard interrupt that can stop the cancelled log's write.
+            signal.raise_signal(signal.SIGINT)
             await anyio.sleep(10)
             return state
 
         return solve
-
-    def send_sigint() -> None:
-        # interrupt only once the solver has stamped the resolution: a fixed
-        # head start races eval startup, and on a slow runner the SIGINT can
-        # land before the log exists (so nothing is written). The timeout is
-        # a hang guard for a solver that never runs — the test then fails on
-        # its assertions rather than stalling.
-        resolution_pending.wait(60)
-        # let the solver park in its sleep first so the interrupt lands in
-        # the idle event loop, as a real ctrl+c during a stall would
-        time.sleep(0.5)
-        # a single SIGINT can be silently lost: the KeyboardInterrupt it
-        # raises lands at an arbitrary bytecode boundary in the main thread,
-        # and if that happens to be inside a context that swallows exceptions
-        # (e.g. a weakref finalizer callback reports it as "unraisable" and
-        # drops it) the eval never sees it. Resend until the eval unwinds —
-        # the interval is generous so a delivered interrupt has ample time to
-        # finalize the log and return before another could land mid-write.
-        while not eval_returned.is_set():
-            os.kill(os.getpid(), signal.SIGINT)
-            eval_returned.wait(3)
-
-    sigint_thread = threading.Thread(target=send_sigint, daemon=True)
-    sigint_thread.start()
 
     try:
         inspect_eval(
@@ -757,9 +731,6 @@ def test_external_interrupt_with_pending_resolution_logs_cancelled(
         )
     except KeyboardInterrupt:
         pass
-    finally:
-        eval_returned.set()
-    sigint_thread.join(timeout=5)
 
     log_files = list_eval_logs(str(tmp_path))
     assert len(log_files) == 1
