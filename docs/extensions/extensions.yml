@@ -299,7 +299,7 @@
   author: "[Sandcovery](https://www.sandcovery.com)"
   categories: ["Sandboxes"]
 
-- name: "[PC Place Sandbox](https://github.com/kay-pcplace/inspect-pcplace)"
+- name: "[PC Place Sandbox](https://pypi.org/project/inspect-pcplace/)"
   description: |
     Runs each sample on its own PC Place VM (Ubuntu, Docker, open internet), deleted when the sample ends. The VM runs supported Compose projects and Dockerfiles with Docker.
   author: "[PC Place](https://pc.place/?ref=inspect_ai)"
