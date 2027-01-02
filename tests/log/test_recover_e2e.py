@@ -2024,6 +2024,96 @@ async def test_recovery_store_is_the_final_store(
 
 
 @pytest.mark.parametrize("buffer_kind", ["database", "filestore"])
+@pytest.mark.parametrize(
+    "case", ["final", "final_without_origin", "in_solver", "no_solver_call"]
+)
+async def test_recovery_leaves_scorer_model_calls_out(
+    buffer_kind: str, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model-graded sample recovers the evaluated model's answer, as its log has it.
+
+    The default grader has no role, like the evaluated model, so its reply must
+    not become the sample's output. Versions before `ModelEvent.origin` left
+    only the scorer's span to tell the two apart.
+    """
+    from inspect_ai import Task, eval_async
+    from inspect_ai.scorer import model_graded_qa, score
+    from inspect_ai.solver import Generate, TaskState, generate, solver
+
+    @solver
+    def scores_its_answer() -> Any:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            state = await generate(state)
+            await score(state)
+            return state
+
+        return solve
+
+    @solver
+    def answers_without_a_model() -> Any:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            return state
+
+        return solve
+
+    def reply(input: list[ChatMessage], *args: Any) -> ModelOutput:
+        grading = "GRADE:" in input[-1].text
+        return ModelOutput.from_content(
+            "mockllm/model", "It matches.\nGRADE: C" if grading else "The answer is 18"
+        )
+
+    buffered = _capture_buffer(monkeypatch)
+    async with AsyncFilesystem():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            [log] = await eval_async(
+                Task(
+                    dataset=[Sample(id="s1", input="What is 9 * 2?", target="18")],
+                    solver={
+                        "in_solver": scores_its_answer,
+                        "no_solver_call": answers_without_a_model,
+                    }.get(case, generate)(),
+                    scorer=model_graded_qa(),
+                ),
+                model=get_model("mockllm/model", custom_outputs=reply),
+                log_dir=os.path.join(temp_dir, "logs"),
+            )
+            assert log.samples is not None
+            logged = log.samples[0]
+
+            events = buffered.events
+            model_events = [e for e in events if isinstance(e, ModelEvent)]
+            assert "scorer" in {e.origin for e in model_events}
+            if case == "final_without_origin":
+                events = [
+                    e.model_copy(update={"origin": None})
+                    if isinstance(e, ModelEvent)
+                    else e
+                    for e in events
+                ]
+
+            output_path = await _recover_sample(
+                buffer_kind,
+                events,
+                temp_dir,
+                complete_kwargs=buffered.complete_kwargs,
+                call_attachments=buffered.call_attachments,
+            )
+
+            recovered = await read_eval_log_async(output_path)
+            assert recovered.samples is not None
+            sample = recovered.samples[0]
+            assert sample.output.completion == logged.output.completion
+            if case == "no_solver_call":
+                # messages are rebuilt from the solver's model calls only
+                assert sample.messages == []
+            else:
+                assert sample.output.completion == "The answer is 18"
+                assert [m.text for m in sample.messages] == [
+                    m.text for m in logged.messages
+                ]
+
+
+@pytest.mark.parametrize("buffer_kind", ["database", "filestore"])
 @pytest.mark.parametrize("case", ["copied", "copy_failed", "sample_failed"])
 async def test_recovery_store_keeps_sidecar_monitor_state(
     buffer_kind: str, case: str, monkeypatch: pytest.MonkeyPatch

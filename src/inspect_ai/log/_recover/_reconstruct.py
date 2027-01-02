@@ -24,6 +24,7 @@ from inspect_ai.event._pool import (
 from inspect_ai.event._sample_init import SampleInitEvent
 from inspect_ai.event._sample_limit import SampleLimitEvent
 from inspect_ai.event._score import ScoreEvent
+from inspect_ai.event._span import SpanBeginEvent
 from inspect_ai.event._validate import validate_events
 from inspect_ai.log._condense import (
     WalkContext,
@@ -47,6 +48,7 @@ from inspect_ai.log._recorders.buffer.types import (
 from inspect_ai.model._chat_message import ChatMessage
 from inspect_ai.model._model_output import ModelOutput
 from inspect_ai.scorer._metric import Score
+from inspect_ai.util._span import SCORERS_SPAN_NAME
 from inspect_ai.util._store import store_from_events
 
 logger = getLogger(__name__)
@@ -493,6 +495,12 @@ class MessageAccumulator:
     native compaction request, is not part of the conversation, so the last
     turn before it stays the conversation and the output (see
     `adds_no_turn`); a failed compaction is no boundary.
+
+    Scoring is not part of the conversation either, and a grader often has the
+    same role as the evaluated model (none). The top-level `scorers` span comes
+    after solving and ends it. `ModelEvent.origin` marks the calls of a
+    `score()` made while solving, which has no such span; buffers from before
+    `origin` cannot tell them apart.
     """
 
     def __init__(self) -> None:
@@ -503,12 +511,18 @@ class MessageAccumulator:
         self._primary_role: str | None = None
         self._primary_role_set = False
         self._last_event_role: str | None = None
+        self._scoring = False
 
     def process_events(self, events: list[Event]) -> None:
         """Feed a batch of deserialized events (typically one segment)."""
         for event in events:
+            if isinstance(event, SpanBeginEvent) and event.parent_id is None:
+                self._scoring = event.name == SCORERS_SPAN_NAME
+            if self._scoring:
+                continue
+
             if isinstance(event, ModelEvent):
-                if adds_no_turn(event):
+                if adds_no_turn(event) or event.origin == "scorer":
                     continue
                 if not self._primary_role_set:
                     self._primary_role = event.role
