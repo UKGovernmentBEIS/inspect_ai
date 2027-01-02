@@ -858,6 +858,37 @@ jobs:
         if: ${{ !cancelled() }}
         run: uv cache prune --ci
 
+  # The one check to require on main for the sandbox-tools chain above. GitHub
+  # treats a skipped required check as passing, and a job is skipped when one it
+  # needs fails, so requiring slow-tool-tests-release itself would let a PR that
+  # fails check-version-bump merge. always() rather than !cancelled(), because a
+  # gate skipped by a cancelled run would pass too. Outside pull requests the
+  # whole chain is skipped and this passes, which the release PR's dispatched
+  # run needs.
+  slow-tool-tests-gate:
+    needs: [detect-slow, check-version-bump, slow-tool-tests-dev, slow-tool-tests-release]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+
+    steps:
+      - name: Check that no sandbox-tools job failed or was cancelled
+        id: gate
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Job results: ${RESULTS}"
+          for RESULT in $RESULTS; do
+            case "$RESULT" in
+              success | skipped) ;;
+              *)
+                echo "::error::A sandbox-tools job did not pass (${RESULT}). See detect-slow, check-version-bump, slow-tool-tests-dev and slow-tool-tests-release in this run."
+                exit 1
+                ;;
+            esac
+          done
+
   # Generic per-area slow tests: one runner per changed area from the
   # detect-slow `areas` table. Add an area by adding a filter entry there;
   # no new job is needed. Runs plain `pytest --runslow` (no build artifact,

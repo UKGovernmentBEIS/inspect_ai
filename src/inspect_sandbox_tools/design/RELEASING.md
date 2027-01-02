@@ -148,8 +148,10 @@ comparison sees only a link's target path while the build reads its content. Lim
 - A `.gitattributes` file above the build-input directories (none exists
   today) can change how checkout writes those files, and the comparison
   doesn't cover it.
-- `slow-tool-tests-release` is not a required check, so a red result blocks
-  the merge only because maintainers don't merge on red.
+- A red `slow-tool-tests-release` fails `slow-tool-tests-gate`, which blocks
+  the merge only while `main`'s ruleset requires that check. See "Merge
+  blocking" in
+  [sandbox-tools-ci-gates.md](../../../design/sandbox-tools-ci-gates.md).
 
 The same script builds a single variant locally (`--arch {amd64,arm64} [--musl]`,
 `-dev` suffix by default), as the runtime's local-build fallback and the
