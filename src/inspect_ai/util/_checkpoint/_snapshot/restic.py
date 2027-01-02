@@ -30,7 +30,11 @@ from inspect_ai.util._sandbox.environment import SandboxEnvironment
 
 from .._copy import probe_dd_fullblock
 from .._layout.schemas import SnapshotDetails
-from .._repo_ops import checkpoint_tag, forget_unrecorded_snapshots
+from .._repo_ops import (
+    checkpoint_tag,
+    forget_unrecorded_snapshots,
+    prune_unreferenced_data,
+)
 from .._restore_scope import RestoreRoots, check_recorded_roots
 from .._sandbox_restic import (
     egress_sandbox,
@@ -135,13 +139,18 @@ class ResticIncrementalStrategy(SandboxSnapshotStrategy):
                 f"{ctx.sandbox_name!r}; refusing to discard from {ctx.storage_dir}"
             )
         latest = max(committed, key=lambda c: c.checkpoint_id)
+        host_restic = await self._host_restic()
         await forget_unrecorded_snapshots(
-            await self._host_restic(),
+            host_restic,
             ctx.storage_dir,
             ctx.secret,
             recorded_ids=[c.details.snapshot_id for c in committed],
             required_id=latest.details.snapshot_id,
         )
+        # `restore` sends the whole repo into the sandbox, where root can
+        # read the password from a restic process's environment
+        if ctx.purge_discarded:
+            await prune_unreferenced_data(host_restic, ctx.storage_dir, ctx.secret)
 
     async def _host_restic(self) -> Path:
         # `resolve_restic()` caches the resolved binary path internally;

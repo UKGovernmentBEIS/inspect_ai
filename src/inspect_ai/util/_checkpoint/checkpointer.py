@@ -23,9 +23,12 @@ from __future__ import annotations
 import contextlib
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Callable, Literal, Protocol, TypeVar
+from typing import TYPE_CHECKING, Callable, Literal, Protocol, TypeVar
 
 from inspect_ai.util._checkpoint.report import ResumeReport
+
+if TYPE_CHECKING:
+    from inspect_ai.util._checkpoint._layout.schemas import CheckpointSourceRecord
 
 T = TypeVar("T")
 
@@ -42,6 +45,12 @@ class ResumeCheckpoint:
     """
 
     attempt: Literal["initial", "resume", "resume_for_scoring"]
+    origin: Literal["retry", "source"] = "retry"
+    """``"source"`` when the resume starts from a checkpoint copied from
+    another eval's sample and nothing has been committed since."""
+    source: CheckpointSourceRecord | None = None
+    """The sample's source record, when its checkpoints dir holds one (it
+    was seeded from a checkpoint source), whatever was committed since."""
 
 
 class Checkpointer(Protocol):
@@ -67,6 +76,16 @@ class Checkpointer(Protocol):
           prior agent loop finished cleanly but scoring crashed, or the
           restored usage already exceeds a limit (the sample then ends on
           that limit).
+        """
+        ...
+
+    @property
+    def resume_origin(self) -> Literal["retry", "source"] | None:
+        """Where a resume came from.
+
+        ``"source"`` when it starts from another eval's checkpoint,
+        ``"retry"`` when it follows a crash or retry, ``None`` when
+        ``attempt`` is ``"initial"``.
         """
         ...
 
@@ -192,6 +211,14 @@ class CheckpointerSetup(Protocol):
     cached resources at sample teardown. ``close()`` is intentionally here,
     not on ``Checkpointer``, so agents don't see lifecycle concerns.
     """
+
+    @property
+    def was_entered(self) -> bool:
+        """``True`` once ``__aenter__`` has restored the sample, even if it then raised.
+
+        Stays ``True`` after ``close()``.
+        """
+        ...
 
     async def __aenter__(self) -> Checkpointer: ...
 

@@ -57,7 +57,8 @@ the only implementation."""
 class SnapshotContext:
     """Per-(sandbox, attempt) context the core provides to every strategy call.
 
-    Frozen per attempt; constructed by the core during hydration.
+    Frozen per attempt; constructed by the core during hydration, and by
+    the checkpoint source seed for its trim.
     """
 
     sandbox_name: str
@@ -85,6 +86,12 @@ class SnapshotContext:
     sandbox (``CheckpointConfig.max_sandbox_snapshot_bytes``). The
     strategy enforces it host-side against bytes actually read — never
     against a sandbox-reported size alone — and raises when exceeded."""
+
+    purge_discarded: bool = False
+    """With ``purge_discarded``, ``discard_orphans`` also deletes every byte
+    of stored data that only the dropped snapshots reference. Set by the
+    checkpoint source seed, which runs it on a host-local copy before that
+    copy reaches the destination."""
 
 
 @dataclass(frozen=True)
@@ -209,8 +216,10 @@ class SandboxSnapshotStrategy(Protocol):
         planted that no checkpoint file acknowledges. Must raise if the
         latest committed record's snapshot is absent from the adopted
         storage area (the state ``restore`` is about to materialize).
-        For a remote destination the core mirrors whatever the pull
-        brought in and this call removed.
+        With ``ctx.purge_discarded``, also delete every byte of stored
+        data that only the dropped snapshots reference. For a remote
+        destination the core mirrors whatever the pull brought in and
+        this call removed.
         """
         ...
 

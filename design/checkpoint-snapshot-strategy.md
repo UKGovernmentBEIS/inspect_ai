@@ -225,8 +225,11 @@ Supporting types:
   owned entirely by the strategy — the core never reads inside it);
   the per-sample secret (today's restic password, reusable as a
   generic capture secret); whether this attempt is a resume
-  (`resuming`); the resolved `AsyncFilesystem`; trace/log helpers.
-  Frozen per (sandbox, attempt); constructed by the core.
+  (`resuming`); whether `discard_orphans` also deletes the stored data
+  that only the dropped snapshots reference (`purge_discarded`, set
+  only by the checkpoint source seed, §4.5); the resolved
+  `AsyncFilesystem`; trace/log helpers. Frozen per (sandbox, attempt);
+  constructed by the core.
 - **`CommittedSnapshot`** — `(checkpoint_id, details)` pairs from the
   committed checkpoint files that survive the retention policy (§4.4),
   so `apply_retention` never has to re-derive commit state.
@@ -355,6 +358,16 @@ internal ordering). Consequences for a strategy:
 - Retained snapshots are durable at this attempt's destination before
   any agent work runs, by construction: the startup copy put them
   there.
+- A checkpoint source (`CheckpointConfig.source`) seeds one sample's
+  dirs from a checkpoint of another eval's sample through
+  `_source_seed`, also before the new log is first written. The seed
+  copies the source sample dir into a host-local work dir (the first
+  epoch's staging dir, whatever the destination), cut at the chosen
+  checkpoint, and trims the host repo and each storage area there
+  (`discard_orphans` with `purge_discarded`) before anything is copied
+  to the destination. A destination dir only ever receives trimmed
+  data, and hydration still never writes prior state: it restores a
+  seeded dir as it restores a retry's copy.
 
 ### 4.6 Security requirements (Protocol docstring, normative)
 
@@ -396,6 +409,36 @@ transfer protocol consistency. A compromised sandbox can satisfy these
 checks with fabricated state. Content-addressed filenames bind names to
 bytes, not to an authentic capture. Root-only paths and per-exec secrets
 protect against an unprivileged agent, not one controlling sandbox root.
+
+A checkpoint source (§4.5) adds a confidentiality requirement: nothing
+the source sample wrote after the chosen checkpoint may reach the new
+eval's storage or any of its sandboxes. Forgetting the later snapshots
+does not meet it. A restore sends a sandbox's whole repository into the
+sandbox, where root can read the repository password from a restic
+process's environment, so data that only a forgotten snapshot
+referenced stays recoverable (`restic recover`). The seed enforces the
+requirement in its work dir (`_source_seed.trim_to_committed`): it
+leaves out the checkpoint files above the chosen one and the files only
+a checkpoint killed while it was written leaves (restic does not list
+them, so the trim could not delete them), forgets the host
+snapshots tagged above it and every sandbox snapshot no remaining
+checkpoint records, deletes the data only those snapshots referenced
+(`restic prune --max-unused 0`; the archive strategy deletes the later
+archives), and only then copies anything to a destination dir.
+
+The residual risks above follow a sample into every eval that names it
+as a source: what makes the sample's checkpoints fail to restore makes
+a seed from them, or the restore of the seeded copy, fail too, and the
+host restic commands the restic strategy runs on the copied sandbox
+repositories in the seed derive keys from the same sandbox-authored key
+files. The seed's `forget` and `prune` on the host repository use that
+repository's host-authored keys.
+The seed is also the one place the host runs a pack-rewriting restic
+command (`prune`) on a sandbox-authored repository. It runs on a
+private copy in the work dir, which no sandbox has received and no
+egress manifest covers, so the rewrite cannot conflict with the
+ship-once egress protocol. A repository restic cannot read fails the
+prune, and with it the seed, before anything reaches a destination dir.
 
 Implementation requirements:
 
@@ -839,8 +882,10 @@ blocks it.
 to `apply_retention`: periodically start a fresh repo generation
 (`.../gen-K/`), take one full backup into it, and delete the previous
 generation wholesale once a checkpoint committed against the new one —
-reclaiming space without ever running `restic prune` (whose pack-file
-rewrites the ship-once egress protocol cannot tolerate). Pure
+reclaiming space without running `restic prune` (whose pack-file
+rewrites the ship-once egress protocol cannot tolerate) on any repo the
+protocol ships. The one prune, the checkpoint source seed's (§4.5),
+runs in its private work dir before any ship-once state exists. Pure
 implementation work inside one strategy; no interface change, which is
 itself a test that the Phase 1 boundary was drawn correctly.
 

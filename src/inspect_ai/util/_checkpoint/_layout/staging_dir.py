@@ -7,7 +7,10 @@ checkpoints dir (``restic/host/``, ``restic/sandboxes/<name>/``,
 ``restic/restic-config.json``, ``context/``, ``ckpt-*.json``), plus
 `.egress-manifest.txt` for host egress bookkeeping. When the
 destination is local, no staging dir is created and restic writes
-directly into the sample checkpoints dir.
+directly into the sample checkpoints dir. The one exception is the
+checkpoint source seed, which uses the first epoch's staging dir as its
+work dir for any destination and removes it when the seed ends (see
+``_source_seed``).
 
 The "sample root" concept — used by `_hydrate` and `_fire` — is
 "wherever restic and checkpoint files are first materialized": the

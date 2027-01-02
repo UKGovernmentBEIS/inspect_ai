@@ -49,6 +49,10 @@ class RecordingCheckpointer:
         return "resume" if self._restored else "initial"
 
     @property
+    def resume_origin(self) -> Literal["retry", "source"] | None:
+        return "retry" if self._restored else None
+
+    @property
     def restored(self) -> ResumeReport | None:
         # Distinct from the ``restored`` ctor arg (seeded tracked state): this
         # is the on_resume report, which this double does not simulate.
