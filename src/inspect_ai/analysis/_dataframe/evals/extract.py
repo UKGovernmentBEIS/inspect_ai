@@ -2,7 +2,7 @@ from typing import cast
 
 from inspect_ai._util.path import native_path
 from inspect_ai.log._headline import headline_metric
-from inspect_ai.log._log import EvalLog
+from inspect_ai.log._log import EvalLog, EvalMetric
 
 from ..extract import remove_namespace
 
@@ -82,9 +82,33 @@ def eval_log_headline_value(log: EvalLog) -> int | float | None:
 
 def eval_log_headline_stderr(log: EvalLog) -> float | None:
     resolved = headline_metric(log)
-    if resolved is not None:
+    if resolved is not None and _pooled_stderr_describes(resolved.metric):
         stderr = resolved.score.metrics.get("stderr")
         if stderr is not None:
             return float(stderr.value)
 
     return None
+
+
+def _pooled_stderr_describes(metric: EvalMetric) -> bool:
+    """Check whether the score's pooled `stderr` describes the headline metric.
+
+    `stderr` is computed over every scored sample. A `grouped()` value computed
+    over a subset of them (one group), or from the group values (`all="groups"`),
+    has a different standard error, which the log does not carry. The log
+    records only the params passed explicitly, so `grouped()`'s defaults are
+    applied here.
+
+    Args:
+        metric: The resolved headline metric.
+
+    Returns:
+        True if the pooled `stderr` covers the same samples as `metric`: any
+        metric not produced by `grouped()`, or `grouped()`'s aggregate when it
+        is computed over all samples (`all="samples"`). False otherwise.
+    """
+    if metric.group != "grouped":
+        return True
+    all_label = metric.params.get("all_label", "all")
+    all_mode = metric.params.get("all", "samples")
+    return bool(metric.name == all_label and all_mode == "samples")
