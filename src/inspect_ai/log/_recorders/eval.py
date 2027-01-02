@@ -879,8 +879,7 @@ async def _read_in_place(
     Raises ``TornReadError``, caused by the last attempt's error, when all
     ``READ_IN_PLACE_ATTEMPTS`` attempts were torn.
     """
-    last: Exception | None = None
-    for _ in range(READ_IN_PLACE_ATTEMPTS):
+    for attempt in range(1, READ_IN_PLACE_ATTEMPTS + 1):
         try:
             return await read()
         except _HeaderLimitError:
@@ -888,12 +887,14 @@ async def _read_in_place(
         except Exception as ex:
             if not is_torn_read(ex):
                 raise
-            last = ex
-    assert last is not None
-    raise TornReadError(
-        f"{location} changed during each of {READ_IN_PLACE_ATTEMPTS} reads "
-        f"({str(last) or type(last).__name__})"
-    ) from last
+            # not kept for after the loop: its traceback holds the samples
+            # the attempt had parsed, which would add to the next attempt's
+            if attempt == READ_IN_PLACE_ATTEMPTS:
+                raise TornReadError(
+                    f"{location} could not be read consistently in "
+                    f"{READ_IN_PLACE_ATTEMPTS} attempts ({str(ex) or type(ex).__name__})"
+                ) from ex
+    raise AssertionError("unreachable")
 
 
 async def _s3_download_with_etag(
