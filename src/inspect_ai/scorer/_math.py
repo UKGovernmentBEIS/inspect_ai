@@ -266,7 +266,16 @@ def _boxed_candidates(text: str) -> list[str]:
     return [last] if last is not None else []
 
 
-def _last_single_dollar_math(text: str) -> str | None:
+_MATH_DELIMITER = re.compile(r"\\+(?:[\[\]()]|\$+)?|\$+")
+_OPEN_DELIMITERS = {
+    "$": "$",
+    "$$": "$$",
+    r"\[": r"\]",
+    r"\(": r"\)",
+}
+
+
+def _last_single_dollar_math(text: str) -> tuple[int, str] | None:
     positions: list[int] = []
     for index, char in enumerate(text):
         if char == "$" and (index == 0 or text[index - 1] != "\\"):
@@ -275,10 +284,38 @@ def _last_single_dollar_math(text: str) -> str | None:
             if index > 0 and text[index - 1] == "$":
                 continue
             positions.append(index)
-    last_match: str | None = None
+    last_match: tuple[int, str] | None = None
     for index in range(0, len(positions) - 1, 2):
-        last_match = text[positions[index] + 1 : positions[index + 1]]
+        end = positions[index + 1]
+        last_match = (end, text[positions[index] + 1 : end])
     return last_match
+
+
+def _delimiters_cleanly_paired(text: str) -> bool:
+    r"""Whether every `$`, `$$`, `\[` and `\(` closes cleanly with non-blank text.
+
+    Treats `\$` as literal and rejects unmatched or mixed pairs, runs of three
+    or more dollars, an escaped dollar followed by another dollar, and two or more
+    backslashes before a delimiter.
+    """
+    expected_closer: str | None = None
+    content_start = 0
+    for match in _MATH_DELIMITER.finditer(text):
+        token = match.group(0)
+        if token.endswith("\\") or token == r"\$":
+            continue
+        if expected_closer is None:
+            expected_closer = _OPEN_DELIMITERS.get(token)
+            if expected_closer is None:
+                return False
+            content_start = match.end()
+        elif token == expected_closer:
+            if not text[content_start : match.start()].strip():
+                return False
+            expected_closer = None
+        else:
+            return False
+    return expected_closer is None
 
 
 def _last_delimited_math(text: str) -> str | None:
@@ -293,8 +330,10 @@ def _last_delimited_math(text: str) -> str | None:
 
     single_dollar = _last_single_dollar_math(text)
     if single_dollar is not None:
-        end = text.rfind("$")
-        matches.append((end, single_dollar))
+        end, content = single_dollar
+        if not _delimiters_cleanly_paired(text):
+            end = text.rfind("$")
+        matches.append((end, content))
 
     if not matches:
         return None
