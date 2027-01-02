@@ -118,7 +118,7 @@ The mode adds two values to the closed `kind` vocabulary, raised only under
   permissions, credentials, throttling or transport; a log that kept
   changing under a read, or segments that kept disappearing, after the
   bounded re-reads ("Reading a member consistently"); or a name in a shard
-  set that S3 would read as another key (the shared walk's
+  set that S3 would list or read as another key (the shared walk's
   `ShardSetError`). `status` is an S3 error's HTTP status when there is
   one. It is separate from `connect_error`, to which ctl maps every other
   `OSError`, because a missing object must not read as "the process is

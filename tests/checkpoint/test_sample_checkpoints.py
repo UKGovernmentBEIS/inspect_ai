@@ -8,10 +8,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 
-from inspect_ai._util.asyncfiles import get_async_filesystem
+from inspect_ai._util.asyncfiles import AsyncFilesystem, get_async_filesystem
 from inspect_ai.util._checkpoint._layout._paths import sample_dir_segment
 from inspect_ai.util._checkpoint._layout.sample_checkpoints_dir import (
     _read_restic_config,
@@ -550,3 +551,45 @@ async def test_scan_torn_only_checkpoint_file_is_uncommitted(
     finally:
         module.logger.removeHandler(caplog.handler)
     assert any("none parse" in r.getMessage() for r in caplog.records)
+
+
+async def test_s3_sample_checkpoints_keep_hash_and_query(mock_s3: None) -> None:
+    eval_dir = f"s3://test-bucket/checkpoints-{uuid4().hex}/run.checkpoints"
+    cases: list[tuple[int | str, int]] = [
+        (1, 1),
+        (2, 2),
+        ("#12", 3),
+        ("#13", 4),
+        ("issue#12", 5),
+        ("issue#13", 6),
+        ("q?1", 7),
+        ("q?2", 8),
+    ]
+    written: dict[str, str] = {}
+    async with AsyncFilesystem():
+        for sample_id, checkpoint_id in cases:
+            sample_dir = await ensure_sample_checkpoints_dir(eval_dir, sample_id, 0)
+            await write_checkpoint_file(
+                sample_checkpoints_dir=sample_dir,
+                checkpoint=_checkpoint(
+                    checkpoint_id=checkpoint_id,
+                    trigger="turn",
+                    turn=checkpoint_id,
+                    host=_info(f"snap-{checkpoint_id}"),
+                ),
+            )
+            written[str(sample_id)] = sample_dir
+        assert len(set(written.values())) == len(cases)
+
+        for sample_id, checkpoint_id in cases:
+            found = await scan_latest_committed_checkpoint(written[str(sample_id)])
+            assert found is not None and found.checkpoint_id == checkpoint_id
+
+        for deleted in ("#12", "q?1"):
+            await delete_sample_checkpoints_dir(eval_dir, deleted, 0)
+        for sample_id, checkpoint_id in cases:
+            found = await scan_latest_committed_checkpoint(written[str(sample_id)])
+            if str(sample_id) in ("#12", "q?1"):
+                assert found is None
+            else:
+                assert found is not None and found.checkpoint_id == checkpoint_id

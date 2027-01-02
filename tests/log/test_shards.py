@@ -1656,7 +1656,7 @@ def test_merge_refuses_two_shards_selecting_one_id(tmp_path: Path) -> None:
 
 
 # shard directory names other than digits; `prefix\\0` would read as shard `0`
-_NOT_NUMBERS = ["a", "1#tag", "prefix\\0"]
+_NOT_NUMBERS = ["a", "1#tag", "1?tag", "prefix\\0"]
 
 
 @pytest.mark.parametrize("merge", ["fresh", "existing"])
@@ -3822,6 +3822,48 @@ def _s3_objects(prefix: str) -> dict[str, bytes]:
 
 
 @pytest.mark.parametrize("delete", [False, True], ids=["merge", "delete"])
+@pytest.mark.parametrize("kind", ["eval", "shards"])
+def test_s3_location_with_a_leading_slash_in_its_key_is_refused(
+    s3_shards: tuple[str, str], s3_root: str, kind: str, delete: bool
+) -> None:
+    location = f"s3://test-bucket//{s3_root}/{NAME}.{kind}"
+    before = _s3_objects(f"{s3_root}/")
+    with pytest.raises(ValueError, match="S3 would read it as"):
+        merge_eval_log_shards(location, _task(), delete_shards=delete)
+    assert _s3_objects(f"{s3_root}/") == before
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "s3://bucket?x/run.eval",
+        "s3://bucket#x/run.eval",
+        "s3://bucket\t/run.eval",
+        "s3://bucket /run.eval",
+        "s3:///run.eval",
+        "s3://",
+    ],
+    ids=[
+        "query-bucket",
+        "fragment-bucket",
+        "tab-in-bucket",
+        "space-in-bucket",
+        "empty-bucket",
+        "bucket-root-empty",
+    ],
+)
+def test_check_s3_location_uses_requested_error_for_invalid_bucket(
+    location: str,
+) -> None:
+    from inspect_ai.log._shards._walk import check_s3_location
+
+    with pytest.raises(ShardSetError, match="not an S3 URL"):
+        check_s3_location(location, ShardSetError)
+    with pytest.raises(ValueError, match="not an S3 URL"):
+        check_s3_location(location)
+
+
+@pytest.mark.parametrize("delete", [False, True], ids=["merge", "delete"])
 @pytest.mark.parametrize(
     "target",
     [
@@ -3829,33 +3871,47 @@ def _s3_objects(prefix: str) -> dict[str, bytes]:
         "{root}/{name}#tag.shards",
         "{root}/dir#tag/{name}.eval",
         "{root}/{name}?tag.eval",
-        "/{root}/{name}.eval",
+        "{root}/{name}?tag.shards",
     ],
-    ids=["name", "shards", "parent", "query", "leading-slash"],
+    ids=["name-hash", "shards-hash", "parent-hash", "name-query", "shards-query"],
 )
-def test_s3_locations_s3_would_read_as_another_key_are_refused(
+def test_s3_locations_with_hash_or_query_are_literal(
     s3_shards: tuple[str, str], s3_root: str, target: str, delete: bool
 ) -> None:
-    from inspect_ai._util.asyncfiles import s3_bucket_and_key
+    location = "s3://test-bucket/" + target.format(root=s3_root, name=NAME)
+    if location.endswith(".shards"):
+        shards_location = location
+        merged_location = location.removesuffix(".shards") + ".eval"
+    else:
+        merged_location = location
+        shards_location = location.removesuffix(".eval") + ".shards"
+    shards_key = shards_location.removeprefix("s3://test-bucket/")
+    merged_key = merged_location.removeprefix("s3://test-bucket/")
+    original_shards = f"{s3_root}/{NAME}.shards/"
+    _s3_copy(original_shards, f"{shards_key}/")
+    # an object at the key the old parser cut the target to must survive
+    cut = min(i for i in (location.find("#"), location.find("?")) if i >= 0)
+    sentinel_key = location[:cut].removeprefix("s3://test-bucket/")
+    sentinel = b"keep"
+    client = boto3.client("s3")
+    client.put_object(Bucket="test-bucket", Key=sentinel_key, Body=sentinel)
+    before = _s3_objects(original_shards)
 
-    location = target.format(root=s3_root, name=NAME)
-    companion = location.removesuffix(".eval").removesuffix(".shards") + ".shards"
-    _s3_copy(f"{s3_root}/{NAME}.shards/", f"{companion}/")
-    # what S3 would read instead (for the leading slash, the ordinary
-    # companion): another shard set, with an unrelated object that must survive
-    _, read_as = s3_bucket_and_key(f"s3://test-bucket/{companion}")
-    if read_as != f"{s3_root}/{NAME}.shards":
-        _s3_copy(f"{s3_root}/{NAME}.shards/", f"{read_as}/")
-    boto3.client("s3").put_object(
-        Bucket="test-bucket", Key=f"{read_as}/keep.txt", Body=b"keep"
+    result = merge_eval_log_shards(location, _task(), delete_shards=delete)
+
+    assert result.written and result.log.status == "success"
+    assert result.log.location == merged_location
+    assert merged_key in _s3_keys(f"{s3_root}/")
+    assert read_eval_log(merged_location).status == "success"
+    assert _s3_objects(original_shards) == before
+    assert (
+        client.get_object(Bucket="test-bucket", Key=sentinel_key)["Body"].read()
+        == sentinel
     )
-    roots = [f"{s3_root}/", f"/{s3_root}/"]
-    before = [_s3_objects(root) for root in roots]
-    with pytest.raises(ValueError, match="S3 would read it as"):
-        merge_eval_log_shards(
-            f"s3://test-bucket/{location}", _task(), delete_shards=delete
-        )
-    assert [_s3_objects(root) for root in roots] == before
+    if delete:
+        assert _s3_keys(f"{shards_key}/") == []
+    else:
+        assert _s3_keys(f"{shards_key}/")
 
 
 def test_a_literal_percent_sign_in_an_s3_name_merges(
@@ -3869,37 +3925,6 @@ def test_a_literal_percent_sign_in_an_s3_name_merges(
     assert f"{s3_root}/{NAME}%23tag.eval" in _s3_keys(f"{s3_root}/")
 
 
-@pytest.mark.parametrize(
-    "child", ["0#tag", "0/worker#tag.eval"], ids=["dir", "attempt"]
-)
-async def test_s3_shard_paths_s3_would_read_as_another_key_are_refused(
-    s3_shards: tuple[str, str], s3_root: str, child: str
-) -> None:
-    from inspect_ai.log import merge_eval_log_shards_async
-
-    merged, _ = s3_shards
-    shards = f"{s3_root}/{NAME}.shards"
-    [attempt] = [k for k in _s3_keys(f"{shards}/1/") if k.endswith(".eval")]
-    client = boto3.client("s3")
-    if child == "0#tag":
-        # shard 0 under a directory S3 would list as `0`
-        _s3_copy(f"{shards}/0/", f"{shards}/0#tag/")
-    else:
-        # an attempt S3 would read as the non-log object `worker`, which holds
-        # another shard's samples
-        source = {"Bucket": "test-bucket", "Key": attempt}
-        client.copy_object(
-            Bucket="test-bucket", Key=f"{shards}/{child}", CopySource=source
-        )
-        client.copy_object(
-            Bucket="test-bucket", Key=f"{shards}/0/worker", CopySource=source
-        )
-    before = _s3_objects(f"{s3_root}/")
-    with pytest.raises(ShardSetError, match="S3 would read it as"):
-        await merge_eval_log_shards_async(merged, _task())
-    assert _s3_objects(f"{s3_root}/") == before
-
-
 _NOT_DIRECTLY = "is not a file or directory directly in it"
 
 
@@ -3907,13 +3932,11 @@ _NOT_DIRECTLY = "is not a file or directory directly in it"
 @pytest.mark.parametrize(
     "hidden,match",
     [
-        ("1#tag/worker.eval", "S3 would read it as"),
-        ("1?tag/worker.eval", "S3 would read it as"),
         ("/worker.eval", _NOT_DIRECTLY),
         ("//worker.eval", _NOT_DIRECTLY),
         ("0//worker.eval", _NOT_DIRECTLY),
     ],
-    ids=["fragment", "query", "root-empty", "root-empty-twice", "shard-empty"],
+    ids=["root-empty", "root-empty-twice", "shard-empty"],
 )
 async def test_an_s3_worker_the_listing_would_hide_is_refused(
     s3_shards: tuple[str, str], s3_root: str, hidden: str, match: str, merge: str
@@ -4006,8 +4029,13 @@ def test_s3_attempt_names_with_a_backslash_are_refused(
     assert _s3_objects(f"{s3_root}/") == before
 
 
-def test_a_literal_percent_sign_in_an_s3_attempt_name_merges(
-    s3_shards: tuple[str, str], s3_root: str
+@pytest.mark.parametrize(
+    "log_name",
+    ["worker%23tag.eval", "worker#tag.eval", "worker?tag.eval"],
+    ids=["percent", "hash", "query"],
+)
+def test_s3_attempt_names_with_hash_query_or_percent_merge(
+    s3_shards: tuple[str, str], s3_root: str, log_name: str
 ) -> None:
     merged, _ = s3_shards
     shards = f"{s3_root}/{NAME}.shards"
@@ -4015,14 +4043,14 @@ def test_a_literal_percent_sign_in_an_s3_attempt_name_merges(
     client = boto3.client("s3")
     client.copy_object(
         Bucket="test-bucket",
-        Key=f"{shards}/0/worker%23tag.eval",
+        Key=f"{shards}/0/{log_name}",
         CopySource={"Bucket": "test-bucket", "Key": attempt},
     )
     client.delete_object(Bucket="test-bucket", Key=attempt)
     result = merge_eval_log_shards(merged, _task())
     assert result.written
     assert result.log.status == "success" and result.log.eval.shards is not None
-    assert result.log.eval.shards.ledger[0].log == "worker%23tag.eval"
+    assert result.log.eval.shards.ledger[0].log == log_name
 
 
 @pytest.mark.parametrize("merge", ["fresh", "existing"])
@@ -4030,7 +4058,8 @@ def test_a_literal_percent_sign_in_an_s3_attempt_name_merges(
     "name,match",
     [
         ("a", "not named with digits only"),
-        ("1#tag", "S3 would read it as"),
+        ("1#tag", "not named with digits only"),
+        ("1?tag", "not named with digits only"),
         ("prefix\\0", "not named with digits only"),
     ],
 )
@@ -6164,16 +6193,16 @@ def test_delete_shards_stays_in_prefix(
     )
 
 
-def test_delete_shards_refuses_unsafe_s3_name(
+def test_delete_shards_deletes_deep_hash_and_query_names(
     s3_shards: tuple[str, str], s3_root: str
 ) -> None:
     merged, shards = s3_shards
-    # deeper than the merge lists, so only deletion's listing sees it
+    # deeper than the merge lists, so only deletion's listing sees them
     _put(f"{shards}/0/scans/rows#1.parquet")
-    before = _s3_objects(f"{s3_root}/")
-    with pytest.raises(ShardSetError, match="S3 would read it as.*Rename it"):
-        merge_eval_log_shards(merged, _task(), delete_shards=True)
-    assert _s3_objects(f"{s3_root}/") == before
+    _put(f"{shards}/0/scans/rows?1.parquet")
+    result = merge_eval_log_shards(merged, _task(), delete_shards=True)
+    assert result.written and result.log.status == "success"
+    assert _s3_keys(f"{s3_root}/") == [merged.removeprefix("s3://test-bucket/")]
 
 
 def test_delete_shards_storage_error(
