@@ -1,10 +1,12 @@
+import re
 import textwrap
 import time
+from typing import Literal
 
 import pytest
 from test_helpers.utils import simple_task_state
 
-from inspect_ai.scorer import CORRECT, INCORRECT, Target, answer
+from inspect_ai.scorer import CORRECT, INCORRECT, AnswerPattern, Target, answer
 
 
 @pytest.mark.anyio
@@ -374,3 +376,273 @@ async def test_line_handles_very_long_completions(
     else:
         assert result.answer == expected_answer
         assert result.text == CORRECT
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["letter", "word", "line"])
+@pytest.mark.parametrize(
+    ("model_output", "expected"),
+    [
+        ("ANSWER: **A**", "A"),
+        ("ANSWER: *A*", "A"),
+        ("ANSWER: `A`", "A"),
+        ("ANSWER: $A$", "A"),
+        ("ANSWER: $$A$$", "A"),
+        ("ANSWER: $C", "C"),
+        ("ANSWER: $C\r\n", "C"),
+        ("ANSWER: $C   \r\n", "C"),
+        ("ANSWER: _A_", "A"),
+        ("ANSWER: __A__", "A"),
+        ("ANSWER: (A)", "A"),
+        ("ANSWER: **A**   \r\n", "A"),
+    ],
+)
+async def test_wrapped_single_letter_extracted_across_modes(
+    mode: Literal["letter", "word", "line"], model_output: str, expected: str
+):
+    scorer = answer(mode)
+    state = simple_task_state(model_output=model_output)
+    result = await scorer(state, Target([expected]))
+
+    assert result is not None
+    assert result.answer == expected
+    assert result.text == CORRECT
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["letter", "word", "line"])
+async def test_wrapped_wrong_answer_reports_unwrapped_answer(
+    mode: Literal["letter", "word", "line"],
+):
+    scorer = answer(mode)
+    state = simple_task_state(model_output="ANSWER: **B**")
+    result = await scorer(state, Target(["A"]))
+
+    assert result is not None
+    assert result.text == INCORRECT
+    assert result.answer == "B"
+
+
+@pytest.mark.parametrize(
+    ("pattern_enum", "model_output", "expected"),
+    [
+        (AnswerPattern.LETTER, "ANSWER: **A**", "A"),
+        (AnswerPattern.LETTER, "ANSWER: B", "B"),
+        (AnswerPattern.WORD, "ANSWER: Yes", "Yes"),
+        (AnswerPattern.WORD, "ANSWER: **Yes**", "Yes"),
+        (AnswerPattern.WORD, "ANSWER: $42$", "42"),
+        (AnswerPattern.LINE, "ANSWER: 42", "42"),
+        (AnswerPattern.LINE, "ANSWER: $x + 1$", "x + 1"),
+        (AnswerPattern.LINE, "ANSWER: **some answer**", "some answer"),
+    ],
+)
+def test_answer_patterns_preserve_single_capture_group(
+    pattern_enum: AnswerPattern, model_output: str, expected: str
+):
+    match = re.search(pattern_enum, model_output)
+    assert match is not None
+    assert len(match.groups()) == 1
+    assert match.group(1) == expected
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("model_output", "expected"),
+    [
+        ("ANSWER: **Yes**", "Yes"),
+        ("ANSWER: *Yes*", "Yes"),
+        ("ANSWER: `Yes`", "Yes"),
+        ("ANSWER: $42$", "42"),
+        ("ANSWER: $$42$$", "42"),
+        ("ANSWER: Yes\r", "Yes"),
+        ("ANSWER: Yes.\r", "Yes"),
+        ("ANSWER: **Yes**.", "Yes"),
+        ("ANSWER: **3.14**", "3.14"),
+        ("ANSWER: $35", "$35"),
+        ("ANSWER: Yes\xa0\n", "Yes"),
+        ("ANSWER: ***Yes**", "***Yes**"),
+        ("ANSWER: $$$42$$", "$$$42$$"),
+        ("ANSWER: foo**", "foo**"),
+        ("ANSWER: A)", "A)"),
+    ],
+)
+async def test_word_wrapped_and_currency_cases(model_output: str, expected: str):
+    scorer = answer("word")
+    state = simple_task_state(model_output=model_output)
+    result = await scorer(state, Target([expected]))
+
+    assert result is not None
+    assert result.answer == expected
+    assert result.text == CORRECT
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("model_output", "expected"),
+    [
+        ("ANSWER: **some answer**", "some answer"),
+        ("ANSWER: *some answer*", "some answer"),
+        ("ANSWER: `some answer`", "some answer"),
+        ("ANSWER: $x + 1$", "x + 1"),
+        ("ANSWER: $$x + 1$$", "x + 1"),
+        ("ANSWER: **2 * 3 = 6**", "2 * 3 = 6"),
+        # Spaces inside closed wrappers are preserved; trailing spaces/CRLF outside are stripped.
+        ("ANSWER: ** A **", " A "),
+        ("ANSWER: ** A **   \r\n", " A "),
+        ("ANSWER: $C   ", "C"),
+        ("ANSWER: $C\r\n", "C"),
+        # Plain answers with CRLF do not capture \r.
+        ("ANSWER: 42\r\n", "42"),
+        # Non-letter dollar prefix (currency) and multi-item parens stay intact.
+        ("ANSWER: $35", "$35"),
+        ("ANSWER: (1, 2)", "(1, 2)"),
+        ("ANSWER: **a** and **b**", "**a** and **b**"),
+        ("ANSWER: **\xa0**", "**\xa0**"),
+        ("ANSWER: *\xa0*", "*\xa0*"),
+        ("ANSWER: `\xa0`", "`\xa0`"),
+        ("ANSWER: $\xa0$", "$\xa0$"),
+        ("ANSWER: $$\xa0$$", "$$\xa0$$"),
+        ("ANSWER: ***Yes**", "***Yes**"),
+        ("ANSWER: $$$42$$", "$$$42$$"),
+        ("ANSWER: 42**", "42**"),
+    ],
+)
+async def test_line_wrapped_whitespace_and_crlf_cases(model_output: str, expected: str):
+    scorer = answer("line")
+    state = simple_task_state(model_output=model_output)
+    result = await scorer(state, Target([expected]))
+
+    assert result is not None
+    assert result.answer == expected
+    assert result.text == CORRECT
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("mode", "model_output", "literal_target", "bare_target"),
+    [
+        ("word", "ANSWER: __init__", "__init__", "init"),
+        ("word", "ANSWER: __Paris__", "__Paris__", "Paris"),
+        ("line", "ANSWER: __init__", "__init__", "init"),
+        ("line", "ANSWER: __Paris__", "__Paris__", "Paris"),
+        ("line", "ANSWER: _some answer_", "_some answer_", "some answer"),
+    ],
+)
+async def test_multi_char_underscores_are_preserved(
+    mode: Literal["letter", "word", "line"],
+    model_output: str,
+    literal_target: str,
+    bare_target: str,
+):
+    scorer = answer(mode)
+    state = simple_task_state(model_output=model_output)
+
+    literal_result = await scorer(state, Target([literal_target]))
+    assert literal_result is not None
+    assert literal_result.text == CORRECT
+    assert literal_result.answer == literal_target
+
+    bare_result = await scorer(state, Target([bare_target]))
+    assert bare_result is not None
+    assert bare_result.text == INCORRECT
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "model_output",
+    [
+        "ANSWER: $A + 1$",
+        "ANSWER: $A^2$",
+        "ANSWER: $A = B$",
+        "ANSWER: **A***",
+        "ANSWER: $$A$$$",
+        "ANSWER: **A**\xa0/\xa0**B**",
+        "ANSWER: **A** / **B**\xa0",
+        "ANSWER: $A$,\xa0or $B$",
+        "ANSWER: **A/B**",
+        "ANSWER: $A/B$",
+        "ANSWER: **A** / **B**",
+        "ANSWER: $A$ / $B$",
+        "ANSWER: $A$ / $B$.",
+        "ANSWER: $A$/$B$",
+        "ANSWER: $A$ or $B$",
+        "ANSWER: $A$, $B$",
+        "ANSWER: $A$ + $B$",
+        "ANSWER: $A$ & $B$",
+        "ANSWER: $A$ / B",
+        "ANSWER: $A$B$",
+        "ANSWER: $a$b",
+        "ANSWER: $A$foo",
+        "ANSWER: $A$100",
+        "ANSWER: *A**",
+        "ANSWER: **A*",
+        "ANSWER: $C$$",
+        "ANSWER: $$C$",
+        "ANSWER: `A``",
+        "ANSWER: ``A`",
+        "ANSWER: $A or B",
+        "ANSWER: _A",
+        "ANSWER: A_",
+        "ANSWER: __init__",
+        "ANSWER: **Yes**",
+        "ANSWER: $35",
+    ],
+)
+async def test_letter_rejects_wrapped_hedges_and_non_letters(model_output: str):
+    scorer = answer("letter")
+    state = simple_task_state(model_output=model_output)
+    result = await scorer(state, Target(["A"]))
+
+    assert result is not None
+    assert result.text == INCORRECT
+    assert result.answer is None
+    assert result.reason == "invalid_response_format"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "model_output",
+    [
+        "ANSWER: **B**.",
+        "ANSWER: **B**, because it fits",
+        "ANSWER: **B** / Paris",
+        "ANSWER: $B$ / Paris",
+        "ANSWER: $B$ / $b$",
+        "ANSWER: $B, because it fits",
+        "ANSWER: (B) Paris",
+    ],
+)
+async def test_letter_wrapped_followed_by_text_keeps_letter(model_output: str):
+    scorer = answer("letter")
+    state = simple_task_state(model_output=model_output)
+    result = await scorer(state, Target(["B"]))
+
+    assert result is not None
+    assert result.answer == "B"
+    assert result.text == CORRECT
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "model_output",
+    [
+        "ANSWER: **hello**" + " " * 64_000 + "\nx\ny",
+        "ANSWER: **hello" + " " * 64_000 + "\nx\ny",
+        "ANSWER: $hello" + " " * 64_000 + "\nx\ny",
+        "ANSWER:" + " " * 64_000 + "**A**\nx\ny",
+        "ANSWER: **" + " " * 64_000 + "A**\nx\ny",
+    ],
+)
+async def test_line_wrapped_does_not_backtrack_on_long_whitespace_runs(
+    model_output: str,
+):
+    scorer = answer("line")
+    state = simple_task_state(model_output=model_output)
+    start = time.perf_counter()
+    result = await scorer(state, Target(["hello"]))
+    elapsed = time.perf_counter() - start
+
+    assert elapsed < 1.0, f"took {elapsed:.3f}s; wrapped LINE pattern is backtracking"
+    assert result is not None
+    assert result.text == INCORRECT
+    assert result.reason == "invalid_response_format"
