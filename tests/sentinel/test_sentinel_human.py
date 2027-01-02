@@ -20,6 +20,7 @@ from shortuuid import uuid
 from test_helpers.utils import skip_if_trio
 
 from inspect_ai import Task, eval
+from inspect_ai._sentinel._person import Notice, ask_about_turn
 from inspect_ai._util.content import ContentImage, ContentReasoning, ContentText
 from inspect_ai._util.format import format_function_call
 from inspect_ai.agent import handoff, react
@@ -33,6 +34,7 @@ from inspect_ai.approval._approval import Approval, ApprovalDecision
 from inspect_ai.approval._human import acp as acp_module
 from inspect_ai.approval._human import approver as approver_module
 from inspect_ai.approval._human import panel as panel_module
+from inspect_ai.approval._human.approver import human_approver
 from inspect_ai.approval._human.manager import (
     HumanApprovalManager,
     human_approval_manager,
@@ -1567,6 +1569,85 @@ async def test_an_acp_turn_card_fails_when_the_prompt_is_cancelled(
     assert card.status == "failed"
     assert session.state.tools_in_flight == 0
     assert only_card(session.observer).status == "failed"
+
+
+def card_text(card: ToolCallState) -> str:
+    return "\n".join(block.content.text for block in card.content or [])
+
+
+class NotingSession(TuiSession):
+    """An ACP session that keeps what each permission request showed."""
+
+    def __init__(
+        self, answer: str | None, scope: anyio.CancelScope | None = None
+    ) -> None:
+        super().__init__(answer, scope)
+        self.asked: list[str] = []
+
+    async def request_permission(
+        self, request: RequestPermissionRequest
+    ) -> RequestPermissionResponse:
+        self.asked.append(
+            "\n".join(block.content.text for block in request.tool_call.content or [])
+        )
+        return await super().request_permission(request)
+
+
+async def _ask_with_notice(notice: Notice) -> None:
+    await ask_about_turn(
+        human_approver(choices=["approve", "terminate"]),
+        ChatMessageAssistant(content="Adding."),
+        (),
+        ["approve", "terminate"],
+        [],
+        notice=notice,
+    )
+
+
+@skip_if_trio
+async def test_an_acp_turn_cards_notice_goes_once_a_person_answers(
+    tui: Callable[[TuiSession], None],
+) -> None:
+    session = NotingSession("approve")
+    tui(session)
+
+    await _ask_with_notice(Notice("Expires soon."))
+
+    # shown while the question waited
+    [asked] = session.asked
+    assert "Expires soon." in asked
+    # the answered card no longer says so, for either client
+    for state in (session.state, session.observer):
+        card = only_card(state)
+        assert card.status == "completed"
+        assert "Expires soon." not in card_text(card)
+        assert "The turn makes no tool calls." in card_text(card)
+
+
+@pytest.mark.parametrize("closed", ["Expired.", None], ids=["expired", "cancelled"])
+@skip_if_trio
+async def test_an_acp_turn_card_that_failed_says_how_its_question_closed(
+    tui: Callable[[TuiSession], None], closed: str | None
+) -> None:
+    notice = Notice("Expires soon.")
+    with anyio.CancelScope() as scope:
+        session = NotingSession("approve", scope)
+        tui(session)
+        # whoever learns how the question closed says so before the wait for
+        # the person is cancelled
+        notice.closed = closed
+        await _ask_with_notice(notice)
+
+    assert scope.cancelled_caught
+    for state in (session.state, session.observer):
+        card = only_card(state)
+        assert card.status == "failed"
+        # the client that was asked no longer shows the prompt in its place
+        assert card.pending_approval is None
+        text = card_text(card)
+        assert "Expires soon." not in text
+        assert ("Expired." in text) == (closed is not None)
+        assert "The turn makes no tool calls." in text
 
 
 @skip_if_trio
