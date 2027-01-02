@@ -20,6 +20,11 @@ def resolve_args(args: dict[str, Any] | str) -> dict[str, Any]:
     return args
 
 
+def _split_commas(value: str) -> str | list[str]:
+    parts = value.split(",")
+    return [part.strip() for part in parts] if len(parts) > 1 else value
+
+
 def parse_cli_args(
     args: tuple[str, ...] | list[str] | None,
     force_str: bool = False,
@@ -39,11 +44,9 @@ def parse_cli_args(
                         # Only plain unquoted scalars use the comma-separated list shorthand.
                         # Quoted YAML/JSON strings and block scalars preserve commas literally.
                         if isinstance(node, yaml.ScalarNode) and node.style is None:
-                            value = value.split(",")
-                            value = value if len(value) > 1 else value[0]
+                            value = _split_commas(value)
                     else:
-                        value = value.split(",")
-                        value = value if len(value) > 1 else value[0]
+                        value = _split_commas(value)
                 params[key] = str(value) if force_str else value
     return params
 
