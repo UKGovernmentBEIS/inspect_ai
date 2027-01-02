@@ -46,7 +46,7 @@ from typing_extensions import Self, override
 
 from inspect_ai._util._async import current_async_backend, tg_collect
 from inspect_ai._util.async_bytes_reader import adapt_to_reader
-from inspect_ai._util.async_zip import AsyncZipReader
+from inspect_ai._util.async_zip import AsyncZipReader, TornReadError, is_torn_read
 from inspect_ai._util.asyncfiles import (
     S3_COMPOSE_MIN_PREFIX,
     AsyncFilesystem,
@@ -438,12 +438,27 @@ class EvalRecorder(FileRecorder):
                         with open(temp_log, "wb") as dest:
                             await async_fs.read_file_into(location, dest)
 
-                # read log (use temp_log if we have it)
-                read_location = temp_log or location
-                reader = AsyncZipReader(async_fs, read_location)
-                cd = await reader.entries()
-                log = await _read_log(
-                    reader, cd.entries, location, header_only, exclude_fields
+                # read log (use temp_log if we have it). A log read in place
+                # is replaced by its writer on every flush, so one read's range
+                # requests can span two versions: pin the central directory to
+                # one version, check each member's CRC, and re-read a torn read
+                in_place = temp_log is None
+
+                async def read() -> tuple[EvalLog, AsyncZipReader]:
+                    reader = AsyncZipReader(
+                        async_fs,
+                        temp_log or location,
+                        verify_crc=in_place,
+                        pin_version=in_place,
+                    )
+                    cd = await reader.entries()
+                    log = await _read_log(
+                        reader, cd.entries, location, header_only, exclude_fields
+                    )
+                    return log, reader
+
+                log, reader = await (
+                    _read_in_place(read, location) if in_place else read()
                 )
 
                 if etag is not None:
@@ -855,6 +870,33 @@ async def _write_s3(
             raise
 
 
+async def _read_in_place(
+    read: Callable[[], Awaitable[tuple[EvalLog, AsyncZipReader]]],
+    location: str,
+) -> tuple[EvalLog, AsyncZipReader]:
+    """Run a read of a log in place, re-reading it while its reads are torn.
+
+    Raises ``TornReadError``, caused by the last attempt's error, when all
+    ``READ_IN_PLACE_ATTEMPTS`` attempts were torn.
+    """
+    for attempt in range(1, READ_IN_PLACE_ATTEMPTS + 1):
+        try:
+            return await read()
+        except _HeaderLimitError:
+            raise
+        except Exception as ex:
+            if not is_torn_read(ex):
+                raise
+            # not kept for after the loop: its traceback holds the samples
+            # the attempt had parsed, which would add to the next attempt's
+            if attempt == READ_IN_PLACE_ATTEMPTS:
+                raise TornReadError(
+                    f"{location} could not be read consistently in "
+                    f"{READ_IN_PLACE_ATTEMPTS} attempts ({str(ex) or type(ex).__name__})"
+                ) from ex
+    raise AssertionError("unreachable")
+
+
 async def _s3_download_with_etag(
     location: str, local_path: str, async_fs: AsyncFilesystem
 ) -> str:
@@ -890,6 +932,10 @@ def _copy_temp_to_local(temp_file: BinaryIO, dest: str, fsync: bool) -> None:
     with atomic_write(dest, fsync=fsync) as out:
         shutil.copyfileobj(temp_file, out, length=1024 * 1024)
 
+
+# A log read in place (not from a downloaded copy) whose reads kept tearing,
+# because its writer kept replacing it, fails after this many attempts.
+READ_IN_PLACE_ATTEMPTS = 3
 
 # Compaction rewrites (decompress + recompress) every live member of the log,
 # so it only pays off once dead bytes are a real share of the file.
@@ -2155,6 +2201,10 @@ MAX_HEADER_SIZE_ENV = "INSPECT_EVAL_LOG_MAX_HEADER_SIZE"
 DEFAULT_MAX_HEADER_SIZE = 256 * 1024 * 1024
 
 
+class _HeaderLimitError(ValueError):
+    """A log header was not read because of the header size limit."""
+
+
 def _max_header_size() -> int:
     """Largest decompressed size (in bytes) accepted for a log header member.
 
@@ -2170,14 +2220,14 @@ def _max_header_size() -> int:
     except ValueError:
         size = 0
     if size <= 0:
-        raise ValueError(
+        raise _HeaderLimitError(
             f"{MAX_HEADER_SIZE_ENV} must be a positive number of bytes (got '{value}')."
         )
     return size
 
 
-def _header_too_large_error(member: str, max_size: int) -> ValueError:
-    return ValueError(
+def _header_too_large_error(member: str, max_size: int) -> _HeaderLimitError:
+    return _HeaderLimitError(
         f"'{member}' in this log is larger than the {max_size:,} byte limit for "
         f"log headers, so the log was not read. If you trust this log, raise "
         f"the limit with the {MAX_HEADER_SIZE_ENV} environment variable (in bytes)."
