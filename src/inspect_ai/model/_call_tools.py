@@ -800,7 +800,11 @@ async def _execute_tools_impl(
                     event._set_result(
                         result="",
                         truncated=None,
-                        error=ToolCallError("cancelled", "Tool call was cancelled."),
+                        error=ToolCallError(
+                            "cancelled",
+                            "Tool call was cancelled. Any sandbox command it "
+                            "started may still be running.",
+                        ),
                         working_time=working_time,
                         agent=None,
                         failed=True,
@@ -840,7 +844,8 @@ async def _execute_tools_impl(
                         error=ToolCallError(
                             "cancelled",
                             "Tool call cancelled because a parallel sibling "
-                            "tool call raised an exception.",
+                            "tool call raised an exception. Any sandbox command "
+                            "this call started may still be running.",
                         ),
                         execution_id=event.execution_id if tag_results else None,
                     )

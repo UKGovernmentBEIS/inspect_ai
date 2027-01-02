@@ -569,7 +569,10 @@ async def test_limit_cancel_stamps_limit_message_on_in_flight_tool_event() -> No
             active.limit_exceeded(err)
             assert tool_ev.error is not None
             assert tool_ev.error.type == "cancelled"
-            assert tool_ev.error.message == "Tool call cancelled by limit."
+            assert tool_ev.error.message == (
+                "Tool call cancelled by limit. Any sandbox command it started "
+                "may still be running."
+            )
             assert tool_ev.failed is True
             assert tool_ev.pending is None
     finally:

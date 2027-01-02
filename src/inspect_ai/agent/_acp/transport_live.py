@@ -450,7 +450,8 @@ class _TurnCancelMachinery:
                 event.pending = None
                 event.error = ToolCallError(
                     type="cancelled",
-                    message=tool_message_for_cause[cause],
+                    message=f"{tool_message_for_cause[cause]} Any sandbox "
+                    "command it started may still be running.",
                 )
                 event.failed = True
                 cancelled_events.append(event)
