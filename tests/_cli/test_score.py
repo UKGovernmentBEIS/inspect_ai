@@ -1,7 +1,9 @@
 import pathlib
+from typing import Literal
 
 import pytest
 import rich
+from pydantic import JsonValue
 from rich.prompt import Prompt
 from rich.text import Text
 from test_helpers.utils import skip_if_no_openai, symlink_or_skip
@@ -31,7 +33,7 @@ from inspect_ai.log._log import (
     EvalStats,
 )
 from inspect_ai.log._recorders import Recorder, create_recorder_for_location
-from inspect_ai.scorer import match
+from inspect_ai.scorer import SampleScore, match
 from inspect_ai.util._early_stopping import EarlyStop, EarlyStoppingSummary
 
 LOGS_DIR = pathlib.Path(__file__).parents[1] / "scorer/logs"
@@ -171,10 +173,12 @@ async def test_score_stream_preserves_log_updates(
         action,
         copy,
         samples,
+        sample_count,
         tamper_evident_store,
         _log_scorers,
     ):
         assert samples is not None
+        assert sample_count == 10
         assert tamper_evident_store is None
         return log
 
@@ -289,12 +293,14 @@ async def test_score_stream_flushes_periodically(
         action,
         copy,
         samples,
+        sample_count,
         tamper_evident_store,
         _log_scorers,
     ):
         assert samples is not None
+        assert sample_count == 10
         assert tamper_evident_store is None
-        for idx in range(10):
+        for idx in range(sample_count):
             async with samples(idx):
                 pass
         return log
@@ -789,3 +795,132 @@ async def test_score_keeps_score_names_of_dict_scored_eval(
         ("match", "strict"),
         ("match", "loose"),
     ]
+
+
+class _StopAfterFirstEpoch:
+    async def start_task(
+        self, task: EvalSpec, samples: list[Sample], epochs: int
+    ) -> str:
+        return "stop-after-first-epoch"
+
+    async def schedule_sample(self, id: str | int, epoch: int) -> EarlyStop | None:
+        return EarlyStop(id=id, epoch=epoch, reason="enough") if epoch > 1 else None
+
+    async def complete_sample(
+        self, id: str | int, epoch: int, scores: dict[str, SampleScore]
+    ) -> None:
+        pass
+
+    async def complete_task(self) -> dict[str, JsonValue]:
+        return {}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("action", ["append", "overwrite"])
+@pytest.mark.parametrize(
+    "stream", [False, True, 2], ids=["no-stream", "stream", "stream-2"]
+)
+async def test_score_stream_early_stopped_log(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: ScoreAction,
+    stream: bool | int,
+) -> None:
+    """`inspect score --stream` scores only the saved samples in an early-stopped log."""
+    task = Task(
+        dataset=[Sample(id=i, input=f"q{i}", target="x") for i in range(1, 5)],
+        scorer=match(),
+        epochs=3,
+        early_stopping=_StopAfterFirstEpoch(),
+    )
+    (log,) = await eval_async(
+        task,
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+    )
+    assert log.results is not None and log.results.total_samples == 12
+    assert log.samples is not None and len(log.samples) == 4
+    saved_sample_epochs = {(sample.id, sample.epoch) for sample in log.samples}
+
+    monkeypatch.setattr(score_cli, "init_eval_context", lambda *args, **kwargs: None)
+    monkeypatch.setattr(score_cli, "print_results", lambda *args, **kwargs: None)
+
+    output_file = tmp_path / f"rescored_{action}_{stream}.eval"
+    await score(
+        log_dir="",
+        log_file=log.location,
+        action=action,
+        log_level=None,
+        output_file=str(output_file),
+        overwrite=True,
+        scorer="match",
+        s=(),
+        metric=None,
+        stream=stream,
+    )
+
+    rescored = await read_eval_log_async(str(output_file))
+    assert rescored.samples is not None
+    assert len(rescored.samples) == 4
+    rescored_sample_epochs = {(sample.id, sample.epoch) for sample in rescored.samples}
+    assert rescored_sample_epochs == saved_sample_epochs
+    assert rescored.results is not None
+    assert rescored.results.completed_samples == 4
+    assert rescored.results.total_samples == (12 if action == "append" else 4)
+    assert rescored.results.early_stopping is not None
+    assert len(rescored.results.scores) == (2 if action == "append" else 1)
+    expected_keys = ["match", "match1"] if action == "append" else ["match"]
+    for sample in rescored.samples:
+        assert list(sample.scores or {}) == expected_keys
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("log_format", ["eval", "json"])
+@pytest.mark.parametrize(
+    "stream", [False, True, 1], ids=["no-stream", "stream", "stream-1"]
+)
+async def test_score_summary_only_log_fails_without_overwriting(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    log_format: Literal["eval", "json"],
+    stream: bool | int,
+) -> None:
+    """A log written with `log_samples=False` must fail cleanly without modifying the file."""
+    task = Task(
+        dataset=[
+            Sample(id=1, input="a", target="Default"),
+            Sample(id=2, input="b", target="Wrong"),
+        ],
+        scorer=match(),
+    )
+    (log,) = await eval_async(
+        task,
+        model="mockllm/model",
+        log_dir=str(tmp_path / "logs"),
+        log_format=log_format,
+        log_samples=False,
+    )
+    assert log.results is not None and log.results.total_samples == 2
+    assert not log.samples
+
+    input_path = pathlib.Path(log.location)
+    original_bytes = input_path.read_bytes()
+
+    monkeypatch.setattr(score_cli, "init_eval_context", lambda *args, **kwargs: None)
+    monkeypatch.setattr(score_cli, "print_results", lambda *args, **kwargs: None)
+
+    with pytest.raises(ValueError, match="no samples to score"):
+        await score(
+            log_dir="",
+            log_file=str(input_path),
+            action="overwrite",
+            log_level=None,
+            output_file=None,
+            overwrite=True,
+            scorer="f1",
+            s=(),
+            metric=None,
+            stream=stream,
+        )
+
+    assert input_path.read_bytes() == original_bytes

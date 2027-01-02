@@ -3259,3 +3259,84 @@ async def test_score_appends_to_dict_scored_eval(tmp_path: pathlib.Path) -> None
         ("match", "loose"),
         ("match", "match"),
     ]
+
+
+async def test_score_async_sample_count_bounds_streamed_reads(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`sample_count` bounds streamed sample reads when `results.total_samples` is larger."""
+    log = await _dict_scored_log(tmp_path, score=True)
+    assert log.samples is not None and len(log.samples) == 2
+    assert log.results is not None
+    saved_samples = list(log.samples)
+    log.samples = None
+    log.results.total_samples = 6
+
+    requested_indices: list[int] = []
+
+    @contextlib.asynccontextmanager
+    async def read_sample(idx: int) -> AsyncIterator[EvalSample]:
+        requested_indices.append(idx)
+        yield saved_samples[idx]
+
+    rescored = await score_async(
+        log,
+        [match()],
+        action="append",
+        samples=read_sample,
+        sample_count=len(saved_samples),
+    )
+
+    assert sorted(requested_indices) == [0, 1]
+    assert rescored.results is not None
+    assert len(rescored.results.scores) == 3
+
+
+async def test_score_async_sample_count_works_without_results(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`sample_count` allows streaming when `log.results` is absent."""
+    log = await _dict_scored_log(tmp_path, score=False)
+    assert log.samples is not None and len(log.samples) == 2
+    saved_samples = list(log.samples)
+    log.samples = None
+    log.results = None
+
+    requested_indices: list[int] = []
+
+    @contextlib.asynccontextmanager
+    async def read_sample(idx: int) -> AsyncIterator[EvalSample]:
+        requested_indices.append(idx)
+        yield saved_samples[idx]
+
+    rescored = await score_async(
+        log,
+        [match()],
+        action="overwrite",
+        samples=read_sample,
+        sample_count=len(saved_samples),
+    )
+
+    assert sorted(requested_indices) == [0, 1]
+    assert rescored.results is not None
+    assert rescored.results.total_samples == 2
+    assert rescored.results.completed_samples == 2
+
+
+async def test_score_async_sample_count_validation(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`sample_count` requires `samples` and must be non-negative."""
+    log = await _dict_scored_log(tmp_path, score=True)
+    assert log.samples is not None
+    saved_samples = list(log.samples)
+
+    with pytest.raises(ValueError, match="only be specified when samples is provided"):
+        await score_async(log, [match()], sample_count=1)
+
+    @contextlib.asynccontextmanager
+    async def read_sample(idx: int) -> AsyncIterator[EvalSample]:
+        yield saved_samples[idx]
+
+    with pytest.raises(ValueError, match="must be non-negative"):
+        await score_async(log, [match()], samples=read_sample, sample_count=-1)
