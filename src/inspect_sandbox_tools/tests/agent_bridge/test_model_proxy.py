@@ -463,6 +463,11 @@ async def test_model_proxy_forwards_client_headers_to_model_service() -> None:
             {"model": "inspect", "messages": [], "max_tokens": 1},
             "generate_anthropic",
         ),
+        (
+            "/v1/alpha/search",
+            {"model": "inspect", "id": "s1"},
+            "generate_alpha_search",
+        ),
     ],
 )
 async def test_model_proxy_forwards_client_headers_for_other_generation_routes(
@@ -3712,6 +3717,15 @@ _CLIENT_HEADERS = {
             {"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
             "generate_google",
         ),
+        (
+            "/v1/alpha/search",
+            {
+                "model": "inspect",
+                "id": "s1",
+                "commands": {"search_query": [{"q": "hi"}]},
+            },
+            "generate_alpha_search",
+        ),
     ],
 )
 async def test_proxy_leaves_client_header_policy_to_host(
@@ -3745,3 +3759,197 @@ async def test_proxy_leaves_client_header_policy_to_host(
         headers = params["headers"]
         for name, value in _CLIENT_HEADERS.items():
             assert headers[name.lower()] == value
+
+
+@pytest.mark.asyncio
+async def test_alpha_search_forwards_request_and_returns_result() -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+    upstream_response = {
+        "output": "inspect-ai latest release",
+        "encrypted_output": "enc_blob",
+        "results": [{"type": "text_result", "ref_id": "turn0search0"}],
+    }
+
+    async def call_model_service(method: str, **params: Any) -> dict[str, Any]:
+        calls.append((method, params))
+        return upstream_response
+
+    server = await model_proxy_server(
+        port=0, call_bridge_model_service_async=call_model_service
+    )
+    server.server = await asyncio.start_server(server._handle_client, "127.0.0.1", 0)
+    server.port = server.server.sockets[0].getsockname()[1]
+    base_url = f"http://127.0.0.1:{server.port}"
+    try:
+        payload = {
+            "id": "sess-1",
+            "model": "gpt-6-sol",
+            "commands": {"search_query": [{"q": "inspect-ai pypi"}]},
+            "settings": {"allowed_callers": ["direct"], "external_web_access": True},
+        }
+        async with ClientSession() as session:
+            async with session.post(
+                f"{base_url}/v1/alpha/search", json=payload
+            ) as resp:
+                assert resp.status == 200
+                assert await resp.json() == upstream_response
+    finally:
+        await server.stop()
+
+    assert len(calls) == 1
+    assert calls[0][0] == "generate_alpha_search"
+    assert calls[0][1]["json_data"] == payload
+    assert "input" not in calls[0][1]["json_data"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_body", [{}, {"model": ""}, {"model": "   "}])
+async def test_alpha_search_requires_model(bad_body: dict[str, Any]) -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def call_model_service(method: str, **params: Any) -> dict[str, Any]:
+        calls.append((method, params))
+        return {"output": "never"}
+
+    server = await model_proxy_server(
+        port=0, call_bridge_model_service_async=call_model_service
+    )
+    server.server = await asyncio.start_server(server._handle_client, "127.0.0.1", 0)
+    server.port = server.server.sockets[0].getsockname()[1]
+    base_url = f"http://127.0.0.1:{server.port}"
+    try:
+        async with ClientSession() as session:
+            async with session.post(
+                f"{base_url}/v1/alpha/search", json=bad_body
+            ) as resp:
+                assert resp.status == 400
+                data = await resp.json()
+                assert data["error"]["param"] == "model"
+                assert data["error"]["code"] == "missing_required_parameter"
+    finally:
+        await server.stop()
+
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_alpha_search_rejects_non_json_and_array_bodies() -> None:
+    async def call_model_service(method: str, **params: Any) -> dict[str, Any]:
+        raise AssertionError("service must not be called")
+
+    server = await model_proxy_server(
+        port=0, call_bridge_model_service_async=call_model_service
+    )
+    server.server = await asyncio.start_server(server._handle_client, "127.0.0.1", 0)
+    server.port = server.server.sockets[0].getsockname()[1]
+    base_url = f"http://127.0.0.1:{server.port}"
+    try:
+        async with ClientSession() as session:
+            async with session.post(
+                f"{base_url}/v1/alpha/search",
+                data='{"model": "gpt-6-sol"}',
+                headers={"Content-Type": "text/plain"},
+            ) as resp:
+                assert resp.status == 415
+            async with session.post(
+                f"{base_url}/v1/alpha/search",
+                json=[{"model": "gpt-6-sol"}],
+            ) as resp:
+                assert resp.status == 400
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_payload", "expected_status", "expected_code"),
+    [
+        (
+            {
+                "status": 400,
+                "message": "web_search is not enabled",
+            },
+            400,
+            None,
+        ),
+        (
+            {
+                "status": 429,
+                "message": "rate limited",
+                "body": {"code": "rate_limit_exceeded", "message": "slow down"},
+            },
+            429,
+            "rate_limit_exceeded",
+        ),
+        (
+            {
+                "status": 502,
+                "message": "Unexpected /alpha/search response payload",
+            },
+            502,
+            None,
+        ),
+    ],
+)
+async def test_alpha_search_forwards_provider_errors(
+    error_payload: dict[str, Any],
+    expected_status: int,
+    expected_code: str | None,
+) -> None:
+    async def call_model_service(method: str, **params: Any) -> dict[str, Any]:
+        return {PROVIDER_ERROR_KEY: error_payload}
+
+    server = await model_proxy_server(
+        port=0, call_bridge_model_service_async=call_model_service
+    )
+    server.server = await asyncio.start_server(server._handle_client, "127.0.0.1", 0)
+    server.port = server.server.sockets[0].getsockname()[1]
+    base_url = f"http://127.0.0.1:{server.port}"
+    try:
+        async with ClientSession() as session:
+            async with session.post(
+                f"{base_url}/v1/alpha/search",
+                json={"model": "gpt-6-sol", "id": "s1"},
+            ) as resp:
+                assert resp.status == expected_status
+                data = await resp.json()
+                assert data["error"]["code"] == expected_code
+    finally:
+        await server.stop()
+
+
+@pytest.mark.asyncio
+async def test_alpha_search_handles_service_error_and_stays_up() -> None:
+    attempt = 0
+
+    async def call_model_service(method: str, **params: Any) -> dict[str, Any]:
+        nonlocal attempt
+        attempt += 1
+        if attempt == 1:
+            raise RuntimeError("transient rpc failure")
+        return {"output": "recovered", "encrypted_output": None}
+
+    server = await model_proxy_server(
+        port=0, call_bridge_model_service_async=call_model_service
+    )
+    server.server = await asyncio.start_server(server._handle_client, "127.0.0.1", 0)
+    server.port = server.server.sockets[0].getsockname()[1]
+    base_url = f"http://127.0.0.1:{server.port}"
+    try:
+        async with ClientSession() as session:
+            async with session.post(
+                f"{base_url}/v1/alpha/search", json={"model": "gpt-6-sol"}
+            ) as first:
+                assert first.status == 400
+                data = await first.json()
+                assert "transient rpc failure" in data["error"]["message"]
+            async with session.post(
+                f"{base_url}/v1/alpha/search", json={"model": "gpt-6-sol"}
+            ) as second:
+                assert second.status == 200
+                assert await second.json() == {
+                    "output": "recovered",
+                    "encrypted_output": None,
+                }
+    finally:
+        await server.stop()

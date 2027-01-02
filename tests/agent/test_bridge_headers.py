@@ -26,6 +26,7 @@ from inspect_ai.agent._bridge.bridge import (
     resolve_forward_client_headers,
 )
 from inspect_ai.agent._bridge.sandbox.service import (
+    generate_alpha_search,
     generate_anthropic,
     generate_completions,
     generate_responses,
@@ -1089,4 +1090,27 @@ class TestSandboxRoutesKeepHostCredentials:
             await model.api.aclose()
 
         [request] = requests
+        self._assert_host_credentials(request, {"authorization": "Bearer host-key"})
+
+    @pytest.mark.anyio
+    async def test_alpha_search_route_to_openai(self) -> None:
+        requests: list[httpx2.Request] = []
+        model = get_model(
+            "openai/gpt-6-sol",
+            api_key="host-key",
+            memoize=False,
+            http_client=_capturing_client(
+                requests,
+                {"output": "ok", "encrypted_output": None},
+            ),
+        )
+        try:
+            await generate_alpha_search(
+                WebSearchProviders(openai=True),
+                _route_bridge(model),
+            )({"model": "agent-model", "id": "sess-1"}, _CLIENT_CREDENTIALS)
+        finally:
+            await model.api.aclose()
+
+        [request] = [r for r in requests if r.url.path.endswith("/alpha/search")]
         self._assert_host_credentials(request, {"authorization": "Bearer host-key"})

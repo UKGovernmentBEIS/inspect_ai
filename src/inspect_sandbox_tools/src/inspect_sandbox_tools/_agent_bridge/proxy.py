@@ -1657,6 +1657,37 @@ async def model_proxy_server(
         except Exception as ex:
             return _request_failed(ex, _openai_error_body)
 
+    @server.route("/v1/alpha/search", method="POST")
+    async def alpha_search(request: dict[str, Any]) -> dict[str, Any]:
+        try:
+            json_body = _json_body(request)
+            if not _has_model(json_body):
+                return _openai_missing_param("model")
+
+            result = await call_bridge_model_service_async(
+                "generate_alpha_search",
+                json_data=json_body,
+                headers=request["headers"],
+            )
+
+            error = _provider_error(result)
+            if error is not None:
+                status = error.get("status") or _DEFAULT_ERROR_STATUS
+                body = error.get("body")
+                return {
+                    "status": status,
+                    "body": _openai_error_body(
+                        status,
+                        error.get("message") or "",
+                        body if isinstance(body, dict) else None,
+                    ),
+                }
+
+            resp = result if isinstance(result, dict) else json.loads(result)
+            return {"status": 200, "body": resp}
+        except Exception as ex:
+            return _request_failed(ex, _openai_error_body)
+
     @server.route("/v1/chat/completions", method="POST")
     async def chat_completions(request: dict[str, Any]) -> dict[str, Any]:
         try:
