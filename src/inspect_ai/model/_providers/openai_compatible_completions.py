@@ -127,6 +127,8 @@ async def generate_raw_completions(
 
     if config.top_p is not None:
         request_kwargs["top_p"] = config.top_p
+    if config.logit_bias is not None:
+        request_kwargs["logit_bias"] = config.logit_bias
     if config.frequency_penalty is not None:
         request_kwargs["frequency_penalty"] = config.frequency_penalty
     if config.presence_penalty is not None:
