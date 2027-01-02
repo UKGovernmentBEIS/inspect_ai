@@ -1,6 +1,7 @@
 import inspect
 import time
 import traceback
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
@@ -8,7 +9,7 @@ import anyio
 import anyio.abc
 import pytest
 import test_helpers.utils
-from test_helpers.utils import flaky_retry, with_timeout
+from test_helpers.utils import flaky_retry, no_flaky_retry, with_timeout
 
 
 class _FakeItem:
@@ -167,6 +168,35 @@ class TestFlakyRetry:
 
         assert pass_on_second_try() == "success"
         assert call_count == 2
+
+    @pytest.mark.parametrize(("opt_out", "attempts"), [(False, 4), (True, 1)])
+    def test_api_item_retried_unless_opted_out(
+        self, request: pytest.FixtureRequest, opt_out: bool, attempts: int
+    ) -> None:
+        """The conftest hook retries an item whose `api` mark is not on the function."""
+        call_count = 0
+
+        def always_fail() -> None:
+            nonlocal call_count
+            call_count += 1
+            raise ValueError("Always fails")
+
+        item = pytest.Function.from_parent(
+            request.node.parent,
+            name="always_fail",
+            callobj=no_flaky_retry(always_fail) if opt_out else always_fail,
+        )
+        item.add_marker(pytest.mark.api)
+        conftest = request.config.pluginmanager.getplugin(
+            str(Path(__file__).with_name("conftest.py"))
+        )
+        assert conftest is not None
+        conftest.pytest_collection_modifyitems(request.config, [item])
+
+        with pytest.raises(ValueError, match="Always fails"):
+            item.obj()
+
+        assert call_count == attempts
 
     def test_preserves_function_metadata(self):
         """Test that decorator preserves original function metadata."""

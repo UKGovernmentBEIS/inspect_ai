@@ -286,10 +286,10 @@ def skip_if_no_nnterp(func):
 
 
 def no_flaky_retry(func: F) -> F:
-    """Run a provider test once, without the flaky retry its skip decorator adds.
+    """Run an `api` test once, without the flaky retry conftest adds.
 
-    For paid live tests whose attempts are costly. Apply it above the
-    provider's `skip_if_no_*` decorator, which opts the test in.
+    For paid live tests whose attempts are costly. Apply it above any
+    `skip_if_no_*` decorator, which can opt the test back in.
     """
     func.__dict__["_needs_flaky_retry"] = False
     return func
