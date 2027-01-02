@@ -435,9 +435,18 @@ Read-only sharing requires Docker Engine 25+, Compose 2.24+, and Linux kernel 5.
 
 Inspect also rejects read-only host mounts if the service's privileges or mount options could make them writable.
 
-These checks only cover mounts; privileged containers, host devices or Docker sockets can still give an agent access to the host.
+Inspect blocks host mounts, even read-only ones, that could put the Docker or containerd socket inside a container. A container that can connect to either socket controls containers on the host, and `:ro` does not prevent connecting. Inspect blocks a mount in a service's `volumes` when its host path is:
+
+- A path that includes, or is inside, `/run` or `/var/run`, where Docker and containerd usually keep their sockets. This blocks `/` and `/var`, but not other directories in `/var` such as `/var/log`. It is deliberately strict: it also blocks paths with no Docker socket, such as `/run/udev`. The socket paths vary between Docker products, so a list of known paths would miss some.
+- A file named `docker*.sock` or `containerd*.sock` at any other Linux or macOS path, such as `~/.docker/run/docker.sock`.
+
+This check is best-effort. Inspect compares only the text of the host path, without looking at the files or following symlinks, so it can miss a socket kept in an unusual place outside `/run`. For example, rootless Docker on a Linux machine without systemd can keep its socket in `~/.docker/run`, and Inspect does not block a mount of `~` or `~/.docker`. Inspect also does not check other ways to give a container the socket, for example `use_api_socket: true` or a `secrets` entry whose file is the socket.
+
+These checks only cover mounts. Compose options that grant host access directly, such as `privileged` or `devices`, can still give an agent access to the host.
 
 Read-only stops an agent from writing, not from reading: it can read everything in the directory, and what it reads can leave through the model's context, the log or the network. Don't mount your home directory, credential directories (such as `~/.ssh`, `~/.aws` or `~/.config/gcloud`), or a project directory with secrets in it (such as a `.env` file).
+
+A read-only mount does not stop a container connecting to a Unix socket in the mounted directory. Inspect checks only for the paths listed above. A socket at any other path gives the sandbox whatever the program behind it offers. With an SSH agent's socket, for example, it can authenticate to other machines as you without reading your keys.
 
 [`Sample.files`](#files) copies only the paths you list (directories recursively); keep secrets out of those too. Inspect reads all of a sample's files into memory before copying them, so use it for small inputs. For large inputs, build them into the image or use a read-only mount. For writable data, use `Sample.files` or a [Docker-managed volume](#infrastructure).
 
@@ -450,7 +459,16 @@ x-inspect_docker_sandbox:
   unsafe_allow_writable_host_mounts: true
 ```
 
-This opt-in is also required for `volumes_from` and volumes with custom names or drivers, driver options, or external storage. It also bypasses the read-only compatibility checks above.
+This opt-in is also required for `volumes_from` and volumes with custom names or drivers, driver options, or external storage. It also bypasses the read-only compatibility checks above, and allows mounts that expose the Docker or containerd socket.
+
+Should your eval need the Docker or containerd socket (for example, a service that starts other containers) but no writable host mounts, allow only that:
+
+```yaml
+x-inspect_docker_sandbox:
+  unsafe_allow_docker_socket_mounts: true
+```
+
+The mount must still be read-only (add `:ro`), which does not limit what the container can do through the socket.
 
 :::
 
