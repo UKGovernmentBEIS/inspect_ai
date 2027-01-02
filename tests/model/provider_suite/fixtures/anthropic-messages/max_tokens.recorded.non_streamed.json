@@ -1,0 +1,60 @@
+{
+  "wire": "anthropic-messages",
+  "case": "max_tokens",
+  "mode": "non_streamed",
+  "source": {
+    "kind": "recorded",
+    "date": "2026-12-03",
+    "model": "claude-sonnet-4-6",
+    "sdk_version": "anthropic 2.16.0"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json",
+      "anthropic-ratelimit-input-tokens-limit": "10000000",
+      "anthropic-ratelimit-input-tokens-remaining": "10000000",
+      "anthropic-ratelimit-input-tokens-reset": "2026-12-03T23:03:13Z",
+      "anthropic-ratelimit-output-tokens-limit": "2000000",
+      "anthropic-ratelimit-output-tokens-remaining": "2000000",
+      "anthropic-ratelimit-output-tokens-reset": "2026-12-03T23:03:13Z",
+      "anthropic-ratelimit-requests-limit": "10000",
+      "anthropic-ratelimit-requests-remaining": "9999",
+      "anthropic-ratelimit-requests-reset": "2026-12-03T23:03:12Z",
+      "anthropic-ratelimit-tokens-limit": "12000000",
+      "anthropic-ratelimit-tokens-remaining": "12000000",
+      "anthropic-ratelimit-tokens-reset": "2026-12-03T23:03:13Z",
+      "request-id": "req_011ChfdKXt2LrCvy42YKweUh"
+    },
+    "body": {
+      "model": "claude-sonnet-4-6",
+      "id": "msg_011ChfdKXwWGTJNDbMk1EiK7",
+      "type": "message",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "1 2 3 4 5"
+        }
+      ],
+      "container": null,
+      "stop_reason": "max_tokens",
+      "stop_sequence": null,
+      "stop_details": null,
+      "usage": {
+        "input_tokens": 20,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "cache_creation": {
+          "ephemeral_5m_input_tokens": 0,
+          "ephemeral_1h_input_tokens": 0
+        },
+        "output_tokens": 10,
+        "service_tier": "standard",
+        "inference_geo": "global",
+        "speed": "standard"
+      },
+      "diagnostics": null
+    }
+  }
+}

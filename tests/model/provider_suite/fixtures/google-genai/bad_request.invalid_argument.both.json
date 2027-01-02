@@ -1,0 +1,23 @@
+{
+  "wire": "google-genai",
+  "case": "bad_request",
+  "mode": "both",
+  "source": {
+    "kind": "incident",
+    "date": "2025-06-16",
+    "evidence": "https://github.com/googleapis/python-genai/issues/981: A user's report of a 400 from generate_content; the error body is quoted from the issue. A status error is sent before any response body, in either mode; the content type is the one the API sends with its errors (recorded model_length fixture)."
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json; charset=UTF-8"
+    },
+    "body": {
+      "error": {
+        "code": 400,
+        "message": "Request contains an invalid argument.",
+        "status": "INVALID_ARGUMENT"
+      }
+    }
+  }
+}

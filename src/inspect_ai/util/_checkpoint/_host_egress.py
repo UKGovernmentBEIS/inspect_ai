@@ -37,17 +37,24 @@ content-addressed and checkpoint files overwrite cleanly).
 
 from __future__ import annotations
 
+import json
 import os
+import re
+import stat
 from logging import getLogger
 from pathlib import Path
 
+import anyio
+
 from inspect_ai._util.asyncfiles import get_async_filesystem
+from inspect_ai._util.nofollow import Directory, UnsafePathError, is_link, is_temp_name
 from inspect_ai._util.trace import trace_action
+from inspect_ai.util._restic import resolve_restic, restic_env
 
 from ._async_fs import async_mkdir
 from ._layout.sample_checkpoints_dir import checkpoint_file_id
-from ._layout.schemas import Checkpoint
-from ._layout.staging_dir import RESTIC_CONFIG_SUBPATH
+from ._layout.schemas import Checkpoint, ResticConfig
+from ._layout.staging_dir import RESTIC_CONFIG_SUBPATH, is_remote_destination
 
 logger = getLogger(__name__)
 
@@ -57,7 +64,8 @@ MANIFEST_FILENAME = ".egress-manifest.txt"
 # ``context/`` is restic's local backup source — its contents are
 # captured inside the restic repos and not part of the checkpoint
 # state at the destination. The manifest itself is host-local
-# bookkeeping.
+# bookkeeping, and so are its temp files (``is_temp_name``; the
+# ``.tmp`` name is an earlier version's).
 _EXCLUDED_TOP_LEVEL: frozenset[str] = frozenset(
     {"context", MANIFEST_FILENAME, f"{MANIFEST_FILENAME}.tmp"}
 )
@@ -69,13 +77,19 @@ async def host_egress(*, staging_dir: str, destination_dir: str) -> None:
     No-op when there are no new files. Uses ``AsyncFilesystem`` for
     all destination I/O, so remote schemes (`s3://`, etc.) honor the
     standard credential resolution.
+
+    Staging entries are classified and opened without following links;
+    a link or other non-regular entry raises ``UnsafePathError``.
     """
-    staging = Path(staging_dir)
-    manifest_path = staging / MANIFEST_FILENAME
-    shipped = _read_manifest(manifest_path)
+    with Directory(staging_dir) as staging:
+        await _host_egress(staging, destination_dir)
+
+
+async def _host_egress(staging: Directory, destination_dir: str) -> None:
+    shipped = _read_manifest(staging)
     new_files = [
         rel
-        for rel in _scan_new_files(staging, shipped)
+        for rel in _scan_new_files(staging.path, shipped)
         if _committed_checkpoint_or_other(staging, rel)
     ]
     if not new_files:
@@ -85,16 +99,75 @@ async def host_egress(*, staging_dir: str, destination_dir: str) -> None:
     # stall site for remote destinations) shows up in `inspect trace
     # anomalies` and the in-progress egress is observable live.
     with trace_action(
-        logger, "Checkpoint Egress", f"host {staging_dir} -> {destination_dir}"
+        logger, "Checkpoint Egress", f"host {staging.path} -> {destination_dir}"
     ):
         async_fs = get_async_filesystem()
         for rel in ordered:
-            src = staging / rel
             dst = f"{destination_dir}/{rel}"
             await async_mkdir(_parent_of(dst))
-            with open(src, "rb") as f:
+            with staging.open_file(rel) as f:
                 await async_fs.write_file_streaming(dst, f)
-    _write_manifest(manifest_path, shipped | set(ordered))
+    uploaded = set(ordered)
+    _write_manifest(staging, shipped | uploaded)
+    if is_remote_destination(destination_dir):
+        await _prune_uploaded_packs(staging, uploaded)
+
+
+async def _prune_uploaded_packs(staging: Directory, uploaded: set[str]) -> None:
+    """Keep tree packs for later backups and diffs. Resume downloads a full repo."""
+    indexes: dict[str, list[str]] = {}
+    for rel in uploaded:
+        match = re.fullmatch(
+            r"(restic/(?:host|sandboxes/[^/]+))/index/([0-9a-f]{64})", rel
+        )
+        if match:
+            indexes.setdefault(match[1], []).append(match[2])
+
+    for repo, ids in indexes.items():
+        try:
+            candidates = await _data_packs(staging, repo, ids)
+        except Exception:
+            logger.debug(
+                "Keeping staged packs for %s: cannot classify indexes",
+                repo,
+                exc_info=True,
+            )
+            continue
+
+        for rel in candidates & uploaded:
+            path = staging.path / rel
+            try:
+                with Directory(path.parent) as directory:
+                    directory.unlink(path.name)
+            except OSError:
+                logger.debug("Could not remove staged pack %s", rel, exc_info=True)
+
+
+async def _data_packs(staging: Directory, repo: str, indexes: list[str]) -> set[str]:
+    """Classify the whole batch before deleting anything in this repo."""
+    with staging.open_file(RESTIC_CONFIG_SUBPATH) as f:
+        password = ResticConfig.model_validate_json(f.read()).restic_password
+    restic = await resolve_restic()
+    repo_path = str(staging.path / repo)
+    candidates: set[str] = set()
+    seen: set[str] = set()
+    for index_id in indexes:
+        result = await anyio.run_process(
+            [str(restic), "-r", repo_path, "cat", "index", index_id],
+            env=restic_env(password),
+        )
+        packs = json.loads(result.stdout)["packs"]
+        if not isinstance(packs, list):
+            raise ValueError("Invalid restic index")
+        for pack in packs:
+            name = pack["id"]
+            blobs = pack["blobs"]
+            if not re.fullmatch("[0-9a-f]{64}", name) or name in seen:
+                raise ValueError("Invalid or duplicate pack id")
+            seen.add(name)
+            if blobs and all(blob["type"] == "data" for blob in blobs):
+                candidates.add(f"{repo}/data/{name[:2]}/{name}")
+    return candidates
 
 
 def seed_manifest(staging_dir: str, files: list[str]) -> None:
@@ -106,48 +179,67 @@ def seed_manifest(staging_dir: str, files: list[str]) -> None:
     next fire re-uses its id, and a manifest entry would make the egress
     skip the valid file written under the same name.
     """
-    staging = Path(staging_dir)
-    manifest_path = staging / MANIFEST_FILENAME
-    _write_manifest(
-        manifest_path,
-        _read_manifest(manifest_path)
-        | {rel for rel in files if _committed_checkpoint_or_other(staging, rel)},
-    )
+    with Directory(staging_dir) as staging:
+        _write_manifest(
+            staging,
+            _read_manifest(staging)
+            | {rel for rel in files if _committed_checkpoint_or_other(staging, rel)},
+        )
 
 
-def _read_manifest(path: Path) -> set[str]:
-    if not path.is_file():
+def _read_manifest(staging: Directory) -> set[str]:
+    try:
+        with staging.open_file(MANIFEST_FILENAME) as f:
+            content = f.read().decode()
+    except FileNotFoundError:
         return set()
-    return {line for line in path.read_text().splitlines() if line}
+    return {line for line in content.splitlines() if line}
 
 
-def _write_manifest(path: Path, files: set[str]) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text("\n".join(sorted(files)) + "\n")
-    os.replace(tmp, path)
+def _write_manifest(staging: Directory, files: set[str]) -> None:
+    staging.write_file(MANIFEST_FILENAME, ("\n".join(sorted(files)) + "\n").encode())
 
 
 def _scan_new_files(staging: Path, shipped: set[str]) -> list[str]:
+    """Staging-relative paths of regular files not yet shipped.
+
+    Entries are classified without following links; a link or any other
+    non-regular, non-directory entry raises ``UnsafePathError``.
+    """
     new: list[str] = []
-    for entry in staging.rglob("*"):
-        if not entry.is_file():
-            continue
-        rel = entry.relative_to(staging)
-        top = rel.parts[0]
-        if top in _EXCLUDED_TOP_LEVEL:
-            continue
-        rel_s = rel.as_posix()
-        if rel_s in shipped:
-            continue
-        new.append(rel_s)
+    pending: list[tuple[str, str]] = [(str(staging), "")]
+    while pending:
+        directory, prefix = pending.pop()
+        with os.scandir(directory) as scan:
+            entries = list(scan)
+        for entry in entries:
+            if not prefix and (
+                entry.name in _EXCLUDED_TOP_LEVEL or is_temp_name(entry.name)
+            ):
+                continue
+            rel = f"{prefix}{entry.name}"
+            st = entry.stat(follow_symlinks=False)
+            if is_link(st):
+                raise UnsafePathError(f"Refusing to ship {entry.path}: it is a link.")
+            if stat.S_ISDIR(st.st_mode):
+                pending.append((entry.path, f"{rel}/"))
+            elif not stat.S_ISREG(st.st_mode):
+                raise UnsafePathError(
+                    f"Refusing to ship {entry.path}: it is not a regular file."
+                )
+            elif rel not in shipped:
+                new.append(rel)
     return new
 
 
-def _committed_checkpoint_or_other(staging: Path, rel: str) -> bool:
+def _committed_checkpoint_or_other(staging: Directory, rel: str) -> bool:
     if checkpoint_file_id(Path(rel).name) is None:
         return True
     try:
-        Checkpoint.model_validate_json((staging / rel).read_bytes())
+        with staging.open_file(rel) as f:
+            Checkpoint.model_validate_json(f.read())
+    except UnsafePathError:
+        raise
     except Exception:
         return False
     return True

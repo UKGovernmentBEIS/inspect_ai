@@ -1,8 +1,9 @@
 import posixpath
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Iterator, NamedTuple
+from typing import Any, Iterator, Literal, NamedTuple
 
+from ._framework_operation import in_framework_sandbox_operation
 from ._privileged import privileged_shell
 from .context import (
     default_sandbox_environment,
@@ -11,7 +12,7 @@ from .context import (
     sandbox_default_context_var,
     sandbox_environments_context_var,
 )
-from .environment import SandboxEnvironment
+from .environment import SandboxEnvironment, SandboxUserUnsupportedError
 from .events import SandboxEnvironmentProxy
 
 
@@ -29,49 +30,76 @@ def sandbox_identity(
 ) -> Iterator[None]:
     """Run model-facing work in a sandbox as `user`.
 
-    Inside the block, built-in tools that run commands in `sandbox` run them
-    as `user`: `bash()`, `python()`, `grep()`, `list_files()`, `read_file()`,
-    `bash_session()` and `text_editor()`. `bash()`, `python()`, `grep()`,
-    `list_files()` and `read_file()` also start in `cwd`, a `bash_session()`
-    shell created in the block starts (and restarts) there, and `text_editor()`
-    resolves relative paths against it. A `bash_session()` shell created in the
-    block works only with the sandbox tools server that created it, and needs
-    inspect-sandbox-tools 1.3.0 or later. A tool configured with a different
-    `user` raises `SandboxIdentityError`, and so do `computer()`, which
-    cannot run as a user, and `skill()`, which does not
-    yet install skills as a user. `exec_remote()` uses the
-    scope's user and cwd when omitted and keeps explicit values. Other
+    Inside the block, built-in tools that run commands in `sandbox` run them as
+    `user`: `bash()`, `python()`, `grep()`, `list_files()`, `read_file()`,
+    `view_image()`, `bash_session()` and `text_editor()`. `bash()`, `python()`,
+    `grep()`, `list_files()`, `read_file()` and `view_image()` also start in
+    `cwd`, a `bash_session()` shell created in the block starts (and restarts)
+    there, and `text_editor()` resolves relative paths against it. A
+    `bash_session()` shell created in the block works only with the sandbox
+    tools server that created it, and needs inspect-sandbox-tools 1.3.0 or
+    later. A tool configured with a different `user` raises
+    `SandboxIdentityError`, and so do `computer()`, which cannot run as a user,
+    and `skill()`, which does not yet install skills as a user. `exec_remote()`
+    uses the scope's user and cwd when omitted, keeps an explicit user and
+    resolves a relative `cwd` against the scope's `cwd`, except in Inspect's
+    own sandbox operations, where it resolves them as `exec()` does. Other
     sandbox-tool launches inherit the scope's user when omitted; they keep
     their existing working-directory behavior.
 
-    `bash()`, `python()`, `grep()`, `list_files()` and `read_file()` set `HOME`
-    to the user's home from the sandbox's passwd database, looked up once per
-    block. They keep the inherited `HOME` if the user has no passwd entry and
-    raise `RuntimeError` if the entry has an empty home. `bash_session()`,
-    `text_editor()` and `exec_remote()` set `HOME` only when switching user; if
-    their tools process already runs as that user, they keep its inherited
-    `HOME`.
+    `bash()`, `python()`, `grep()`, `list_files()`, `read_file()` and
+    `view_image()` set `HOME` to the user's home from the sandbox's passwd
+    database, looked up once per block. They keep the inherited `HOME` if the
+    user has no passwd entry and raise `RuntimeError` if the entry has an empty
+    home. `bash_session()`, `text_editor()` and `exec_remote()` set `HOME` only
+    when switching user; if their tools process already runs as that user, they
+    keep its inherited `HOME`.
 
     Inside the block `sandbox` is also the default sandbox (as with
     `sandbox_default()`), and tools that find their sandbox by injection use it.
     If code inside the block replaces the sample's sandbox environments with a
     set that does not list `sandbox`, those tools raise `SandboxIdentityError`.
     Tools given another sandbox by name keep that sandbox and its user.
-    `SandboxEnvironment.exec()`, `read_file()` and `write_file()` themselves are
-    unchanged: they run as the sandbox's default user unless given one.
+
+    `SandboxEnvironment.exec()`, `read_file()` and `write_file()` calls on the
+    sample's `sandbox` that name no user also run as `user`, so custom tools
+    and scaffold code act as `user` with no change of their own. A call that
+    names a user keeps it. Inspect's own sandbox operations (tool injection,
+    sandbox services, checkpoints, in-loop scoring) keep the sandbox's default
+    user. A provider whose `read_file()` or `write_file()` cannot take a user
+    raises `SandboxUserUnsupportedError` for such a call rather than using the
+    default user. Calls on the provider returned by `as_type()` do not take
+    the scope's user.
+
+    These calls also use the scope's `cwd`. Every relative path the caller
+    gives resolves against it: a `cwd` passed to `exec()` or `exec_remote()`, a
+    `read_file()` or `write_file()` path, and a `sandbox_with()` lookup that is
+    not `on_path`. `exec()` with no `cwd` runs in it. An absolute path or `cwd`
+    is kept. Inspect's own sandbox operations do not use the scope's `cwd`, and
+    neither do `exec()`, `read_file()` and `write_file()` calls on the provider
+    returned by `as_type()`.
 
     The scope is held in a context variable, so tasks started inside the block
     inherit it.
 
+    A scope cannot be opened inside Inspect's own sandbox operations, which
+    include in-loop scoring: a scorer called through `score()` (for example by
+    `react(attempts=...)`) that opens a scope raises `SandboxIdentityError`.
+    Inside those operations an omitted user means the sandbox's default user,
+    so the scope would not apply.
+
     Args:
        user: User to run as: a username or a numeric uid. A `user:group`
           selector is not supported.
-       cwd: Absolute working directory for the tools above and for
-          `exec_remote()` commands that do not set one.
+       cwd: Absolute working directory for the tools above, for
+          `exec_remote()` commands that do not set one, and for the sandbox
+          operations above.
        sandbox: Name of the sandbox environment the identity applies to.
 
     Raises:
-       SandboxIdentityError: If a scope is already active.
+       SandboxIdentityError: If a scope is already active, or the block is
+          opened inside one of Inspect's own sandbox operations (such as
+          in-loop scoring).
        ValueError: If `user` is empty or contains `:`, `cwd` is not absolute, or
           `sandbox` is not one of the sample's environments.
        ProcessLookupError: If there are no sandboxes available.
@@ -88,6 +116,12 @@ def sandbox_identity(
         raise SandboxIdentityError(
             f"A sandbox identity scope for user '{outer.user}' is already active; "
             "sandbox identity scopes cannot be nested."
+        )
+    if in_framework_sandbox_operation():
+        raise SandboxIdentityError(
+            f"A sandbox identity scope for user '{user}' cannot be opened inside "
+            "an Inspect framework sandbox operation such as in-loop scoring, where "
+            "sandbox operations run as the sandbox's default user."
         )
     environments = sandbox_environments_context_var.get(None)
     if not environments:
@@ -147,20 +181,126 @@ def sandbox_identity_user(
     )
 
 
+def sandbox_operation_user(env: SandboxEnvironment, user: str | None) -> str | None:
+    """The user a sandbox operation on `env` runs as.
+
+    Inside a `sandbox_identity()` scope for `env`, an omitted `user` becomes the
+    scope's user, unless the call is part of a `framework_sandbox_operation()`.
+    An explicit `user` is always kept.
+
+    Args:
+       env: Sandbox environment the operation runs in.
+       user: User the caller asked for, if any.
+    """
+    if user is not None or in_framework_sandbox_operation():
+        return user
+    return sandbox_identity_user(env, None, strict=False)
+
+
+def sandbox_operation_cwd(env: SandboxEnvironment, cwd: str | None) -> str | None:
+    """The working directory an `exec()` or `exec_remote()` on `env` runs in.
+
+    Inside a `sandbox_identity()` scope for `env` that has a `cwd`, unless the
+    call is part of a `framework_sandbox_operation()`, an omitted `cwd` becomes
+    the scope's `cwd` and a relative one resolves against it. An absolute `cwd`
+    is always kept.
+
+    Args:
+       env: Sandbox environment the operation runs in.
+       cwd: Working directory the caller asked for, if any.
+    """
+    scope_cwd = _operation_scope_cwd(env)
+    if scope_cwd is None:
+        return cwd
+    return scope_cwd if cwd is None else posixpath.join(scope_cwd, cwd)
+
+
+def sandbox_operation_file(env: SandboxEnvironment, file: str) -> str:
+    """The path a `read_file()` or `write_file()` on `env` uses.
+
+    A relative `file` resolves against the scope's `cwd` under the same
+    conditions as `sandbox_operation_cwd()`, so `exec()` and the file
+    operations agree on what a relative path names. An absolute `file` is
+    always kept.
+
+    Args:
+       env: Sandbox environment the operation runs in.
+       file: Path the caller gave.
+    """
+    scope_cwd = _operation_scope_cwd(env)
+    return file if scope_cwd is None else posixpath.join(scope_cwd, file)
+
+
+def _operation_scope_cwd(env: SandboxEnvironment) -> str | None:
+    if in_framework_sandbox_operation():
+        return None
+    identity = sandbox_identity_scope(env)
+    return identity.cwd if identity is not None else None
+
+
+def sandbox_file_user_params(
+    env: SandboxEnvironment,
+    operation: Literal["read_file", "write_file"],
+    user: str | None,
+) -> dict[str, Any]:
+    """Keyword arguments that run `operation` on `env` as its operation user.
+
+    The user is resolved with `sandbox_operation_user()`. No user gives no
+    arguments, so the provider uses its default user.
+
+    Args:
+       env: Sandbox environment the operation runs in.
+       operation: The file operation.
+       user: User the caller asked for, if any.
+
+    Raises:
+       SandboxUserUnsupportedError: If there is a user and the provider's
+          `operation` cannot take one. When the user came from the scope, the
+          message names the scope.
+    """
+    resolved = sandbox_operation_user(env, user)
+    if resolved is None:
+        return {}
+    if env._supports_file_user(operation):
+        return {"user": resolved}
+    provider = env
+    while isinstance(provider, SandboxEnvironmentProxy):
+        provider = provider._sandbox
+    method = f"{type(provider).__name__}.{operation}"
+    if user is None and (identity := sandbox_identity_scope(env)) is not None:
+        verb = "read" if operation == "read_file" else "write"
+        raise SandboxUserUnsupportedError(
+            f"{method} does not support a user, so it cannot run as "
+            f"{resolved!r} inside the sandbox identity scope for sandbox "
+            f"{identity.sandbox!r}. Update the sandbox provider to support file "
+            f"users, or {verb} the file with exec()."
+        )
+    raise SandboxUserUnsupportedError(
+        f"{method} does not support user={resolved!r}. "
+        "Update the sandbox provider to support file users."
+    )
+
+
 def sandbox_identity_cwd(env: SandboxEnvironment, cwd: str | None) -> str | None:
     """The working directory for a command in `env`.
 
-    An explicit `cwd` wins. Otherwise the working directory of the
-    `sandbox_identity()` scope for `env`, if any.
+    Inside a `sandbox_identity()` scope for `env` that has a `cwd`, an omitted
+    `cwd` becomes the scope's `cwd`, and a relative one resolves against it
+    unless the call is part of a `framework_sandbox_operation()`, as in
+    `sandbox_operation_cwd()`. An absolute `cwd` is always kept.
 
     Args:
        env: Sandbox environment the command runs in.
        cwd: Working directory the caller asked for, if any.
     """
-    if cwd is not None:
-        return cwd
     identity = sandbox_identity_scope(env)
-    return identity.cwd if identity is not None else None
+    if identity is None or identity.cwd is None:
+        return cwd
+    if cwd is None:
+        return identity.cwd
+    if in_framework_sandbox_operation():
+        return cwd
+    return posixpath.join(identity.cwd, cwd)
 
 
 async def sandbox_identity_vars(

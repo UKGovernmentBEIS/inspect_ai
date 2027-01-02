@@ -7,7 +7,6 @@ from rich.table import Table
 from rich.text import Text
 
 from inspect_ai._util.dateutil import datetime_from_iso_format_safe
-from inspect_ai._util.rich import rich_traceback
 from inspect_ai.log import EvalStats
 from inspect_ai.log._log import EvalScore
 from inspect_ai.model._model_output import ModelUsage
@@ -164,7 +163,8 @@ def task_scores(scores: list[EvalScore], pad_edge: bool = False) -> list[Table]:
             table.add_column()
 
             # Add score name and metrics
-            table.add_row(f"[bold]{score.name}[/bold]")
+            # (score names are arbitrary text, never markup)
+            table.add_row(Text(score.name, style="bold"))
             for name, metric in score.metrics.items():
                 table.add_row(f"{name}", f"{metric.value:.3f}")
 
@@ -203,7 +203,7 @@ def task_result_error(profile: TaskProfile, error: TaskError) -> RenderableType:
     return task_panel(
         profile=profile,
         show_model=True,
-        body=rich_traceback(error.exc_type, error.exc_value, error.traceback),
+        body=error.rendered,
         subtitle=None,
         footer=task_interrupted(profile, error.samples_completed),
         log_location=profile.log_location,

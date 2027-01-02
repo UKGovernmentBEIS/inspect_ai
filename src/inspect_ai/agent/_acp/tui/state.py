@@ -50,6 +50,7 @@ from acp.schema import (
 )
 
 from inspect_ai.agent._acp.inspect_ext import (
+    APPROVAL_CARD_FINISHED_META_KEY,
     MESSAGE_ROLE_META_KEY,
     MODEL_EVENT_COMPLETE_META_KEY,
     MODEL_EVENT_PENDING_META_KEY,
@@ -1983,7 +1984,8 @@ class SessionState:
         it wins the label. A ``fallback_reason`` is flagged inline —
         silently degrading to the slower, lossier summary path is the
         thing an operator most wants to notice; the reason itself stays
-        in the transcript metadata rather than earning a body row.
+        in the transcript metadata rather than earning a body row. A
+        failed compaction (``metadata.error``) is flagged the same way.
         """
         compaction_type = event.get("type")
         metadata = event.get("metadata")
@@ -1997,6 +1999,8 @@ class SessionState:
             label = compaction_type
         if label is not None and metadata.get("fallback_reason"):
             label = f"{label} (fell back)"
+        if metadata.get("error"):
+            label = f"{label} (failed)" if label is not None else "failed"
 
         parts: list[str] = ["compaction"]
         if label is not None:
@@ -2733,6 +2737,12 @@ class SessionState:
             self.items.append(tc)
             return True
         self._merge_tool_fields(tc, update)
+        meta = getattr(update, "field_meta", None) or {}
+        if meta.get(APPROVAL_CARD_FINISHED_META_KEY):
+            # The server finished an approval's own card, as when the question
+            # behind it closed (see the key). Only that update retires the
+            # prompt: another tool call finishing under the same id doesn't.
+            self._resolve_approval_inner(tc.tool_call_id, cancelled=True)
         return True
 
     def _create_tool_call_state(

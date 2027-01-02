@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Generator
+from typing import Any, Generator
 
 import anyio
 import pytest
@@ -10,9 +10,10 @@ from inspect_ai._eval.task.task import Task
 from inspect_ai._util._async import tg_collect
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.log._transcript import Transcript, init_transcript
-from inspect_ai.model import ChatMessage, GenerateConfig
+from inspect_ai.model import ChatMessage, ChatMessageUser, GenerateConfig
 from inspect_ai.model._model import Model, get_model
 from inspect_ai.model._model_output import ModelOutput, ModelUsage
+from inspect_ai.model._providers import mockllm
 from inspect_ai.solver._fork import fork
 from inspect_ai.solver._solver import Generate, solver
 from inspect_ai.solver._task_state import TaskState
@@ -20,14 +21,21 @@ from inspect_ai.tool import ToolChoice, ToolInfo
 from inspect_ai.util._limit import (
     LimitExceededError,
     TokenLimit,
+    _CostLimit,
     check_token_limit,
+    cost_limit,
+    message_limit,
     parse_token_limit,
+    record_model_cost,
     record_model_usage,
+    record_turn,
     resolve_token_limit,
+    suspend_limits,
     suspend_token_limit,
     token_limit,
     token_limit_fields,
     token_limit_usage,
+    turn_limit,
 )
 
 
@@ -800,6 +808,99 @@ async def test_generate_cache_hit_served_when_token_limit_reached(
         with pytest.raises(LimitExceededError):
             await model.generate("not cached", cache=True)
         assert len(calls) == 1
+
+
+async def test_generate_cache_hit_raises_a_token_limit_already_exceeded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("INSPECT_CACHE_DIR", str(tmp_path))
+    calls: list[list[ChatMessage]] = []
+    model = _counting_model(calls)
+
+    with token_limit(2) as limit:
+        await model.generate("cached", cache=True)
+        # another call takes the limit past its budget
+        record_model_usage(ModelUsage(total_tokens=2))
+        with pytest.raises(LimitExceededError) as exc_info:
+            await model.generate("cached", cache=True)
+
+    # served from the cache, then checked
+    assert len(calls) == 1
+    assert exc_info.value.source is limit
+    assert exc_info.value.value == 3
+
+
+async def test_native_compaction_without_usage_raises_a_limit_exceeded_meanwhile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def compact(*args: Any) -> tuple[list[ChatMessage], ModelUsage | None]:
+        # a concurrent call takes the limit past its budget
+        record_model_usage(ModelUsage(total_tokens=2))
+        return [ChatMessageUser(content="compacted")], None
+
+    monkeypatch.setattr(mockllm.MockLLM, "compact", compact)
+    model = get_model("mockllm/model")
+
+    with token_limit(1) as limit:
+        with pytest.raises(LimitExceededError) as exc_info:
+            await model.compact([ChatMessageUser(content="hi")], [])
+
+    assert exc_info.value.source is limit
+
+
+async def test_generate_refused_with_every_limit_reached() -> None:
+    calls: list[list[ChatMessage]] = []
+    model = _counting_model(calls)
+
+    with token_limit(1) as tokens, turn_limit(1) as turns:
+        await model.generate("")
+        with pytest.raises(LimitExceededError) as exc_info:
+            await model.generate("")
+
+    assert len(calls) == 1
+    assert [limit.source for limit in exc_info.value.limits] == [tokens, turns]
+
+
+async def test_suspended_call_is_not_refused_by_reached_token_turn_or_cost_limits() -> (
+    None
+):
+    calls: list[list[ChatMessage]] = []
+    model = _counting_model(calls)
+
+    with token_limit(1), turn_limit(1), cost_limit(0.01), message_limit(2):
+        record_model_usage(ModelUsage(total_tokens=1))
+        record_turn()
+        record_model_cost(0.01)
+        with suspend_limits():
+            await model.generate("")
+            assert len(calls) == 1
+            # a reached message limit still refuses it
+            with pytest.raises(LimitExceededError) as exc_info:
+                await model.generate([ChatMessageUser(content="hi")] * 2)
+
+    assert len(calls) == 1
+    assert exc_info.value.type == "message"
+
+
+class _ClosedGate(_CostLimit):
+    """A cost node that refuses every call it is checked for."""
+
+    def _check_self(self, raise_for_equal: bool = False) -> None:
+        raise LimitExceededError("custom", value=0, limit=0, source=self)
+
+
+async def test_suspended_call_skips_a_cost_node_that_always_raises() -> None:
+    calls: list[list[ChatMessage]] = []
+    model = _counting_model(calls)
+
+    with _ClosedGate(None) as gate:
+        with suspend_limits():
+            await model.generate("")
+        with pytest.raises(LimitExceededError) as exc_info:
+            await model.generate("")
+
+    assert len(calls) == 1
+    assert exc_info.value.source is gate
 
 
 async def test_generate_dispatched_on_retry_when_token_limit_not_reached() -> None:

@@ -11,15 +11,18 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from test_helpers.compaction import CompactionOutcome, native_compaction_emissions
 from test_helpers.live_eval_data import FakeLiveEvalData
 
 from inspect_ai._control.events import (
     HIGH_SIGNAL_EVENT_TYPES,
+    EventsSource,
     _attempt_nonce,
     _filter,
     _project,
     decode_cursor,
     encode_cursor,
+    page_events,
     sample_events,
 )
 from inspect_ai.event._error import ErrorEvent
@@ -990,3 +993,27 @@ async def test_buffer_torn_down_between_count_and_fetch_degrades(
         assert not page["done"]  # short page: the client retries
     finally:
         clear_all_eval_states()
+
+
+@pytest.mark.parametrize("outcome", ["compacted", "retried", "failed", "not-applied"])
+@pytest.mark.parametrize("content", [False, True])
+async def test_page_events_projects_native_compaction_requests(
+    monkeypatch: pytest.MonkeyPatch, outcome: CompactionOutcome, content: bool
+) -> None:
+    """A compaction request's event, pending or complete, pages with no stop reason and keeps its usage and error."""
+    events = await native_compaction_emissions(monkeypatch, outcome)
+    source = EventsSource(
+        "n", lambda offset, limit: events[offset : offset + limit], len(events), True
+    )
+    page = page_events(source, content=content)["events"]
+    assert len(page) == len(events)
+    for event, projected in zip(events, page, strict=True):
+        assert projected["event"] == "model"
+        assert projected["pending"] == event.pending
+        assert projected["stop_reason"] is None
+        usage = event.output.usage
+        assert projected["tokens"] == (usage.total_tokens if usage else None)
+        assert projected["has_error"] == (event.error is not None)
+        if content:
+            assert projected["completion"] == ""
+            assert projected["error"] == event.error

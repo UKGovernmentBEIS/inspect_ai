@@ -4,16 +4,24 @@ import math
 import os
 import re
 import shutil
+import stat
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from inspect_ai._util.atomic_write import write_in_place
 from inspect_ai._util.error import PrerequisiteError, pip_dependency_error
 from inspect_ai._util.file import absolute_file_path, filesystem
 from inspect_ai._view._csp import read_content_security_policy
 
-from ._file import log_files_from_ls, without_merged_shards, write_log_listing
+from ._file import (
+    contained_log_destination,
+    log_files_from_ls,
+    without_excluded_dirs,
+    without_merged_shards,
+    write_log_listing,
+)
 
 # INSPECT_VIEW_BUNDLE_OUT_DIR
 
@@ -275,8 +283,9 @@ def copy_file_to_bundle(
     file_path: str, base_log_dir: str, target_dir: str, log_fs: Any
 ) -> None:
     """Copy a single file to the bundle target directory."""
-    relative_path = os.path.relpath(file_path, base_log_dir)
-    output_path = os.path.join(target_dir, relative_path)
+    output_path = contained_log_destination(
+        file_path, base_log_dir, target_dir
+    ).destination
 
     # Make directories containing output_path if they don't exist.
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
@@ -293,9 +302,10 @@ def copy_log_files(
 ) -> None:
     log_fs = filesystem(log_dir, fs_options)
     if log_fs.exists(log_dir):
-        eval_logs = log_files_from_ls(
-            log_fs.ls(log_dir, recursive=True), ["json", "eval"], False
+        files = without_excluded_dirs(
+            log_fs.ls(log_dir, recursive=True), log_dir, log_fs
         )
+        eval_logs = log_files_from_ls(files, ["json", "eval"], False)
         if len(eval_logs) == 0:
             raise PrerequisiteError(
                 f"The log directory {log_dir} doesn't contain any log files."
@@ -306,9 +316,7 @@ def copy_log_files(
         # find any eval-set files and move those as well
         eval_set_files = set()
         for eval_log in eval_logs:
-            eval_set_path = os.path.join(
-                os.path.dirname(eval_log.name), "eval-set.json"
-            )
+            eval_set_path = f"{os.path.dirname(eval_log.name)}/eval-set.json"
             if log_fs.exists(eval_set_path):
                 eval_set_files.add(eval_set_path)
 
@@ -416,7 +424,26 @@ def _copy_viewer_to_log_dir(from_dir: str, to_dir: str, output_fs: Any) -> None:
             src = os.path.join(root, file)
             target = os.path.join(relative_dir, file) if relative_dir != "." else file
             dest = os.path.join(to_dir, target)
-            output_fs.put_file(src, dest)
+            if output_fs.is_local():
+                # read before the open empties an existing file
+                data = Path(src).read_bytes()
+                # the path and the parent directory handling of `put_file`
+                local = str(output_fs.fs._strip_protocol(dest))
+                # `put_file` made this check, as the open would wait for a reader;
+                # a pipe put there after the check is still waited on, as before
+                if _is_named_pipe(local):
+                    raise shutil.SpecialFileError(f"`{local}` is a named pipe")
+                with write_in_place(local, make_parents=output_fs.fs.auto_mkdir) as f:
+                    f.write(data)
+            else:
+                output_fs.put_file(src, dest)
+
+
+def _is_named_pipe(path: str) -> bool:
+    try:
+        return stat.S_ISFIFO(os.stat(path).st_mode)
+    except OSError:
+        return False
 
 
 def embed_log_dir(

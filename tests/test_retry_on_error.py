@@ -375,3 +375,121 @@ def test_retry_on_error_events_persisted():
     persisted_log = read_eval_log(log.location)
     assert persisted_log.samples is not None
     _check_retry_events(persisted_log.samples[0])
+
+
+def test_cancel_during_sample_teardown_suppresses_retry() -> None:
+    """A cancel stamped while the sample tears down still abandons its retry.
+
+    `on_complete` runs as `active_sample` exits, after the logging block and
+    while the sample is still listed as active, so a per-sample cancel can
+    land there.
+    """
+    from inspect_ai._control.cancel import cancel_sample
+    from inspect_ai._control.eval_state import get_eval_states
+    from inspect_ai.log._samples import sample_active
+
+    attempts = 0
+
+    @solver
+    def errors_once_cancelled_in_teardown() -> Solver:
+        async def solve(state: TaskState, generate: Generate) -> TaskState:
+            nonlocal attempts
+            attempts += 1
+            active = sample_active()
+            assert active is not None
+
+            async def cancel_on_teardown() -> None:
+                eval_id = get_eval_states()[0].eval_id
+                result = await cancel_sample(
+                    eval_id, str(state.sample_id), state.epoch, action="cancel"
+                )
+                assert result is not None and result["ok"] is True
+
+            active.on_complete = cancel_on_teardown
+            raise RuntimeError("boom")
+
+        return solve
+
+    log = eval(
+        Task(
+            dataset=[Sample(id="a", input="x")],
+            solver=errors_once_cancelled_in_teardown(),
+        ),
+        model="mockllm/model",
+        retry_on_error=1,
+    )[0]
+
+    assert attempts == 1
+    assert log.status == "success"
+    assert not log.samples
+
+
+async def test_retry_without_committed_checkpoint_clears_destination(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A prior attempt may have uploaded packs without its checkpoint
+    # record landing; the fresh repository must not mix with them.
+    cleared: list[tuple[str, int | str, int]] = []
+
+    async def fake_delete(eval_dir: str, sample_id: int | str, epoch: int) -> None:
+        cleared.append((eval_dir, sample_id, epoch))
+
+    monkeypatch.setattr(
+        "inspect_ai._eval.task.run.delete_sample_checkpoints_dir", fake_delete
+    )
+    log = (
+        await eval_async(
+            Task(solver=failing_solver_deterministic([True, False]), checkpoint=True),
+            model="mockllm/model",
+            retry_on_error=1,
+            log_dir=str(tmp_path),
+        )
+    )[0]
+    assert log.status == "success"
+    assert log.samples is not None
+    # Exactly this sample's destination prefix is cleared, once: the
+    # eval checkpoints dir derived from this log (no override here),
+    # not a sibling eval's or another sample's prefix.
+    from inspect_ai._util.log_layout import eval_checkpoints_dir
+
+    assert cleared == [
+        (
+            eval_checkpoints_dir(log.location, None),
+            log.samples[0].id,
+            log.samples[0].epoch,
+        )
+    ]
+
+
+async def test_retry_with_committed_checkpoint_keeps_destination(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The data-loss side: a committed checkpoint must survive the retry.
+    from inspect_ai.util._checkpoint.checkpointer import ResumeCheckpoint
+
+    cleared: list[tuple[str, int | str, int]] = []
+
+    async def fake_delete(eval_dir: str, sample_id: int | str, epoch: int) -> None:
+        cleared.append((eval_dir, sample_id, epoch))
+
+    async def fake_resolve(
+        eval_dir: str | None, sample_id: int | str, epoch: int
+    ) -> ResumeCheckpoint:
+        return ResumeCheckpoint(attempt="resume")
+
+    monkeypatch.setattr(
+        "inspect_ai._eval.task.run.delete_sample_checkpoints_dir", fake_delete
+    )
+    monkeypatch.setattr(
+        "inspect_ai._eval.task.run.resolve_resume_checkpoint", fake_resolve
+    )
+    log = (
+        await eval_async(
+            Task(solver=failing_solver_deterministic([True, False]), checkpoint=True),
+            model="mockllm/model",
+            retry_on_error=1,
+            log_dir=str(tmp_path),
+        )
+    )[0]
+    assert log.status == "success"
+    assert cleared == []

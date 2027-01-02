@@ -7,6 +7,7 @@ from typing import (
     Any,
     Awaitable,
     Callable,
+    Mapping,
     NamedTuple,
     Sequence,
     cast,
@@ -16,7 +17,7 @@ from typing import (
 from inspect_ai.util._early_stopping import EarlyStopping
 
 if TYPE_CHECKING:
-    from inspect_ai.scorer._scorers import Scorers
+    from inspect_ai.scorer._scorers import NamedScorers, Scorers
     from inspect_ai.util._checkpoint.config import (
         OnCheckpointCallback,
         OnResumeCallback,
@@ -25,7 +26,12 @@ if TYPE_CHECKING:
 from pydantic import BaseModel
 from typing_extensions import TypedDict, Unpack
 
-from inspect_ai._sentinel._config import SentinelSpec, resolve_sentinel_spec
+from inspect_ai._sentinel._config import (
+    SentinelEndpoints,
+    SentinelSpec,
+    resolve_sentinel_endpoints,
+    resolve_sentinel_spec,
+)
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.notgiven import NOT_GIVEN, NotGiven
 from inspect_ai._util.registry import (
@@ -67,7 +73,7 @@ from inspect_ai.util._sandbox.environment import (
 from inspect_ai.viewer import ViewerConfig
 
 from .epochs import Epochs
-from .sample_source import SampleSource
+from .sample_source import HANDLE_DATASET_NAME, HandleChannel, SampleSource
 
 logger = getLogger(__name__)
 
@@ -91,7 +97,7 @@ class Task:
         setup: Solver | Sequence[Solver] | None = None,
         solver: Solver | Agent | Sequence[Solver] = generate(),
         cleanup: Callable[[TaskState], Awaitable[None]] | None = None,
-        scorer: "Scorers" | None = None,
+        scorer: "NamedScorers" | None = None,
         metrics: list[Metric | dict[str, list[Metric]]]
         | dict[str, list[Metric]]
         | None = None,
@@ -125,6 +131,8 @@ class Task:
         sentinel: SentinelSpec | None = None,
         *,
         description: str | None = None,
+        max_samples: int | None = None,
+        sentinel_endpoints: SentinelEndpoints | None = None,
         **kwargs: Unpack[TaskDeprecatedArgs],
     ) -> None:
         """Create a task.
@@ -136,8 +144,12 @@ class Task:
             solver: Solver or list of solvers. Defaults to generate(), a normal call to the model.
             cleanup: Optional cleanup function for task. Called after
                 all solvers and scorers have run for each sample (including if an
-                exception occurs during the run)
-            scorer: Scorer used to evaluate model output.
+                exception occurs during the run). Not called for an attempt that
+                fails during setup (see https://inspect.aisi.org.uk/handling-errors.html).
+            scorer: Scorer used to evaluate model output: a scorer, a list of
+                scorers, or a dict of scorers keyed by score name. Scores are
+                named for their dict key, or for their scorer when no dict is
+                passed.
             metrics: Alternative metrics (overrides the metrics provided by the specified scorer).
             model: Default model for task (Optional, defaults to eval model).
             config: Model generation config for default model (does not apply to model roles)
@@ -156,8 +168,10 @@ class Task:
                 checkpoint on clean completion); must be idempotent.
             on_resume: Callback invoked after a sample is restored on resume,
                 before the agent resumes. Receives the TaskState and the resume
-                ``attempt`` ('resume' or 'resume_for_scoring'). At call time
-                ``state.store``, the transcript, and the sandbox are restored,
+                ``attempt`` ('resume', or 'resume_for_scoring' when the agent will
+                not run: it had finished, or the restored usage already exceeds
+                a limit). At call time ``state.store``, the transcript, and the
+                sandbox are restored,
                 but ``state.messages``/``state.output`` are NOT yet restored
                 (the agent restores those itself) — use ``state.store``/sandbox,
                 not ``state.messages``. May return a ``ResumeReport`` (or a
@@ -198,6 +212,10 @@ class Task:
             display_name: Task display name (e.g. for plotting). If not specified then defaults to the registered task name.
             description: Short statement of what the task asks of the agent
                 (recorded in the eval log).
+            max_samples: Maximum number of this task's samples to run in
+                parallel. A `max_samples` passed to `eval()`, `eval_set()` or
+                the CLI overrides it. If neither is set, the default comes
+                from the model's connection limit.
             version: Version of task (to distinguish evolutions
                 of the task spec or breaking changes to it)
             metadata:  Additional metadata to associate with the task.
@@ -215,6 +233,8 @@ class Task:
                 first metric of the first score.
             sentinel: Monitors and protocols that watch the agent's steps (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
                 A protocol, a list or mapping of monitors and protocols with at least one protocol, a config file path or registered protocol name, or a parsed configuration. Monitors alone are an error: wrap them in `observe_only()` to record without acting. Defaults to no sentinel.
+            sentinel_endpoints: Named HTTP endpoints the sentinel's monitors may call with `context.host.fetch()` (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
+                A YAML or JSON file's path, or a mapping of names to a URL, an `inspect_sentinel.SentinelEndpoint` or a dictionary of an endpoint's fields. The eval's endpoints are merged over the task's by name. Write a credential as `${NAME}`, which is read from the environment. Defaults to no endpoints.
             **kwargs: Deprecated arguments.
         """
         # handle deprecated args
@@ -249,7 +269,12 @@ class Task:
         self.cleanup = cleanup
         self.on_checkpoint = on_checkpoint
         self.on_resume = on_resume
-        self.scorer = resolve_scorer_metrics(resolve_scorer(scorer), metrics)
+        named_scorers = resolve_named_scorers(scorer)
+        self._scorer: list[Scorer] | None = resolve_scorer_metrics(
+            named_scorers.scorers, metrics
+        )
+        self._score_names: list[str] | None = named_scorers.score_names
+        self._score_names_scorers = _named_scorers(self._scorer, self._score_names)
         self.metrics = metrics
         self.model = resolve_model(model)
         self.config = config
@@ -260,6 +285,11 @@ class Task:
         self.review = resolve_review(review)
         self.sentinel = (
             resolve_sentinel_spec(sentinel) if sentinel is not None else None
+        )
+        self.sentinel_endpoints = (
+            resolve_sentinel_endpoints(sentinel_endpoints)
+            if sentinel_endpoints is not None
+            else None
         )
         epochs = resolve_epochs(epochs)
         self.epochs = epochs.epochs if epochs else None
@@ -274,6 +304,7 @@ class Task:
         self.working_limit = working_limit
         self.cost_limit = cost_limit
         self.early_stopping = early_stopping
+        self.max_samples = validate_max_samples(max_samples)
         self.version = version
         self._display_name = display_name
         self._name = name
@@ -282,6 +313,24 @@ class Task:
         self.tags = tags
         self.viewer = viewer
         self.headline_metric = resolve_headline_metric_spec(headline_metric)
+
+    @property
+    def scorer(self) -> list[Scorer] | None:
+        """Scorers for the task, as a list whether passed as a list or a dict.
+
+        The list doesn't carry score names. Assign a dict of scorers to name the
+        scores; assigning a scorer or a list of scorers names them for their scorers.
+        """
+        return self._scorer
+
+    @scorer.setter
+    def scorer(self, scorer: "NamedScorers" | None) -> None:
+        # A dict names the scores, as in the constructor. Anything else clears
+        # the names: they are positional, so they can't describe another list.
+        named_scorers = resolve_named_scorers(scorer)
+        self._scorer = named_scorers.scorers
+        self._score_names = named_scorers.score_names
+        self._score_names_scorers = _named_scorers(self._scorer, self._score_names)
 
     @property
     def name(self) -> str:
@@ -325,7 +374,7 @@ def task_with(
     setup: Solver | Sequence[Solver] | None | NotGiven = NOT_GIVEN,
     solver: Solver | Agent | Sequence[Solver] | NotGiven = NOT_GIVEN,
     cleanup: Callable[[TaskState], Awaitable[None]] | None | NotGiven = NOT_GIVEN,
-    scorer: "Scorers" | None | NotGiven = NOT_GIVEN,
+    scorer: "NamedScorers" | None | NotGiven = NOT_GIVEN,
     metrics: list[Metric | dict[str, list[Metric]]]
     | dict[str, list[Metric]]
     | None
@@ -344,6 +393,7 @@ def task_with(
     | NotGiven = NOT_GIVEN,
     review: str | ReviewPolicyConfig | list[ReviewPolicy] | None | NotGiven = NOT_GIVEN,
     sentinel: SentinelSpec | None | NotGiven = NOT_GIVEN,
+    sentinel_endpoints: SentinelEndpoints | None | NotGiven = NOT_GIVEN,
     epochs: int | Epochs | None | NotGiven = NOT_GIVEN,
     fail_on_error: bool | float | None | NotGiven = NOT_GIVEN,
     continue_on_fail: bool | None | NotGiven = NOT_GIVEN,
@@ -355,6 +405,7 @@ def task_with(
     working_limit: int | None | NotGiven = NOT_GIVEN,
     cost_limit: float | None | NotGiven = NOT_GIVEN,
     early_stopping: EarlyStopping | None | NotGiven = NOT_GIVEN,
+    max_samples: int | None | NotGiven = NOT_GIVEN,
     name: str | None | NotGiven = NOT_GIVEN,
     description: str | None | NotGiven = NOT_GIVEN,
     version: int | str | NotGiven = NOT_GIVEN,
@@ -377,8 +428,12 @@ def task_with(
         solver: Solver or list of solvers. Defaults to generate(), a normal call to the model.
         cleanup: Optional cleanup function for task. Called after
             all solvers and scorers have run for each sample (including if an
-            exception occurs during the run)
-        scorer: Scorer used to evaluate model output.
+            exception occurs during the run). Not called for an attempt that
+            fails during setup (see https://inspect.aisi.org.uk/handling-errors.html).
+        scorer: Scorer used to evaluate model output: a scorer, a list of
+            scorers, or a dict of scorers keyed by score name. Scores are
+            named for their dict key, or for their scorer when no dict is
+            passed.
         metrics: Alternative metrics (overrides the metrics provided by the specified scorer).
         model: Default model for task (Optional, defaults to eval model).
         config: Model generation config for default model (does not apply to model roles)
@@ -397,8 +452,10 @@ def task_with(
             checkpoint on clean completion); must be idempotent.
         on_resume: Callback invoked after a sample is restored on resume,
             before the agent resumes. Receives the TaskState and the resume
-            ``attempt`` ('resume' or 'resume_for_scoring'). At call time
-            ``state.store``, the transcript, and the sandbox are restored,
+            ``attempt`` ('resume', or 'resume_for_scoring' when the agent will
+            not run: it had finished, or the restored usage already exceeds
+            a limit). At call time ``state.store``, the transcript, and the
+            sandbox are restored,
             but ``state.messages``/``state.output`` are NOT yet restored
             (the agent restores those itself) — use ``state.store``/sandbox,
             not ``state.messages``. May return a ``ResumeReport`` (or a
@@ -410,6 +467,8 @@ def task_with(
             Either a path to a review policy config file, a ReviewPolicyConfig, or a list of review policies. Defaults to no review policy.
         sentinel: Monitors and protocols that watch the agent's steps (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
             A protocol, a list or mapping of monitors and protocols with at least one protocol, a config file path or registered protocol name, or a parsed configuration. Monitors alone are an error: wrap them in `observe_only()` to record without acting. Defaults to no sentinel.
+        sentinel_endpoints: Named HTTP endpoints the sentinel's monitors may call with `context.host.fetch()` (requires the `inspect_sentinel` package). Experimental: not yet a stable API; may change without notice.
+            A YAML or JSON file's path, or a mapping of names to a URL, an `inspect_sentinel.SentinelEndpoint` or a dictionary of an endpoint's fields. The eval's endpoints are merged over the task's by name. Write a credential as `${NAME}`, which is read from the environment. Defaults to no endpoints.
         epochs: Epochs to repeat samples for and optional score
             reducer function(s) used to combine sample scores (defaults to "mean")
         fail_on_error: `True` to fail on first sample error
@@ -438,6 +497,10 @@ def task_with(
         cost_limit: Limit on total cost (in dollars) for each sample.
             Requires model cost data via set_model_cost() or --model-cost-config.
         early_stopping: Early stopping callbacks.
+        max_samples: Maximum number of this task's samples to run in
+            parallel. A `max_samples` passed to `eval()`, `eval_set()` or
+            the CLI overrides it. If neither is set, the default comes
+            from the model's connection limit.
         name: Task name. If not specified is automatically
             determined based on the name of the task directory (or "task")
             if its anonymous task (e.g. created in a notebook and passed to
@@ -472,7 +535,7 @@ def task_with(
     if not isinstance(on_resume, NotGiven):
         task.on_resume = on_resume
     if not isinstance(scorer, NotGiven):
-        task.scorer = resolve_scorer(scorer)
+        task.scorer = scorer
     if not isinstance(metrics, NotGiven):
         task.metrics = metrics
     if not isinstance(model, NotGiven):
@@ -492,6 +555,12 @@ def task_with(
     if not isinstance(sentinel, NotGiven):
         task.sentinel = (
             resolve_sentinel_spec(sentinel) if sentinel is not None else None
+        )
+    if not isinstance(sentinel_endpoints, NotGiven):
+        task.sentinel_endpoints = (
+            resolve_sentinel_endpoints(sentinel_endpoints)
+            if sentinel_endpoints is not None
+            else None
         )
     if not isinstance(epochs, NotGiven):
         epochs = resolve_epochs(epochs)
@@ -517,6 +586,8 @@ def task_with(
         task.cost_limit = cost_limit
     if not isinstance(early_stopping, NotGiven):
         task.early_stopping = early_stopping
+    if not isinstance(max_samples, NotGiven):
+        task.max_samples = validate_max_samples(max_samples)
     if not isinstance(version, NotGiven):
         task.version = version
     if not isinstance(name, NotGiven):
@@ -616,6 +687,12 @@ def resolve_epochs(epochs: int | Epochs | None) -> Epochs | None:
     return epochs
 
 
+def validate_max_samples(max_samples: int | None) -> int | None:
+    if max_samples is not None and max_samples < 1:
+        raise ValueError(f"max_samples must be a positive integer (got {max_samples}).")
+    return max_samples
+
+
 def resolve_task_epochs(task: Task, epochs: Epochs | None = None) -> Epochs:
     """Epochs a task effectively runs with, given an optional eval-level override.
 
@@ -648,7 +725,18 @@ def resolve_dataset_or_source(
     a dataset as the complete sample set (e.g. `slice_dataset` validating
     `--sample-id`) learn that more samples may be produced at runtime via
     their `dynamic` flag, passed by callers that hold the task.
+
+    A task fed through its handle (`samples_from_handle()`) gets an empty
+    dataset with the reserved name `samples_from_handle`, which its log
+    records; any other dataset with that name is refused.
     """
+    if isinstance(dataset, HandleChannel):
+        return ResolvedDataset(MemoryDataset([], name=HANDLE_DATASET_NAME), dataset)
+    if isinstance(dataset, Dataset) and dataset.name == HANDLE_DATASET_NAME:
+        raise ValueError(
+            f"The dataset name '{HANDLE_DATASET_NAME}' is reserved for tasks fed "
+            "through a handle."
+        )
     if isinstance(dataset, SampleSource):
         return ResolvedDataset(MemoryDataset(list(dataset.initial_samples())), dataset)
     else:
@@ -692,9 +780,69 @@ def resolve_scorer(
 ) -> list[Scorer] | None:
     if scorer is None:
         return scorer
-
     scorers = list(scorer) if isinstance(scorer, Sequence) else [scorer]
     return [to_scorer(s) for s in scorers]
+
+
+class NamedScorerList(NamedTuple):
+    """Scorers resolved from a `NamedScorers` value."""
+
+    scorers: list[Scorer] | None
+    score_names: list[str] | None
+    """Score name of each scorer when passed as a dict, otherwise `None`."""
+
+
+def resolve_named_scorers(scorer: "NamedScorers" | None) -> NamedScorerList:
+    """Resolve the scorers for a task, splitting a dict into scorers and score names.
+
+    Raises `ValueError` for a dict key that isn't a non-empty string.
+    """
+    if not isinstance(scorer, Mapping):
+        return NamedScorerList(scorers=resolve_scorer(scorer), score_names=None)
+
+    # score.py imports this module, so the shared name check is imported here
+    from inspect_ai._eval.score import _validate_score_names
+
+    score_names = list(scorer.keys())
+    _validate_score_names(score_names, existing=set())
+    return NamedScorerList(
+        scorers=resolve_scorer(list(scorer.values())), score_names=score_names
+    )
+
+
+def _named_scorers(
+    scorers: list[Scorer] | None, score_names: list[str] | None
+) -> list[Scorer] | None:
+    """The scorers that `score_names` were given to, in order (`None` without names)."""
+    return list(scorers or []) if score_names is not None else None
+
+
+def task_score_names(task: Task) -> list[str] | None:
+    """Score name of each of the task's scorers, if they were passed as a dict.
+
+    Names are in `task.scorer` order. `None` means the scorers were passed as a
+    scorer or list (or there are none), so their score names are generated.
+
+    Raises `ValueError` if `task.scorer` was changed in place and no longer has
+    each named scorer in its position, rather than pairing the names with the
+    wrong scorers.
+    """
+    score_names = task._score_names
+    if score_names is None:
+        return None
+    scorers = task.scorer or []
+    named = task._score_names_scorers or []
+    if len(scorers) != len(named):
+        problem = f"has {len(scorers)} scorers but {len(score_names)} score names"
+    elif any(a is not b for a, b in zip(scorers, named, strict=True)):
+        problem = "no longer has each named scorer in its position for its score names"
+    else:
+        return score_names
+    raise ValueError(
+        f"Task '{task.name}' {problem} ({', '.join(score_names)}): task.scorer "
+        "was changed in place after a dict of scorers was passed. Assign the "
+        "new scorers to task.scorer instead."
+    )
 
 
 def to_scorer(s: Any) -> Scorer:

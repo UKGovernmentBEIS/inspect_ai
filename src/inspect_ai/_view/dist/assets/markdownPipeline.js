@@ -1,8 +1,8 @@
-const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["./dist.js","./rolldown-runtime.js","./preload-helper.js","./chunk-DfAF0w94.js"])))=>i.map(i=>d[i]);
+const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["./dist.js","./rolldown-runtime.js","./chunk-DfAF0w94.js","./preload-helper.js"])))=>i.map(i=>d[i]);
 import { n as __exportAll$1 } from "./rolldown-runtime.js";
 import { d as parseDataUri, n as escapeHtmlCharacters, o as canonicalImageSource, r as simpleMarkdownTruncate, t as defaultMarkdownRenderer, u as parseAbsoluteHttpUrl } from "./markdownText.js";
 import { t as __vitePreload } from "./preload-helper.js";
-//#region ../../node_modules/.pnpm/mdurl@2.1.0/node_modules/mdurl/lib/decode.mjs
+// ../../node_modules/.pnpm/mdurl@2.1.0/node_modules/mdurl/lib/decode.mjs
 var decodeCache = {};
 function getDecodeCache(exclude) {
 	let cache = decodeCache[exclude];
@@ -72,8 +72,7 @@ function decode$1(string, exclude) {
 }
 decode$1.defaultChars = ";/?:@&=+$,#";
 decode$1.componentChars = "";
-//#endregion
-//#region ../../node_modules/.pnpm/mdurl@2.1.0/node_modules/mdurl/lib/encode.mjs
+// ../../node_modules/.pnpm/mdurl@2.1.0/node_modules/mdurl/lib/encode.mjs
 var encodeCache = {};
 function getEncodeCache(exclude) {
 	let cache = encodeCache[exclude];
@@ -126,8 +125,7 @@ function encode$1(string, exclude, keepEscaped) {
 }
 encode$1.defaultChars = ";/?:@&=+$,-_.!~*'()#";
 encode$1.componentChars = "-_.!~*'()";
-//#endregion
-//#region ../../node_modules/.pnpm/mdurl@2.1.0/node_modules/mdurl/lib/format.mjs
+// ../../node_modules/.pnpm/mdurl@2.1.0/node_modules/mdurl/lib/format.mjs
 function format(url) {
 	let result = "";
 	result += url.protocol || "";
@@ -141,8 +139,7 @@ function format(url) {
 	result += url.hash || "";
 	return result;
 }
-//#endregion
-//#region ../../node_modules/.pnpm/mdurl@2.1.0/node_modules/mdurl/lib/parse.mjs
+// ../../node_modules/.pnpm/mdurl@2.1.0/node_modules/mdurl/lib/parse.mjs
 function Url() {
 	this.protocol = null;
 	this.slashes = null;
@@ -313,16 +310,14 @@ Url.prototype.parseHost = function(host) {
 	}
 	if (host) this.hostname = host;
 };
-//#endregion
-//#region ../../node_modules/.pnpm/mdurl@2.1.0/node_modules/mdurl/index.mjs
+// ../../node_modules/.pnpm/mdurl@2.1.0/node_modules/mdurl/index.mjs
 var mdurl_exports = /* @__PURE__ */ __exportAll$1({
 	decode: () => decode$1,
 	encode: () => encode$1,
 	format: () => format,
 	parse: () => urlParse
 });
-//#endregion
-//#region ../../node_modules/.pnpm/uc.micro@3.0.0/node_modules/uc.micro/build/index.mjs
+// ../../node_modules/.pnpm/uc.micro@3.0.0/node_modules/uc.micro/build/index.mjs
 var build_exports = /* @__PURE__ */ __exportAll$1({
 	Any: () => Any,
 	Cc: () => Cc,
@@ -337,8 +332,7 @@ var Cf = /[\xAD\u0600-\u0605\u061C\u06DD\u070F\u0890\u0891\u08E2\u180E\u200B-\u2
 var P = /[!-#%-\*,-\/:;\?@\[-\]_\{\}\xA1\xA7\xAB\xB6\xB7\xBB\xBF\u037E\u0387\u055A-\u055F\u0589\u058A\u05BE\u05C0\u05C3\u05C6\u05F3\u05F4\u0609\u060A\u060C\u060D\u061B\u061D-\u061F\u066A-\u066D\u06D4\u0700-\u070D\u07F7-\u07F9\u0830-\u083E\u085E\u0964\u0965\u0970\u09FD\u0A76\u0AF0\u0C77\u0C84\u0DF4\u0E4F\u0E5A\u0E5B\u0F04-\u0F12\u0F14\u0F3A-\u0F3D\u0F85\u0FD0-\u0FD4\u0FD9\u0FDA\u104A-\u104F\u10FB\u1360-\u1368\u1400\u166E\u169B\u169C\u16EB-\u16ED\u1735\u1736\u17D4-\u17D6\u17D8-\u17DA\u1800-\u180A\u1944\u1945\u1A1E\u1A1F\u1AA0-\u1AA6\u1AA8-\u1AAD\u1B4E\u1B4F\u1B5A-\u1B60\u1B7D-\u1B7F\u1BFC-\u1BFF\u1C3B-\u1C3F\u1C7E\u1C7F\u1CC0-\u1CC7\u1CD3\u2010-\u2027\u2030-\u2043\u2045-\u2051\u2053-\u205E\u207D\u207E\u208D\u208E\u2308-\u230B\u2329\u232A\u2768-\u2775\u27C5\u27C6\u27E6-\u27EF\u2983-\u2998\u29D8-\u29DB\u29FC\u29FD\u2CF9-\u2CFC\u2CFE\u2CFF\u2D70\u2E00-\u2E2E\u2E30-\u2E4F\u2E52-\u2E5D\u3001-\u3003\u3008-\u3011\u3014-\u301F\u3030\u303D\u30A0\u30FB\uA4FE\uA4FF\uA60D-\uA60F\uA673\uA67E\uA6F2-\uA6F7\uA874-\uA877\uA8CE\uA8CF\uA8F8-\uA8FA\uA8FC\uA92E\uA92F\uA95F\uA9C1-\uA9CD\uA9DE\uA9DF\uAA5C-\uAA5F\uAADE\uAADF\uAAF0\uAAF1\uABEB\uFD3E\uFD3F\uFE10-\uFE19\uFE30-\uFE52\uFE54-\uFE61\uFE63\uFE68\uFE6A\uFE6B\uFF01-\uFF03\uFF05-\uFF0A\uFF0C-\uFF0F\uFF1A\uFF1B\uFF1F\uFF20\uFF3B-\uFF3D\uFF3F\uFF5B\uFF5D\uFF5F-\uFF65]|\uD800[\uDD00-\uDD02\uDF9F\uDFD0]|\uD801\uDD6F|\uD802[\uDC57\uDD1F\uDD3F\uDE50-\uDE58\uDE7F\uDEF0-\uDEF6\uDF39-\uDF3F\uDF99-\uDF9C]|\uD803[\uDD6E\uDEAD\uDED0\uDF55-\uDF59\uDF86-\uDF89]|\uD804[\uDC47-\uDC4D\uDCBB\uDCBC\uDCBE-\uDCC1\uDD40-\uDD43\uDD74\uDD75\uDDC5-\uDDC8\uDDCD\uDDDB\uDDDD-\uDDDF\uDE38-\uDE3D\uDEA9\uDFD4\uDFD5\uDFD7\uDFD8]|\uD805[\uDC4B-\uDC4F\uDC5A\uDC5B\uDC5D\uDCC6\uDDC1-\uDDD7\uDE41-\uDE43\uDE60-\uDE6C\uDEB9\uDF3C-\uDF3E]|\uD806[\uDC3B\uDD44-\uDD46\uDDE2\uDE3F-\uDE46\uDE9A-\uDE9C\uDE9E-\uDEA2\uDF00-\uDF09\uDFE1]|\uD807[\uDC41-\uDC45\uDC70\uDC71\uDEF7\uDEF8\uDF43-\uDF4F\uDFFF]|\uD809[\uDC70-\uDC74]|\uD80B[\uDFF1\uDFF2]|\uD81A[\uDE6E\uDE6F\uDEF5\uDF37-\uDF3B\uDF44]|\uD81B[\uDD6D-\uDD6F\uDE97-\uDE9A\uDFE2]|\uD82F\uDC9F|\uD836[\uDE87-\uDE8B]|\uD839\uDDFF|\uD83A[\uDD5E\uDD5F]/;
 var S = /[\$\+<->\^`\|~\xA2-\xA6\xA8\xA9\xAC\xAE-\xB1\xB4\xB8\xD7\xF7\u02C2-\u02C5\u02D2-\u02DF\u02E5-\u02EB\u02ED\u02EF-\u02FF\u0375\u0384\u0385\u03F6\u0482\u058D-\u058F\u0606-\u0608\u060B\u060E\u060F\u06DE\u06E9\u06FD\u06FE\u07F6\u07FE\u07FF\u0888\u09F2\u09F3\u09FA\u09FB\u0AF1\u0B70\u0BF3-\u0BFA\u0C7F\u0D4F\u0D79\u0E3F\u0F01-\u0F03\u0F13\u0F15-\u0F17\u0F1A-\u0F1F\u0F34\u0F36\u0F38\u0FBE-\u0FC5\u0FC7-\u0FCC\u0FCE\u0FCF\u0FD5-\u0FD8\u109E\u109F\u1390-\u1399\u166D\u17DB\u1940\u19DE-\u19FF\u1B61-\u1B6A\u1B74-\u1B7C\u1FBD\u1FBF-\u1FC1\u1FCD-\u1FCF\u1FDD-\u1FDF\u1FED-\u1FEF\u1FFD\u1FFE\u2044\u2052\u207A-\u207C\u208A-\u208C\u20A0-\u20C1\u2100\u2101\u2103-\u2106\u2108\u2109\u2114\u2116-\u2118\u211E-\u2123\u2125\u2127\u2129\u212E\u213A\u213B\u2140-\u2144\u214A-\u214D\u214F\u218A\u218B\u2190-\u2307\u230C-\u2328\u232B-\u2429\u2440-\u244A\u249C-\u24E9\u2500-\u2767\u2794-\u27C4\u27C7-\u27E5\u27F0-\u2982\u2999-\u29D7\u29DC-\u29FB\u29FE-\u2B73\u2B76-\u2BFF\u2CE5-\u2CEA\u2E50\u2E51\u2E80-\u2E99\u2E9B-\u2EF3\u2F00-\u2FD5\u2FF0-\u2FFF\u3004\u3012\u3013\u3020\u3036\u3037\u303E\u303F\u309B\u309C\u3190\u3191\u3196-\u319F\u31C0-\u31E5\u31EF\u3200-\u321E\u322A-\u3247\u3250\u3260-\u327F\u328A-\u32B0\u32C0-\u33FF\u4DC0-\u4DFF\uA490-\uA4C6\uA700-\uA716\uA720\uA721\uA789\uA78A\uA828-\uA82B\uA836-\uA839\uAA77-\uAA79\uAB5B\uAB6A\uAB6B\uFB29\uFBB2-\uFBD2\uFD40-\uFD4F\uFD90\uFD91\uFDC8-\uFDCF\uFDFC-\uFDFF\uFE62\uFE64-\uFE66\uFE69\uFF04\uFF0B\uFF1C-\uFF1E\uFF3E\uFF40\uFF5C\uFF5E\uFFE0-\uFFE6\uFFE8-\uFFEE\uFFFC\uFFFD]|\uD800[\uDD37-\uDD3F\uDD79-\uDD89\uDD8C-\uDD8E\uDD90-\uDD9C\uDDA0\uDDD0-\uDDFC]|\uD802[\uDC77\uDC78\uDEC8]|\uD803[\uDD8E\uDD8F\uDED1-\uDED8]|\uD805\uDF3F|\uD807[\uDFD5-\uDFF1]|\uD81A[\uDF3C-\uDF3F\uDF45]|\uD82F\uDC9C|\uD833[\uDC00-\uDCEF\uDCFA-\uDCFC\uDD00-\uDEB3\uDEBA-\uDED0\uDEE0-\uDEF0\uDF50-\uDFC3]|\uD834[\uDC00-\uDCF5\uDD00-\uDD26\uDD29-\uDD64\uDD6A-\uDD6C\uDD83\uDD84\uDD8C-\uDDA9\uDDAE-\uDDEA\uDE00-\uDE41\uDE45\uDF00-\uDF56]|\uD835[\uDEC1\uDEDB\uDEFB\uDF15\uDF35\uDF4F\uDF6F\uDF89\uDFA9\uDFC3]|\uD836[\uDC00-\uDDFF\uDE37-\uDE3A\uDE6D-\uDE74\uDE76-\uDE83\uDE85\uDE86]|\uD838[\uDD4F\uDEFF]|\uD83B[\uDCAC\uDCB0\uDD2E\uDEF0\uDEF1]|\uD83C[\uDC00-\uDC2B\uDC30-\uDC93\uDCA0-\uDCAE\uDCB1-\uDCBF\uDCC1-\uDCCF\uDCD1-\uDCF5\uDD0D-\uDDAD\uDDE6-\uDE02\uDE10-\uDE3B\uDE40-\uDE48\uDE50\uDE51\uDE60-\uDE65\uDF00-\uDFFF]|\uD83D[\uDC00-\uDED8\uDEDC-\uDEEC\uDEF0-\uDEFC\uDF00-\uDFD9\uDFE0-\uDFEB\uDFF0]|\uD83E[\uDC00-\uDC0B\uDC10-\uDC47\uDC50-\uDC59\uDC60-\uDC87\uDC90-\uDCAD\uDCB0-\uDCBB\uDCC0\uDCC1\uDCD0-\uDCD8\uDD00-\uDE57\uDE60-\uDE6D\uDE70-\uDE7C\uDE80-\uDE8A\uDE8E-\uDEC6\uDEC8\uDECD-\uDEDC\uDEDF-\uDEEA\uDEEF-\uDEF8\uDF00-\uDF92\uDF94-\uDFEF\uDFFA]/;
 var Z = /[ \xA0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]/;
-//#endregion
-//#region ../../node_modules/.pnpm/entities@8.1.0/node_modules/entities/dist/decode-codepoint.js
+// ../../node_modules/.pnpm/entities@8.1.0/node_modules/entities/dist/decode-codepoint.js
 /**
 * C1 Unicode control character reference replacements (code points 128–159).
 * Index i gives the replacement for code point 128+i; 0 means "no replacement".
@@ -409,8 +403,7 @@ function replaceCodePoint(codePoint) {
 function codePointToString(codePoint) {
 	return codePoint - 1 >>> 0 < 127 || codePoint - 160 >>> 0 < 55136 ? String.fromCharCode(codePoint) : String.fromCodePoint(replaceCodePoint(codePoint));
 }
-//#endregion
-//#region ../../node_modules/.pnpm/entities@8.1.0/node_modules/entities/dist/internal/decode-shared.js
+// ../../node_modules/.pnpm/entities@8.1.0/node_modules/entities/dist/internal/decode-shared.js
 var BASE91_INVERSE = /* #__PURE__ */ (() => {
 	const table = /* @__PURE__ */ new Uint8Array(127);
 	let code = 0;
@@ -552,12 +545,10 @@ function decodeTrieDict(input, resultLength, atomCount, dict1AtomCount, ngramCou
 	}
 	return out;
 }
-//#endregion
-//#region ../../node_modules/.pnpm/entities@8.1.0/node_modules/entities/dist/generated/decode-data-html.js
+// ../../node_modules/.pnpm/entities@8.1.0/node_modules/entities/dist/generated/decode-data-html.js
 /** Packed HTML decode trie data. */
 var htmlDecodeTree = /* #__PURE__ */ decodeTrieDict("!}.&u%}'&}*'~!6*)%&,~!J~!J~%L~y<~!R,~~%Lu~~#GD~~#|)1#%}^%}2%+#.##%##%}&%##%'#%##&%#%#'%#&#%#&#'#%%#&#%##%#)%''%&%#%#'%#%%#%%}%%%#%#&(23#%%#&-%0%('1#(##%#'##+%'*.:1}#%#6-+(%'%%#%%%}#L'2351&('%}&/N'(0(/*-%(%%}#'+&T%7.2}#&%&#%#36/5##%&%%#&#%%#))2%%##%&&'0~!#*+&'%1~!%).'3q?&%'1~!.##%6(~!+%%%(Gw'rT~!E#<nA%#jZ~!H%(~!42##~!*31&~!G%U~#)5~#`3~!J~!Z~%]~%Y~%C~!q~!u~#kz~%#~!6'~!D~!U~!?~#T~!c%~!G#'~%7|~!G~!J~!G&~#pb~(Df}#%}*&}#%##%##%##&#-}&'#'&%#.++}%mI,#,@&(}*%}*'%&##&#%##%}&0}#.},U},%}+%}&%}#%##&}B%(}(%}+%)})%##%#&}&%##%&}<%}>%#%&}*%}(%}9%}/%})%}*%}*%}?&}&%}3%}&*#%})%#%#)}#&#-#+*%E%%'%'#%}#*V##&##I}#&&##%&%#&&Qf%%))w/0+&%#(#.%-''''++++7}>%4'',##1,#%#&%##&#'##&#*#9)%&%}#*}%,#+P(%A&%#'&##wSD',9E00#y#@}(+}&%&>~!#~!X}#*}(&&}(&}(,%}%&#+&}#&}I%#%}%)#(},'%#*}4%%#%}(''}#/##(##),%-##%%)#&}(.}&%#&}%%}*&#%},&&}&%}#%*'#%})%}D&}&%}-&}6&#&}-,%}#%})-(~+`~,=?~I9'9%~!,#%})%})%}@%}?%}(~!?~#<~#pP~#BG~#=1#%K+~#?#~%;)~#A~#mF1~#A'~'X%'~#lR~#N~'N~#r~#m#-~#i'?%#'%~#B%##%,%#~#_%#0%~#]732~,w~2+#:&#%&'0%&>%}#>##F+)#%&&#(+_}4&}-%}(&}@&}O7Fdf0@+/v4}&WU##&/0#&'('B#%}.%}'+#%}#%%&#&%#%##+#&#)#6#'#.},%}c%},%#%##%&#&%#&~#>'*-.%##%##%}#%%}%'~#)D1}#%*&~#_%%'(~#S2%'.}#~#=##*'*-%}&'%'##&&~'E%.#&~#M4}%%##&'%#~#O1##%&#'+~#<B%##%%'%+~#;#@%}#&%#&&%#(~#H1}'%'##&&~#?A}&'~#D#%32}'&&&&~#[}'(#%}'~#;C})&}%%#%~#=&%,3}%'(#%%~#^'#&&)#%'~#Y%-~#d-%'~#^%%&#&&&}#~#b~2t*&'~&(~&@~0%~e~3}%*''0})&}+~!9##-}#%-hD*)1fC#%/&/fB#40~!+#)*4~!+~!K'&:~!/*7~!.#~!H~!L':~%x&~!H#~!*~%1~!I#~!+A~#p'~!F~~#-#~,,(~.Z~!V~%;'B'mq-W~!N~%I%#&&#&}#%},%%}'%}+X#%}#&}(%}'%}<%}#%}%%'}'%}:~![)9@~%>~#UA%-%##&~!C%~!-.9:~!1~!-^2/:a~!y,D*J#-5)/4~%23,~#G~!L1~!0X3`~!2+~!!0-~&E~!W~!o,>Y&]~%cZx_&~#O*9#A#'#+I'%#)~!0B*-5A+-((F&*M#)(-7-5+'-3a5Vi~!Y~!?+[)%3),ERHm~!+:D,VG.+)?fB%%*(%)'(#&80%1'8`K8?`+'Z#&O&'H5#*9)A%%5&3))0%39+.*7#()&&*=4@**L)<'_&*+..;(#*+)./&0#3)%')-8(4ixD(&.}%,('aI:,)%,k2231T)I'#/-W7,/'Q#.'Y24+h')37</31&83##&0#),H(?'&?/1##%#&&#%''-%&&&#(&''&#.-'%#%%(,')*'&#&#'##%(%(#%('#&##%%%%('%#%#%%#%#&%##h>w+v<ayvyvcg.uuhKr}g/v|g>u9i[~>g5uI~=RvdwEg;v/g;uk!!TTSx]@RT!U!#!@VBRUU!'UTe-d0c`e&gSdicedFcrdTaqb.kYcAohdYd@a3e+d}dMdtd.aJ#bqcK`dle/e.e'dwdPdodddjbEb}ogd^ofdpduc6j?l%d{drdqc)d7bacOdQ%T#Y)X.sR[yH>6Vyv3[xwLu>vo'!*.[yBacahoj>6Rew3[xqdZa#!a&#^(X-[yG>6Vyu3[xvg3sEr|g.u/Ri9db0T#^(Xa)!-[y;>6Vylg4wKs{JwNZt3@3r=c4Z([xlg;wKt!cpq's@v7A'*a(a+!-a#[y<3Dt?3Dt'>6Vym3[xmg9rxsNJwLZt4~?r?db1T#`-!(Xa,!0[yS>6Vz%NuQs.g4wKtnJwNZtS@3r>c4Z([y%g;wKtrdga8!a(!#&T*Y-Xa#!a0<or[yc3Dtq>6Vz43[y3JwNZtf@3s!Ju}!%Dti:pm3c_%X#tjB5pkd6q!r]u?voC'*-a.a2!0a&a+[yI3DtI3Ds~3DtH>6Vyw3[xx;:s#~<5pKJwNZtE@3r~d`a)!a2T#a.(!+U.X1[yT3Dt`3Dtv>6Vz&3[y&g9rxwzcxstPu.<rAJwLZtT~?r@dZa%!a.&^*Za(/Reu[ya>6Vz23[y1g3sEr}wkg{NuQRg{ci(U#5@b`~,cg#U(2WnH5wugcRh7dX#T(Y,a'Ta!!a,[yZ<]mj>6Vz,3[y+Pv#5ReZKu+=,%!H}7ABwkaS?Rh:BcW(X#<]mrj:ubv/ARekdg%!(!a.*Ta(Y.X1!#sP>Rl*Dt6[y>>6Vyo3Wf*jOvuumvuRgRJuq*!:9<B@bX~3jVv&v@s@5Re[d/rQt{uAvo&a&a*)a2!,0Wf!3Dt0=Bs'>6Re}3[xy~<5s%JwJZt1~Gs)c;&!#2sJkNuXvzq7rxu,Re8dka4!a8(aEZ+a@Y.X1Xa)[yd=Bs(3DtP>6Vz53[y4cX#X&Re:avRe9~<5s&JwJZtQ~Gs*i^rzvdRg+Jv{%!2sbB@bX}kdga,!Za?&^*T1/!a'Dt+[y6>6Vyf3Wf%g/u;s4hGu6?Rh-JvZ,!c%#&RoX54Rivj7uyvf8RgTKvZB%*!2sGh<vu5Rgq<=C::9bb~#dZ#T&Ta6Y.X*Dt>[y93Wf)coZ(T,6VyifluvRgC@95@B@bX~/hFu34cC#T,k/unq8w8Q5RkUklwQuzunq8w8Q5Rk8d/rJu?v8w9)-&!a0a;a&aIWejg3sEr/h1s<DtDJvyZqY5aws3Jvy!&Wei~Hr1:au5@Bag>23E~5c:Z&bX};kKv?w&unuVu5Rjc;>bs)#~@:Rh.=ay<a]C;b`}Vd6s/t{uAvoaxa()!a,a7%-a#a2Dt,[yF2Wo[>6Vyt3[xuNuPRi&NuPwpi#RoWh?vf8Ri%Jv]!%Ri:KvxD!.'2WeAjZu`q9rxu,Re7woeAg-unLq(qA_/*2Wg_g3u5q^9:4E}/jTrxrzv=Wkkd~0UX#^^Xa-a1a5T&a=U1a'*aEa]!a*aPaA-adok[y54Rn>;:p3~Dp5g9rpsFNvZqjg3uJp4~<5p0Pw;5qlJwNZt*@3p1Pw:5p/Ou!5p2JvG'!6Vye=<qnJvh_[xhg3v,Rh3kOwOw-sDuev/Re^dha[a%!%!a+#Ta7)-5TaCaO!aka!a)sf[yb2>Rl!9ARiq5E}Qg=ucRkBE|oJrJ_@Wk~@Wk{JrJ_@Wk|@WkyJrJ_@Wk}@WkzJvO_[y2g-vMRmiKuYC!)&>Ri;>Ri<@3RkNc](X#@9Rk=g5vuRmhKvDB!+'=]meg3u4Rmgd)#Y'Vz3CARmfd`a+!%T'!+#Ta1Ta6TaM-sTDt9[yA9sYd'%Y#s[[xpj:ueunaXRgEjRq,v-vuqdd2'`#6Rev<32@5>:2<E}5xIo9a*X#Y(;5RePJvD_g>vyRgNj8w)v8<wggs:RgXiZt|vjx,hSq3ah!-(~@:Ro/Ou!5RhWj^v(pyw8unRhUdx-UY#^Ua.a3a70!)%UX1TaDa)'omRiRRhE[y:3Dsz=Br,>6Vyj3[xkg6ruwjcqsrPw;5r*Ku]D'Zt-@3r(~?r.i[vwv]dU1a--U#`a4(g/vsRhPOu!5RhLj:rmu9Wo!~@:wdh@g/vsRiTjXuvvNr}:RhBj^v(pyw8unRn]dz1UYa'a+^Y(!aETZalaRY.Ta?a4[yDJw1!#qLsW>6Vyrfzq-pLflpwRe|Js>%!Dt@3Dt&Jvy_[xs~HrnjMuwpsw'RecKu+D#'!t<~Grl~?rjg5u-x,gwp{ah!-(~@:Rg~Ou!5Rh'jXuvvNr}:Rh#cW#X/c;&!#2sLi[v7u7RgpJv)(!iLrxu,Re6j7v@s@5Se[e7d`aW!Za(a`T.a#!a3!&aDa-!9)Dt_=6s+3[x~~DR|h~DS6avhGun5RkZj3w)v-]mkKunB!&*]kb97R|i<ARk<c:Z(6Vy}Juh'!wziMRoS:F|vkLuauJv5vtvQRh1d='T+Y#VyO~DR|jcF#T'7R|g97R|kJv3'!ay<Rj,Jvh&!:ReXcsa6*a+#a#_aIRf9aLRf?c,Z&Rf5Rf7c.Z&Rf;Rf>cQ#%T'p-Rf8Rf=ct#%'(*!,p,Rf4p+Rf6Rf:Rf<d~'Ua%U*^UYa(!a,-!#a4YaTalaEX0a8a<Weo3Dt/3Dsx=Br93Wen~Dr;~<5p<JwNZt2@3p=Pw:5p;Ou!5r3c7&!#:p>3Ds}KvGB)_6Vyk2sM=<r7x'eovA(!hFu1ARf}cV#X&@r5j6rvwQa^Rf3c=Za'wkghJv__g;unRggA53B9=b^}%j6uduo5Jq;!(hIv%2Re`Ou4ARe_e%a#^^^Xa&!a*a2!&a6YaP!*ad!#a:aE/5Rn?[y@>6Vyp;:pE~DrY~<5pBJwNZt8@3pCh=rt3rWPw:5pAJup_[xoNuPpF9c!#'45pD5ARn)d8#X'X*3@rU72s]h>v<<sSjJpqvewOJq/(!hNw'5ReBk0s2u3w/w'5ReE5@Jq.!a+JQ!&WeU23d(#Y&RjG5]jBk!u7w&u0udARjEe#+^^^Ub#!a2/a`Z(agT1!a-a;|@TaG!aS[yV=Re~fow'RguNuPRe?bz#'>RoUWeL>:Cbb|?JwPZtVg6ruRmzJvD'!6Vz(g/vmRh~Jvy_[y(g9voRgyx*cy(#2>Ri2B9b]~9kIw9u7rluJu3Rg]dI#a%UY'@=p%CAx.gQZ&RhwwygtRm{x5g_Z'+ABqR9Woa=Bp&dV#^*Xa'!&@o{g4v]Rk;Jv{!%Rk[wkkiA5RkiwwfUB=x,fUuqC&*!>RfTg8v0RfV~ARfSd;rJsAuAv9wR'ae+/aO!a@aza/a#[yQ@Wg!2Wemg3sEr0JvB_g>uvReWg2v+Re=KupB_+[y!2AbY~-~Hr2AJwD!(h<~El>h<~El?Kun@+_:9b`}Kg-v/Ri3g;vtwyk_9]k_d=&T#*U.6qh@Ab`|K9:H|CJv[!&3Dtex'fDwC%!Rf[9WlMd[(^X,!a%Z06Vz!@WgBg=v~Rgvg,QRe@awd,#Y+jTv|Q~EfWj]uNr|~FRfXdy#Y&^Ua%!aO.!(a)Ua;=!a@aKap!a-,a!Ta]a[rSa]p?[y82sK=Bq~;:p:~<5p8Pw:5p7d'#Y'Wf(;RnRi[u4w&RgJJvG'!6Vyh=<r#ijuuv/sIKuYD'ZtG@3p9~Gr&d2#`(g<vtRgFj`u5w&rqpxRf2CJuY!+:wfnTOu!5Rg}jNs1ucv&RfwJvA!&3@q|BDcC#T,k/unq8w8Q5RkTklwQuzunq8w8Q5Rk9dga#!a'!a=#a0!:+Tb*b@aO.a4!aba8aFJv^}?!VyR~Dr<g;u%Rn.~<5p[x'e`wNZtR@3p]Pw:5pZhNvjBp.woe_g5u-r4JwF!%DtO3:ooc7&!#:p^3DtpLuGw(!+%)Dtk6Vz#2sd=<r8d'#Y([y#<x3gJt`w@!)%}MRiowzikRij=]ilxAf3,U(#B2Rf#g0v-Rm[ck{`U#]giKv3>)!&6Ri154s,KuGB_%@r68r:dJ|t`#X(9<E|u2@H|rx3gJu?w'!+'1Nu7Reg4=H~+9<wxgY95Rm]xLggZ-`(X}U2:Ri4h<uOawRmsJv__5@bb{jbV~3dka#a'a]!,#a+U=a>b6a3b%!/aKa/)!arwve^VyJ;:pR~DpTg3uJpS~<5pOPw;5qmPw:5pNOu!5pQJvG'!6Vyx=<qoJvA!{~Jup!%@qk7Rn/KvyD!}''[xz;>wkh'?Rh,x8gyt`w5D!&),(SgyccRgztJ@3pPB5p#d'(Y#<]mmifubw&RgoJvE&!82s^JvF&!8Rf,ADb]~;x=h'rNu]vK!,%'*0RnORh)4Rh*AqQg-vaRnNg;wHwkh'ba~4cE#Ta*x3gctyw@'!+%RnFRnD<4Rn@hFvK5RnCxWg[#`&a0Ua()`1Rm75Rg[c]%X#qi8Rg^NvdRj>BwzgZauwji7Rm6A4wgg]d1#&(*,.0a#Rm;Rm<Rm=Rm>Rm?Rm@RmARmBe%#^^^Xaea?aC/b+(,!a+a#!a/!>a&Ta<aKbD!2wphBRnk[yPw}hE|.=Br-3Dtm>6Vy~g6urRf.x,hPrNav!%'RnqRo%Ro#Nu;q[Pw;5r+JwNZtM@3r)d'#Y'Weh;xChL#`&RnmRnoKu}>%(!Rne~Bs-;2wjcussJv+'!aYSO}6@B<5?ba~8LrNvj!.%*ROwungw~ng~:9;Ri^>wtnig;wHRnixDh@|(UZ.x1h@|)!#:2<H|*xHn]#-UX'3Ro)z=iT}6ARns=Bwsn_wpnaRncw]aR(#UXa&Ua*a/=]iPd'#Y&Ro'WnXf{QRm2hNvj]nZd`'T~&1`{|`#9b]{}c:'!#Wl{>@=be}]?cl{{U#:5Abb}Jds#^YaF!a*b4a#a3aPa>&Tb!bH!*a_!Eau?/a&RjY<]gj>6Vz*;:pe~DrZg,QRj1JwNZtX@wihspcJvZ&!VyX9WmOJu|!|N2WmHJvh&!]ht~Bpbcn&T(!#RmQ<s7Nu;padH#X'`+WmJ@>RmKCARhnKup=!)&Wf+:RhqNuPpf9c!#'45pd5AwghpARn(Ls@w!%,)!RmP@Wfe<E|IJva!&WmNg8vsRmLd`*.`#Y'Xa!axRn*]hrA8Rhug5s@rXg8u!RmMd8#X'X*3@rV72smdI*#UY&RmICARho~GsgxVgd)Ta'U-Y&Xa!T#RnEWnA@Wffg1uDRi0hFvK5RnBxGnG&#`%owp)@wsf+bX}Ze-*1!a*^^^Ua|!#a.aq&Ya2!a>.a6!a:aO`aJDtL[y`@Wg#>6Vz12@wzoYRoZNuPRi!NuPRhzg=ucRi,@=b`{Yg=ucRi-ACJvB!&Sh[ebSh]ebi`wUuFRm4Jw2_[y0JvB!.<Ju(!&SoG}6Shd}6<Ju(!&SoH}6She}6Kur@._g5vHRieJvx!{L2G{Kx6gd'T#?Rh82Wi5cZ#X(g1w)Rm5dW-Y(Ta#!a)!#aYa=wnfE=su2>>bU{0j9udv:<svj8uQv-7RgHdE%#^'sq9sp=>Bb_{TJv`!&g/r|snj6v(us5d,#Y(56H}[978H}]Jw5!&g1rushJvB!+j;v{u5?zDhd}6}bj;v{u5?zDhe}6}ce*#`(^^^a[aea!=!a6a*aoXb1a.!aAbL!b>,b'aL!aV@Wf|2Wlg3[y/JwNZt^@3piPw:5pgJunZou3@rsJva&!Vy_g<v~Rm#JvG'!6Vz0=<r{Ju{%!:pj@WfsiXuJu3Rm:JvZ&!WfA~Bph@c4Z&Dtwax5rubx(#:awRk1@d,#Y&RfjRfid1#,Y(@Wfp2Wlrg5s@ryKu[@!,'=]ig9wlk?Rk>g5u-rqJvy'!@9RkQcH(T#=>Ri~@<wkj(Wj(KuZB*!&<7rw@9RkRcH(T#=>Ri}@<wkj)Wj)dg(Ta2Xa9X#`-!a*CARhg@@=I}d9x;c~#X%so=<sj>2@@=aybb}XjWv0Q~EfEj3vLv;<d,#Y(56H}`978H}_dgaPaFa'a/!#a3Y0a_a;a|!1(a7-[yE3[xt;:pJNvZrrg3uJrvJwNZt=@3pIh=rt3rxPw:5pGOu!5rpJvG'!6Vys=<rz@c4Z&Dt(ax5rtJvZ!&~BpH@wsfNg-vaRlNci*U#=<wei<F}a5@Jq.!a*JQ!%@qZ23d(#Y&RjH5]jCk!u7w&u0udARjFd/prq=tyvpaEa(a:.!a1aZ(@@=I}:9wpd%=<sX55w_h}@@=I{t=ay<aU@@=I}T=ay<2@@=I})?C9:9au@9Cb]}DP~=x-fAZ(2Wl1=ay<aU@@=I}>5@d##Y+jTv|vV~EfFj]uNpn~FRfGdgaK!Z2&!a8a-Tb({E!acTbM*!a(DtY[yYd'%Y#sl[y*hHvh>Re5x2c{Z}.j4uCvcawRiMd+#X+_x&d!},<5RkX;2Hzw@x,gavfB-!{CcF&T#Roe;RodwWbBg5urRgaKvHC*_6Vz+<4opieuew&Rmq@d]&Y)X,T#X0Rh}<BqP=4qS9:ReMg/ujReNJw0!/<Jui%!bd{kawwnemRelAxUa?a3#*.&UX(Ya+a/RhvRnQ<o}9Wmtd-#Y&RgSRmw9;Rmxay=Rmyg-vaRmuxEhSrNu,v-voC!%(aR.a(a7+1Ro1>Ro5CE{A9b]{@;5x#eO{:g;urRi+KrNA!%(Ro3>Ro79;Ri_Ku@>{;&!x%gX|{KunA_+g5QRj/g3u5Rj#g>uERj%wio/xRhS&!,!#^1U}wba{8>>@=be}qC@:D5ba{7Ku+A&!}x?ba}t>>@=be}se(aA^^^Uat!b0#{pa+awUazbGa#aLb9bgaWac'a5TbS=Br!d1#`%scp_Jvl!#rT>Re0JvX&!VyN=H{Fcm#U&:pY=ReaJv2&!]h0=]nUJvG'!6Vy|=<r%JrM_=]h2@Wlud'#)U'Wf'b]{i=]h/Jvh!&~BpWg=v]RnMx+ny#'Nu;pVwjnu=]nwxJnx,T#`&Reqwjnt=]nvieu9vrRjLLuYwP(#+!th@wih5pX~Gr'g5v/Rh4KunA'!-CARnP@wwiN:Rm_9x'cvw>!|l=<saKvAA!0&3@q}>w^e1bp#&Re2Re3BDx7gH#T|f5H|eKuZ>!%(:qNAH{]Jv6!+3B2B9=b^{X<5<B92:E{ZLvhwA(a;a%!igQuyRmad+#Y}m@3Rh5d8#X'X*:AqUAHzmaxwbh<aXRnVcF}RT#Nw&cj#U(BWnug/vsRntdka)(a3+.Zb7aYYan1!bVa@Xa}[y^@b[{G=H{+hFu73Rj&Pv#5ReQcK%T#sig1v{Rj'Ku+D#'!t]~Grm~?rkKuMB!01d5#`'Vy.ta3Dtu~Hroc8#'{^45s85AwZbP&!#Rn!wghxWn#KvEA!)&2RlA2RlBx:h|#(T,=]j09Wobz>x]z/@awRoTd+#Y(az]hFhCrm4d,#Y+jTv|Q~EfMj]uNr|~FRfOdCa!Xa9_X#@<plJvf!%b`{(9;Rgwc;.!#2x7cw#T|UDb]|T5Ju={(!=@E{&Jv)&!Ab`{'awJvf!~*>>@=be{#KuY>!+&4Ezyi[ugv&RjIdea+T)#UXa&T-T&a!Rh9auRmW=]kLg5vuRn+g3u4Rn-Ow6ARn,hHus5xNk?#UX(U~)/g8v0RkD~AwkkF?Ri.OuNBwkkA?Ri/d|a2`a*^UYa.!aBTZaTa'Xa;!(!2!-a#b2[yC>6Vyq3[xr2Wi?g1rusVh%s?DtF~<5rbJs;%!DtBfswKtCj[uvuSsEu3RgVx3o:u+wN'*Zt;@3rd~Grh~?rfg8w)Lq)qE&-a%!>bI|`jWv0vV~EfCjTv|vV~Ef@j]uNpn~FRfBcK#T']gWNu7x,k7q4ai(0!hHv8<RhmkMu9vrsBuev/RhlCJvB!,g<v{wchh~@:Rhji[vrv{wchi~@:RhkdS&a5UY#Ta!RgPwwiI5BwciI~@:Rh`x'iJvj'!5]iJPu8Bwch]~@:Rhach)U#h3rp]gLh@t|Ax,hTq3ah!-(~@:Ro0Ou!5RhXj^v(pyw8unRhVd|)`,^UYas!a?/a2Z'a^Ta{Tb7Ta(a#!a,Wf&9sZ3DtAadamov=Bqt3[xig8vsRm~>waiL2b`{QJv*_Ouv2qgj<v]v2BqfdR'X*X#Y-@3qr~Gqv~?p6hHv-]glPup5Lq+q?_%*b_{qF{n9b^{rOu4ARhpKvCD!+&~Bqp:5Dbb}nwoiKl&unuTuBv]v+ueunaXRf0=Jvh!0nKufu8v1w&w7q%w&uHrz:Rgnj5w,uxDJq/(!hNw'5ReCk0s2u3w/w'5ReFd>Za&!*UaA=<wkgsRnSJv^!%Refifw3vyRgOKu_B'!,<]gkiiu:w&Rh<=C@a^<B57@2F{[<B5@aW:=3away9A5aW=<B=C@a^<B57@2F{Ie-#`(^^^bCara.b8aza6!/bZ,!adTbnTbOb+aFaS!aAT9@Wf~2Wli3Dtl2@d,#Y&RfnRfmJwJZtN~GqyJva&!VyMg<v~Rm%iXuJu3Rm9Jv[_=]ih9wlkDRkCd1#`(@Wg>2Wls3cH#T(@<Rj*=>Ri|b~'#23s9h<~El.d'#Y&Dtxi^rzvdRl#d*#U%(o|B2s`hJwSaxRmDKv4B&!1:Rmdd5#`'Vx}to~Hq{x'f1v3(!BA5ba|bJv_&!Wfug1v]ReIdO+U/Y#&G}-8wze=Rh{g1v]ReHg/uQRf/by#)ibQwERl/cH#T(@<Rj+=>Ri{cNu+vlax-!(#a0qa9<Rii2;;bU{H;x<i=&X#Rk`<4wwi=C9H~8xAI(Y#<azRi@45wXI<B9;5bb~7dL(X#Xa(+!aL6Vy{g5QqOau:5au2@ay547EzbxOcU(UX-T#Ta#:Cbb|A?wjh/b_|SOw6ARgtihr}u7Rhy<d1#T)X1@@=I|~=ay<2@@=aybb}Sj3vLv;<d,#Y(56H}A978H}@dGpvs@uAu`vcw9*!aFa+ai%(b!aXa8.a?a[ozWey=sU2@G}Nch&U#Rf_WexKu+D#'!t:~Gr`~?r^j]uNr|~FRg*j^psurwJt|RmcKv)@&!)7Rkv~Br[@wxfO:Rl3co#U'6Rezj_q#vIuavjRltwzeyh@vr5JqD0!>aY?C9:9au@9Cb]}9cl#U*5;5<H||jbuus1ucv&Rfvg1v~d/pppzqFr^a--a~!aMat1(hFv;Wiz@@=Izoj5uuv-7Rix~Cw`fk2WlVcZ#X,k)u3vWs@u2]ktg;wEx'fBq(_2Wg/jTv|vV~EfoJv]!15x'hzqG!(P~EfU~CRl_j6v(us5x4i-#T(2WmZ?C2F|d>Kq<aj1!*jTqIsBv=Wl`~Cw`fi2WlWj`v0u*~>RlR=c>Z,k#u3vWs@u2]kr<c1Z+jTqIsBv=Wla~Cw`fm2WlXdmb3!a{(arZa`bkTa%TbQTa-a9+c'!aM!/[yL=Bqug.w'RifhFvyDRj.g>vgwyk^9]k^Jv3_@WfbAARkhJw2_[x|JvB_wkoIRoKwkoJRoLd'(Y#<]gm=<9<H|yd'%_X#skDtb3awwqkgNulRkgdB#^',9:p'hJwSaxRmEBwVb8@4=H|qLu+w50&!)@3qs~?pU>Awwn;;Rn=c:Z'ARn<=<qwKvC@!/&~BqqJv6!&]eVb^z^xRge'/a%+^`#Sge}6<4Rn3=]n0Pw2>Rn8Jw0!&>Rn:>Rn6cY#a7+!a&=<wkaNw~h3z_c5Z{=wjh#=]nLKv^D!&)Vyz=bW|swYb<WetcG#T(2wxa@qVx@gD#Y&b^|V5JwG&!5bb|pg/w&RgD@x=kHs=uAvn!a%%/'+RmSRh694Ro`g-vaRmRhHv-]mlxCcS#`&ba~.5cD#Ta)P~=d,#Y(56H{>978H{Dd_#{2^Y%_+qbbb{6g3sERhsbU{?dfa.,`a(Xa<!aiX#(55RiG54RiHcI#T'WiU3RiVNvdwtfcRlKNvdd,#Y&RlHRlExQgf.1*^T'X#Sgf}6Wn4=]hfPrk>Rn7Jw0!&>Rn5>Rn9Lunw?&a2!,5<oq@@wqfdRlJj5Q~=d,#Y(~ARfcOuN]fdDKw;ay(}i!547E}j?cI#T(@5bV}iCbV}hdv(^^Tb?a40,b##Tbo!a*bR!a<b|a/!aKai!aU[yK=]o^g:v>ReGJwPZtK<7Rh+h<~El,Pv#5ReR@awwxjCg,ulRjDJv6&!]j!z?aQeeg>w=Sh<eeJw;!&axEzOg,Qosc!#*:wkeJ]eJ>x'h-u(!%Ro.w~h.zPdNZ(X,Ya![x{;9ReY;wkgxRiF:x?ap#Y&RmUg<s2Rkod]+UY0TZ'!a&A9sw<=bczLNvuw{gqzNhJwSaxRmCKuLay!#&s_Rf-55b^{uJvZa!!c%#(55Ri654wmiu5RiuawLu,vp!+}^%b_}Y9;wkgxba}o>A9:=b^}zKuh=a''!3awRk3c*'!#aHRk6c+Z&Rk5Rk4Jv)&!awRjSawd9*`#0?C2@EzMj8u<uJ5RmbjQrquJu3x,k>uq@_+=ayb^|W~ARkEOuN]k@7dhzV^X/X&a-#zRzSb`zXcJzTT#2WkVKvDBzW!%FzY9;5bbzWjQrquJu3Jw3%!b`zU=ayb^zQd:#X(T-a!6Vyywxh}=b]{Jg=u1RiAdGp~qHtzv!w(wA+a+a;<!aJaYai'anasb(=azRmV:Cbb{MLq2vb!%')RjuRjrRjtRjqx3jnqCw3!%')Rk(Rk+Rk&Rk)Lq2vb!%')Rj{RjxRjzRjwLq2vb!%')RjsRjpRjfRjex3jcqCw3!%')Rk'Rk*RjkRjl9<CbbzfOu4ARhxLq2vb!%')RjyRjvRjhRjgx=joq*uKvb!%')+-Rk.Rk%Rj~Rk-Rk#Rj}x=jdq*uKvb!%')+-Rk,Rk!Rj|RjmRjjRjidAq&qKs@uAv8Aa.'*-a@a&0!aM@a5[y73Dsy3Ds|3Dt):wxgI2sHJwJZt.~Gqxwsf0ikrzt}Rl0Jvy_[xj~HqzKv_A|D!&WfP8axRoVcf,U#k(v]v+ueunaXRf1Ju}'!g8u#Ri=jQw!sCunLprq>!,')~<5qeGzq9F{W=c##%s5au:5aU3CBE|;d4#X(D!a&6Vygx(b;#(=]ed?C2F{N<capoq2r[a&!aPa9,'Pw;5s:@@=I|,55w_h|@@=IzcP~=x'fCqB_2Wl2>aU@@=I|1OuNBc1Z+jTqIsBv=Wlc~Cw`fl2WlZ~AcTa%!Z+jTqIsBv=Wlb~Cw`fh2WlYk+uNqJsBv=WlSg,u3dca3#UXaMYa)TaB-=cM|7T#<bI}l5@B932:aV2G{BOuNBJq:|M!5Ezt=<B=C@a^<B57@2F{v>cB{/T#=ay<bI{3Jv6!a.6BKq0ah&+!5E}HP~Ef{978BaU@@=Iza<7d#.Y#978BaU@@=IzH~AJq0!(@@=IzG978BaU@@=IzFe,aU*Y&^^^bvJb,b:bFad!a,c2Ta>aL.bo6!a#CbTa'T#Re{2Wlh2@G{yg6t~Ro_NvdRfticuRQRllJv3&!x&c|zs@Jw3!%RflwpfkRlpKuL;%(!Re<@G|C2GzdhIvuBwgjAg-u0RjAKQB%!(GzZ@G|5NuuRl7d='T+Y#Vy[g<v~Rm!==G|>JvA!)@wma=]m1ifuaw&RmnLs@vT'!|/+[y,g:v>ReTJw1!#qX=x!eC{bLu+wT&)ZtZauq_~Graci&U#F|89:r_Lupvq!.)&2RlG8RfaC=x!eF{_h?rpWlmd&'!#X|&]k::xJey#`'T|+<E|&2@H|%dE#(^,g;u.RiEg6vjRiC9xCkA{O|zY#g=ucRmXKs0@!&*@G|m@awRknJuh!,3d(}gY}eJvj!%Rm):Jw3!%Rm+Rm-Ls0w(&!a(a#@b[|6cZ#X'7RkxWgAOu4ARn'dH'U#Y*Vz-Wm'CARm}d]*#a%^a*T'aK!a<9bV{PC=p*Jw4!&SgxcbB5r]idw(wBRmF7xFkt#&`(Rm/Rm8E|!JuY_9:Rl5=wrgr2:bbxd@xXfB(a*#T+!.X0X1Ta/a'T&RlDRfL>RlyARl9b[z[>RfZ:RlL:RfRwlg/ARl;9;RlxKv,A/!%7s69<74=BA5ba{-8Bde#`a<XaKYa1,a'P~=wxfB2bZ}}?C972@@=I}r8@55B9;5bb}G978B2@@=aybb}3j3vLv;<Jw3&!>Rfk=ayb^}4~Ad1#`*@@=aybb{w2@>==<bbz]dx+UY#^UaF!a9!bB'Ya1.!ajXa#%olRhD[y=3Dt#Ov5BrHKuMB%!(Rf^Wep~HrJwkiQjKr|~FRg)Ku+D#'!t5~GrF~?rDdV)UY,Z/_7RkuG{<~BrBg,rlsO:235B@bX}|d?a1!#`(6Vyn5@d##Y+jTv|vV~EfIj]uNpn~FRfH7Lq2vb1!a9-978BaU@@=Iz9978BbU}#~AJq0!(@@=Iz8978BaU@@=Iz7~AJQ|}!978BbU}!JvkaK!AdUa21-U#`a+(g/vsRn~Ou!5RPj:rmu9WhOjXuvvNr}:RhAj^v(pyw8unRn[kPr}p|u7vwv]RiSBd;pppzq@qHQa?(b.!a.a`@.|xa(hFv;Wiyj5uuv-7Riw~Cw`fg2WlU978BbU|wOuNBJqG!(P~EfD~CRlQcZ#X,k)u3vWs@u2]ksg;wEx'f@q1_2Wg.j]uNpn~FRfqJv]!15x'h{qG!(@@=IzK~CRl^j6v(us5x4i,#T(2WmY?C2F{1>Kq<aj1!*jTqIsBv=Wld~Cw`fj2Wl[j`v0u*~>RlT=c>Z,k#u3vWs@u2]kq<c1Z+jTqIsBv=Wle~Cw`fn2Wl]dn1#c(a(b^a2!b/bAT(bj!aDa7bu,a_a{c0!2T0g:v>ReD2@G{42@G{5~DpM~<5rc=Bx6i>{RT#RnI@zCx]y]z:2Jv[!zr5Awyk]9]k]dD(Y+X#6Vz.g=wKtgwhaCwgmTWj2Lu,w%_+/[y-B;b^xeg3u3Rj-2@bX{*KrJ<!+'@Wg(g?QRlC@Jv`!%b[zIwsfII}8JQ_@w|kW|=Jv(%!AqcOuNBJvEzh!bYzjLs@wP#(0!oy@>RkdJwMZtc3Dtd@BcG#T'9bWxg2@2Fznd*#Y+;2x'c}w<zizixNgwa#Z'U+!/!a'!a+w~g~z6wcn{Rn}wcnzRn|5Rh%=]nJg5vuRmvNvdRlvcprJu}w*az*a#!%.a.'Bot9qT]kj@Wg'ay2Gzv@Jv`!%b[zEwsfHI}1;ck#Ux`<Cbbx_Lu+w!a&0*!wko*wwo,So,}6Juqxf!E}PigQuyRm`d3(`#8>Rn%:A5B;bZ~%KvhCa!a2!x>k7#Uxb@b{#xaRk7Jw0!)>wwhlShl}6>wwhmShm}6CJvB!.x'hhvj{!!5Bwkhhbaz}x'hivjz~!5Bwkhibaz|xEhTrNu,v-vpD!a%&/)a3a.,%Ro2t[CE{)@3re9b]{%wjo09:rgc:Z&Ro6=<riifuaw&RmoKrNA!%(Ro4>Ro89;Ri`dSaL'UYzxZb)7Rka3xRhT&!,!#^1U}vbaz{>>@=be}yC@:D5bazzKu+A&!}{?ba}y>>@=be}wxBh[t`u~vJvr!%a!a()a,a0a4RoC=]o;Ju(!%RoGRhdwjh`=]oAg>w#Ro?g5vuRo=NvdRl|Ku]C.!&;RoEJvB!%RoORoMBx'h[v+_?w~h`}~5?w~hd~!xKh]oiptu-utv.vp!#%&a30a@a'a+(a/aOp(o~p!RoDJu(!%RoHRhewjha=]oBNvdRl}g>w#Ro@g5vuRo>c[#X']o<CauRoRAd-#Y':RkpauRoQKu]C.!&;RoFJvB!%RoNRoPBx'h]v+_?w~ha}t5?w~he}ue!/UbhYacXaW^Tc&a;b:a-c/#b&aja1(!cL+!bKbt!bmcRc9aIc?8[yW3Dtt94Rg`Jv}!&SiRMzBhEebShEMNuPRe>x7gL#TzuwjirRipc<Z&>on;>z=h-MSh.Mwqczx'a7vj&!>Re4@=ResJt__NuPRi*NuPRi)j]uNr|~FRfzKrJ>_+@Wfy@Wf]2WocKrJ<!+'@Wg%g/QRl@@Jv`!&awRl<wsfFIzgLu(w*!.*&ShBMwvhIRhI9;RhNx1hK'!#Sn]Mx1hK~0!#:2<H~7cNu+w7D*'1ZtW>Rn1~?rOc:Z&Rn2=<rQ<7wjh&=BSnLMc]#X(6Vz)w[b=a!U#9wzgMc3#&(RgMRitRis<x,gKt`ax!&+SioM=BSilMc3#&(RgKRinRimKurB,!&SiQMzBhDebShDM6BJQ!(P~Efx978B2@@=I}WLrJw!!,a*&@G}O@9wkibRid@@x'fKwC!&SlDMSfLMjUv~Q~EfKKv3@a+!(hFv-]mpx/hYZ(C5RiWz<o/MwkhY?So/M@x,gbvfB*&!SgEM:SoeeehFu3:Rgbda(,^TZa)X/7Sg[eb:2RgI~BrMC@wgkc:wwkcRerx3h(uUvK!&*,SnOM4Sh*MArRg;wHRh(x=h;rJvPwI!a4',a'0@Wg&=BSh/Mg>w=Rh=g3w*wwgGRgGcW(X#;Sg}M2Gzk@Jv`!&awRl=wsfGIz`dKZ*T'Y-:RhR7RhQg5u-p`j6v(us5d,#Y+~Awkia?RicOuNBwkibba}Ld6p~tyu_vbAa'a+!a/'a3aEa8a!>Sh,ebJv{!&Sh@ebSaReb9;SgwebNuPRi(NvdRl)NuPRi'hHu^<Rm^Jvv_@Wl(g;u1Si/ebKu'B&!*Sh?eb@Wl'z@aPeb95Si.ebcpputyvjB)!,&a+0a%ShAMWeK@G}C@WfJ9;RhMwvhH9w{ia}ix,hJvRA1(!zAn[MRhHx1hJ~*!#hFv(BSn[MBJQ!(@@=I~'978B2@@=I}2db.Ua<'X}+T#a0XaG2G}E;wkg|wuh!Rh!x,hZu,@)!&So0MVy)C5RiXACJvB!&5RiY5RiZg8w)cG}*T#2@bU}=KsA>(!a.3wkhZba~(x,h^u(A!&(SoCMRhb5Bz=h[eb?w~hb~6x,h_u(A!&(SoDMRhc5Bz=h]eb?w~hc~6e)aA1T#T,^^^c-bMb&blcPaP(a/!0!bA=b5c@a(!bfbrc#2afwmhARnjwchORnp2Wlf3DtsNvdRl-2@wpa<]m0bx(#:awRk2@Jw3!%RfhwpfgRlnKQB%!(G{V@G|'NuuRl6d='T+Y#VyUg<v~Rl~==G|<Jv+'!aYShC}6@B<5?ba~8@Jw3'!g2QRljhLrpWlOd+#Y'g.w'rIg>w*wgj@g-u0Rj@Lu+wT&)ZtUauq]~GrGci&U#F|39:rELrNvj!.%*RhCwunfw~nf~:9;Ri]>wtnhg;wHRnhx3hDs@v~!/+'@Wfr@9RkSNu&Rlo=@<5GzoKs0@_+@Wl+@awRkmJuh!-3d(}pY#qWJvj!%Rm(:Jw3!%Rm,Rm*de&!1U-U#`)Re;@G|.@9Ri82@wjfvRlq=@<5GzpLvOvr!).&2RlF8Rf`C=x!eE{.Jw3_g2QRlkhLrpWlPde(!#U{s,UXa*Ta'[y'g:v>ReS;x0PZ&RnlRnn~HrKJw1}f!=x!eB|2w]aP(#Xa&a*Ta.Ua2a7=]iOd'#Y&Ro&WnWg;u.RiDg6vjRiBNvdRlzhNvj]nYJuW_2Wm3x)kFze{9d])!a.!,Y01!#&aC!a3RndC=ox~BrC@2b^{pg,rlse7x'ksuq!%Rm.E{xidw(wBRmGx9o+)X#wwo-So-}69:Rl4@xSf@a#XZ'X)X,Ta(/ARl8b[xc>RfY:RlI:RfQwlg.ARl:9;Rlwdn'#^XafaQa1X1TaHTa)@b[{zcZ#X'7RkwWg@Ou4ARn&x)kG#{,g7u/RkGdH'U#Y*Vz'Wm&CARm|bx#(A]gUbUzJj9Q~=d,#Y(56H}l978H{U7d,0#U*2>ABb_xZ978BbU{e~AJQ{g!978BbU{hxMh?ad{oUYZ.x1h?{l!#:2<H{mx3n[t{vl!,&a%3Ro(z=iS}6ARnr=Bwsn^wvn`Rnbd`*T}B0!#^X'BG{c9b]{a>>@=be}F?JvS!&BG{d7BG}(Bde#`a1X,Ya@!a'P~=wxf@2bZ}I56B2@@=aybb}08@55B9;5bb}<j3vLv;<Jw3&!>Rfg=ayb^}&OuNBKuLA!)a!P~=x#fD{f2@>==<bbzl?C972@@=Ix^d6rSu,v7w*C(0a)a6#B+a%!sQ[y?3Dt%3[xn~<5rLOu!5p@Ku+D#'!t7~GrP~?rNKvlaya7'!h+v-5qMg=t|cd,U#5AAaa5Abb{S@52B5@a[@52B5Gx[iXueu;d<#`a(!/549C;ag>23ExY5@Dah89b^~689Jv)!~2b[~1Lv'w(%*!a#bX|aPrmawRe]keu7uhv-q6rxu,q`xTo]/a5aU!bNaDXbi!b-!ao!b<bwA!#5@B932:aV2G|:d-)Y#hJrL>RhG<7@C5<H|_=Cau:5aj5@B932:bJ|ng>vIbs)#?C2F|9jPv0w.vISh-MKvUaz(.!9ABbb|[5;5<H|Eg>unwfh;9:4E|YjQsBt|vjx'hYq3!(?C2F|J:2<BaY?C2F|GOu!5x,g|p{ah!-(?C2F|c9:4E|OjXuvvNr}:Rh&i[w*t|cd+U#jJvsu)vsSn~Mkfrmu9p}u7vwv]So!McW#Xa!ax5@A5aY:5;5<H|>kJv~vYrquJu3x4ib#T)2@SmZM?C2F|Bj:rmu9@xPhI(a*a#U#`a3-5Abb|L~@:RhK9:4E|0@52B5G|#C::aY?C2F|-:2<BaY?C2F|.5Jvk!a)javYrquJu3x4ia#T)2@SmYM?C2F|HAxPhH(!a#U#`a*-5Abb|4~@:RhJ9:4E|R@52B5G|F:2<BaY?C2F|Sc^#Xa2j=Qq5CJvB!-g<v{z;hhM?C2F|Zi[vrv{z;hiM?C2F|XKsA>!a)-g<v{z;h[eb?C2F|]i[vrv{z;h]eb?C2F|^iZu.vix,hZq3ah!.(?C2F|QOu!5ShXM:2<BaY?C2F|P", 13494, 2713, 49, 25, 61);
-//#endregion
-//#region ../../node_modules/.pnpm/entities@8.1.0/node_modules/entities/dist/internal/bin-trie-flags.js
+// ../../node_modules/.pnpm/entities@8.1.0/node_modules/entities/dist/internal/bin-trie-flags.js
 /**
 * Bit flags & masks for the binary trie encoding used for entity decoding.
 *
@@ -606,8 +597,7 @@ var BinTrieFlags;
 	/** Bits 12..0: the inline value of a VALUE_LENGTH = 1 header word. */
 	BinTrieFlags[BinTrieFlags["VALUE_MASK"] = 8191] = "VALUE_MASK";
 })(BinTrieFlags || (BinTrieFlags = {}));
-//#endregion
-//#region ../../node_modules/.pnpm/entities@8.1.0/node_modules/entities/dist/decode.js
+// ../../node_modules/.pnpm/entities@8.1.0/node_modules/entities/dist/decode.js
 var CharCodes;
 (function(CharCodes) {
 	CharCodes[CharCodes["AMP"] = 38] = "AMP";
@@ -917,8 +907,7 @@ function decodeWithTrie(input, isStrict, isAttribute) {
 function decodeHTMLStrict(htmlString) {
 	return decodeWithTrie(htmlString, true, false);
 }
-//#endregion
-//#region ../../node_modules/.pnpm/linkify-it@6.1.0/node_modules/linkify-it/build/index.mjs
+// ../../node_modules/.pnpm/linkify-it@6.1.2/node_modules/linkify-it/build/index.mjs
 var REBuilder = class {
 	src_Any = Any.source;
 	src_Cc = Cc.source;
@@ -965,7 +954,7 @@ var REBuilder = class {
 		return this.cache.text_separators ??= /[><\uff5c]/;
 	}
 	get_pseudo_letter() {
-		return this.cache.src_pseudo_letter ??= new RegExp(`(?:(?!${this.get_text_separators().source}|${this.src_ZPCc})${this.src_Any})`);
+		return this.cache.src_pseudo_letter ??= new RegExp(`(?:(?!${this.get_text_separators().source}|${this.src_ZPCc})(?:${this.src_Any}))`);
 	}
 	get_ipv4_addr() {
 		return this.cache.src_ip4 ??= /* @__PURE__ */ new RegExp("(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]|[0-9])[.]){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9][0-9]|[0-9])");
@@ -994,7 +983,7 @@ var REBuilder = class {
 		return this.cache.src_path_terminator ??= new RegExp(`${this.src_ZPCc}|${this.get_text_separators().source}`);
 	}
 	get_path() {
-		return this.cache.src_path ??= new RegExp(`(?:[/?#](?:${this.nestedPairRE("[", "]")}|${this.nestedPairRE("(", ")")}|${this.nestedPairRE("{", "}")}|\\"(?:(?!${this.src_ZCc}|["]).){1,100}\\"|\\'(?:(?!${this.src_ZCc}|[']).){1,100}\\'|\\'(?=${this.get_pseudo_letter().source}|[-])|\\.{2,20}[:]?[a-zA-Z0-9%/&]|\\.(?!${this.src_ZCc}|[.]|$)|` + (this.opts["---"] ? "\\-(?!--(?:[^-]|$))(?:-{0,19})|" : "\\-{1,20}|") + `,(?!${this.src_ZCc}|$)|;(?!${this.src_ZCc}|$)|\\!{1,20}(?!${this.src_ZCc}|[!]|$)|\\?(?!${this.src_ZCc}|[?]|$)|` + this.get_path_extra().source + `[\\\\/:%@#&=_~*]|(?!${this.get_path_terminator().source}).){1,${this.opts.maxLength}}|\\/)?`);
+		return this.cache.src_path ??= new RegExp(`(?:[/?#](?:${this.nestedPairRE("[", "]")}|${this.nestedPairRE("(", ")")}|${this.nestedPairRE("{", "}")}|\\"(?:(?!${this.src_ZCc}|["]).){1,100}\\"|\\'(?:(?!${this.src_ZCc}|[']).){1,100}\\'|\\'(?=${this.get_pseudo_letter().source}|[-]|:[a-zA-Z0-9])|\\.{2,20}[:]?[a-zA-Z0-9%/&]|\\.(?!${this.src_ZCc}|[.)]|$)|` + (this.opts["---"] ? "\\-(?!--(?:[^-]|$))(?:-{0,19})|" : "\\-{1,20}|") + `,(?!${this.src_ZCc}|$)|;(?!${this.src_ZCc}|$)|\\!{1,20}(?!${this.src_ZCc}|[!]|$)|\\?(?!${this.src_ZCc}|[?]|$)|` + this.get_path_extra().source + `[\\\\/:%@#&=_~*]|(?!${this.get_path_terminator().source}).){1,${this.opts.maxLength}}|\\/)?`);
 	}
 	get_mail_name() {
 		return this.cache.src_mail_name ??= /* @__PURE__ */ new RegExp("[-!#$%&'*+/=?^_`{|}~a-zA-Z0-9](?:[-!#$%&'*+/=?^_`{|}~a-zA-Z0-9]|[.](?=[-!#$%&'*+/=?^_`{|}~a-zA-Z0-9])){0,63}");
@@ -1012,13 +1001,13 @@ var REBuilder = class {
 		return this.cache.src_domain_root ??= new RegExp("(?:" + this.get_xn().source + `|${this.get_pseudo_letter().source}{1,63})`);
 	}
 	get_domain() {
-		return this.cache.src_domain ??= new RegExp("(?:" + this.get_xn().source + `|(?:${this.get_pseudo_letter().source})|(?:${this.get_pseudo_letter().source}(?:-|${this.get_pseudo_letter().source}){0,61}${this.get_pseudo_letter().source}))`);
+		return this.cache.src_domain ??= new RegExp(`(?:(?:${this.get_pseudo_letter().source})|(?:${this.get_pseudo_letter().source}(?:-|${this.get_pseudo_letter().source}){0,61}${this.get_pseudo_letter().source}))`);
 	}
 	get_url_host_port() {
 		return this.cache.url_host_port ??= new RegExp("(?:" + this.get_ipv6_url_host().source + `|(?:(?:(?:${this.get_domain().source})\\.){0,10}${this.get_domain().source}))` + this.get_port().source + this.get_host_terminator().source);
 	}
-	get_fuzzy_url_host_port() {
-		return this.cache.fuzzy_url_host_port ??= new RegExp("(?:" + (this.opts.fuzzyIP ? this.get_ipv4_addr().source + "|" : "") + `(?:(?:(?:${this.get_domain().source})\\.){1,10}(?:${this.get_tld().source})))` + this.get_host_terminator().source);
+	get_fuzzy_url_host() {
+		return this.cache.fuzzy_url_host ??= new RegExp(`(?:(?:${this.get_domain().source})\\.){1,10}(?:${this.get_tld().source})` + this.get_host_terminator().source, "i");
 	}
 	get_mail_host() {
 		return this.cache.src_mail_host ??= new RegExp("(?:" + this.get_ipv6_mail_host().source + `|(?:(?:(?:${this.get_domain().source})\\.){0,4}${this.get_domain().source}))` + this.get_host_terminator().source);
@@ -1032,8 +1021,20 @@ var REBuilder = class {
 	get_fuzzy_mail_host_search() {
 		return this.cache.mail_fuzzy_host_search ??= new RegExp(`@${this.get_fuzzy_mail_host().source}`, "ig");
 	}
-	get_fuzzy_link_search() {
-		return this.cache.link_fuzzy_search ??= new RegExp(`(^|(?![.:/\\-_@])(?:[$+<=>^\`|\uff5c]|${this.src_ZPCc}))(?:(?![$+<=>^\`|\uff5c])${this.get_fuzzy_url_host_port().source}${this.get_path().source})`, "ig");
+	get_tld_search() {
+		return this.cache.tld_search ??= new RegExp(`\\.(?:${this.get_tld().source})` + this.get_host_terminator().source, "ig");
+	}
+	get_fuzzy_ipv4_search() {
+		return this.cache.fuzzy_ipv4_search ??= new RegExp(`(?:^|(?![.:/\\-_@])(?:[$+<=>^\`|\uff5c]|${this.src_ZPCc}))(${this.get_ipv4_addr().source})` + this.get_host_terminator().source, "ig");
+	}
+	get_fuzzy_link_host_validator() {
+		return this.cache.fuzzy_link_host_validator ??= new RegExp(`(?![.:/\\-_@])(?:[$+<=>^\`|\uff5c]|${this.src_ZPCc})((?![$+<=>^\`|\uff5c])${this.get_fuzzy_url_host().source})$`, "i");
+	}
+	get_fuzzy_link_host_at_start_validator() {
+		return this.cache.fuzzy_link_host_at_start_validator ??= new RegExp(`(?:^|(?![.:/\\-_@])(?:[$+<=>^\`|\uff5c]|${this.src_ZPCc}))((?![$+<=>^\`|\uff5c])${this.get_fuzzy_url_host().source})$`, "i");
+	}
+	get_path_validator() {
+		return this.cache.path_validator ??= new RegExp(this.get_path().source, "iy");
 	}
 	get_http_validator() {
 		return this.cache.http_validator ??= new RegExp("\\/\\/" + (this.opts.urlAuth ? this.get_auth().source : "") + this.get_url_host_port().source + this.get_path().source, "iy");
@@ -1072,15 +1073,11 @@ var defaultSchemas = {
 	"ftp:": web_schema,
 	"//": {
 		validate: function(text, pos, self) {
+			if (pos >= 3 && (text[pos - 3] === ":" || text[pos - 3] === "/")) return 0;
 			const re = self.re.get_relative_proto_validator();
 			re.lastIndex = pos;
 			const m = re.exec(text);
-			if (m) {
-				if (pos >= 3 && text[pos - 3] === ":") return 0;
-				if (pos >= 3 && text[pos - 3] === "/") return 0;
-				return m[0].length;
-			}
-			return 0;
+			return m ? m[0].length : 0;
 		},
 		normalize: (match, self) => self.normalize(match)
 	},
@@ -1248,9 +1245,12 @@ var LinkifyIt = class {
 		re.lastIndex = 0;
 		while ((m = re.exec(text)) !== null) if (this.testSchemaAt(text, m[2], re.lastIndex)) return true;
 		if (this.__opts__.fuzzyLink && this.__schemas__["http:"]) {
-			re = this.re.get_fuzzy_link_search();
-			re.lastIndex = 0;
-			if (re.exec(text) !== null) return true;
+			if (this.__opts__.fuzzyIP) {
+				re = this.re.get_fuzzy_ipv4_search();
+				re.lastIndex = 0;
+				if (re.test(text)) return true;
+			}
+			if (this.findFuzzyLinkHost(text, 0)) return true;
 		}
 		if (this.__opts__.fuzzyEmail && this.__schemas__["mailto:"]) {
 			if (text.indexOf("@") >= 0) {
@@ -1264,6 +1264,28 @@ var LinkifyIt = class {
 			}
 		}
 		return false;
+	}
+	findFuzzyLinkHost(text, pos) {
+		const re = this.re.get_tld_search();
+		re.lastIndex = pos;
+		let m;
+		while ((m = re.exec(text)) !== null) {
+			let start = Math.max(0, pos - 2, m.index - 64);
+			if (start > 0 && text.charCodeAt(start) >= 56320 && text.charCodeAt(start) <= 57343 && text.charCodeAt(start - 1) >= 55296 && text.charCodeAt(start - 1) <= 56319) start--;
+			const host = (start === 0 ? this.re.get_fuzzy_link_host_at_start_validator() : this.re.get_fuzzy_link_host_validator()).exec(text.slice(start, re.lastIndex));
+			if (!host) continue;
+			const index = re.lastIndex - host[1].length;
+			if (index < pos) continue;
+			if (this.__opts__["---"] && text[re.lastIndex] === "-") {
+				const fullHost = this.re.get_fuzzy_url_host().exec(text.slice(index));
+				if (fullHost && fullHost[0].length > host[1].length) continue;
+			}
+			return {
+				schema: "",
+				index,
+				lastIndex: re.lastIndex
+			};
+		}
 	}
 	/**
 	* Similar to {@link LinkifyIt.test} but checks only specific protocol tail exactly
@@ -1286,21 +1308,24 @@ var LinkifyIt = class {
 	match(text) {
 		const result = [];
 		const schemaRe = this.re.get_schema_search();
-		let fuzzyLinkRe;
+		let fuzzyIPRe;
 		let mailHostRe;
 		let mailNameRe;
+		let fuzzyDomainCandidate;
+		let fuzzyIPCandidate;
 		let fuzzyLinkCandidate;
 		let fuzzyEmailCandidate;
 		let schemaPrefix;
 		let schemaDone = false;
-		let fuzzyLinkDone = false;
+		let fuzzyDomainDone = !this.__opts__.fuzzyLink || !this.__schemas__["http:"];
+		let fuzzyIPDone = fuzzyDomainDone || !this.__opts__.fuzzyIP;
 		let fuzzyEmailDone = false;
 		let pos = 0;
 		if (!text.length) return null;
 		schemaRe.lastIndex = 0;
-		if (this.__opts__.fuzzyLink && this.__schemas__["http:"]) {
-			fuzzyLinkRe = this.re.get_fuzzy_link_search();
-			fuzzyLinkRe.lastIndex = 0;
+		if (!fuzzyIPDone) {
+			fuzzyIPRe = this.re.get_fuzzy_ipv4_search();
+			fuzzyIPRe.lastIndex = 0;
 		}
 		if (this.__opts__.fuzzyEmail && this.__schemas__["mailto:"]) {
 			mailHostRe = this.re.get_fuzzy_mail_host_search();
@@ -1329,26 +1354,33 @@ var LinkifyIt = class {
 					if (mailHostRe.lastIndex < scanFrom) mailHostRe.lastIndex = scanFrom;
 				}
 			}
-			if (fuzzyLinkRe && !fuzzyLinkDone && (!fuzzyLinkCandidate || fuzzyLinkCandidate.index < pos)) {
-				if (fuzzyLinkRe.lastIndex < scanFrom) fuzzyLinkRe.lastIndex = scanFrom;
-				for (;;) {
-					const m = fuzzyLinkRe.exec(text);
-					if (!m) {
-						fuzzyLinkDone = true;
-						fuzzyLinkCandidate = void 0;
-						break;
-					}
-					fuzzyLinkCandidate = {
-						schema: "",
-						index: m.index + m[1].length,
-						lastIndex: m.index + m[0].length
-					};
-					if (fuzzyLinkCandidate.index >= pos) break;
-					if (fuzzyLinkRe.lastIndex < scanFrom) fuzzyLinkRe.lastIndex = scanFrom;
+			if ((!fuzzyDomainDone || !fuzzyIPDone) && (!fuzzyLinkCandidate || fuzzyLinkCandidate.index < pos)) {
+				if (!fuzzyDomainDone && (!fuzzyDomainCandidate || fuzzyDomainCandidate.index < pos)) {
+					fuzzyDomainCandidate = this.findFuzzyLinkHost(text, pos);
+					if (!fuzzyDomainCandidate) fuzzyDomainDone = true;
 				}
+				if (fuzzyIPRe && !fuzzyIPDone && (!fuzzyIPCandidate || fuzzyIPCandidate.index < pos)) {
+					if (fuzzyIPRe.lastIndex < pos - 2) fuzzyIPRe.lastIndex = pos - 2;
+					for (;;) {
+						const m = fuzzyIPRe.exec(text);
+						if (!m) {
+							fuzzyIPDone = true;
+							fuzzyIPCandidate = void 0;
+							break;
+						}
+						fuzzyIPCandidate = {
+							schema: "",
+							index: fuzzyIPRe.lastIndex - m[1].length,
+							lastIndex: fuzzyIPRe.lastIndex
+						};
+						if (fuzzyIPCandidate.index >= pos) break;
+					}
+				}
+				fuzzyLinkCandidate = fuzzyDomainCandidate;
+				if (fuzzyIPCandidate && (!fuzzyLinkCandidate || fuzzyIPCandidate.index <= fuzzyLinkCandidate.index)) fuzzyLinkCandidate = fuzzyIPCandidate;
 			}
 			let fuzzyCandidate = fuzzyEmailCandidate;
-			if (!fuzzyCandidate || fuzzyLinkCandidate && (fuzzyLinkCandidate.index < fuzzyCandidate.index || fuzzyLinkCandidate.index === fuzzyCandidate.index && fuzzyLinkCandidate.lastIndex > fuzzyCandidate.lastIndex)) fuzzyCandidate = fuzzyLinkCandidate;
+			if (!fuzzyCandidate || fuzzyLinkCandidate && fuzzyLinkCandidate.index < fuzzyCandidate.index) fuzzyCandidate = fuzzyLinkCandidate;
 			let schemaCandidate;
 			if (!schemaDone) for (;;) {
 				if (!schemaPrefix) {
@@ -1383,6 +1415,16 @@ var LinkifyIt = class {
 			}
 			let candidate = schemaCandidate;
 			if (!candidate || fuzzyEmailCandidate && (fuzzyEmailCandidate.index < candidate.index || fuzzyEmailCandidate.index === candidate.index && fuzzyEmailCandidate.lastIndex > candidate.lastIndex)) candidate = fuzzyEmailCandidate;
+			if (fuzzyLinkCandidate && (!candidate || fuzzyLinkCandidate.index <= candidate.index)) {
+				const pathRe = this.re.get_path_validator();
+				pathRe.lastIndex = fuzzyLinkCandidate.lastIndex;
+				const path = pathRe.exec(text);
+				fuzzyLinkCandidate = {
+					schema: "",
+					index: fuzzyLinkCandidate.index,
+					lastIndex: path ? pathRe.lastIndex : fuzzyLinkCandidate.lastIndex
+				};
+			}
 			if (!candidate || fuzzyLinkCandidate && (fuzzyLinkCandidate.index < candidate.index || fuzzyLinkCandidate.index === candidate.index && fuzzyLinkCandidate.lastIndex > candidate.lastIndex)) candidate = fuzzyLinkCandidate;
 			if (!candidate) break;
 			if (candidate === fuzzyEmailCandidate) fuzzyEmailCandidate = void 0;
@@ -1446,10 +1488,9 @@ var LinkifyIt = class {
 		if (match.schema === "mailto:" && !/^mailto:/i.test(match.url)) match.url = `mailto:${match.url}`;
 	}
 };
-//#endregion
-//#region ../../node_modules/.pnpm/punycode.js@2.3.1/node_modules/punycode.js/punycode.es6.js
+// ../../node_modules/.pnpm/punycode.js@2.3.1/node_modules/punycode.js/punycode.es6.js
 /** Highest positive signed 32-bit float value */
-var maxInt = 2147483647;
+var maxInt = 0x7fffffff;
 /** Bootstring parameters */
 var base = 36;
 var tMin = 1;
@@ -1743,18 +1784,17 @@ var punycode = {
 	"toASCII": toASCII,
 	"toUnicode": toUnicode
 };
-//#endregion
-//#region ../../node_modules/.pnpm/markdown-it@15.0.3/node_modules/markdown-it/dist/markdown-it.mjs
-/*! markdown-it 15.0.3 https://github.com/markdown-it/markdown-it @license MIT */
+// ../../node_modules/.pnpm/markdown-it@15.2.0/node_modules/markdown-it/dist/markdown-it.mjs
+/*! markdown-it 15.2.0 https://github.com/markdown-it/markdown-it @license MIT */
 var __defProp = Object.defineProperty;
-var __exportAll = (all, no_symbols) => {
-	let target = {};
+var __exportAll = (all, flags) => {
+	let target = Object.setPrototypeOf({}, null);
 	for (var name in all) __defProp(target, name, {
 		get: all[name],
 		enumerable: true
 	});
-	if (!no_symbols) __defProp(target, Symbol.toStringTag, { value: "Module" });
-	return target;
+	if (!(flags & 1)) __defProp(target, Symbol.toStringTag, { value: "Module" });
+	return flags & 2 ? target : Object.preventExtensions(target);
 };
 /**
 * Common utility functions exposed through `md.utils` for use by plugins.
@@ -1911,6 +1951,7 @@ function isPunctChar(ch) {
 }
 /** Checks whether a Unicode code point is punctuation or a symbol. */
 function isPunctCharCode(code) {
+	if (code < 128) return isMdAsciiPunct(code);
 	return isPunctChar(fromCodePoint(code));
 }
 /**
@@ -1963,7 +2004,7 @@ function isMdAsciiPunct(ch) {
 }
 /** Normalizes `[reference labels]` for case-insensitive lookup. */
 function normalizeReference(str) {
-	str = str.trim().replace(/\s+/g, " ");
+	str = asciiTrim(str).replace(/[ \t\n\r]+/g, " ");
 	return str.toLowerCase().toUpperCase();
 }
 function isAsciiTrimmable(c) {
@@ -2040,7 +2081,7 @@ function parseLinkDestination(str, start, max) {
 				result.ok = true;
 				return result;
 			}
-			if (code === 92 && pos + 1 < max) {
+			if (code === 92 && pos + 1 < max && isMdAsciiPunct(str.charCodeAt(pos + 1))) {
 				pos += 2;
 				continue;
 			}
@@ -2053,11 +2094,7 @@ function parseLinkDestination(str, start, max) {
 		code = str.charCodeAt(pos);
 		if (code === 32) break;
 		if (code < 32 || code === 127) break;
-		if (code === 92 && pos + 1 < max) {
-			if (str.charCodeAt(pos + 1) === 32) {
-				pos++;
-				continue;
-			}
+		if (code === 92 && pos + 1 < max && isMdAsciiPunct(str.charCodeAt(pos + 1))) {
 			pos += 2;
 			continue;
 		}
@@ -2132,113 +2169,20 @@ var helpers_exports = /* @__PURE__ */ __exportAll({
 	parseLinkLabel: () => parseLinkLabel,
 	parseLinkTitle: () => parseLinkTitle
 });
-function _typeof(o) {
-	"@babel/helpers - typeof";
-	return _typeof = "function" == typeof Symbol && "symbol" == typeof Symbol.iterator ? function(o) {
-		return typeof o;
-	} : function(o) {
-		return o && "function" == typeof Symbol && o.constructor === Symbol && o !== Symbol.prototype ? "symbol" : typeof o;
-	}, _typeof(o);
-}
-function toPrimitive(t, r) {
-	if ("object" != _typeof(t) || !t) return t;
-	var e = t[Symbol.toPrimitive];
-	if (void 0 !== e) {
-		var i = e.call(t, r || "default");
-		if ("object" != _typeof(i)) return i;
-		throw new TypeError("@@toPrimitive must return a primitive value.");
-	}
-	return ("string" === r ? String : Number)(t);
-}
-function toPropertyKey(t) {
-	var i = toPrimitive(t, "string");
-	return "symbol" == _typeof(i) ? i : i + "";
-}
-function _defineProperty(e, r, t) {
-	return (r = toPropertyKey(r)) in e ? Object.defineProperty(e, r, {
-		value: t,
-		enumerable: !0,
-		configurable: !0,
-		writable: !0
-	}) : e[r] = t, e;
-}
 /**
 * Represents one item in the parsed token stream, storing parsed data and
 * providing helpers for managing HTML attributes.
 */
 var Token = class {
 	constructor(type, tag, nesting) {
-		_defineProperty(
-			this,
-			/**
-			* Source map info. Format: `[ line_begin, line_end ]`
-			*/
-			"map",
-			null
-		);
-		_defineProperty(
-			this,
-			/**
-			* nesting level, the same as `state.level`
-			*/
-			"level",
-			0
-		);
-		_defineProperty(
-			this,
-			/**
-			* An array of child nodes (inline and img tokens)
-			*/
-			"children",
-			null
-		);
-		_defineProperty(
-			this,
-			/**
-			* In a case of self-closing tag (code, html, fence, etc.),
-			* it has contents of this tag.
-			*/
-			"content",
-			""
-		);
-		_defineProperty(
-			this,
-			/**
-			* '*' or '_' for emphasis, fence string for fence, etc.
-			*/
-			"markup",
-			""
-		);
-		_defineProperty(
-			this,
-			/**
-			* Additional information:
-			*
-			* - Info string for "fence" tokens
-			* - The value "auto" for autolink "link_open" and "link_close" tokens
-			* - The string value of the item marker for ordered-list "list_item_open" tokens
-			*/
-			"info",
-			""
-		);
-		_defineProperty(
-			this,
-			/**
-			* True for block-level tokens, false for inline tokens.
-			* Used in renderer to calculate line breaks
-			*/
-			"block",
-			false
-		);
-		_defineProperty(
-			this,
-			/**
-			* If it's true, ignore this element when rendering. Used for tight lists
-			* to hide paragraphs.
-			*/
-			"hidden",
-			false
-		);
+		this.map = null;
+		this.level = 0;
+		this.children = null;
+		this.content = "";
+		this.markup = "";
+		this.info = "";
+		this.block = false;
+		this.hidden = false;
 		this.type = type;
 		this.tag = tag;
 		this.attrs = null;
@@ -2289,6 +2233,36 @@ var Token = class {
 		else this.attrs[idx][1] = `${this.attrs[idx][1]} ${value}`;
 	}
 };
+function _typeof(o) {
+	"@babel/helpers - typeof";
+	return _typeof = "function" == typeof Symbol && "symbol" == typeof Symbol.iterator ? function(o) {
+		return typeof o;
+	} : function(o) {
+		return o && "function" == typeof Symbol && o.constructor === Symbol && o !== Symbol.prototype ? "symbol" : typeof o;
+	}, _typeof(o);
+}
+function toPrimitive(t, e) {
+	if ("object" != _typeof(t) || !t) return t;
+	var r;
+	if ("undefined" != typeof Symbol && void 0 !== (r = t[Symbol.toPrimitive])) {
+		var i = r.call(t, e || "default");
+		if ("object" != _typeof(i)) return i;
+		throw new TypeError("@@toPrimitive must return a primitive value.");
+	}
+	return ("string" === e ? String : Number)(t);
+}
+function toPropertyKey(t) {
+	var i = toPrimitive(t, "string");
+	return "symbol" == _typeof(i) ? i : i + "";
+}
+function _defineProperty(e, r, t) {
+	return (r = toPropertyKey(r)) in e ? Object.defineProperty(e, r, {
+		value: t,
+		enumerable: !0,
+		configurable: !0,
+		writable: !0
+	}) : e[r] = t, e;
+}
 /**
 * Helper class, used by {@link MarkdownIt.core}, {@link MarkdownIt.block} and
 * {@link MarkdownIt.inline} to manage sequences of functions (rules):
@@ -2713,9 +2687,9 @@ var StateCore = class {
 var UNNORMALIZED_NEWLINE_RE = /\r\n?/g;
 var NULL_RE = /\0/g;
 function normalize(state) {
-	let str;
-	str = state.src.replace(UNNORMALIZED_NEWLINE_RE, "\n");
-	str = str.replace(NULL_RE, "�");
+	let str = state.src;
+	if (str.indexOf("\r") >= 0) str = str.replace(UNNORMALIZED_NEWLINE_RE, "\n");
+	if (str.indexOf("\0") >= 0) str = str.replace(NULL_RE, "�");
 	state.src = str;
 }
 function block(state) {
@@ -2739,7 +2713,9 @@ function strip_references(state) {
 	if (tokens.length !== last) tokens.length = last;
 }
 function inline(state) {
+	var _state$env;
 	const tokens = state.tokens;
+	if ((_state$env = state.env) === null || _state$env === void 0 ? void 0 : _state$env.references) state.env.referenceBudget = Math.max(1e5, state.src.length);
 	for (let i = 0, l = tokens.length; i < l; i++) {
 		const tok = tokens[i];
 		if (tok.type === "inline") state.md.inline.parse(tok.content, state.md, state.env, tok.children);
@@ -2950,8 +2926,8 @@ function process_inlines(tokens, state) {
 				nextChar = tokens[j].content.charCodeAt(0);
 				break;
 			}
-			const isLastPunctChar = isMdAsciiPunct(lastChar) || isPunctCharCode(lastChar);
-			const isNextPunctChar = isMdAsciiPunct(nextChar) || isPunctCharCode(nextChar);
+			const isLastPunctChar = isPunctCharCode(lastChar);
+			const isNextPunctChar = isPunctCharCode(nextChar);
 			const isLastWhiteSpace = isWhiteSpace(lastChar);
 			const isNextWhiteSpace = isWhiteSpace(nextChar);
 			if (isNextWhiteSpace) canOpen = false;
@@ -3097,6 +3073,7 @@ var StateBlock = class {
 		_defineProperty(this, "lineMax", 0);
 		_defineProperty(this, "tight", false);
 		_defineProperty(this, "listIndent", -1);
+		_defineProperty(this, "afterReference", false);
 		_defineProperty(this, "parentType", "root");
 		_defineProperty(this, "level", 0);
 		_defineProperty(this, "Token", Token);
@@ -3194,7 +3171,6 @@ var StateBlock = class {
 		return queue.join("");
 	}
 };
-var MAX_AUTOCOMPLETED_CELLS = 65536;
 function getLine(state, line) {
 	const pos = state.bMarks[line] + state.tShift[line];
 	const max = state.eMarks[line];
@@ -3227,6 +3203,8 @@ function escapedSplit(str) {
 	return result;
 }
 function table(state, startLine, endLine, silent) {
+	var _state$env, _state$env2, _state$env2$tableCell;
+	if (state.afterReference && !silent) return false;
 	if (startLine + 2 > endLine) return false;
 	let nextLine = startLine + 1;
 	if (state.sCount[nextLine] < state.blkIndent) return false;
@@ -3267,6 +3245,8 @@ function table(state, startLine, endLine, silent) {
 	const columnCount = columns.length;
 	if (columnCount === 0 || columnCount !== aligns.length) return false;
 	if (silent) return true;
+	(_state$env = state.env) !== null && _state$env !== void 0 || (state.env = {});
+	(_state$env2$tableCell = (_state$env2 = state.env).tableCellBudget) !== null && _state$env2$tableCell !== void 0 || (_state$env2.tableCellBudget = 1e5);
 	const oldParentType = state.parentType;
 	state.parentType = "table";
 	const terminatorRules = state.md.block.ruler.getRules("blockquote");
@@ -3288,7 +3268,6 @@ function table(state, startLine, endLine, silent) {
 	state.push("tr_close", "tr", -1);
 	state.push("thead_close", "thead", -1);
 	let tbodyLines;
-	let autocompletedCells = 0;
 	for (nextLine = startLine + 2; nextLine < endLine; nextLine++) {
 		if (state.sCount[nextLine] < state.blkIndent) break;
 		let terminate = false;
@@ -3303,8 +3282,9 @@ function table(state, startLine, endLine, silent) {
 		columns = escapedSplit(lineText);
 		if (columns.length && columns[0] === "") columns.shift();
 		if (columns.length && columns[columns.length - 1] === "") columns.pop();
-		autocompletedCells += columnCount - columns.length;
-		if (autocompletedCells > MAX_AUTOCOMPLETED_CELLS) break;
+		const missingCells = Math.max(0, columnCount - columns.length);
+		if (missingCells > state.env.tableCellBudget) break;
+		state.env.tableCellBudget -= missingCells;
 		if (nextLine === startLine + 2) {
 			const token_tbo = state.push("tbody_open", "tbody", 1);
 			token_tbo.map = tbodyLines = [startLine + 2, 0];
@@ -3331,7 +3311,8 @@ function table(state, startLine, endLine, silent) {
 	state.line = nextLine;
 	return true;
 }
-function code(state, startLine, endLine) {
+function code(state, startLine, endLine, silent) {
+	if (state.afterReference && !silent) return false;
 	if (state.sCount[startLine] - state.blkIndent < 4) return false;
 	let nextLine = startLine + 1;
 	let last = nextLine;
@@ -3354,6 +3335,7 @@ function code(state, startLine, endLine) {
 	return true;
 }
 function fence(state, startLine, endLine, silent) {
+	if (state.afterReference && !silent) return false;
 	let pos = state.bMarks[startLine] + state.tShift[startLine];
 	let max = state.eMarks[startLine];
 	if (state.sCount[startLine] - state.blkIndent >= 4) return false;
@@ -3400,6 +3382,7 @@ function blockquote(state, startLine, endLine, silent) {
 	let pos = state.bMarks[startLine] + state.tShift[startLine];
 	let max = state.eMarks[startLine];
 	const oldLineMax = state.lineMax;
+	if (state.sCount[startLine] < 0) return false;
 	if (state.sCount[startLine] - state.blkIndent >= 4) return false;
 	if (state.src.charCodeAt(pos) !== 62) return false;
 	if (silent) return true;
@@ -3413,11 +3396,11 @@ function blockquote(state, startLine, endLine, silent) {
 	let lastLineEmpty = false;
 	let nextLine;
 	for (nextLine = startLine; nextLine < endLine; nextLine++) {
-		const isOutdented = state.sCount[nextLine] < state.blkIndent;
+		const indent = state.sCount[nextLine] - state.blkIndent;
 		pos = state.bMarks[nextLine] + state.tShift[nextLine];
 		max = state.eMarks[nextLine];
 		if (pos >= max) break;
-		if (state.src.charCodeAt(pos++) === 62 && !isOutdented) {
+		if (state.src.charCodeAt(pos++) === 62 && indent >= 0 && indent < 4) {
 			let initial = state.sCount[nextLine] + 1;
 			let spaceAfterMarker;
 			let adjustTab;
@@ -3499,6 +3482,7 @@ function blockquote(state, startLine, endLine, silent) {
 	return true;
 }
 function hr(state, startLine, endLine, silent) {
+	if (state.afterReference && !silent) return false;
 	const max = state.eMarks[startLine];
 	if (state.sCount[startLine] - state.blkIndent >= 4) return false;
 	let pos = state.bMarks[startLine] + state.tShift[startLine];
@@ -3560,13 +3544,14 @@ function markTightParagraphs(state, idx) {
 	}
 }
 function list(state, startLine, endLine, silent) {
+	if (state.afterReference && !silent) return false;
 	let max, pos, start, token;
 	let nextLine = startLine;
 	let tight = true;
 	if (state.sCount[nextLine] - state.blkIndent >= 4) return false;
 	if (state.listIndent >= 0 && state.sCount[nextLine] - state.listIndent >= 4 && state.sCount[nextLine] < state.blkIndent) return false;
 	let isTerminatingParagraph = false;
-	if (silent && state.parentType === "paragraph") {
+	if (silent && (state.parentType === "paragraph" || state.parentType === "reference")) {
 		if (state.sCount[nextLine] >= state.blkIndent) isTerminatingParagraph = true;
 	}
 	let isOrdered;
@@ -3710,7 +3695,7 @@ function reference(state, startLine, _endLine, silent) {
 	const src = state.src;
 	let pos = state.bMarks[startLine] + state.tShift[startLine];
 	let nextLine = startLine + 1;
-	if (state.sCount[startLine] - state.blkIndent >= 4) return false;
+	if (state.sCount[startLine] - state.blkIndent >= 4 && (silent || !state.afterReference)) return false;
 	if (src.charCodeAt(pos) !== 91) return false;
 	let max = lineEnd(state, startLine);
 	let rawLabel = "";
@@ -3885,13 +3870,16 @@ var html_blocks_default = [
 	"track",
 	"ul"
 ];
-var open_tag = `<[A-Za-z][A-Za-z0-9\\-]*(?:\\s+[a-zA-Z_:][a-zA-Z0-9:._-]*(?:\\s*=\\s*(?:[^"'=<>\`\\x00-\\x20]+|'[^']*'|"[^"]*"))?)*\\s*\\/?>`;
-var close_tag = "<\\/[A-Za-z][A-Za-z0-9\\-]*\\s*>";
+var attr_name = "[a-zA-Z_:][a-zA-Z0-9:._-]*";
+var attr_value = `(?:[^"'=<>\`\\x00-\\x20]+|'[^']*'|"[^"]*")`;
+var ws = "[ \\t\\n\\r]";
+var open_tag = `<[A-Za-z][A-Za-z0-9\\-]*${`(?:${ws}+${attr_name}(?:${ws}*=${ws}*${attr_value})?)`}*${ws}*\\/?>`;
+var close_tag = `<\\/[A-Za-z][A-Za-z0-9\\-]*${ws}*>`;
 new RegExp(`^(?:${open_tag}|${close_tag}|<!---?>|<!--(?:[^-]|-[^-]|--[^>])*-->|<[?][\\s\\S]*?[?]>|<![A-Za-z][^>]*>|<!\\[CDATA\\[[\\s\\S]*?\\]\\]>)`);
 var HTML_OPEN_CLOSE_TAG_RE = new RegExp(`^(?:${open_tag}|${close_tag})`);
 var HTML_SEQUENCES = [
 	[
-		/^<(script|pre|style|textarea)(?=(\s|>|$))/i,
+		/^<(script|pre|style|textarea)(?=([ \t]|>|$))/i,
 		/<\/(script|pre|style|textarea)>/i,
 		true
 	],
@@ -3916,17 +3904,18 @@ var HTML_SEQUENCES = [
 		true
 	],
 	[
-		new RegExp(`^</?(${html_blocks_default.join("|")})(?=(\\s|/?>|$))`, "i"),
+		new RegExp(`^</?(${html_blocks_default.join("|")})(?=([ \\t]|/?>|$))`, "i"),
 		/^$/,
 		true
 	],
 	[
-		new RegExp(`${HTML_OPEN_CLOSE_TAG_RE.source}\\s*$`),
+		new RegExp(`${HTML_OPEN_CLOSE_TAG_RE.source}[ \\t]*$`),
 		/^$/,
 		false
 	]
 ];
 function html_block(state, startLine, endLine, silent) {
+	if (state.afterReference && !silent) return false;
 	let pos = state.bMarks[startLine] + state.tShift[startLine];
 	let max = state.eMarks[startLine];
 	if (state.sCount[startLine] - state.blkIndent >= 4) return false;
@@ -3958,6 +3947,7 @@ function html_block(state, startLine, endLine, silent) {
 	return true;
 }
 function heading(state, startLine, endLine, silent) {
+	if (state.afterReference && !silent) return false;
 	let pos = state.bMarks[startLine] + state.tShift[startLine];
 	let max = state.eMarks[startLine];
 	if (state.sCount[startLine] - state.blkIndent >= 4) return false;
@@ -3986,31 +3976,25 @@ function heading(state, startLine, endLine, silent) {
 	token_c.markup = "########".slice(0, level);
 	return true;
 }
-function lheading(state, startLine, endLine) {
+function getSetextMarkerCode(state, line) {
+	if (state.sCount[line] < state.blkIndent) return 0;
+	const pos = state.bMarks[line] + state.tShift[line];
+	const marker = state.src.charCodeAt(pos);
+	if (marker !== 45 && marker !== 61) return 0;
+	return state.skipSpaces(state.skipChars(pos, marker)) >= state.eMarks[line] ? marker : 0;
+}
+function lheading(state, startLine, endLine, silent) {
+	if (silent) return getSetextMarkerCode(state, startLine) !== 0;
+	if (state.sCount[startLine] - state.blkIndent >= 4 && !state.afterReference) return false;
 	const terminatorRules = state.md.block.ruler.getRules("paragraph");
-	if (state.sCount[startLine] - state.blkIndent >= 4) return false;
 	const oldParentType = state.parentType;
 	state.parentType = "paragraph";
-	let level = 0;
-	let marker;
+	let marker = 0;
 	let nextLine = startLine + 1;
 	for (; nextLine < endLine && !state.isEmpty(nextLine); nextLine++) {
 		if (state.sCount[nextLine] - state.blkIndent > 3) continue;
-		if (state.sCount[nextLine] >= state.blkIndent) {
-			let pos = state.bMarks[nextLine] + state.tShift[nextLine];
-			const max = state.eMarks[nextLine];
-			if (pos < max) {
-				marker = state.src.charCodeAt(pos);
-				if (marker === 45 || marker === 61) {
-					pos = state.skipChars(pos, marker);
-					pos = state.skipSpaces(pos);
-					if (pos >= max) {
-						level = marker === 61 ? 1 : 2;
-						break;
-					}
-				}
-			}
-		}
+		marker = getSetextMarkerCode(state, nextLine);
+		if (marker) break;
 		if (state.sCount[nextLine] < 0) continue;
 		let terminate = false;
 		for (let i = 0, l = terminatorRules.length; i < l; i++) if (terminatorRules[i](state, nextLine, endLine, true)) {
@@ -4019,10 +4003,11 @@ function lheading(state, startLine, endLine) {
 		}
 		if (terminate) break;
 	}
-	if (!level) {
+	if (!marker) {
 		state.parentType = oldParentType;
 		return false;
 	}
+	const level = marker === 61 ? 1 : 2;
 	const content = asciiTrim(state.getLines(startLine, nextLine, state.blkIndent, false));
 	state.line = nextLine + 1;
 	const token_o = state.push("heading_open", `h${level}`, 1);
@@ -4033,7 +4018,7 @@ function lheading(state, startLine, endLine) {
 	token_i.map = [startLine, state.line - 1];
 	token_i.children = [];
 	const token_c = state.push("heading_close", `h${level}`, -1);
-	token_c.markup = String.fromCharCode(marker);
+	token_c.markup = token_o.markup;
 	state.parentType = oldParentType;
 	return true;
 }
@@ -4129,7 +4114,11 @@ var _rules$1 = [
 			"blockquote"
 		]
 	],
-	["lheading", lheading],
+	[
+		"lheading",
+		lheading,
+		["reference"]
+	],
 	["paragraph", paragraph]
 ];
 /**
@@ -4152,12 +4141,24 @@ var ParserBlock = class {
 		const rules = this.ruler.getRules("");
 		const len = rules.length;
 		const maxNesting = state.md.options.maxNesting;
+		const oldAfterReference = state.afterReference;
+		state.afterReference = false;
 		let line = startLine;
 		let hasEmptyLines = false;
 		while (line < endLine) {
 			state.line = line = state.skipEmptyLines(line);
 			if (line >= endLine) break;
-			if (state.sCount[line] < state.blkIndent) break;
+			if (state.afterReference && state.sCount[line] >= 0 && state.sCount[line] - state.blkIndent < 4) {
+				const terminatorRules = this.ruler.getRules("paragraph");
+				const oldParentType = state.parentType;
+				state.parentType = "paragraph";
+				for (let i = 0; i < terminatorRules.length; i++) if (terminatorRules[i](state, line, endLine, true)) {
+					state.afterReference = false;
+					break;
+				}
+				state.parentType = oldParentType;
+			}
+			if (state.sCount[line] < state.blkIndent && !state.afterReference) break;
 			if (state.level >= maxNesting) {
 				state.line = endLine;
 				break;
@@ -4168,6 +4169,7 @@ var ParserBlock = class {
 				ok = rules[i](state, line, endLine, false);
 				if (ok) {
 					if (prevLine >= state.line) throw new Error("block rule didn't increment state.line");
+					state.afterReference = rules[i] === reference && state.line < endLine && !state.isEmpty(state.line);
 					break;
 				}
 			}
@@ -4181,6 +4183,7 @@ var ParserBlock = class {
 				state.line = line;
 			}
 		}
+		state.afterReference = oldAfterReference;
 	}
 	/**
 	* Process input string and push block tokens into `outTokens`
@@ -4201,7 +4204,6 @@ var StateInline = class {
 		_defineProperty(this, "cache", {});
 		_defineProperty(this, "backticks", {});
 		_defineProperty(this, "backticksScanned", false);
-		_defineProperty(this, "skipHtmlSpecial", false);
 		_defineProperty(this, "linkLevel", 0);
 		_defineProperty(this, "delimiters", []);
 		_defineProperty(this, "_prev_delimiters", []);
@@ -4211,7 +4213,11 @@ var StateInline = class {
 		this.md = md;
 		this.tokens = outTokens;
 		this.tokens_meta = Array(outTokens.length);
-		this.posMax = this.src.length;
+		this.posMax = src.length;
+		this.htmlCommentEnd = src.length;
+		this.htmlCdataEnd = src.length;
+		this.htmlPiEnd = src.length;
+		this.htmlDeclarationEnd = src.length;
 	}
 	pushPending() {
 		const token = new Token("text", "", 0);
@@ -4264,8 +4270,8 @@ var StateInline = class {
 			const lowSurr = this.src.charCodeAt(pos + 1);
 			nextChar = (lowSurr & 64512) === 56320 ? 65536 + (nextChar - 55296 << 10) + (lowSurr - 56320) : 65533;
 		} else if ((nextChar & 64512) === 56320) nextChar = 65533;
-		const isLastPunctChar = isMdAsciiPunct(lastChar) || isPunctCharCode(lastChar);
-		const isNextPunctChar = isMdAsciiPunct(nextChar) || isPunctCharCode(nextChar);
+		const isLastPunctChar = isPunctCharCode(lastChar);
+		const isNextPunctChar = isPunctCharCode(nextChar);
 		const isLastWhiteSpace = isWhiteSpace(lastChar);
 		const isNextWhiteSpace = isWhiteSpace(nextChar);
 		const left_flanking = !isNextWhiteSpace && (!isNextPunctChar || isLastWhiteSpace || isLastPunctChar);
@@ -4635,13 +4641,11 @@ function link(state, silent) {
 	if (labelEnd < 0) return false;
 	let pos = labelEnd + 1;
 	if (pos < max && state.src.charCodeAt(pos) === 40) {
-		parseReference = false;
 		pos++;
 		for (; pos < max; pos++) {
 			code = state.src.charCodeAt(pos);
 			if (!isSpace(code) && code !== 10) break;
 		}
-		if (pos >= max) return false;
 		start = pos;
 		res = state.md.helpers.parseLinkDestination(state.src, pos, state.posMax);
 		if (res.ok) {
@@ -4663,17 +4667,32 @@ function link(state, silent) {
 				}
 			}
 		}
-		if (pos >= max || state.src.charCodeAt(pos) !== 41) parseReference = true;
-		pos++;
+		if (pos < max && state.src.charCodeAt(pos) === 41) {
+			pos++;
+			parseReference = false;
+		} else pos = labelEnd + 1;
 	}
 	if (parseReference) {
 		if (typeof state.env.references === "undefined") return false;
 		if (pos < max && state.src.charCodeAt(pos) === 91) {
-			start = pos + 1;
-			pos = state.md.helpers.parseLinkLabel(state, pos);
-			if (pos >= 0) label = state.src.slice(start, pos++);
-			else pos = labelEnd + 1;
-		} else pos = labelEnd + 1;
+			let end = pos + 1;
+			let escaped = false;
+			for (let length = 0; end < max && length <= 999; length++) {
+				code = state.src.charCodeAt(end);
+				if (!escaped && code === 91) break;
+				if (!escaped && code === 93) {
+					label = state.src.slice(pos + 1, end);
+					pos = end + 1;
+					break;
+				}
+				escaped = !escaped && code === 92;
+				end++;
+				if (code >= 55296 && code <= 56319 && end < max) {
+					const low = state.src.charCodeAt(end);
+					if (low >= 56320 && low <= 57343) end++;
+				}
+			}
+		}
 		if (!label) label = state.src.slice(labelStart, labelEnd);
 		label = normalizeReference(label);
 		ref = state.env.references[label];
@@ -4683,6 +4702,15 @@ function link(state, silent) {
 		}
 		href = ref.href;
 		title = ref.title;
+		if (state.env.referenceBudget !== void 0) {
+			var _title$length;
+			const cost = href.length + ((_title$length = title === null || title === void 0 ? void 0 : title.length) !== null && _title$length !== void 0 ? _title$length : 0);
+			if (cost > state.env.referenceBudget) {
+				state.pos = oldPos;
+				return false;
+			}
+			if (!silent) state.env.referenceBudget -= cost;
+		}
 	}
 	if (!silent) {
 		state.pos = labelStart;
@@ -4706,57 +4734,72 @@ function link(state, silent) {
 	return true;
 }
 function image(state, silent) {
-	let code, content, label, pos, ref, res, title, start;
+	let code, label, res, ref;
 	let href = "";
-	const oldPos = state.pos;
-	const max = state.posMax;
+	let title = "";
+	let start = state.pos;
+	let parseReference = true;
 	if (state.src.charCodeAt(state.pos) !== 33) return false;
 	if (state.src.charCodeAt(state.pos + 1) !== 91) return false;
+	const oldPos = state.pos;
+	const max = state.posMax;
 	const labelStart = state.pos + 2;
 	const labelEnd = state.md.helpers.parseLinkLabel(state, state.pos + 1, false);
 	if (labelEnd < 0) return false;
-	pos = labelEnd + 1;
+	let pos = labelEnd + 1;
 	if (pos < max && state.src.charCodeAt(pos) === 40) {
 		pos++;
 		for (; pos < max; pos++) {
 			code = state.src.charCodeAt(pos);
 			if (!isSpace(code) && code !== 10) break;
 		}
-		if (pos >= max) return false;
 		start = pos;
 		res = state.md.helpers.parseLinkDestination(state.src, pos, state.posMax);
 		if (res.ok) {
 			href = state.md.normalizeLink(res.str);
 			if (state.md.validateLink(href)) pos = res.pos;
 			else href = "";
-		}
-		start = pos;
-		for (; pos < max; pos++) {
-			code = state.src.charCodeAt(pos);
-			if (!isSpace(code) && code !== 10) break;
-		}
-		res = state.md.helpers.parseLinkTitle(state.src, pos, state.posMax);
-		if (pos < max && start !== pos && res.ok) {
-			title = res.str;
-			pos = res.pos;
+			start = pos;
 			for (; pos < max; pos++) {
 				code = state.src.charCodeAt(pos);
 				if (!isSpace(code) && code !== 10) break;
 			}
-		} else title = "";
-		if (pos >= max || state.src.charCodeAt(pos) !== 41) {
-			state.pos = oldPos;
-			return false;
+			res = state.md.helpers.parseLinkTitle(state.src, pos, state.posMax);
+			if (pos < max && start !== pos && res.ok) {
+				title = res.str;
+				pos = res.pos;
+				for (; pos < max; pos++) {
+					code = state.src.charCodeAt(pos);
+					if (!isSpace(code) && code !== 10) break;
+				}
+			}
 		}
-		pos++;
-	} else {
+		if (pos < max && state.src.charCodeAt(pos) === 41) {
+			pos++;
+			parseReference = false;
+		} else pos = labelEnd + 1;
+	}
+	if (parseReference) {
 		if (typeof state.env.references === "undefined") return false;
 		if (pos < max && state.src.charCodeAt(pos) === 91) {
-			start = pos + 1;
-			pos = state.md.helpers.parseLinkLabel(state, pos);
-			if (pos >= 0) label = state.src.slice(start, pos++);
-			else pos = labelEnd + 1;
-		} else pos = labelEnd + 1;
+			let end = pos + 1;
+			let escaped = false;
+			for (let length = 0; end < max && length <= 999; length++) {
+				code = state.src.charCodeAt(end);
+				if (!escaped && code === 91) break;
+				if (!escaped && code === 93) {
+					label = state.src.slice(pos + 1, end);
+					pos = end + 1;
+					break;
+				}
+				escaped = !escaped && code === 92;
+				end++;
+				if (code >= 55296 && code <= 56319 && end < max) {
+					const low = state.src.charCodeAt(end);
+					if (low >= 56320 && low <= 57343) end++;
+				}
+			}
+		}
 		if (!label) label = state.src.slice(labelStart, labelEnd);
 		label = normalizeReference(label);
 		ref = state.env.references[label];
@@ -4766,9 +4809,18 @@ function image(state, silent) {
 		}
 		href = ref.href;
 		title = ref.title;
+		if (state.env.referenceBudget !== void 0) {
+			var _title$length;
+			const cost = href.length + ((_title$length = title === null || title === void 0 ? void 0 : title.length) !== null && _title$length !== void 0 ? _title$length : 0);
+			if (cost > state.env.referenceBudget) {
+				state.pos = oldPos;
+				return false;
+			}
+			if (!silent) state.env.referenceBudget -= cost;
+		}
 	}
 	if (!silent) {
-		content = state.src.slice(labelStart, labelEnd);
+		const content = state.src.slice(labelStart, labelEnd);
 		const tokens = [];
 		state.md.inline.parse(content, state.md, state.env, tokens);
 		const token = state.push("image", "img", 0);
@@ -4849,30 +4901,34 @@ function isLetter(ch) {
 }
 function scanSpecial(state, pos) {
 	const src = state.src;
-	let start;
-	let terminator;
 	if (src.startsWith("<!--", pos)) {
-		if (src.startsWith(">", pos + 4)) return pos + 5;
-		if (src.startsWith("->", pos + 4)) return pos + 6;
-		start = pos + 4;
-		terminator = "-->";
+		const start = pos + 4;
+		if (src.startsWith(">", start)) return start + 1;
+		if (src.startsWith("->", start)) return start + 2;
+		if (start > state.htmlCommentEnd) return -1;
+		const end = src.indexOf("-->", start);
+		if (end >= 0) return end + 3;
+		state.htmlCommentEnd = src.lastIndexOf("-->", start - 1);
 	} else if (src.startsWith("<![CDATA[", pos)) {
-		start = pos + 9;
-		terminator = "]]>";
+		const start = pos + 9;
+		if (start > state.htmlCdataEnd) return -1;
+		const end = src.indexOf("]]>", start);
+		if (end >= 0) return end + 3;
+		state.htmlCdataEnd = src.lastIndexOf("]]>", start - 1);
 	} else if (src.charCodeAt(pos + 1) === 63) {
-		start = pos + 2;
-		terminator = "?>";
+		const start = pos + 2;
+		if (start > state.htmlPiEnd) return -1;
+		const end = src.indexOf("?>", start);
+		if (end >= 0) return end + 2;
+		state.htmlPiEnd = src.lastIndexOf("?>", start - 1);
 	} else if (isLetter(src.charCodeAt(pos + 2))) {
-		start = pos + 3;
-		terminator = ">";
-	} else return -1;
-	if (state.skipHtmlSpecial) return -1;
-	const end = src.indexOf(terminator, start);
-	if (end < 0) {
-		state.skipHtmlSpecial = true;
-		return -1;
+		const start = pos + 3;
+		if (start > state.htmlDeclarationEnd) return -1;
+		const end = src.indexOf(">", start);
+		if (end >= 0) return end + 1;
+		state.htmlDeclarationEnd = src.lastIndexOf(">", start - 1);
 	}
-	return end + terminator.length;
+	return -1;
 }
 function html_inline(state, silent) {
 	if (!state.md.options.html) return false;
@@ -5109,6 +5165,7 @@ var ParserInline = class {
 	* Process input string and push inline tokens into `outTokens`
 	*/
 	parse(str, md, env, outTokens) {
+		if (!str) return;
 		const state = new this.State(str, md, env, outTokens);
 		this.tokenize(state);
 		const rules = this.ruler2.getRules("");
@@ -5560,15 +5617,26 @@ _defineProperty(MarkdownIt, "StateInline", StateInline);
 * @category Main
 */
 var MarkdownItCallable = callable(MarkdownIt);
-//#endregion
-//#region ../../packages/react/src/components/markdownRendering.ts
+// ../../packages/react/src/components/markdownRendering.ts
 /**
 * Pure functions for the markdown rendering pipeline.
 * Extracted for testability (no CSS/React imports).
-*/ var mathjaxPluginPromise = null;
+*/ var property = (value, key) => typeof value === "object" && value !== null || typeof value === "function" ? Reflect.get(value, key) : void 0;
+var escapeMathJaxSerializer = () => {
+	const parser = property(property(property(property(Reflect.get(globalThis, "MathJax"), "startup"), "adaptor"), "parser"), "constructor");
+	if (typeof parser !== "function") throw new Error("MathJax lite parser not found");
+	for (const unescaped of ["CDATA_ATTR", "PCDATA"]) {
+		if (typeof Reflect.get(parser, unescaped) !== "object") throw new Error(`MathJax lite parser has no ${unescaped}`);
+		Reflect.set(parser, unescaped, {});
+	}
+};
+var mathjaxPluginPromise = null;
 var getMathjaxPlugin = () => {
 	if (!mathjaxPluginPromise) {
-		const loading = __vitePreload(() => import("./dist.js").then((m) => m.default), __vite__mapDeps([0,1,2,3]), import.meta.url);
+		const loading = __vitePreload(() => import("./dist.js").then((m) => {
+			escapeMathJaxSerializer();
+			return m.default;
+		}), __vite__mapDeps([0,1,2,3]), import.meta.url);
 		loading.catch(() => {
 			if (mathjaxPluginPromise === loading) mathjaxPluginPromise = null;
 		});
@@ -5580,10 +5648,18 @@ var MATHJAX_STYLE = /^(\s*<span id="mjx-[a-f0-9]+">\s*)<style>[\s\S]*?<\/style>/
 var withoutMathJaxStyle = (html) => html.replace(MATHJAX_STYLE, "$1");
 var hasMathContent = (text) => text.includes("$") || text.includes("\\(") || text.includes("\\[");
 var mdInstanceCache = {};
-/** Unescape HTML entities within math token content before MathJax processing.
-*  This is safe because MathJax renders TeX to SVG/MathML, not raw HTML. */ var unescapeHtmlForMath = (content) => {
+/** Unescape HTML entities within math token content before MathJax processing. */ var unescapeHtmlForMath = (content) => {
 	return content.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").replace(/&apos;/g, "'").replace(/&quot;/g, "\"");
 };
+var kMathOutputs = Symbol("mathOutputs");
+var kMathPlaceholder = /\0(\d+)\0/g;
+var stashMathOutput = (env, html) => {
+	const outputs = env?.[kMathOutputs];
+	if (!Array.isArray(outputs)) return html;
+	outputs.push(html);
+	return `\0${outputs.length - 1}\0`;
+};
+var restoreMathOutput = (html, outputs) => html.replace(kMathPlaceholder, (match, index) => outputs[Number(index)] ?? match);
 var getMarkdownInstance = async (renderer, contentHasMath) => {
 	const useMath = (renderer === "full" || renderer === "fragment") && !!contentHasMath;
 	const cacheKey = `${renderer}:${useMath ? "1" : "0"}`;
@@ -5623,18 +5699,15 @@ var getMarkdownInstance = async (renderer, contentHasMath) => {
 	if (useMath) {
 		const mathjaxPlugin = await getMathjaxPlugin();
 		md.use(mathjaxPlugin);
-		const origInline = md.renderer.rules.math_inline;
-		const origBlock = md.renderer.rules.math_block;
-		if (origInline) md.renderer.rules.math_inline = (tokens, idx, options, env, self) => {
-			const token = tokens[idx];
-			if (token) token.content = unescapeHtmlForMath(token.content);
-			return withoutMathJaxStyle(origInline(tokens, idx, options, env, self));
-		};
-		if (origBlock) md.renderer.rules.math_block = (tokens, idx, options, env, self) => {
-			const token = tokens[idx];
-			if (token) token.content = unescapeHtmlForMath(token.content);
-			return withoutMathJaxStyle(origBlock(tokens, idx, options, env, self));
-		};
+		for (const rule of ["math_inline", "math_block"]) {
+			const original = md.renderer.rules[rule];
+			if (!original) continue;
+			md.renderer.rules[rule] = (tokens, idx, options, env, self) => {
+				const token = tokens[idx];
+				if (token) token.content = unescapeHtmlForMath(unprotectMarkdown(token.content));
+				return stashMathOutput(env, withoutMathJaxStyle(original(tokens, idx, options, env, self)));
+			};
+		}
 	}
 	mdInstanceCache[cacheKey] = md;
 	return md;
@@ -5697,7 +5770,7 @@ var fixDotsNotation = (content) => {
 var kLetterListPattern = /^([a-zA-Z][).]\s.*?)$/gm;
 var preRenderText = (txt) => {
 	if (!txt) return txt;
-	txt = txt.replace(/^[\u200B\u200C\u200D\u200E\u200F\uFEFF]/, "");
+	txt = txt.replace(/^(?:\u200B|\u200C|\u200D|\u200E|\u200F|\uFEFF)/, "");
 	return txt.replaceAll(kLetterListPattern, "<p class='markdown-ordered-list-item'>$1</p>");
 };
 var isLineTerminator = (code) => code === 10 || code === 13 || code === 8232 || code === 8233;
@@ -5751,13 +5824,15 @@ var renderFullPipelineMarkdown = async (markdown, renderer) => {
 	const protectedContent = protectBackslashesInLatex(markdown);
 	const preparedForMarkdown = restoreBackslashesForLatex(protectMarkdown(preRenderText(escapeHtmlCharacters(protectedContent))));
 	let html = preparedForMarkdown;
+	const mathOutputs = [];
 	try {
-		html = (await getMarkdownInstance(renderer, hasMathContent(markdown))).render(preparedForMarkdown);
+		html = (await getMarkdownInstance(renderer, hasMathContent(markdown))).render(preparedForMarkdown, { [kMathOutputs]: mathOutputs });
 	} catch (ex) {
+		mathOutputs.length = 0;
 		console.log("Unable to markdown render content");
 		console.error(ex);
 	}
-	return unescapeSupHtmlEntities(unescapeCodeHtmlEntities(unprotectMarkdown(html)));
+	return restoreMathOutput(unescapeSupHtmlEntities(unescapeCodeHtmlEntities(unprotectMarkdown(html))), mathOutputs);
 };
 var renderTextOnlyMarkdown = async (markdown) => {
 	try {
@@ -5774,8 +5849,7 @@ var markdownRenderers = {
 	textOnly: renderTextOnlyMarkdown
 };
 var renderMarkdown = (markdown, renderer = defaultMarkdownRenderer) => markdownRenderers[renderer](markdown);
-//#endregion
-//#region ../../packages/react/src/components/markdownTruncate.ts
+// ../../packages/react/src/components/markdownTruncate.ts
 /**
 * Truncates markdown text to a target length while preserving markdown syntax
 * and avoiding word breaks.
@@ -5900,9 +5974,8 @@ function hasLinkSyntax(text) {
 	}
 	return substr;
 }
-//#endregion
-//#region ../../node_modules/.pnpm/dompurify@3.4.17/node_modules/dompurify/dist/purify.es.mjs
-/*! @license DOMPurify 3.4.17 | (c) Cure53 and other contributors | Released under the Apache license 2.0 and Mozilla Public License 2.0 | github.com/cure53/DOMPurify/blob/3.4.17/LICENSE */
+// ../../node_modules/.pnpm/dompurify@3.5.2/node_modules/dompurify/dist/purify.es.mjs
+/*! @license DOMPurify 3.5.2 | (c) Cure53 and other contributors | Released under the Apache license 2.0 and Mozilla Public License 2.0 | github.com/cure53/DOMPurify/blob/3.5.2/LICENSE */
 function _OverloadYield(e, d) {
 	this.v = e, this.k = d;
 }
@@ -5911,28 +5984,26 @@ function _arrayLikeToArray(r, a) {
 	for (var e = 0, n = Array(a); e < a; e++) n[e] = r[e];
 	return n;
 }
-function _arrayWithHoles(r) {
-	if (Array.isArray(r)) return r;
-}
 function _iterableToArrayLimit(r, l) {
 	var t = null == r ? null : "undefined" != typeof Symbol && r[Symbol.iterator] || r["@@iterator"];
+	if (Array.isArray(r) && (null == t || t === ("undefined" != typeof Symbol && [][Symbol.iterator]) || t === []["@@iterator"])) return r;
 	if (null != t) {
-		var e, n, i, u, a = [], f = !0, o = !1;
+		var e, n, i, a, o = [], u = !0, f = !1;
 		try {
 			if (i = (t = t.call(r)).next, 0 === l) {
 				if (Object(t) !== t) return;
-				f = !1;
-			} else for (; !(f = (e = i.call(t)).done) && (a.push(e.value), a.length !== l); f = !0);
+				u = !1;
+			} else for (; !(u = (e = i.call(t)).done) && (o.push(e.value), o.length !== l); u = !0);
 		} catch (r) {
-			o = !0, n = r;
+			f = !0, n = r;
 		} finally {
 			try {
-				if (!f && null != t.return && (u = t.return(), Object(u) !== u)) return;
+				if (!u && null != (a = t.return) && (a = a.call(t), Object(a) !== a)) return;
 			} finally {
-				if (o) throw n;
+				if (f) throw n;
 			}
 		}
-		return a;
+		return o;
 	}
 }
 function _nonIterableRest() {
@@ -5940,7 +6011,7 @@ function _nonIterableRest() {
 }
 /*! regenerator-runtime -- Copyright (c) 2014-present, Facebook, Inc. -- license (MIT): https://github.com/babel/babel/blob/main/packages/babel-helpers/LICENSE */
 function _slicedToArray(r, e) {
-	return _arrayWithHoles(r) || _iterableToArrayLimit(r, e) || _unsupportedIterableToArray(r, e) || _nonIterableRest();
+	return _iterableToArrayLimit(r, e) || _unsupportedIterableToArray(r, e) || _nonIterableRest();
 }
 function _unsupportedIterableToArray(r, a) {
 	if (r) {
@@ -5997,32 +6068,24 @@ AsyncGenerator.prototype["function" == typeof Symbol && Symbol.asyncIterator || 
 	return this._invoke("return", e);
 };
 var entries = Object.entries;
+var objectKeys = Object.keys;
 var setPrototypeOf = Object.setPrototypeOf;
-var isFrozen = Object.isFrozen;
 var getPrototypeOf = Object.getPrototypeOf;
 var getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 var freeze = Object.freeze;
 var seal = Object.seal;
 var create = Object.create;
-var _ref = typeof Reflect !== "undefined" && Reflect;
-var apply = _ref.apply;
-var construct = _ref.construct;
-if (!freeze) freeze = function freeze(x) {
-	return x;
-};
-if (!seal) seal = function seal(x) {
-	return x;
-};
-if (!apply) apply = function apply(func, thisArg) {
-	for (var _len = arguments.length, args = new Array(_len > 2 ? _len - 2 : 0), _key = 2; _key < _len; _key++) args[_key - 2] = arguments[_key];
-	return func.apply(thisArg, args);
-};
-if (!construct) construct = function construct(Func) {
-	for (var _len2 = arguments.length, args = new Array(_len2 > 1 ? _len2 - 1 : 0), _key2 = 1; _key2 < _len2; _key2++) args[_key2 - 1] = arguments[_key2];
-	return new Func(...args);
+var apply = Reflect.apply;
+var construct = Reflect.construct;
+var NODE_TYPE = {
+	element: 1,
+	text: 3,
+	processingInstruction: 7,
+	comment: 8,
+	document: 9,
+	documentFragment: 11
 };
 var arrayForEach = unapply(Array.prototype.forEach);
-Array.prototype.indexOf;
 var arrayLastIndexOf = unapply(Array.prototype.lastIndexOf);
 var arrayPop = unapply(Array.prototype.pop);
 var arrayPush = unapply(Array.prototype.push);
@@ -6032,6 +6095,10 @@ var arrayIsArray = Array.isArray;
 var setCreate = unconstruct(Set);
 var setAdd = unapply(Set.prototype.add);
 var setHas = unapply(Set.prototype.has);
+var setDelete = unapply(Set.prototype.delete);
+var mapCreate = unconstruct(Map);
+var mapGet = unapply(Map.prototype.get);
+var mapSet = unapply(Map.prototype.set);
 var stringToLowerCase = unapply(String.prototype.toLowerCase);
 var stringToString = unapply(String.prototype.toString);
 var stringMatch = unapply(String.prototype.match);
@@ -6044,7 +6111,11 @@ var bigintToString = typeof BigInt === "undefined" ? null : unapply(BigInt.proto
 var symbolToString = typeof Symbol === "undefined" ? null : unapply(Symbol.prototype.toString);
 var objectHasOwnProperty = unapply(Object.prototype.hasOwnProperty);
 var objectToString = unapply(Object.prototype.toString);
-var regExpTest = unapply(RegExp.prototype.test);
+var regExpTestRaw = RegExp.prototype.test;
+var regExpTest = function regExpTest(regExp, value) {
+	if (regExp instanceof RegExp) regExp.lastIndex = 0;
+	return apply(regExpTestRaw, regExp, [value]);
+};
 var typeErrorCreate = unconstruct(TypeError);
 /**
 * Creates a new function that calls the given function with a specified thisArg and arguments.
@@ -6054,8 +6125,7 @@ var typeErrorCreate = unconstruct(TypeError);
 */
 function unapply(func) {
 	return function(thisArg) {
-		if (thisArg instanceof RegExp) thisArg.lastIndex = 0;
-		for (var _len3 = arguments.length, args = new Array(_len3 > 1 ? _len3 - 1 : 0), _key3 = 1; _key3 < _len3; _key3++) args[_key3 - 1] = arguments[_key3];
+		for (var _len = arguments.length, args = new Array(_len > 1 ? _len - 1 : 0), _key = 1; _key < _len; _key++) args[_key - 1] = arguments[_key];
 		return apply(func, thisArg, args);
 	};
 }
@@ -6067,7 +6137,7 @@ function unapply(func) {
 */
 function unconstruct(Func) {
 	return function() {
-		for (var _len4 = arguments.length, args = new Array(_len4), _key4 = 0; _key4 < _len4; _key4++) args[_key4] = arguments[_key4];
+		for (var _len2 = arguments.length, args = new Array(_len2), _key2 = 0; _key2 < _len2; _key2++) args[_key2] = arguments[_key2];
 		return construct(Func, args);
 	};
 }
@@ -6081,31 +6151,27 @@ function unconstruct(Func) {
 */
 function addToSet(set, array) {
 	let transformCaseFunc = arguments.length > 2 && arguments[2] !== void 0 ? arguments[2] : stringToLowerCase;
-	if (setPrototypeOf) setPrototypeOf(set, null);
+	setPrototypeOf(set, null);
 	if (!arrayIsArray(array)) return set;
 	let l = array.length;
 	while (l--) {
-		let element = array[l];
-		if (typeof element === "string") {
-			const lcElement = transformCaseFunc(element);
-			if (lcElement !== element) {
-				if (!isFrozen(array)) array[l] = lcElement;
-				element = lcElement;
-			}
-		}
-		set[element] = true;
+		const element = array[l];
+		set[typeof element === "string" ? transformCaseFunc(element) : element] = true;
 	}
 	return set;
 }
 /**
-* Clean up an array to harden against CSPP
+* Copy an array to harden against CSPP: holes are filled with null, so a
+* polluted Array.prototype index cannot show through. The caller's array is
+* left untouched.
 *
-* @param array - The array to be cleaned.
-* @returns The cleaned version of the array
+* @param array - The array to be copied.
+* @returns The cleaned copy of the array
 */
 function cleanArray(array) {
-	for (let index = 0; index < array.length; index++) if (!objectHasOwnProperty(array, index)) array[index] = null;
-	return array;
+	const copy = [];
+	for (let index = 0; index < array.length; index++) copy[index] = objectHasOwnProperty(array, index) ? array[index] : null;
+	return copy;
 }
 /**
 * Shallow clone an object
@@ -6115,17 +6181,28 @@ function cleanArray(array) {
 */
 function clone(object) {
 	const newObject = create(null);
-	for (const _ref2 of entries(object)) {
-		var _ref3 = _slicedToArray(_ref2, 2);
-		const property = _ref3[0];
-		const value = _ref3[1];
-		if (objectHasOwnProperty(object, property)) {
-			if (arrayIsArray(value)) newObject[property] = cleanArray(value);
-			else if (value && typeof value === "object" && value.constructor === Object) newObject[property] = clone(value);
-			else newObject[property] = value;
-		}
+	for (const _ref of entries(object)) {
+		var _ref2 = _slicedToArray(_ref, 2);
+		const property = _ref2[0];
+		const value = _ref2[1];
+		if (arrayIsArray(value)) newObject[property] = cleanArray(value);
+		else if (value && typeof value === "object" && value.constructor === Object) newObject[property] = clone(value);
+		else newObject[property] = value;
 	}
 	return newObject;
+}
+/**
+* Copy a flat lookup table
+*
+* @param set - The set to copy.
+* @returns A new prototype-free set with the same entries.
+*/
+function cloneSet(set) {
+	const newSet = create(null);
+	const keys = objectKeys(set);
+	let l = keys.length;
+	while (l--) newSet[keys[l]] = set[keys[l]];
+	return newSet;
 }
 /**
 * Convert non-node values into strings without depending on direct property access.
@@ -6196,6 +6273,7 @@ function lookupAccessor(object, prop) {
 	return null;
 }
 function isRegex(value) {
+	if (!value) return false;
 	try {
 		regExpTest(value, "");
 		return true;
@@ -6338,8 +6416,6 @@ var svg$1 = freeze([
 	"defs",
 	"desc",
 	"ellipse",
-	"enterkeyhint",
-	"exportparts",
 	"filter",
 	"font",
 	"g",
@@ -6347,14 +6423,12 @@ var svg$1 = freeze([
 	"glyphref",
 	"hkern",
 	"image",
-	"inputmode",
 	"line",
 	"lineargradient",
 	"marker",
 	"mask",
 	"metadata",
 	"mpath",
-	"part",
 	"path",
 	"pattern",
 	"polygon",
@@ -6470,7 +6544,6 @@ var mathMlDisallowed = freeze([
 	"semantics",
 	"annotation",
 	"annotation-xml",
-	"mprescripts",
 	"none"
 ]);
 var text = freeze(["#text"]);
@@ -6854,6 +6927,10 @@ var xml = freeze([
 var MUSTACHE_EXPR = seal(/{{[\w\W]*|^[\w\W]*}}/g);
 var ERB_EXPR = seal(/<%[\w\W]*|^[\w\W]*%>/g);
 var TMPLIT_EXPR = seal(/\${[\w\W]*/g);
+var TMPL_MARKER = seal(/{{|}}|\${|<%|%>/);
+var TMPL_MARKER_TRAILING = seal(/[{}%$<]+$/g);
+var NON_WHITESPACE = seal(/[^\t\n\f\r ]/);
+var NUL = seal(/\u0000/g);
 var DATA_ATTR = seal(/^data-[\-\w.\u00B7-\uFFFF]+$/);
 var ARIA_ATTR = seal(/^aria-[\-\w]+$/);
 var IS_ALLOWED_URI = seal(/^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|matrix):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i);
@@ -6863,22 +6940,314 @@ var DOCTYPE_NAME = seal(/^html$/i);
 var CUSTOM_ELEMENT = seal(/^[a-z][.\w]*(-[.\w]+)+$/i);
 var ELEMENT_MARKUP_PROBE = seal(/<[/\w!]/g);
 var COMMENT_MARKUP_PROBE = seal(/<[/\w]/g);
+var COMMENT_UNSAFE = seal(/<[/\w]|^-?>|--!?>|<!-$/g);
 var FALLBACK_TAG_CLOSE = seal(/<\/no(script|embed|frames)/i);
 var SELF_CLOSING_TAG = seal(/\/>/i);
-var NODE_TYPE = {
-	element: 1,
-	attribute: 2,
-	text: 3,
-	cdataSection: 4,
-	entityReference: 5,
-	entityNode: 6,
-	processingInstruction: 7,
-	comment: 8,
-	document: 9,
-	documentType: 10,
-	documentFragment: 11,
-	notation: 12
-};
+var ATTR_VALUE_BREAKOUT = seal(/((--!?|])>)|<\/(style|script|title|xmp|textarea|noscript|iframe|noembed|noframes)/i);
+var LEADING_WHITESPACE = seal(/^[\r\n\t ]+/);
+/**
+* What the in-place machinery needs from the DOMPurify instance it serves.
+* The DOM accessors are the instance's cached, clobber-safe ones. The
+* functions below them read state that changes with every sanitize() call,
+* or reach back into the walk.
+*/
+/**
+* Everything IN_PLACE needs beyond the normal walk: the caller's tree is
+* live, so nodes that leave it have to be disarmed, nodes the walk missed
+* have to be caught up on, and a tree that cannot be returned has to be
+* emptied.
+*
+* @param env the owning instance's accessors and callbacks
+* @returns the in-place helpers
+*/
+function createInPlaceSanitizer(env) {
+	const getAttributes = env.getAttributes, getChildNodes = env.getChildNodes, getParentNode = env.getParentNode, getShadowRoot = env.getShadowRoot, removeChild = env.removeChild, MutationObserver = env.MutationObserver, readNodeType = env.readNodeType, readNodeName = env.readNodeName, isDocumentFragment = env.isDocumentFragment, stripAttributeNode = env.stripAttributeNode, isPatchLinkageAttribute = env.isPatchLinkageAttribute, transformCase = env.transformCase, isAllowedAttribute = env.isAllowedAttribute, isSafeForXml = env.isSafeForXml, getRemoved = env.getRemoved, createNodeIterator = env.createNodeIterator, sanitizeNode = env.sanitizeNode, runShadowNodeHooks = env.runShadowNodeHooks;
+	let visitedNodes = null;
+	let returnCounts = null;
+	const saveTracking = function saveTracking() {
+		return {
+			visitedNodes,
+			returnCounts
+		};
+	};
+	const startTracking = function startTracking() {
+		visitedNodes = setCreate();
+		returnCounts = mapCreate();
+	};
+	const restoreTracking = function restoreTracking(saved) {
+		visitedNodes = saved.visitedNodes;
+		returnCounts = saved.returnCounts;
+	};
+	/**
+	* Iterative depth-first walk, so deep trees cannot overflow the call stack,
+	* reading through the cached getters, so clobbering cannot hide children.
+	* When `visit` returns false, the node's children are skipped. With
+	* `intoShadow`, open shadow roots are walked after their host's children.
+	*
+	* @param root where to start
+	* @param visit called for every node
+	* @param intoShadow whether to enter open shadow roots
+	*/
+	const walkTree = function walkTree(root, visit) {
+		let intoShadow = arguments.length > 2 && arguments[2] !== void 0 ? arguments[2] : false;
+		const stack = [root];
+		while (stack.length > 0) {
+			const node = stack.pop();
+			if (visit(node) === false) continue;
+			if (intoShadow && readNodeType(node) === NODE_TYPE.element) {
+				const shadowRoot = getShadowRoot(node);
+				if (isDocumentFragment(shadowRoot)) stack.push(shadowRoot);
+			}
+			const childNodes = getChildNodes(node);
+			if (childNodes) for (let i = childNodes.length - 1; i >= 0; --i) stack.push(childNodes[i]);
+		}
+	};
+	/**
+	* Removes an element's attributes without book-keeping. Used to neutralize
+	* nodes discarded from an in-place tree.
+	*
+	* @param element the element to strip
+	* @param keepAllowed whether attributes on the allowlist stay
+	*/
+	const stripAttributes = function stripAttributes(element, keepAllowed) {
+		const attributes = getAttributes(element);
+		if (!attributes) return;
+		for (let i = attributes.length - 1; i >= 0; --i) {
+			const attribute = attributes[i];
+			const name = attribute && attribute.name;
+			if (typeof name === "string" && !(keepAllowed && isAllowedAttribute(name))) stripAttributeNode(element, attribute, name);
+		}
+	};
+	/**
+	* Strips disallowed attributes from every element of a discarded subtree,
+	* so a handler that is already queued (a loading image) cannot fire.
+	*
+	* @param root the root of a removed subtree
+	*/
+	const neutralizeSubtree = function neutralizeSubtree(root) {
+		walkTree(root, (node) => {
+			if (readNodeType(node) === NODE_TYPE.element) stripAttributes(node, true);
+		});
+	};
+	/**
+	* Fail-closed teardown of an in-place root: strip every disallowed attribute
+	* in the subtree first, so nothing armed is left behind, then remove all
+	* children and the root's own attributes.
+	*
+	* @param root the in-place root to empty
+	*/
+	const neutralizeRoot = function neutralizeRoot(root) {
+		neutralizeSubtree(root);
+		const childNodes = getChildNodes(root);
+		if (childNodes) arrayForEach(arraySlice(childNodes), (child) => {
+			try {
+				removeChild(root, child);
+			} catch (_) {}
+		});
+		if (readNodeType(root) === NODE_TYPE.element) stripAttributes(root, false);
+	};
+	/**
+	* All nodes under `root`, root first, including open shadow roots. Template
+	* content is not entered, it is inert.
+	*
+	* @param root the in-place root
+	* @return the nodes
+	*/
+	const collectLiveNodes = function collectLiveNodes(root) {
+		const nodes = [];
+		walkTree(root, (node) => {
+			nodes.push(node);
+		}, true);
+		return nodes;
+	};
+	/**
+	* Watches every <selectedcontent> under the in-place root. The engine
+	* re-mirrors the selected <option> into it whenever the walk changes the
+	* selection, and drops the previous copy armed and otherwise out of reach.
+	*
+	* @param before the root's nodes, collected before the walk
+	* @return the observer, or null if there is nothing to watch
+	*/
+	const observeMirrorTargets = function observeMirrorTargets(before) {
+		let observer = null;
+		if (!MutationObserver) return observer;
+		arrayForEach(before, (node) => {
+			if (readNodeType(node) === NODE_TYPE.element && transformCase(readNodeName(node)) === "selectedcontent") {
+				observer = observer || new MutationObserver(() => void 0);
+				observer.observe(node, { childList: true });
+			}
+		});
+		return observer;
+	};
+	/**
+	* Neutralizes every mirror copy that entered or left a watched
+	* <selectedcontent>, wherever it is now.
+	*
+	* @param observer the observer from observeMirrorTargets
+	*/
+	const neutralizeMirrorCopies = function neutralizeMirrorCopies(observer) {
+		arrayForEach(observer.takeRecords(), (record) => {
+			arrayForEach(record.addedNodes, neutralizeSubtree);
+			arrayForEach(record.removedNodes, neutralizeSubtree);
+		});
+		observer.disconnect();
+	};
+	/**
+	* Strips disallowed attributes from every element that was under the
+	* in-place root when the call started and no longer is, whatever removed
+	* or moved it.
+	*
+	* @param root the in-place root
+	* @param before the root's nodes, collected before the walk
+	*/
+	const neutralizeEscapedElements = function neutralizeEscapedElements(root, before) {
+		const reachable = setCreate();
+		arrayForEach(collectLiveNodes(root), (node) => {
+			if (readNodeType(node) === NODE_TYPE.element) setAdd(reachable, node);
+		});
+		arrayForEach(before, (node) => {
+			if (readNodeType(node) === NODE_TYPE.element && !setHas(reachable, node)) stripAttributes(node, true);
+		});
+	};
+	/**
+	* Neutralizes everything that left the in-place tree during the call: what
+	* DOMPurify removed, and what hooks or custom elements removed or moved out.
+	*
+	* @param root the in-place root
+	* @param before the root's nodes, collected before the walk
+	* @return true if the root itself was removed
+	*/
+	const neutralizeDiscarded = function neutralizeDiscarded(root, before) {
+		let rootRemoved = false;
+		arrayForEach(getRemoved(), (entry) => {
+			if (entry.element) {
+				rootRemoved = rootRemoved || entry.element === root;
+				neutralizeSubtree(entry.element);
+			}
+		});
+		neutralizeEscapedElements(root, before);
+		return rootRemoved;
+	};
+	/**
+	* Fail-closed teardown of an in-place tree that cannot be returned: empties
+	* the root and neutralizes everything that was under it, open shadow roots
+	* included.
+	*
+	* @param root the in-place root
+	* @param before the root's nodes, collected before the walk
+	*/
+	const failClosed = function failClosed(root, before) {
+		neutralizeRoot(root);
+		neutralizeDiscarded(root, before);
+	};
+	const MAX_UNVISITED_ROUNDS = 8;
+	const TREE_KEPT_CHANGING = "the tree kept changing during in-place sanitization; refusing to return it";
+	/**
+	* Records that _sanitizeElements processed `node`. No-op outside IN_PLACE.
+	* Fails closed when a node that left the tree comes back too often.
+	*
+	* @param node the node being processed
+	*/
+	const markVisited = function markVisited(node) {
+		if (!visitedNodes) return;
+		setAdd(visitedNodes, node);
+		const returns = mapGet(returnCounts, node);
+		if (returns === void 0) return;
+		if (returns >= MAX_UNVISITED_ROUNDS) throw typeErrorCreate(TREE_KEPT_CHANGING);
+		mapSet(returnCounts, node, returns + 1);
+	};
+	/**
+	* Forgets that `node` was processed: it was removed or detached. If a hook
+	* or custom element puts it back, sanitizeUnvisitedNodes handles it again.
+	*
+	* @param node the node that left the tree
+	*/
+	const unmarkVisited = function unmarkVisited(node) {
+		if (!visitedNodes) return;
+		setDelete(visitedNodes, node);
+		if (mapGet(returnCounts, node) === void 0) mapSet(returnCounts, node, 0);
+	};
+	/**
+	* One sanitizeUnvisitedNodes pass over the root or an open shadow root.
+	*
+	* @param container the root or an open shadow root
+	* @param inShadow whether container is a shadow root
+	* @param root the in-place root
+	* @param original the root's nodes collected before the walk, as a set
+	*/
+	const sanitizeUnvisitedIn = function sanitizeUnvisitedIn(container, inShadow, root, original) {
+		const iterator = createNodeIterator(container);
+		let node;
+		while (node = iterator.nextNode()) {
+			if (!setHas(original, node) || setHas(visitedNodes, node)) continue;
+			if (inShadow) runShadowNodeHooks(node);
+			sanitizeNode(node, root);
+		}
+	};
+	return {
+		saveTracking,
+		startTracking,
+		restoreTracking,
+		markVisited,
+		unmarkVisited,
+		neutralizeSubtree,
+		neutralizePatchLinkage: function neutralizePatchLinkage(root) {
+			if (!isSafeForXml()) return;
+			walkTree(root, (node) => {
+				const nodeType = readNodeType(node);
+				if (nodeType === NODE_TYPE.processingInstruction || nodeType === NODE_TYPE.comment && regExpTest(COMMENT_MARKUP_PROBE, node.data)) {
+					const parentNode = node === root ? null : getParentNode(node);
+					if (parentNode) {
+						arrayPush(getRemoved(), { element: node });
+						removeChild(parentNode, node);
+					}
+					return false;
+				}
+				if (nodeType === NODE_TYPE.element) {
+					const element = node;
+					const lcTag = transformCase(readNodeName(node));
+					try {
+						if (element.hasAttribute && element.hasAttribute("patchsrc")) element.removeAttribute("patchsrc");
+						if (element.hasAttribute && element.hasAttribute("for") && isPatchLinkageAttribute("for", lcTag)) element.removeAttribute("for");
+					} catch (_) {}
+				}
+				return true;
+			});
+		},
+		collectLiveNodes,
+		observeMirrorTargets,
+		neutralizeMirrorCopies,
+		sanitizeUnvisitedNodes: function sanitizeUnvisitedNodes(root, before) {
+			const visited = visitedNodes;
+			let original = null;
+			const getOriginal = () => {
+				if (!original) {
+					original = setCreate();
+					arrayForEach(before, (beforeNode) => {
+						setAdd(original, beforeNode);
+					});
+				}
+				return original;
+			};
+			for (let round = 0;; round++) {
+				const live = collectLiveNodes(root);
+				const containers = [root];
+				let pending = false;
+				arrayForEach(live, (node) => {
+					if (readNodeType(node) === NODE_TYPE.documentFragment) arrayPush(containers, node);
+					else if (!pending && !setHas(visited, node)) pending = setHas(getOriginal(), node);
+				});
+				if (!pending) return;
+				if (round >= MAX_UNVISITED_ROUNDS) throw typeErrorCreate(TREE_KEPT_CHANGING);
+				arrayForEach(containers, (container, index) => {
+					sanitizeUnvisitedIn(container, index > 0, root, getOriginal());
+				});
+			}
+		},
+		neutralizeDiscarded,
+		failClosed
+	};
+}
 var LITERAL_TEXT_ELEMENTS = freeze(addToSet({}, [
 	"style",
 	"script",
@@ -6888,6 +7257,27 @@ var LITERAL_TEXT_ELEMENTS = freeze(addToSet({}, [
 	"noframes",
 	"plaintext",
 	"noscript"
+]));
+var ESCAPABLE_TEXT_ELEMENTS = freeze(addToSet({}, ["textarea", "title"]));
+var VOID_ELEMENTS = freeze(addToSet({}, [
+	"area",
+	"base",
+	"basefont",
+	"bgsound",
+	"br",
+	"col",
+	"embed",
+	"frame",
+	"hr",
+	"img",
+	"input",
+	"keygen",
+	"link",
+	"meta",
+	"param",
+	"source",
+	"track",
+	"wbr"
 ]));
 var getGlobal = function getGlobal() {
 	return typeof window === "undefined" ? null : window;
@@ -6934,39 +7324,33 @@ var _createHooksMap = function _createHooksMap() {
 	};
 };
 /**
-* Resolve a set-valued configuration option: a fresh set built from
-* cfg[key] when it is an own array property (seeded with a clone of
-* options.base when given, case-normalized via options.transform),
-* the fallback set otherwise.
+* Resolve a set-valued configuration option.
 *
 * @param cfg the cloned, prototype-free configuration object
 * @param key the configuration property to read
 * @param fallback the set to use when the option is absent or not an array
-* @param options transform and optional base set to merge into
-* @returns the resolved set
+* @param options case transform, and an optional base set to extend a copy of
+* @returns a fresh set built from cfg[key], or the fallback
 */
 var _resolveSetOption = function _resolveSetOption(cfg, key, fallback, options) {
-	return objectHasOwnProperty(cfg, key) && arrayIsArray(cfg[key]) ? addToSet(options.base ? clone(options.base) : {}, cfg[key], options.transform) : fallback;
+	return objectHasOwnProperty(cfg, key) && arrayIsArray(cfg[key]) ? addToSet(options.base ? cloneSet(options.base) : {}, cfg[key], options.transform) : fallback;
 };
 /**
-* Resolve an object-valued configuration option: a prototype-free clone
-* of cfg[key] when it is an own, truthy object property, else a fresh
-* fallback built by makeFallback (fresh on every parse, so a previous
-* parse can never leak state into the next one).
+* Resolve an object-valued configuration option.
 *
 * @param cfg the cloned, prototype-free configuration object
 * @param key the configuration property to read
-* @param makeFallback builds the fallback value when the option is absent
-* @returns the resolved object
+* @param fallback the read-only value to use when the option is absent
+* @returns a prototype-free clone of cfg[key], or the fallback
 */
-var _resolveObjectOption = function _resolveObjectOption(cfg, key, makeFallback) {
+var _resolveObjectOption = function _resolveObjectOption(cfg, key, fallback) {
 	const value = objectHasOwnProperty(cfg, key) ? cfg[key] : void 0;
-	return value && typeof value === "object" ? clone(value) : makeFallback();
+	return value && typeof value === "object" ? clone(value) : fallback;
 };
 function createDOMPurify() {
 	let window = arguments.length > 0 && arguments[0] !== void 0 ? arguments[0] : getGlobal();
 	const DOMPurify = (root) => createDOMPurify(root);
-	DOMPurify.version = "3.4.17";
+	DOMPurify.version = "3.5.2";
 	DOMPurify.removed = [];
 	if (!window || !window.document || window.document.nodeType !== NODE_TYPE.document || !window.Element) {
 		DOMPurify.isSupported = false;
@@ -6974,17 +7358,12 @@ function createDOMPurify() {
 	}
 	let document = window.document;
 	const originalDocument = document;
-	const currentScript = originalDocument.currentScript;
-	window.DocumentFragment;
-	const HTMLTemplateElement = window.HTMLTemplateElement, Node = window.Node, Element = window.Element, NodeFilter = window.NodeFilter;
-	window.NamedNodeMap === void 0 && (window.NamedNodeMap || window.MozNamedAttrMap);
-	window.HTMLFormElement;
-	const DOMParser = window.DOMParser, trustedTypes = window.trustedTypes;
+	const HTMLTemplateElement = window.HTMLTemplateElement, Node = window.Node, Element = window.Element, NodeFilter = window.NodeFilter, DOMParser = window.DOMParser, MutationObserver = window.MutationObserver, trustedTypes = window.trustedTypes;
 	const ElementPrototype = Element.prototype;
-	const cloneNode = lookupGetter(ElementPrototype, "cloneNode");
-	const remove = lookupGetter(ElementPrototype, "remove");
+	const removeChild = lookupGetter(ElementPrototype, "removeChild");
 	const removeAttributeNode = lookupGetter(ElementPrototype, "removeAttributeNode");
 	const getNextSibling = lookupGetter(ElementPrototype, "nextSibling");
+	const closest = lookupGetter(ElementPrototype, "closest");
 	const getChildNodes = lookupGetter(ElementPrototype, "childNodes");
 	const getParentNode = lookupGetter(ElementPrototype, "parentNode");
 	const getShadowRoot = lookupGetter(ElementPrototype, "shadowRoot");
@@ -6998,9 +7377,14 @@ function createDOMPurify() {
 	const _readNodeName = function _readNodeName(node) {
 		return getNodeName ? getNodeName(node) : node.nodeName;
 	};
+	const hostScript = originalDocument.currentScript;
+	const currentScript = hostScript && getNodeName && stringToLowerCase(getNodeName(hostScript)) === "script" ? hostScript : null;
 	const getNamespaceURI = lookupAccessor(ElementPrototype, "namespaceURI");
 	const _readNamespaceURI = function _readNamespaceURI(element) {
 		return getNamespaceURI ? getNamespaceURI(element) : element.namespaceURI;
+	};
+	const _readAttributes = function _readAttributes(node) {
+		return _readNodeType(node) === NODE_TYPE.element ? getAttributes(node) : null;
 	};
 	if (typeof HTMLTemplateElement === "function") {
 		const template = document.createElement("template");
@@ -7014,23 +7398,23 @@ function createDOMPurify() {
 	const _assertNotInTrustedTypesPolicy = function _assertNotInTrustedTypesPolicy() {
 		if (IN_TRUSTED_TYPES_POLICY > 0) throw typeErrorCreate("A configured TRUSTED_TYPES_POLICY callback (createHTML or createScriptURL) must not call DOMPurify.sanitize, as that causes infinite recursion. Do not pass a policy whose callbacks wrap DOMPurify as TRUSTED_TYPES_POLICY; see the \"DOMPurify and Trusted Types\" section of the README.");
 	};
-	const _createTrustedHTML = function _createTrustedHTML(html) {
+	const _callTrustedTypesPolicy = function _callTrustedTypesPolicy(method, value) {
 		_assertNotInTrustedTypesPolicy();
 		IN_TRUSTED_TYPES_POLICY++;
 		try {
-			return trustedTypesPolicy.createHTML(html);
+			return trustedTypesPolicy[method](value);
 		} finally {
 			IN_TRUSTED_TYPES_POLICY--;
 		}
 	};
+	const _createTrustedHTML = function _createTrustedHTML(html) {
+		return _callTrustedTypesPolicy("createHTML", html);
+	};
 	const _createTrustedScriptURL = function _createTrustedScriptURL(scriptUrl) {
-		_assertNotInTrustedTypesPolicy();
-		IN_TRUSTED_TYPES_POLICY++;
-		try {
-			return trustedTypesPolicy.createScriptURL(scriptUrl);
-		} finally {
-			IN_TRUSTED_TYPES_POLICY--;
-		}
+		return _callTrustedTypesPolicy("createScriptURL", scriptUrl);
+	};
+	const _signOutput = function _signOutput(html) {
+		return trustedTypesPolicy && RETURN_TRUSTED_TYPE ? _createTrustedHTML(html) : html;
 	};
 	const _getDefaultTrustedTypesPolicy = function _getDefaultTrustedTypesPolicy() {
 		if (!defaultTrustedTypesPolicyResolved) {
@@ -7045,7 +7429,7 @@ function createDOMPurify() {
 	/**
 	* Expose whether this browser supports running the full DOMPurify.
 	*/
-	DOMPurify.isSupported = typeof entries === "function" && typeof getParentNode === "function" && implementation && implementation.createHTMLDocument !== void 0;
+	DOMPurify.isSupported = Boolean(implementation) && typeof implementation.createDocument === "function";
 	const MUSTACHE_EXPR$1 = MUSTACHE_EXPR, ERB_EXPR$1 = ERB_EXPR, TMPLIT_EXPR$1 = TMPLIT_EXPR, DATA_ATTR$1 = DATA_ATTR, ARIA_ATTR$1 = ARIA_ATTR, IS_SCRIPT_OR_DATA$1 = IS_SCRIPT_OR_DATA, ATTR_WHITESPACE$1 = ATTR_WHITESPACE, CUSTOM_ELEMENT$1 = CUSTOM_ELEMENT;
 	let IS_ALLOWED_URI$1 = IS_ALLOWED_URI;
 	/**
@@ -7067,42 +7451,11 @@ function createDOMPurify() {
 		...mathMl,
 		...xml
 	]);
-	let CUSTOM_ELEMENT_HANDLING = Object.seal(create(null, {
-		tagNameCheck: {
-			writable: true,
-			configurable: false,
-			enumerable: true,
-			value: null
-		},
-		attributeNameCheck: {
-			writable: true,
-			configurable: false,
-			enumerable: true,
-			value: null
-		},
-		allowCustomizedBuiltInElements: {
-			writable: true,
-			configurable: false,
-			enumerable: true,
-			value: false
-		}
-	}));
+	let CUSTOM_ELEMENT_HANDLING = null;
 	let FORBID_TAGS = null;
 	let FORBID_ATTR = null;
-	const EXTRA_ELEMENT_HANDLING = Object.seal(create(null, {
-		tagCheck: {
-			writable: true,
-			configurable: false,
-			enumerable: true,
-			value: null
-		},
-		attributeCheck: {
-			writable: true,
-			configurable: false,
-			enumerable: true,
-			value: null
-		}
-	}));
+	let extraTagCheck = null;
+	let extraAttrCheck = null;
 	let ALLOW_ARIA_ATTR = true;
 	let ALLOW_DATA_ATTR = true;
 	let ALLOW_UNKNOWN_PROTOCOLS = false;
@@ -7122,8 +7475,8 @@ function createDOMPurify() {
 	const SANITIZE_NAMED_PROPS_PREFIX = "user-content-";
 	let KEEP_CONTENT = true;
 	let IN_PLACE = false;
-	let IN_PLACE_VISITED = null;
-	let USE_PROFILES = {};
+	let SANITIZED_SHADOW_ROOTS = null;
+	let USE_PROFILES = false;
 	let FORBID_CONTENTS = null;
 	const DEFAULT_FORBID_CONTENTS = addToSet({}, [
 		"annotation-xml",
@@ -7183,23 +7536,23 @@ function createDOMPurify() {
 	const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 	const HTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
 	let NAMESPACE = HTML_NAMESPACE;
-	let IS_EMPTY_INPUT = false;
 	let ALLOWED_NAMESPACES = null;
 	const DEFAULT_ALLOWED_NAMESPACES = addToSet({}, [
 		MATHML_NAMESPACE,
 		SVG_NAMESPACE,
 		HTML_NAMESPACE
 	], stringToString);
-	const DEFAULT_MATHML_TEXT_INTEGRATION_POINTS = freeze([
+	const DEFAULT_MATHML_TEXT_INTEGRATION_POINTS = freeze(addToSet({}, [
 		"mi",
 		"mo",
 		"mn",
 		"ms",
 		"mtext"
-	]);
-	let MATHML_TEXT_INTEGRATION_POINTS = addToSet({}, DEFAULT_MATHML_TEXT_INTEGRATION_POINTS);
-	const DEFAULT_HTML_INTEGRATION_POINTS = freeze(["annotation-xml"]);
-	let HTML_INTEGRATION_POINTS = addToSet({}, DEFAULT_HTML_INTEGRATION_POINTS);
+	]));
+	let MATHML_TEXT_INTEGRATION_POINTS = null;
+	const DEFAULT_HTML_INTEGRATION_POINTS = freeze(addToSet({}, ["annotation-xml"]));
+	let HTML_INTEGRATION_POINTS = null;
+	const DEFAULT_CUSTOM_ELEMENT_HANDLING = freeze(create(null));
 	const COMMON_SVG_AND_HTML_ELEMENTS = addToSet({}, [
 		"title",
 		"style",
@@ -7212,6 +7565,7 @@ function createDOMPurify() {
 	const DEFAULT_PARSER_MEDIA_TYPE = "text/html";
 	let transformCaseFunc = null;
 	let CONFIG = null;
+	let ACTIVE_CONFIG = null;
 	const formElement = document.createElement("form");
 	const isRegexOrFunction = function isRegexOrFunction(testValue) {
 		return testValue instanceof RegExp || testValue instanceof Function;
@@ -7223,7 +7577,6 @@ function createDOMPurify() {
 	*/
 	const _parseConfig = function _parseConfig() {
 		let cfg = arguments.length > 0 && arguments[0] !== void 0 ? arguments[0] : {};
-		if (CONFIG && CONFIG === cfg) return;
 		if (!cfg || typeof cfg !== "object") cfg = {};
 		cfg = clone(cfg);
 		PARSER_MEDIA_TYPE = SUPPORTED_PARSER_MEDIA_TYPES.indexOf(cfg.PARSER_MEDIA_TYPE) === -1 ? DEFAULT_PARSER_MEDIA_TYPE : cfg.PARSER_MEDIA_TYPE;
@@ -7240,8 +7593,8 @@ function createDOMPurify() {
 			base: DEFAULT_DATA_URI_TAGS
 		});
 		FORBID_CONTENTS = _resolveSetOption(cfg, "FORBID_CONTENTS", DEFAULT_FORBID_CONTENTS, { transform: transformCaseFunc });
-		FORBID_TAGS = _resolveSetOption(cfg, "FORBID_TAGS", clone({}), { transform: transformCaseFunc });
-		FORBID_ATTR = _resolveSetOption(cfg, "FORBID_ATTR", clone({}), { transform: transformCaseFunc });
+		FORBID_TAGS = _resolveSetOption(cfg, "FORBID_TAGS", create(null), { transform: transformCaseFunc });
+		FORBID_ATTR = _resolveSetOption(cfg, "FORBID_ATTR", create(null), { transform: transformCaseFunc });
 		USE_PROFILES = objectHasOwnProperty(cfg, "USE_PROFILES") ? cfg.USE_PROFILES && typeof cfg.USE_PROFILES === "object" ? clone(cfg.USE_PROFILES) : cfg.USE_PROFILES : false;
 		ALLOW_ARIA_ATTR = cfg.ALLOW_ARIA_ATTR !== false;
 		ALLOW_DATA_ATTR = cfg.ALLOW_DATA_ATTR !== false;
@@ -7260,9 +7613,9 @@ function createDOMPurify() {
 		IN_PLACE = cfg.IN_PLACE || false;
 		IS_ALLOWED_URI$1 = isRegex(cfg.ALLOWED_URI_REGEXP) ? cfg.ALLOWED_URI_REGEXP : IS_ALLOWED_URI;
 		NAMESPACE = typeof cfg.NAMESPACE === "string" ? cfg.NAMESPACE : HTML_NAMESPACE;
-		MATHML_TEXT_INTEGRATION_POINTS = _resolveObjectOption(cfg, "MATHML_TEXT_INTEGRATION_POINTS", () => addToSet({}, DEFAULT_MATHML_TEXT_INTEGRATION_POINTS));
-		HTML_INTEGRATION_POINTS = _resolveObjectOption(cfg, "HTML_INTEGRATION_POINTS", () => addToSet({}, DEFAULT_HTML_INTEGRATION_POINTS));
-		const customElementHandling = _resolveObjectOption(cfg, "CUSTOM_ELEMENT_HANDLING", () => create(null));
+		MATHML_TEXT_INTEGRATION_POINTS = _resolveObjectOption(cfg, "MATHML_TEXT_INTEGRATION_POINTS", DEFAULT_MATHML_TEXT_INTEGRATION_POINTS);
+		HTML_INTEGRATION_POINTS = _resolveObjectOption(cfg, "HTML_INTEGRATION_POINTS", DEFAULT_HTML_INTEGRATION_POINTS);
+		const customElementHandling = _resolveObjectOption(cfg, "CUSTOM_ELEMENT_HANDLING", DEFAULT_CUSTOM_ELEMENT_HANDLING);
 		CUSTOM_ELEMENT_HANDLING = create(null);
 		if (objectHasOwnProperty(customElementHandling, "tagNameCheck") && isRegexOrFunction(customElementHandling.tagNameCheck)) CUSTOM_ELEMENT_HANDLING.tagNameCheck = customElementHandling.tagNameCheck;
 		if (objectHasOwnProperty(customElementHandling, "attributeNameCheck") && isRegexOrFunction(customElementHandling.attributeNameCheck)) CUSTOM_ELEMENT_HANDLING.attributeNameCheck = customElementHandling.attributeNameCheck;
@@ -7271,6 +7624,7 @@ function createDOMPurify() {
 		if (SAFE_FOR_TEMPLATES) ALLOW_DATA_ATTR = false;
 		if (RETURN_DOM_FRAGMENT) RETURN_DOM = true;
 		if (USE_PROFILES) {
+			if ((objectHasOwnProperty(cfg, "ALLOWED_TAGS") || objectHasOwnProperty(cfg, "ALLOWED_ATTR")) && typeof console !== "undefined" && typeof console.warn === "function") console.warn("DOMPurify: USE_PROFILES overrides ALLOWED_TAGS and ALLOWED_ATTR. Do not use these options together.");
 			ALLOWED_TAGS = addToSet({}, text);
 			ALLOWED_ATTR = create(null);
 			if (USE_PROFILES.html === true) {
@@ -7293,24 +7647,24 @@ function createDOMPurify() {
 				addToSet(ALLOWED_ATTR, xml);
 			}
 		}
-		EXTRA_ELEMENT_HANDLING.tagCheck = null;
-		EXTRA_ELEMENT_HANDLING.attributeCheck = null;
+		extraTagCheck = null;
+		extraAttrCheck = null;
 		if (objectHasOwnProperty(cfg, "ADD_TAGS")) {
-			if (typeof cfg.ADD_TAGS === "function") EXTRA_ELEMENT_HANDLING.tagCheck = cfg.ADD_TAGS;
+			if (typeof cfg.ADD_TAGS === "function") extraTagCheck = cfg.ADD_TAGS;
 			else if (arrayIsArray(cfg.ADD_TAGS)) {
-				if (ALLOWED_TAGS === DEFAULT_ALLOWED_TAGS) ALLOWED_TAGS = clone(ALLOWED_TAGS);
+				if (ALLOWED_TAGS === DEFAULT_ALLOWED_TAGS) ALLOWED_TAGS = cloneSet(ALLOWED_TAGS);
 				addToSet(ALLOWED_TAGS, cfg.ADD_TAGS, transformCaseFunc);
 			}
 		}
 		if (objectHasOwnProperty(cfg, "ADD_ATTR")) {
-			if (typeof cfg.ADD_ATTR === "function") EXTRA_ELEMENT_HANDLING.attributeCheck = cfg.ADD_ATTR;
+			if (typeof cfg.ADD_ATTR === "function") extraAttrCheck = cfg.ADD_ATTR;
 			else if (arrayIsArray(cfg.ADD_ATTR)) {
-				if (ALLOWED_ATTR === DEFAULT_ALLOWED_ATTR) ALLOWED_ATTR = clone(ALLOWED_ATTR);
+				if (ALLOWED_ATTR === DEFAULT_ALLOWED_ATTR) ALLOWED_ATTR = cloneSet(ALLOWED_ATTR);
 				addToSet(ALLOWED_ATTR, cfg.ADD_ATTR, transformCaseFunc);
 			}
 		}
 		if (objectHasOwnProperty(cfg, "ADD_FORBID_CONTENTS") && arrayIsArray(cfg.ADD_FORBID_CONTENTS)) {
-			if (FORBID_CONTENTS === DEFAULT_FORBID_CONTENTS) FORBID_CONTENTS = clone(FORBID_CONTENTS);
+			if (FORBID_CONTENTS === DEFAULT_FORBID_CONTENTS) FORBID_CONTENTS = cloneSet(FORBID_CONTENTS);
 			addToSet(FORBID_CONTENTS, cfg.ADD_FORBID_CONTENTS, transformCaseFunc);
 		}
 		if (KEEP_CONTENT) ALLOWED_TAGS["#text"] = true;
@@ -7320,7 +7674,7 @@ function createDOMPurify() {
 			"body"
 		]);
 		if (ALLOWED_TAGS.table) {
-			addToSet(ALLOWED_TAGS, ["tbody"]);
+			ALLOWED_TAGS.tbody = true;
 			delete FORBID_TAGS.tbody;
 		}
 		if (cfg.TRUSTED_TYPES_POLICY) {
@@ -7341,8 +7695,7 @@ function createDOMPurify() {
 			if (trustedTypesPolicy === void 0) trustedTypesPolicy = _getDefaultTrustedTypesPolicy();
 			if (trustedTypesPolicy && typeof emptyHTML === "string") emptyHTML = _createTrustedHTML("");
 		}
-		if (freeze) freeze(cfg);
-		CONFIG = cfg;
+		CONFIG = freeze(cfg);
 	};
 	const ALL_SVG_TAGS = addToSet({}, [
 		...svg$1,
@@ -7354,39 +7707,39 @@ function createDOMPurify() {
 	* Namespace rules for an element in the SVG namespace.
 	*
 	* @param tagName the element's lowercase tag name
-	* @param parent the (possibly simulated) parent node
+	* @param parentNamespace the (possibly simulated) parent's namespace
 	* @param parentTagName the parent's lowercase tag name
 	* @returns true if a spec-compliant parser could produce this element
 	*/
-	const _checkSvgNamespace = function _checkSvgNamespace(tagName, parent, parentTagName) {
-		if (parent.namespaceURI === HTML_NAMESPACE) return tagName === "svg";
-		if (parent.namespaceURI === MATHML_NAMESPACE) return tagName === "svg" && (parentTagName === "annotation-xml" || MATHML_TEXT_INTEGRATION_POINTS[parentTagName]);
+	const _checkSvgNamespace = function _checkSvgNamespace(tagName, parentNamespace, parentTagName) {
+		if (parentNamespace === HTML_NAMESPACE) return tagName === "svg";
+		if (parentNamespace === MATHML_NAMESPACE) return tagName === "svg" && (parentTagName === "annotation-xml" || MATHML_TEXT_INTEGRATION_POINTS[parentTagName]);
 		return Boolean(ALL_SVG_TAGS[tagName]);
 	};
 	/**
 	* Namespace rules for an element in the MathML namespace.
 	*
 	* @param tagName the element's lowercase tag name
-	* @param parent the (possibly simulated) parent node
+	* @param parentNamespace the (possibly simulated) parent's namespace
 	* @param parentTagName the parent's lowercase tag name
 	* @returns true if a spec-compliant parser could produce this element
 	*/
-	const _checkMathMlNamespace = function _checkMathMlNamespace(tagName, parent, parentTagName) {
-		if (parent.namespaceURI === HTML_NAMESPACE) return tagName === "math";
-		if (parent.namespaceURI === SVG_NAMESPACE) return tagName === "math" && HTML_INTEGRATION_POINTS[parentTagName];
+	const _checkMathMlNamespace = function _checkMathMlNamespace(tagName, parentNamespace, parentTagName) {
+		if (parentNamespace === HTML_NAMESPACE) return tagName === "math";
+		if (parentNamespace === SVG_NAMESPACE) return tagName === "math" && HTML_INTEGRATION_POINTS[parentTagName];
 		return Boolean(ALL_MATHML_TAGS[tagName]);
 	};
 	/**
 	* Namespace rules for an element in the HTML namespace.
 	*
 	* @param tagName the element's lowercase tag name
-	* @param parent the (possibly simulated) parent node
+	* @param parentNamespace the (possibly simulated) parent's namespace
 	* @param parentTagName the parent's lowercase tag name
 	* @returns true if a spec-compliant parser could produce this element
 	*/
-	const _checkHtmlNamespace = function _checkHtmlNamespace(tagName, parent, parentTagName) {
-		if (parent.namespaceURI === SVG_NAMESPACE && !HTML_INTEGRATION_POINTS[parentTagName]) return false;
-		if (parent.namespaceURI === MATHML_NAMESPACE && !MATHML_TEXT_INTEGRATION_POINTS[parentTagName]) return false;
+	const _checkHtmlNamespace = function _checkHtmlNamespace(tagName, parentNamespace, parentTagName) {
+		if (parentNamespace === SVG_NAMESPACE && !HTML_INTEGRATION_POINTS[parentTagName]) return false;
+		if (parentNamespace === MATHML_NAMESPACE && !MATHML_TEXT_INTEGRATION_POINTS[parentTagName]) return false;
 		return !ALL_MATHML_TAGS[tagName] && (COMMON_SVG_AND_HTML_ELEMENTS[tagName] || !ALL_SVG_TAGS[tagName]);
 	};
 	/**
@@ -7399,21 +7752,17 @@ function createDOMPurify() {
 		const elementNamespace = _readNamespaceURI(element);
 		const tagName = stringToLowerCase(_readNodeName(element));
 		const parentNode = getParentNode(element);
-		let parent;
-		let parentTagName;
+		let parentNamespace = NAMESPACE;
+		let parentTagName = "template";
 		if (parentNode && _readNodeType(parentNode) === NODE_TYPE.element) {
-			parent = { namespaceURI: _readNamespaceURI(parentNode) };
+			parentNamespace = _readNamespaceURI(parentNode);
 			parentTagName = stringToLowerCase(_readNodeName(parentNode));
-		} else {
-			parent = { namespaceURI: NAMESPACE };
-			parentTagName = "template";
 		}
 		if (!ALLOWED_NAMESPACES[elementNamespace]) return false;
-		if (elementNamespace === SVG_NAMESPACE) return _checkSvgNamespace(tagName, parent, parentTagName);
-		if (elementNamespace === MATHML_NAMESPACE) return _checkMathMlNamespace(tagName, parent, parentTagName);
-		if (elementNamespace === HTML_NAMESPACE) return _checkHtmlNamespace(tagName, parent, parentTagName);
-		if (PARSER_MEDIA_TYPE === "application/xhtml+xml" && ALLOWED_NAMESPACES[elementNamespace]) return true;
-		return false;
+		if (elementNamespace === SVG_NAMESPACE) return _checkSvgNamespace(tagName, parentNamespace, parentTagName);
+		if (elementNamespace === MATHML_NAMESPACE) return _checkMathMlNamespace(tagName, parentNamespace, parentTagName);
+		if (elementNamespace === HTML_NAMESPACE) return _checkHtmlNamespace(tagName, parentNamespace, parentTagName);
+		return PARSER_MEDIA_TYPE === "application/xhtml+xml";
 	};
 	/**
 	* _forceRemove
@@ -7422,25 +7771,16 @@ function createDOMPurify() {
 	*/
 	const _forceRemove = function _forceRemove(node) {
 		arrayPush(DOMPurify.removed, { element: node });
-		try {
-			getParentNode(node).removeChild(node);
-		} catch (_) {
-			remove(node);
-			if (!getParentNode(node)) throw typeErrorCreate("a node selected for removal could not be detached from its tree and cannot be safely returned; refusing to sanitize in place");
-		}
+		inPlaceTree.unmarkVisited(node);
+		const parentNode = node ? getParentNode(node) : null;
+		if (!parentNode) throw typeErrorCreate("a node selected for removal could not be detached from its tree and cannot be safely returned; refusing to sanitize in place");
+		removeChild(parentNode, node);
 	};
 	/**
-	* _stripAttributeNode
-	*
-	* Remove a single Attr node case/namespace-exactly on an attribute-teardown
-	* path. Name-based removeAttribute() ASCII-lowercases its lookup key for an
-	* HTML element in an HTML document and so silently misses a case-preserved
-	* handler (e.g. `ONERROR` off an XML/XHTML import) - the same defect
-	* _removeAttribute() was fixed for, which a name-based call would reintroduce
-	* on these IN_PLACE teardown paths. Unlike _removeAttribute this does not
-	* record into DOMPurify.removed: the neutralize passes intentionally do not
-	* book-keep. A clobbered/detached node falls back to best-effort name-based
-	* removal.
+	* Removes an Attr node as that exact node, without book-keeping. Name-based
+	* removal lowercases the name in HTML documents and would miss a
+	* case-preserved one such as `ONERROR`, so it is only the fallback for
+	* clobbered or detached nodes.
 	*
 	* @param element the element to strip the attribute from
 	* @param attribute the Attr node to remove
@@ -7453,28 +7793,6 @@ function createDOMPurify() {
 			try {
 				element.removeAttribute(name);
 			} catch (_) {}
-		}
-	};
-	/**
-	* Fail-closed teardown of an in-place root: strip every disallowed attribute
-	* in the subtree first, so nothing armed is left behind, then remove all
-	* children and the root's own attributes.
-	*
-	* @param root the in-place root to empty
-	*/
-	const _neutralizeRoot = function _neutralizeRoot(root) {
-		_neutralizeSubtree(root);
-		const childNodes = getChildNodes(root);
-		if (childNodes) arrayForEach(arraySlice(childNodes), (child) => {
-			try {
-				remove(child);
-			} catch (_) {}
-		});
-		const attributes = _readNodeType(root) === NODE_TYPE.element ? getAttributes(root) : null;
-		if (attributes) for (let i = attributes.length - 1; i >= 0; --i) {
-			const attribute = attributes[i];
-			const name = attribute && attribute.name;
-			if (typeof name === "string") _stripAttributeNode(root, attribute, name);
 		}
 	};
 	/**
@@ -7496,14 +7814,10 @@ function createDOMPurify() {
 			attribute: attr || null,
 			from: element
 		});
-		try {
-			if (attr) removeAttributeNode(element, attr);
-			else element.removeAttribute(name);
-		} catch (_) {
-			try {
-				element.removeAttribute(name);
-			} catch (_) {}
-		}
+		if (attr) _stripAttributeNode(element, attr, name);
+		else try {
+			element.removeAttribute(name);
+		} catch (_) {}
 		if (name === "is") {
 			if (RETURN_DOM || RETURN_DOM_FRAGMENT) try {
 				_forceRemove(element);
@@ -7512,171 +7826,6 @@ function createDOMPurify() {
 				element.setAttribute(name, "");
 			} catch (_) {}
 		}
-	};
-	/**
-	* Removes every attribute the configuration does not allow. Used to
-	* neutralize nodes discarded from an in-place tree.
-	*
-	* @param element the element to strip
-	*/
-	const _stripDisallowedAttributes = function _stripDisallowedAttributes(element) {
-		const attributes = getAttributes(element);
-		if (!attributes) return;
-		for (let i = attributes.length - 1; i >= 0; --i) {
-			const attribute = attributes[i];
-			const name = attribute && attribute.name;
-			if (typeof name !== "string" || ALLOWED_ATTR[transformCaseFunc(name)]) continue;
-			_stripAttributeNode(element, attribute, name);
-		}
-	};
-	/**
-	* Iterative depth-first walk, so deep trees cannot overflow the call stack,
-	* reading through the cached getters, so clobbering cannot hide children.
-	* When `visit` returns false, the node's children are skipped. With
-	* `intoShadow`, open shadow roots are walked after their host's children.
-	*
-	* @param root where to start
-	* @param visit called for every node
-	* @param intoShadow whether to enter open shadow roots
-	*/
-	const _walkTree = function _walkTree(root, visit) {
-		let intoShadow = arguments.length > 2 && arguments[2] !== void 0 ? arguments[2] : false;
-		const stack = [root];
-		while (stack.length > 0) {
-			const node = stack.pop();
-			if (visit(node) === false) continue;
-			if (intoShadow && _readNodeType(node) === NODE_TYPE.element) {
-				const shadowRoot = getShadowRoot(node);
-				if (_isDocumentFragment(shadowRoot)) stack.push(shadowRoot);
-			}
-			const childNodes = getChildNodes(node);
-			if (childNodes) for (let i = childNodes.length - 1; i >= 0; --i) stack.push(childNodes[i]);
-		}
-	};
-	/**
-	* Strips disallowed attributes from every element of a discarded subtree,
-	* so a handler that is already queued (a loading image) cannot fire.
-	*
-	* @param root the root of a removed subtree
-	*/
-	const _neutralizeSubtree = function _neutralizeSubtree(root) {
-		_walkTree(root, (node) => {
-			if (_readNodeType(node) === NODE_TYPE.element) _stripDisallowedAttributes(node);
-		});
-	};
-	/**
-	* All nodes under `root`, root first, including open shadow roots. Template
-	* content is not entered, it is inert.
-	*
-	* @param root the in-place root
-	* @return the nodes
-	*/
-	const _collectLiveNodes = function _collectLiveNodes(root) {
-		const nodes = [];
-		_walkTree(root, (node) => {
-			nodes.push(node);
-		}, true);
-		return nodes;
-	};
-	/**
-	* Strips disallowed attributes from every element that was under the
-	* in-place root when the call started and no longer is, whatever removed
-	* or moved it.
-	*
-	* @param root the in-place root
-	* @param before the root's nodes, collected before the walk
-	*/
-	const _neutralizeEscapedElements = function _neutralizeEscapedElements(root, before) {
-		const reachable = setCreate();
-		arrayForEach(_collectLiveNodes(root), (node) => {
-			if (_readNodeType(node) === NODE_TYPE.element) setAdd(reachable, node);
-		});
-		arrayForEach(before, (node) => {
-			if (_readNodeType(node) === NODE_TYPE.element && !setHas(reachable, node)) _stripDisallowedAttributes(node);
-		});
-	};
-	/**
-	* Neutralizes everything that left the in-place tree during the call: what
-	* DOMPurify removed, and what hooks or custom elements removed or moved out.
-	*
-	* @param root the in-place root
-	* @param before the root's nodes, collected before the walk
-	* @return true if the root itself was removed
-	*/
-	const _neutralizeDiscarded = function _neutralizeDiscarded(root, before) {
-		let rootRemoved = false;
-		arrayForEach(DOMPurify.removed, (entry) => {
-			if (entry.element) {
-				rootRemoved = rootRemoved || entry.element === root;
-				_neutralizeSubtree(entry.element);
-			}
-		});
-		_neutralizeEscapedElements(root, before);
-		return rootRemoved;
-	};
-	const MAX_UNVISITED_ROUNDS = 8;
-	/**
-	* The walk only moves forward, so a node moved to a position it already
-	* passed is never visited. Give every original node that is still in the
-	* tree but unvisited the normal treatment, hooks included. Nodes created
-	* during the call are left alone. Fails closed if the tree keeps changing.
-	*
-	* @param root the in-place root
-	* @param before the root's nodes, collected before the walk
-	*/
-	const _sanitizeUnvisitedNodes = function _sanitizeUnvisitedNodes(root, before) {
-		const visited = IN_PLACE_VISITED;
-		let original = null;
-		const getOriginal = () => {
-			if (!original) {
-				original = setCreate();
-				arrayForEach(before, (beforeNode) => {
-					setAdd(original, beforeNode);
-				});
-			}
-			return original;
-		};
-		for (let round = 0;; round++) {
-			const live = _collectLiveNodes(root);
-			const containers = [root];
-			let pending = false;
-			arrayForEach(live, (node) => {
-				if (_readNodeType(node) === NODE_TYPE.documentFragment) arrayPush(containers, node);
-				else if (!pending && !setHas(visited, node)) pending = setHas(getOriginal(), node);
-			});
-			if (!pending) return;
-			if (round >= MAX_UNVISITED_ROUNDS) throw typeErrorCreate("the tree kept changing during in-place sanitization; refusing to return it");
-			arrayForEach(containers, (container, index) => {
-				_sanitizeUnvisitedIn(container, index > 0, root, getOriginal());
-			});
-		}
-	};
-	/**
-	* One _sanitizeUnvisitedNodes pass over the root or an open shadow root.
-	*
-	* @param container the root or an open shadow root
-	* @param inShadow whether container is a shadow root
-	* @param root the in-place root
-	* @param original the root's nodes collected before the walk, as a set
-	*/
-	const _sanitizeUnvisitedIn = function _sanitizeUnvisitedIn(container, inShadow, root, original) {
-		const iterator = _createNodeIterator(container);
-		let node;
-		while (node = iterator.nextNode()) {
-			if (!setHas(original, node) || setHas(IN_PLACE_VISITED, node)) continue;
-			if (inShadow) _executeHooks(hooks.uponSanitizeShadowNode, node, null);
-			_sanitizeElements(node, root);
-			_sanitizeAttributes(node, root);
-			if (_isDocumentFragment(node.content)) _sanitizeShadowDOM2(node.content);
-		}
-	};
-	/**
-	* Records that _sanitizeElements processed `node`. No-op outside IN_PLACE.
-	*
-	* @param node the node being processed
-	*/
-	const _markVisited = function _markVisited(node) {
-		if (IN_PLACE_VISITED) setAdd(IN_PLACE_VISITED, node);
 	};
 	/**
 	* Patch-linkage attributes (declarative partial updates): `patchsrc`
@@ -7692,37 +7841,40 @@ function createDOMPurify() {
 		if (lcName === "patchsrc") return true;
 		return lcName === "for" && lcTag !== "label" && lcTag !== "output";
 	};
+	const inPlaceTree = createInPlaceSanitizer({
+		getAttributes,
+		getChildNodes,
+		getParentNode,
+		getShadowRoot,
+		removeChild,
+		MutationObserver,
+		readNodeType: _readNodeType,
+		readNodeName: _readNodeName,
+		isDocumentFragment: (value) => _isDocumentFragment(value),
+		stripAttributeNode: _stripAttributeNode,
+		isPatchLinkageAttribute: _isPatchLinkageAttribute,
+		transformCase: (name) => transformCaseFunc(name),
+		isAllowedAttribute: (name) => Boolean(ALLOWED_ATTR[transformCaseFunc(name)]),
+		isSafeForXml: () => SAFE_FOR_XML,
+		getRemoved: () => DOMPurify.removed,
+		createNodeIterator: (root) => _createNodeIterator(root),
+		sanitizeNode(node, root) {
+			_sanitizeNode(node, root);
+		},
+		runShadowNodeHooks(node) {
+			_executeHooks(hooks.uponSanitizeShadowNode, node, null);
+		}
+	});
 	/**
-	* IN_PLACE pre-pass: sever all patch linkage before the walk, so no patch
-	* can fire mid-walk into a part of the tree the walker already passed.
-	* Removes range markers (processing instructions, comments with markup)
-	* and strips linkage attributes. It cannot undo a patch that already fired.
+	* Takes the FORCE_BODY marker out again. Works on the real body: the walk
+	* root is <html> under WHOLE_DOCUMENT, and for DOM input the body may be
+	* replaced by the caller's own.
 	*
-	* TODO: if the shipped feature can patch through `for` on <label>/<output>,
-	* drop that pair here too (see test/declarative-patch-probe.html).
-	*
-	* @param root the in-place root to sweep
+	* @param body the body of the freshly parsed document
 	*/
-	const _neutralizePatchLinkage = function _neutralizePatchLinkage(root) {
-		if (!SAFE_FOR_XML) return;
-		_walkTree(root, (node) => {
-			const nodeType = _readNodeType(node);
-			if (nodeType === NODE_TYPE.processingInstruction || nodeType === NODE_TYPE.comment && regExpTest(COMMENT_MARKUP_PROBE, node.data)) {
-				try {
-					remove(node);
-				} catch (_) {}
-				return false;
-			}
-			if (nodeType === NODE_TYPE.element) {
-				const element = node;
-				const lcTag = transformCaseFunc(_readNodeName(node));
-				try {
-					if (element.hasAttribute && element.hasAttribute("patchsrc")) element.removeAttribute("patchsrc");
-					if (element.hasAttribute && element.hasAttribute("for") && _isPatchLinkageAttribute("for", lcTag)) element.removeAttribute("for");
-				} catch (_) {}
-			}
-			return true;
-		});
+	const _removeForceBodyMarker = function _removeForceBodyMarker(body) {
+		const marker = getChildNodes(body)[0];
+		if (marker && stringToLowerCase(_readNodeName(marker)) === "remove") _forceRemove(marker);
 	};
 	/**
 	* _initDocument
@@ -7735,7 +7887,7 @@ function createDOMPurify() {
 		let leadingWhitespace = null;
 		if (FORCE_BODY) dirty = "<remove></remove>" + dirty;
 		else {
-			const matches = stringMatch(dirty, /^[\r\n\t ]+/);
+			const matches = stringMatch(dirty, LEADING_WHITESPACE);
 			leadingWhitespace = matches && matches[0];
 		}
 		if (PARSER_MEDIA_TYPE === "application/xhtml+xml" && NAMESPACE === HTML_NAMESPACE) dirty = "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head></head><body>" + dirty + "</body></html>";
@@ -7746,23 +7898,28 @@ function createDOMPurify() {
 		if (!doc || !doc.documentElement) {
 			doc = implementation.createDocument(NAMESPACE, "template", null);
 			try {
-				doc.documentElement.innerHTML = IS_EMPTY_INPUT ? emptyHTML : dirtyPayload;
+				doc.documentElement.innerHTML = dirtyPayload;
 			} catch (_) {}
 		}
 		const body = doc.body || doc.documentElement;
+		if (FORCE_BODY) _removeForceBodyMarker(body);
 		if (dirty && leadingWhitespace) body.insertBefore(document.createTextNode(leadingWhitespace), body.childNodes[0] || null);
 		if (NAMESPACE === HTML_NAMESPACE) return getElementsByTagName.call(doc, WHOLE_DOCUMENT ? "html" : "body")[0];
 		return WHOLE_DOCUMENT ? doc.documentElement : body;
 	};
 	/**
-	* Creates a NodeIterator object that you can use to traverse filtered lists of nodes or elements in a document.
+	* Creates a NodeIterator over `root`. ownerDocument is read through the
+	* cached getter: a form child named "ownerDocument" shadows the direct
+	* read and would make createNodeIterator throw.
 	*
-	* @param root The root element or node to start traversing on.
+	* @param root The node to start traversing on.
+	* @param characterDataOnly whether to skip elements
 	* @return The created NodeIterator
 	*/
 	const _createNodeIterator = function _createNodeIterator(root) {
+		let characterDataOnly = arguments.length > 1 && arguments[1] !== void 0 ? arguments[1] : false;
 		const doc = getOwnerDocument ? getOwnerDocument(root) : root.ownerDocument;
-		return createNodeIterator.call(doc || root, root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_COMMENT | NodeFilter.SHOW_TEXT | NodeFilter.SHOW_PROCESSING_INSTRUCTION | NodeFilter.SHOW_CDATA_SECTION, null);
+		return createNodeIterator.call(doc || root, root, (characterDataOnly ? 0 : NodeFilter.SHOW_ELEMENT) | NodeFilter.SHOW_COMMENT | NodeFilter.SHOW_TEXT | NodeFilter.SHOW_PROCESSING_INSTRUCTION | NodeFilter.SHOW_CDATA_SECTION, null);
 	};
 	/**
 	* Replace template expression syntax (mustache, ERB, template
@@ -7779,21 +7936,11 @@ function createDOMPurify() {
 		return value;
 	};
 	/**
-	* Strip template-engine expressions ({{...}}, ${...}, <%...%>) from the
-	* character data of an element subtree. Used as the final safety net for
-	* SAFE_FOR_TEMPLATES on every DOM-returning code path so that expressions
-	* which only form after text-node normalization (e.g. fragments split across
-	* stripped elements) cannot survive into a template-evaluating framework.
-	*
-	* Walks text/comment/CDATA/processing-instruction nodes and mutates `.data`
-	* in place rather than round-tripping through innerHTML. This preserves
-	* descendant node references (important for IN_PLACE callers), avoids a
-	* serialize/reparse cycle, and reads literal character data — which means
-	* `<%...%>` in text content matches the ERB regex against its real bytes
-	* instead of the HTML-entity-escaped form innerHTML would produce.
-	*
-	* Attribute values are not visited here; SAFE_FOR_TEMPLATES handling for
-	* attributes is performed during the per-node `_sanitizeAttributes` pass.
+	* Strips template expressions from the character data under `node`,
+	* template contents included. Runs after the walk, since an expression can
+	* also form when a removed element leaves two text nodes adjacent. Works on
+	* the nodes rather than on markup, which keeps node references intact and
+	* sees `<%` unescaped. Attribute values are handled in _sanitizeAttributes.
 	*
 	* @param node The root element whose character data should be scrubbed.
 	*/
@@ -7805,38 +7952,133 @@ function createDOMPurify() {
 			if (_isDocumentFragment(tmpl.content)) _scrubTemplateExpressions2(tmpl.content);
 		});
 	};
+	const TABLE_STRUCTURE = "table,tbody,thead,tfoot,tr,colgroup";
+	const TABLE_REORDERING_PARTS = "caption caption,caption col,caption colgroup,caption tbody,caption td,caption tfoot,caption th,caption thead,caption tr,td caption,td col,td colgroup,td tbody,td td,td tfoot,td th,td thead,td tr,th caption,th col,th colgroup,th tbody,th td,th tfoot,th th,th thead,th tr";
+	const TABLE_CONTENT = addToSet({}, [
+		"caption",
+		"colgroup",
+		"col",
+		"thead",
+		"tbody",
+		"tfoot",
+		"tr",
+		"td",
+		"th",
+		"style",
+		"script",
+		"template"
+	]);
 	/**
-	* _scrubOwnCharacterData
+	* Moves content the HTML parser would foster-parent to where it would put
+	* it: in front of the table. Only a tree the parser did not build, or one
+	* changed after the parse, holds such content. Without this, a reparse
+	* reorders the text and can join fragments that were not neighbours.
 	*
-	* Non-recursive core of _scrubTemplateExpressions: normalize `node` and
-	* strip template expressions from its own character data only. Does not
-	* enter <template>.content or attached shadow roots (NodeIterator never
-	* does). Used by _sanitizeShadowDOM, where every nested template content
-	* and shadow root is already walked - and therefore scrubbed - by its own
-	* recursive _sanitizeShadowDOM call; recursing here as well would rescrub
-	* each nested fragment once per ancestor, which is quadratic in nesting
-	* depth.
+	* @param root The root whose tables should be checked.
+	*/
+	const _fosterTableContent = function _fosterTableContent(root) {
+		var _root$querySelectorAl;
+		if (PARSER_MEDIA_TYPE === "application/xhtml+xml") return;
+		const structures = (_root$querySelectorAl = root.querySelectorAll) === null || _root$querySelectorAl === void 0 ? void 0 : _root$querySelectorAl.call(root, TABLE_STRUCTURE);
+		if (!structures || structures.length === 0) return;
+		arrayForEach(structures, (structure) => {
+			arrayForEach(arraySlice(getChildNodes(structure)), (child) => {
+				const nodeType = _readNodeType(child);
+				if (!(nodeType === NODE_TYPE.text ? regExpTest(NON_WHITESPACE, child.data) : nodeType === NODE_TYPE.element && !TABLE_CONTENT[stringToLowerCase(_readNodeName(child))])) return;
+				let table = structure;
+				while (table && stringToLowerCase(_readNodeName(table)) !== "table") table = table === root ? null : getParentNode(table);
+				const tableParent = table && table !== root ? getParentNode(table) : null;
+				if (tableParent) try {
+					tableParent.insertBefore(child, table);
+				} catch (_) {}
+			});
+		});
+	};
+	/**
+	* Whether a table part sits inside a cell or caption with no table between,
+	* a shape the parser repairs by closing the cell or caption and moving the
+	* text that follows.
+	*
+	* @param root The root whose table nesting should be checked.
+	* @return true if the parser would reorder table content on a reparse
+	*/
+	const _tablePartReorders = function _tablePartReorders(root) {
+		var _root$querySelectorAl2;
+		if (PARSER_MEDIA_TYPE === "application/xhtml+xml") return false;
+		const parts = (_root$querySelectorAl2 = root.querySelectorAll) === null || _root$querySelectorAl2 === void 0 ? void 0 : _root$querySelectorAl2.call(root, TABLE_REORDERING_PARTS);
+		if (!parts || parts.length === 0) return false;
+		let reorders = false;
+		arrayForEach(parts, (part) => {
+			if (reorders) return;
+			const parent = getParentNode(part);
+			const nearest = parent && _readNodeType(parent) === NODE_TYPE.element ? closest(parent, "table,caption,td,th") : null;
+			if (nearest && stringToLowerCase(_readNodeName(nearest)) !== "table") reorders = true;
+		});
+		return reorders;
+	};
+	const MARKER_TAIL_CHARS = "{}%$<";
+	const MARKER_HEAD_CHARS = "{}%>";
+	/**
+	* Whether any two text nodes could complete a marker if reordering brought
+	* them together.
+	*
+	* @param trailing characters ending text nodes
+	* @param leading characters starting text nodes
+	* @return true if a marker pair is possible
+	*/
+	const _mayFormMarker = function _mayFormMarker(trailing, leading) {
+		return stringIndexOf(trailing, "{") !== -1 && stringIndexOf(leading, "{") !== -1 || stringIndexOf(trailing, "}") !== -1 && stringIndexOf(leading, "}") !== -1 || stringIndexOf(trailing, "$") !== -1 && stringIndexOf(leading, "{") !== -1 || stringIndexOf(trailing, "<") !== -1 && stringIndexOf(leading, "%") !== -1 || stringIndexOf(trailing, "%") !== -1 && stringIndexOf(leading, ">") !== -1;
+	};
+	/**
+	* Normalizes `node` and strips template expressions from its own character
+	* data. Template contents and shadow roots are not entered, their own
+	* _sanitizeShadowDOM call scrubs them.
 	*
 	* @param node The root whose own character data should be scrubbed.
 	*/
 	const _scrubOwnCharacterData = function _scrubOwnCharacterData(node) {
+		_fosterTableContent(node);
 		node.normalize();
-		const doc = getOwnerDocument ? getOwnerDocument(node) : node.ownerDocument;
-		const walker = createNodeIterator.call(doc || node, node, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_COMMENT | NodeFilter.SHOW_CDATA_SECTION | NodeFilter.SHOW_PROCESSING_INSTRUCTION, null);
+		const walker = _createNodeIterator(node, true);
+		let previousText = null;
+		const trailingHalfNodes = [];
+		let trailingChars = "";
+		let leadingChars = "";
 		let currentNode = walker.nextNode();
 		while (currentNode) {
-			currentNode.data = _stripTemplateExpressions(currentNode.data);
+			let data = currentNode.data;
+			if (regExpTest(NUL, data)) {
+				data = stringReplace(data, NUL, "");
+				currentNode.data = data;
+			}
+			if (regExpTest(TMPL_MARKER, data)) {
+				data = _stripTemplateExpressions(data);
+				currentNode.data = data;
+			}
+			if (data && _readNodeType(currentNode) === NODE_TYPE.text) {
+				const first = data[0];
+				const last = data.slice(-1);
+				if (stringIndexOf(MARKER_TAIL_CHARS, last) !== -1) {
+					trailingChars += last;
+					arrayPush(trailingHalfNodes, currentNode);
+				}
+				if (stringIndexOf(MARKER_HEAD_CHARS, first) !== -1) leadingChars += first;
+				if (previousText) {
+					const tail = previousText.data;
+					if (regExpTest(TMPL_MARKER, tail[tail.length - 1] + data[0])) previousText.data = _stripTemplateExpressions(tail + data[0]);
+				}
+				previousText = currentNode;
+			}
 			currentNode = walker.nextNode();
 		}
+		if (_mayFormMarker(trailingChars, leadingChars) && _tablePartReorders(node)) arrayForEach(trailingHalfNodes, (textNode) => {
+			textNode.data = stringReplace(textNode.data, TMPL_MARKER_TRAILING, "");
+		});
 	};
 	/**
-	* _isClobbered
-	*
-	* Detect DOM-clobbering on HTMLFormElement nodes. Form is the only HTML
-	* interface with [LegacyOverrideBuiltIns]; a descendant element with a
-	* `name` attribute matching a prototype property shadows that property
-	* on direct reads. We use this check at the IN_PLACE entry-point and
-	* during attribute sanitization to refuse clobbered forms.
+	* Detects DOM clobbering on a form, the only element whose named children
+	* shadow its own properties. Each probe compares a direct read with what
+	* the property has to be.
 	*
 	* @param element element to check for clobbering attacks
 	* @return true if clobbered, false if safe
@@ -7848,42 +8090,26 @@ function createDOMPurify() {
 		return typeof element.nodeName !== "string" || typeof element.textContent !== "string" || typeof element.removeChild !== "function" || element.attributes !== getAttributes(element) || typeof element.removeAttribute !== "function" || typeof element.removeAttributeNode !== "function" || typeof element.getAttributeNode !== "function" || typeof element.setAttribute !== "function" || typeof element.namespaceURI !== "string" || typeof element.insertBefore !== "function" || typeof element.hasChildNodes !== "function" || element.nodeType !== getNodeType(element) || element.childNodes !== getChildNodes(element);
 	};
 	/**
-	* Checks whether the given value is a DocumentFragment from any realm.
+	* Reads nodeType through the cached getter, so the result holds for nodes
+	* from any realm (GHSA-4w3q-35jp-p934) and cannot be clobbered.
 	*
-	* The realm-independent replacement reads `nodeType` through the cached
-	* Node.prototype getter and compares to the DOCUMENT_FRAGMENT_NODE
-	* constant (11). nodeType is a numeric value resolved from the node's
-	* internal slot, identical across realms for the same kind of node.
-	*
-	* @param value object to check
-	* @return true if value is a DocumentFragment-shaped node from any realm
+	* @param value anything
+	* @return the node type, or null if value is not a DOM node
 	*/
-	const _isDocumentFragment = function _isDocumentFragment(value) {
-		if (!getNodeType || typeof value !== "object" || value === null) return false;
+	const _nodeTypeOf = function _nodeTypeOf(value) {
+		if (!getNodeType || typeof value !== "object" || value === null) return null;
 		try {
-			return getNodeType(value) === NODE_TYPE.documentFragment;
+			const nodeType = getNodeType(value);
+			return typeof nodeType === "number" ? nodeType : null;
 		} catch (_) {
-			return false;
+			return null;
 		}
 	};
-	/**
-	* Checks whether the given object is a DOM node, including nodes that
-	* originate from a different window/realm (e.g. an iframe's
-	* contentDocument). The previous `value instanceof Node` check was
-	* realm-bound: nodes from a different window failed it, causing
-	* sanitize() to silently stringify them and reset IN_PLACE to false,
-	* returning the original node unsanitized. See GHSA-4w3q-35jp-p934.
-	*
-	* @param value object to check whether it's a DOM node
-	* @return true if value is a DOM node from any realm
-	*/
+	const _isDocumentFragment = function _isDocumentFragment(value) {
+		return _nodeTypeOf(value) === NODE_TYPE.documentFragment;
+	};
 	const _isNode = function _isNode(value) {
-		if (!getNodeType || typeof value !== "object" || value === null) return false;
-		try {
-			return typeof getNodeType(value) === "number";
-		} catch (_) {
-			return false;
-		}
+		return _nodeTypeOf(value) !== null;
 	};
 	function _executeHooks(hooks, currentNode, data) {
 		if (hooks.length === 0) return;
@@ -7892,6 +8118,27 @@ function createDOMPurify() {
 		});
 	}
 	/**
+	* Elements in a state the HTML parser never produces: a void element with
+	* children, a text-only element with an element child or, for literal-text
+	* elements, with markup-like text. See VOID_ELEMENTS, LITERAL_TEXT_ELEMENTS
+	* and ESCAPABLE_TEXT_ELEMENTS. Reads textContent, as an XML document
+	* escapes innerHTML. Elements only: a processing instruction's nodeName is
+	* its target and can collide with these names.
+	*
+	* @param currentNode the element to inspect
+	* @param tagName the element's transformCaseFunc'd tag name
+	* @return true if the element must be removed
+	*/
+	const _isMalformedElement = function _isMalformedElement(currentNode, tagName) {
+		const isVoid = Boolean(VOID_ELEMENTS[tagName]);
+		const literal = Boolean(LITERAL_TEXT_ELEMENTS[tagName]);
+		if (!isVoid && !literal && !ESCAPABLE_TEXT_ELEMENTS[tagName]) return false;
+		if (_readNamespaceURI(currentNode) !== HTML_NAMESPACE) return false;
+		if (isVoid) return currentNode.hasChildNodes();
+		if (_isNode(currentNode.firstElementChild)) return true;
+		return literal && typeof currentNode.textContent === "string" && regExpTest(ELEMENT_MARKUP_PROBE, currentNode.textContent);
+	};
+	/**
 	* Structural-threat checks that condemn a node regardless of the
 	* allowlists: mXSS via namespace confusion, risky CSS construction,
 	* processing instructions, markup-bearing comments. Pure predicate;
@@ -7899,13 +8146,15 @@ function createDOMPurify() {
 	*
 	* @param currentNode the node to inspect
 	* @param tagName the node's transformCaseFunc'd tag name
+	* @param nodeType the node's type, read through the cached getter
+	* @param root the current walk root
 	* @return true if the node must be removed
 	*/
-	const _isUnsafeNode = function _isUnsafeNode(currentNode, tagName) {
-		if (SAFE_FOR_XML && currentNode.hasChildNodes() && !_isNode(currentNode.firstElementChild) && regExpTest(ELEMENT_MARKUP_PROBE, currentNode.textContent) && regExpTest(ELEMENT_MARKUP_PROBE, currentNode.innerHTML)) return true;
-		if (SAFE_FOR_XML && LITERAL_TEXT_ELEMENTS[tagName] && _readNodeType(currentNode) === NODE_TYPE.element && _readNamespaceURI(currentNode) === HTML_NAMESPACE && (_isNode(currentNode.firstElementChild) || typeof currentNode.textContent === "string" && regExpTest(ELEMENT_MARKUP_PROBE, currentNode.textContent))) return true;
-		if (currentNode.nodeType === NODE_TYPE.processingInstruction) return true;
-		if (SAFE_FOR_XML && currentNode.nodeType === NODE_TYPE.comment && regExpTest(COMMENT_MARKUP_PROBE, currentNode.data)) return true;
+	const _isUnsafeNode = function _isUnsafeNode(currentNode, tagName, nodeType, root) {
+		if (SAFE_FOR_XML && nodeType === NODE_TYPE.element && !(tagName === "body" && getParentNode(currentNode) === root) && currentNode.hasChildNodes() && !_isNode(currentNode.firstElementChild) && regExpTest(ELEMENT_MARKUP_PROBE, currentNode.textContent) && regExpTest(ELEMENT_MARKUP_PROBE, currentNode.innerHTML)) return true;
+		if (SAFE_FOR_XML && nodeType === NODE_TYPE.element && _isMalformedElement(currentNode, tagName)) return true;
+		if (nodeType === NODE_TYPE.processingInstruction) return true;
+		if (SAFE_FOR_XML && nodeType === NODE_TYPE.comment && regExpTest(COMMENT_UNSAFE, currentNode.data)) return true;
 		return false;
 	};
 	/**
@@ -7929,17 +8178,9 @@ function createDOMPurify() {
 		return false;
 	};
 	/**
-	* Handle a node whose tag is forbidden or not allowlisted: keep
-	* allowed custom elements (false return exits _sanitizeElements
-	* early - the namespace and fallback-tag removal checks are
-	* intentionally skipped for kept custom elements), else hoist
-	* content per KEEP_CONTENT and remove.
-	*
-	* A kept custom element is the ONLY case in which this function
-	* returns false, so the caller uses that return value to run the
-	* afterSanitizeElements hook on the kept element and keep the
-	* element-hook lifecycle consistent with normal allowlisted
-	* elements (GHSA-c2j3-45gr-mqc4).
+	* Handles a node whose tag is forbidden or not allowlisted: hoists its
+	* content per KEEP_CONTENT and removes it. The one exception is a custom
+	* element allowed via CUSTOM_ELEMENT_HANDLING, which is kept.
 	*
 	* @param currentNode the disallowed node
 	* @param tagName the node's transformCaseFunc'd tag name
@@ -7950,23 +8191,18 @@ function createDOMPurify() {
 		if (KEEP_CONTENT && !FORBID_CONTENTS[tagName] && !FORBID_CONTENTS[stringToLowerCase(tagName)]) {
 			const parentNode = getParentNode(currentNode);
 			const childNodes = getChildNodes(currentNode);
-			if (childNodes && parentNode) {
+			if (childNodes && parentNode && currentNode !== root) {
 				const childCount = childNodes.length;
-				for (let i = childCount - 1; i >= 0; --i) {
-					const hoisted = currentNode === root ? cloneNode(childNodes[i], true) : childNodes[i];
-					parentNode.insertBefore(hoisted, getNextSibling(currentNode));
-				}
+				for (let i = childCount - 1; i >= 0; --i) parentNode.insertBefore(childNodes[i], getNextSibling(currentNode));
 			}
 		}
 		_forceRemove(currentNode);
 		return true;
 	};
 	/**
-	* Fork a hook-mutable allowlist off its shared binding the first time a
-	* (possibly lazily-installed) uponSanitize* hook is about to see it, so the
-	* hook cannot widen the per-instance default or the setConfig binding by
-	* reference and leak past the call. Returns the set unchanged once it is
-	* already call-local, so repeated calls across elements are idempotent.
+	* Forks an allowlist off its shared binding (the instance default or the
+	* setConfig() capture) before a hook sees it, so a hook's widening stays
+	* within the call. A set that is already call-local is returned as is.
 	*
 	* @param hookList the uponSanitize* hook array for this event
 	* @param set the current ALLOWED_TAGS / ALLOWED_ATTR binding
@@ -7977,7 +8213,7 @@ function createDOMPurify() {
 	*/
 	const _forkSharedAllowlist = function _forkSharedAllowlist(hookList, set, defaultSet, setConfigSet) {
 		if (hookList.length === 0) return set;
-		return set === defaultSet || set === setConfigSet ? clone(set) : set;
+		return set === defaultSet || set === setConfigSet ? cloneSet(set) : set;
 	};
 	/**
 	* A hook may have detached the node it was called for. If so, treat it as
@@ -7990,7 +8226,8 @@ function createDOMPurify() {
 	*/
 	const _handleHookDetachedNode = function _handleHookDetachedNode(currentNode, root) {
 		if (currentNode === root || getParentNode(currentNode) !== null) return false;
-		if (IN_PLACE) _neutralizeSubtree(currentNode);
+		if (IN_PLACE) inPlaceTree.neutralizeSubtree(currentNode);
+		inPlaceTree.unmarkVisited(currentNode);
 		return true;
 	};
 	/**
@@ -8003,7 +8240,7 @@ function createDOMPurify() {
 	* @return true if node was killed, false if left alive
 	*/
 	const _sanitizeElements = function _sanitizeElements(currentNode, root) {
-		_markVisited(currentNode);
+		inPlaceTree.markVisited(currentNode);
 		_executeHooks(hooks.beforeSanitizeElements, currentNode, null);
 		if (_handleHookDetachedNode(currentNode, root)) return true;
 		if (_isClobbered(currentNode)) {
@@ -8011,25 +8248,19 @@ function createDOMPurify() {
 			return true;
 		}
 		const tagName = transformCaseFunc(_readNodeName(currentNode));
+		const nodeType = _readNodeType(currentNode);
 		ALLOWED_TAGS = _forkSharedAllowlist(hooks.uponSanitizeElement, ALLOWED_TAGS, DEFAULT_ALLOWED_TAGS, SET_CONFIG_ALLOWED_TAGS);
 		_executeHooks(hooks.uponSanitizeElement, currentNode, {
 			tagName,
 			allowedTags: ALLOWED_TAGS
 		});
 		if (_handleHookDetachedNode(currentNode, root)) return true;
-		if (_isUnsafeNode(currentNode, tagName)) {
+		if (_isUnsafeNode(currentNode, tagName, nodeType, root)) {
 			_forceRemove(currentNode);
 			return true;
 		}
-		if (FORBID_TAGS[tagName] || !(EXTRA_ELEMENT_HANDLING.tagCheck instanceof Function && EXTRA_ELEMENT_HANDLING.tagCheck(tagName)) && !ALLOWED_TAGS[tagName]) {
-			const removed = _sanitizeDisallowedNode(currentNode, tagName, root);
-			if (removed === false) {
-				_executeHooks(hooks.afterSanitizeElements, currentNode, null);
-				if (_handleHookDetachedNode(currentNode, root)) return true;
-			}
-			return removed;
-		}
-		if (_readNodeType(currentNode) === NODE_TYPE.element && !_checkValidNamespace(currentNode)) {
+		if ((FORBID_TAGS[tagName] || !ALLOWED_TAGS[tagName] && !(extraTagCheck && extraTagCheck(tagName))) && _sanitizeDisallowedNode(currentNode, tagName, root)) return true;
+		if (nodeType === NODE_TYPE.element && !_checkValidNamespace(currentNode)) {
 			_forceRemove(currentNode);
 			return true;
 		}
@@ -8037,9 +8268,10 @@ function createDOMPurify() {
 			_forceRemove(currentNode);
 			return true;
 		}
-		if (SAFE_FOR_TEMPLATES && currentNode.nodeType === NODE_TYPE.text) {
-			const content = _stripTemplateExpressions(currentNode.textContent);
-			if (currentNode.textContent !== content) {
+		if (SAFE_FOR_TEMPLATES && nodeType === NODE_TYPE.text) {
+			const text = currentNode.textContent;
+			const content = _stripTemplateExpressions(text);
+			if (text !== content) {
 				arrayPush(DOMPurify.removed, { element: currentNode.cloneNode() });
 				currentNode.textContent = content;
 			}
@@ -8059,14 +8291,14 @@ function createDOMPurify() {
 		if (FORBID_ATTR[lcName]) return false;
 		if (_isPatchLinkageAttribute(lcName, lcTag)) return false;
 		if (SANITIZE_DOM && (lcName === "id" || lcName === "name") && (value in document || value in formElement)) return false;
-		const nameIsPermitted = ALLOWED_ATTR[lcName] || EXTRA_ELEMENT_HANDLING.attributeCheck instanceof Function && EXTRA_ELEMENT_HANDLING.attributeCheck(lcName, lcTag);
 		if (ALLOW_DATA_ATTR && regExpTest(DATA_ATTR$1, lcName)) return true;
 		if (ALLOW_ARIA_ATTR && regExpTest(ARIA_ATTR$1, lcName)) return true;
-		if (!nameIsPermitted) return _isBasicCustomElement(lcTag) && _matchesNameCheck(CUSTOM_ELEMENT_HANDLING.tagNameCheck, lcTag) && _matchesNameCheck(CUSTOM_ELEMENT_HANDLING.attributeNameCheck, lcName, lcTag) || lcName === "is" && CUSTOM_ELEMENT_HANDLING.allowCustomizedBuiltInElements && _matchesNameCheck(CUSTOM_ELEMENT_HANDLING.tagNameCheck, value);
+		if (!(ALLOWED_ATTR[lcName] || extraAttrCheck && extraAttrCheck(lcName, lcTag))) return _isBasicCustomElement(lcTag) && _matchesNameCheck(CUSTOM_ELEMENT_HANDLING.tagNameCheck, lcTag) && _matchesNameCheck(CUSTOM_ELEMENT_HANDLING.attributeNameCheck, lcName, lcTag) || lcName === "is" && CUSTOM_ELEMENT_HANDLING.allowCustomizedBuiltInElements && _matchesNameCheck(CUSTOM_ELEMENT_HANDLING.tagNameCheck, value);
 		if (URI_SAFE_ATTRIBUTES[lcName]) return true;
-		if (regExpTest(IS_ALLOWED_URI$1, stringReplace(value, ATTR_WHITESPACE$1, ""))) return true;
+		const compactValue = stringReplace(value, ATTR_WHITESPACE$1, "");
+		if (regExpTest(IS_ALLOWED_URI$1, compactValue)) return true;
 		if ((lcName === "src" || lcName === "xlink:href" || lcName === "href") && lcTag !== "script" && stringIndexOf(value, "data:") === 0 && DATA_URI_TAGS[lcTag]) return true;
-		if (ALLOW_UNKNOWN_PROTOCOLS && !regExpTest(IS_SCRIPT_OR_DATA$1, stringReplace(value, ATTR_WHITESPACE$1, ""))) return true;
+		if (ALLOW_UNKNOWN_PROTOCOLS && !regExpTest(IS_SCRIPT_OR_DATA$1, compactValue)) return true;
 		return !value;
 	};
 	const RESERVED_CUSTOM_ELEMENT_NAMES = addToSet({}, [
@@ -8110,21 +8342,8 @@ function createDOMPurify() {
 		return value;
 	};
 	/**
-	* Write a modified attribute value back onto the element. On
-	* success, re-probe for clobbering introduced by the new value and
-	* remove the element when found; otherwise, when this writeback is the
-	* recreate half of the SANITIZE_NAMED_PROPS remove-and-recreate, pop the
-	* removal entry that path recorded so it does not show as removed. On
-	* failure, remove the attribute instead.
-	*
-	* Returns true only on a clean write (the value was set and the new value
-	* introduced no clobbering). The caller uses that, together with its own
-	* knowledge of whether this attribute pushed a DOMPurify.removed record, to
-	* decide whether to pop that record. The pop must happen ONLY for the
-	* named-prop remove-and-recreate; popping on any other value change (trim,
-	* template scrubbing, Trusted Types) would consume an unrelated _forceRemove
-	* subtree-cleanup record and let that detached subtree keep a live event
-	* handler through the IN_PLACE neutralization pass (SO-001).
+	* Writes a changed attribute value back. If the new value clobbers, the
+	* element is removed; if the write fails, the attribute is.
 	*
 	* @param currentNode the element carrying the attribute
 	* @param name the attribute name as present on the element
@@ -8147,20 +8366,17 @@ function createDOMPurify() {
 		}
 	};
 	/**
-	* _isUnsafeAttributeValue
-	*
-	* Value-based attribute checks that the attribute walk applies before any
-	* hook can force-keep an attribute, shared with the public
-	* isValidAttribute() so that it never approves a value sanitize() would
-	* strip.
+	* Value checks that apply before a hook can force-keep an attribute. Also
+	* used by isValidAttribute(), so it never approves a value that sanitize()
+	* would strip.
 	*
 	* @param name the attribute name as found on the node (case preserved)
 	* @param value the attribute value
 	* @returns true if the attribute must be removed because of its value
 	*/
 	const _isUnsafeAttributeValue = function _isUnsafeAttributeValue(name, value) {
-		if (SAFE_FOR_XML && regExpTest(/((--!?|])>)|<\/(style|script|title|xmp|textarea|noscript|iframe|noembed|noframes)/i, value)) return true;
-		return stringToLowerCase(name) === "attributename" && stringMatch(value, "href") !== null;
+		if (SAFE_FOR_XML && regExpTest(ATTR_VALUE_BREAKOUT, value)) return true;
+		return stringToLowerCase(name) === "attributename" && stringIndexOf(value, "href") !== -1;
 	};
 	/**
 	* _sanitizeAttributes
@@ -8176,7 +8392,7 @@ function createDOMPurify() {
 	const _sanitizeAttributes = function _sanitizeAttributes(currentNode, root) {
 		_executeHooks(hooks.beforeSanitizeAttributes, currentNode, null);
 		if (_handleHookDetachedNode(currentNode, root)) return;
-		const attributes = currentNode.attributes;
+		const attributes = _readAttributes(currentNode);
 		if (!attributes || _isClobbered(currentNode)) return;
 		ALLOWED_ATTR = _forkSharedAllowlist(hooks.uponSanitizeAttribute, ALLOWED_ATTR, DEFAULT_ALLOWED_ATTR, SET_CONFIG_ALLOWED_ATTR);
 		const hookEvent = {
@@ -8187,9 +8403,10 @@ function createDOMPurify() {
 			forceKeepAttr: void 0
 		};
 		let l = attributes.length;
-		const lcTag = transformCaseFunc(currentNode.nodeName);
+		const lcTag = transformCaseFunc(_readNodeName(currentNode));
 		while (l--) {
 			const attr = attributes[l];
+			if (!attr) continue;
 			const name = attr.name, namespaceURI = attr.namespaceURI, attrValue = attr.value;
 			const lcName = transformCaseFunc(name);
 			const initValue = attrValue;
@@ -8233,27 +8450,64 @@ function createDOMPurify() {
 		_handleHookDetachedNode(currentNode, root);
 	};
 	/**
+	* Sanitizes one node: the node itself, its attributes and, for a
+	* template, its content.
+	*
+	* @param node the node to sanitize
+	* @param root the current walk root
+	*/
+	const _sanitizeNode = function _sanitizeNode(node, root) {
+		_sanitizeElements(node, root);
+		_sanitizeAttributes(node, root);
+		if (_isDocumentFragment(node.content)) _sanitizeShadowDOM2(node.content);
+	};
+	/**
+	* The engine copies the selected <option> into <selectedcontent>, and
+	* copies it again whenever the walk changes the selection, e.g. by removing
+	* a wrapper around the option. A copy made after the walk passed
+	* <selectedcontent> holds whatever the option held at that moment, so
+	* every surviving copy gets a pass of its own once the walk is done.
+	* Nothing to do unless a configuration allows the element; IN_PLACE has
+	* its own handling, see in-place.ts.
+	*
+	* @param root the walk root or a template's content
+	*/
+	const _sanitizeMirrorCopies = function _sanitizeMirrorCopies(root) {
+		var _root$querySelectorAl3;
+		if (!ALLOWED_TAGS.selectedcontent && !extraTagCheck) return;
+		const mirrors = (_root$querySelectorAl3 = root.querySelectorAll) === null || _root$querySelectorAl3 === void 0 ? void 0 : _root$querySelectorAl3.call(root, "selectedcontent");
+		if (!mirrors || mirrors.length === 0) return;
+		arrayForEach(arraySlice(mirrors), (mirror) => {
+			const iterator = _createNodeIterator(mirror);
+			let node = iterator.nextNode();
+			while (node = iterator.nextNode()) _sanitizeNode(node, mirror);
+		});
+	};
+	const _isSanitizedShadowRoot = function _isSanitizedShadowRoot(shadowRoot) {
+		return SANITIZED_SHADOW_ROOTS !== null && setHas(SANITIZED_SHADOW_ROOTS, shadowRoot);
+	};
+	/**
 	* _sanitizeShadowDOM
 	*
 	* @param fragment to iterate over recursively
 	*/
 	const _sanitizeShadowDOM2 = function _sanitizeShadowDOM(fragment) {
+		if (SANITIZED_SHADOW_ROOTS) setAdd(SANITIZED_SHADOW_ROOTS, fragment);
 		let shadowNode = null;
 		const shadowIterator = _createNodeIterator(fragment);
 		_executeHooks(hooks.beforeSanitizeShadowDOM, fragment, null);
 		while (shadowNode = shadowIterator.nextNode()) {
 			_executeHooks(hooks.uponSanitizeShadowNode, shadowNode, null);
-			_sanitizeElements(shadowNode, fragment);
-			_sanitizeAttributes(shadowNode, fragment);
-			if (_isDocumentFragment(shadowNode.content)) _sanitizeShadowDOM2(shadowNode.content);
+			_sanitizeNode(shadowNode, fragment);
 			if (_readNodeType(shadowNode) === NODE_TYPE.element) {
 				const innerSr = getShadowRoot(shadowNode);
-				if (_isDocumentFragment(innerSr)) {
+				if (_isDocumentFragment(innerSr) && !_isSanitizedShadowRoot(innerSr)) {
 					_sanitizeAttachedShadowRoots(innerSr);
 					_sanitizeShadowDOM2(innerSr);
 				}
 			}
 		}
+		_sanitizeMirrorCopies(fragment);
 		if (SAFE_FOR_TEMPLATES) _scrubOwnCharacterData(fragment);
 		_executeHooks(hooks.afterSanitizeShadowDOM, fragment, null);
 	};
@@ -8272,7 +8526,7 @@ function createDOMPurify() {
 		while (stack.length > 0) {
 			const item = stack.pop();
 			if (item.shadow) {
-				_sanitizeShadowDOM2(item.shadow);
+				if (!_isSanitizedShadowRoot(item.shadow)) _sanitizeShadowDOM2(item.shadow);
 				continue;
 			}
 			const node = item.node;
@@ -8304,14 +8558,13 @@ function createDOMPurify() {
 			}
 		}
 	};
-	DOMPurify.sanitize = function(dirty) {
+	const _sanitize = function _sanitize(dirty) {
 		let cfg = arguments.length > 1 && arguments[1] !== void 0 ? arguments[1] : {};
 		let body = null;
 		let importedNode = null;
 		let currentNode = null;
 		let returnNode = null;
-		IS_EMPTY_INPUT = !dirty;
-		if (IS_EMPTY_INPUT) dirty = "<!-->";
+		if (!dirty) dirty = "";
 		if (typeof dirty !== "string" && !_isNode(dirty)) {
 			dirty = stringifyValue(dirty);
 			if (typeof dirty !== "string") throw typeErrorCreate("dirty is not a string, aborting");
@@ -8321,62 +8574,66 @@ function createDOMPurify() {
 			ALLOWED_TAGS = SET_CONFIG_ALLOWED_TAGS;
 			ALLOWED_ATTR = SET_CONFIG_ALLOWED_ATTR;
 		} else _parseConfig(cfg);
-		if (hooks.uponSanitizeElement.length > 0 || hooks.uponSanitizeAttribute.length > 0) ALLOWED_TAGS = clone(ALLOWED_TAGS);
-		if (hooks.uponSanitizeAttribute.length > 0) ALLOWED_ATTR = clone(ALLOWED_ATTR);
+		ACTIVE_CONFIG = CONFIG;
 		DOMPurify.removed = [];
 		const inPlace = IN_PLACE && typeof dirty !== "string" && _isNode(dirty);
 		let inPlaceNodes = [];
-		const outerVisited = IN_PLACE_VISITED;
+		const outerTracking = inPlaceTree.saveTracking();
+		SANITIZED_SHADOW_ROOTS = _isNode(dirty) ? setCreate() : null;
 		if (inPlace) {
-			_neutralizePatchLinkage(dirty);
+			inPlaceTree.neutralizePatchLinkage(dirty);
+			inPlaceNodes = inPlaceTree.collectLiveNodes(dirty);
 			const nn = _readNodeName(dirty);
 			if (typeof nn === "string") {
 				const tagName = transformCaseFunc(nn);
 				if (!ALLOWED_TAGS[tagName] || FORBID_TAGS[tagName]) {
-					_neutralizeRoot(dirty);
+					inPlaceTree.failClosed(dirty, inPlaceNodes);
 					throw typeErrorCreate("root node is forbidden and cannot be sanitized in-place");
 				}
 			}
 			if (_isClobbered(dirty)) {
-				_neutralizeRoot(dirty);
+				inPlaceTree.failClosed(dirty, inPlaceNodes);
 				throw typeErrorCreate("root node is clobbered and cannot be sanitized in-place");
 			}
-			inPlaceNodes = _collectLiveNodes(dirty);
-			IN_PLACE_VISITED = setCreate();
+			inPlaceTree.startTracking();
 		} else if (_isNode(dirty)) {
 			body = _initDocument("<!---->");
-			importedNode = body.ownerDocument.importNode(dirty, true);
-			if (importedNode.nodeType === NODE_TYPE.element && importedNode.nodeName === "BODY") body = importedNode;
-			else if (importedNode.nodeName === "HTML") body = importedNode;
-			else body.appendChild(importedNode);
+			const scratchDocument = body.ownerDocument;
+			importedNode = scratchDocument.importNode(dirty, true);
+			const isHtmlElement = importedNode.nodeType === NODE_TYPE.element && _readNamespaceURI(importedNode) === HTML_NAMESPACE;
+			if (isHtmlElement && scratchDocument.body && importedNode.nodeName === "BODY") {
+				scratchDocument.documentElement.replaceChild(importedNode, scratchDocument.body);
+				body = importedNode;
+			} else if (isHtmlElement && importedNode.nodeName === "HTML") {
+				scratchDocument.replaceChild(importedNode, scratchDocument.documentElement);
+				body = importedNode;
+			} else body.appendChild(importedNode);
 			_sanitizeAttachedShadowRoots(body);
 		} else {
-			if (!RETURN_DOM && !SAFE_FOR_TEMPLATES && !WHOLE_DOCUMENT && dirty.indexOf("<") === -1) return trustedTypesPolicy && RETURN_TRUSTED_TYPE ? _createTrustedHTML(dirty) : dirty;
+			if (!RETURN_DOM && !SAFE_FOR_TEMPLATES && !WHOLE_DOCUMENT && dirty.indexOf("<") === -1) return _signOutput(dirty);
 			body = _initDocument(dirty);
 			if (!body) return RETURN_DOM ? null : RETURN_TRUSTED_TYPE ? emptyHTML : "";
 		}
-		if (body && FORCE_BODY) _forceRemove(body.firstChild);
 		const walkRoot = inPlace ? dirty : body;
+		let mirrorObserver = null;
 		try {
-			if (inPlace) _sanitizeAttachedShadowRoots(dirty);
-			const nodeIterator = _createNodeIterator(walkRoot);
-			while (currentNode = nodeIterator.nextNode()) {
-				_sanitizeElements(currentNode, walkRoot);
-				_sanitizeAttributes(currentNode, walkRoot);
-				if (_isDocumentFragment(currentNode.content)) _sanitizeShadowDOM2(currentNode.content);
-			}
-			if (inPlace) _sanitizeUnvisitedNodes(dirty, inPlaceNodes);
-		} catch (error) {
 			if (inPlace) {
-				_neutralizeRoot(dirty);
-				_neutralizeDiscarded(dirty, inPlaceNodes);
+				mirrorObserver = inPlaceTree.observeMirrorTargets(inPlaceNodes);
+				_sanitizeAttachedShadowRoots(dirty);
 			}
+			const nodeIterator = _createNodeIterator(walkRoot);
+			while (currentNode = nodeIterator.nextNode()) _sanitizeNode(currentNode, walkRoot);
+			if (inPlace) inPlaceTree.sanitizeUnvisitedNodes(dirty, inPlaceNodes);
+			else _sanitizeMirrorCopies(body);
+		} catch (error) {
+			if (inPlace) inPlaceTree.failClosed(dirty, inPlaceNodes);
 			throw error;
 		} finally {
-			IN_PLACE_VISITED = outerVisited;
+			if (mirrorObserver) inPlaceTree.neutralizeMirrorCopies(mirrorObserver);
+			inPlaceTree.restoreTracking(outerTracking);
 		}
 		if (inPlace) {
-			if (_neutralizeDiscarded(dirty, inPlaceNodes)) throw typeErrorCreate("a node selected for removal could not be safely returned; refusing to sanitize in place");
+			if (inPlaceTree.neutralizeDiscarded(dirty, inPlaceNodes)) throw typeErrorCreate("a node selected for removal could not be safely returned; refusing to sanitize in place");
 			if (SAFE_FOR_TEMPLATES) _scrubTemplateExpressions2(dirty);
 			return dirty;
 		}
@@ -8389,10 +8646,31 @@ function createDOMPurify() {
 			if (ALLOWED_ATTR.shadowroot || ALLOWED_ATTR.shadowrootmode) returnNode = importNode.call(originalDocument, returnNode, true);
 			return returnNode;
 		}
+		if (SAFE_FOR_TEMPLATES) _scrubOwnCharacterData(body);
 		let serializedHTML = WHOLE_DOCUMENT ? body.outerHTML : body.innerHTML;
 		if (WHOLE_DOCUMENT && ALLOWED_TAGS["!doctype"] && body.ownerDocument && body.ownerDocument.doctype && body.ownerDocument.doctype.name && regExpTest(DOCTYPE_NAME, body.ownerDocument.doctype.name)) serializedHTML = "<!DOCTYPE " + body.ownerDocument.doctype.name + ">\n" + serializedHTML;
-		if (SAFE_FOR_TEMPLATES) serializedHTML = _stripTemplateExpressions(serializedHTML);
-		return trustedTypesPolicy && RETURN_TRUSTED_TYPE ? _createTrustedHTML(serializedHTML) : serializedHTML;
+		return _signOutput(serializedHTML);
+	};
+	DOMPurify.sanitize = function(dirty) {
+		let cfg = arguments.length > 1 && arguments[1] !== void 0 ? arguments[1] : {};
+		const outerConfig = ACTIVE_CONFIG;
+		const outerTags = ALLOWED_TAGS;
+		const outerAttr = ALLOWED_ATTR;
+		const outerRemoved = DOMPurify.removed;
+		const outerShadowRoots = SANITIZED_SHADOW_ROOTS;
+		ACTIVE_CONFIG = null;
+		try {
+			return _sanitize(dirty, cfg);
+		} finally {
+			ACTIVE_CONFIG = outerConfig;
+			SANITIZED_SHADOW_ROOTS = outerShadowRoots;
+			if (outerConfig) {
+				if (!SET_CONFIG) _parseConfig(outerConfig);
+				ALLOWED_TAGS = outerTags;
+				ALLOWED_ATTR = outerAttr;
+				DOMPurify.removed = outerRemoved;
+			}
+		}
 	};
 	DOMPurify.setConfig = function() {
 		let cfg = arguments.length > 0 && arguments[0] !== void 0 ? arguments[0] : {};
@@ -8439,8 +8717,7 @@ function createDOMPurify() {
 	return DOMPurify;
 }
 var purify_default = createDOMPurify();
-//#endregion
-//#region ../../packages/react/src/components/renderedHtmlSanitizer.ts
+// ../../packages/react/src/components/renderedHtmlSanitizer.ts
 var FORBIDDEN_TAGS = [
 	"animate",
 	"animatemotion",
@@ -8481,12 +8758,21 @@ var MATHJAX_ATTRS = [
 ];
 var URL_ATTRIBUTES = /* @__PURE__ */ new Set([
 	"action",
-	"background",
 	"formaction",
 	"href",
 	"poster",
 	"src",
 	"xlink:href"
+]);
+var PAINT_ATTRIBUTES = /* @__PURE__ */ new Set([
+	"clip-path",
+	"fill",
+	"filter",
+	"marker-end",
+	"marker-mid",
+	"marker-start",
+	"mask",
+	"stroke"
 ]);
 var BOX_LONGHANDS = [
 	"overflow-x",
@@ -8552,6 +8838,7 @@ var PURIFY_CONFIG = {
 	ALLOW_DATA_ATTR: true,
 	ALLOW_UNKNOWN_PROTOCOLS: false,
 	FORBID_ATTR: [
+		"background",
 		"overflow",
 		"srcdoc",
 		"srcset"
@@ -8590,15 +8877,20 @@ var installHooks = (purify) => {
 			sanitizeStyleAttributeHook(node, hookEvent);
 			return;
 		}
-		if (hookEvent.attrName === "src" && isImgElement(node)) {
-			const canonical = safeImgSrc(hookEvent.attrValue);
+		if (hookEvent.attrName === "src") {
+			const canonical = isImgElement(node) ? safeImgSrc(hookEvent.attrValue) : void 0;
 			if (canonical === void 0) {
 				hookEvent.keepAttr = false;
 				node.removeAttribute(hookEvent.attrName);
 			} else hookEvent.attrValue = canonical;
 			return;
 		}
-		if (URL_ATTRIBUTES.has(hookEvent.attrName) && !isSafeUrlAttribute(hookEvent.attrValue)) {
+		if ((hookEvent.attrName === "href" || hookEvent.attrName === "xlink:href") && node.localName !== "a" && !hookEvent.attrValue.trim().startsWith("#")) {
+			hookEvent.keepAttr = false;
+			node.removeAttribute(hookEvent.attrName);
+			return;
+		}
+		if (URL_ATTRIBUTES.has(hookEvent.attrName) && !isSafeUrlAttribute(hookEvent.attrValue) || PAINT_ATTRIBUTES.has(hookEvent.attrName) && !isSafePaintValue(hookEvent.attrName, hookEvent.attrValue)) {
 			hookEvent.keepAttr = false;
 			node.removeAttribute(hookEvent.attrName);
 		}
@@ -8631,6 +8923,8 @@ var isImgElement = (node) => node.tagName.toLowerCase() === "img";
 	if (/[<>"'`]/.test(value.trim())) return;
 	return canonicalImageSource(value);
 };
+var LOCAL_URL_REFERENCE = /url\([ \t\n\r\f]*(['"]?)#[-\w]*\1[ \t\n\r\f]*\)/gi;
+var isSafePaintValue = (attribute, value) => isSafeStyleValue(attribute, value.replace(LOCAL_URL_REFERENCE, ""));
 var isSafeUrlAttribute = (value) => {
 	const trimmed = value.trim();
 	if (!trimmed) return true;
@@ -8648,25 +8942,29 @@ var sanitizeStyleAttribute = (style) => {
 	scratch.setAttribute("style", style);
 	return safeDeclarations(scratch.style).join(" ");
 };
+var ENUMERATED_AS_LONGHANDS = ["text-align", "vertical-align"];
+var declaredProperties = (style) => {
+	const properties = new Set(Array.from(style, (p) => p.toLowerCase()));
+	for (const shorthand of ENUMERATED_AS_LONGHANDS) if (style.getPropertyValue(shorthand)) properties.add(shorthand);
+	return properties;
+};
 var safeDeclarations = (style) => {
 	const declarations = [];
-	for (const property of Array.from(style)) {
-		const normalizedProperty = property.toLowerCase();
+	for (const property of declaredProperties(style)) {
 		const value = style.getPropertyValue(property);
-		if (!INLINE_STYLE_PROPERTIES.has(normalizedProperty) || !value || !isSafeStyleValue(normalizedProperty, value)) continue;
+		if (!INLINE_STYLE_PROPERTIES.has(property) || !value || !isSafeStyleValue(property, value)) continue;
 		const priority = style.getPropertyPriority(property);
-		declarations.push(`${normalizedProperty}: ${value}${priority ? ` !${priority}` : ""};`);
+		declarations.push(`${property}: ${value}${priority ? ` !${priority}` : ""};`);
 	}
 	return declarations;
 };
 var isSafeStyleValue = (property, value) => {
 	if (UNSAFE_CSS_PATTERN.test(value) || RAW_CSS_REJECT_PATTERN.test(value)) return false;
-	for (const call of value.matchAll(/([-\w]*)\s*\(/g)) if (!SAFE_CSS_FUNCTIONS.has((call[1] ?? "").toLowerCase())) return false;
+	for (const call of value.matchAll(/(?<![-\w])([-\w]*)\(/g)) if (!SAFE_CSS_FUNCTIONS.has((call[1] ?? "").toLowerCase())) return false;
 	if (property.startsWith("overflow") && /\bvisible\b/.test(value)) return false;
 	if (property.startsWith("margin") && /(?:^|\s)-/.test(value)) return false;
 	return true;
 };
-//#endregion
 export { renderMarkdown, sanitizeRenderedHtml, truncateMarkdown };
 
 //# sourceMappingURL=markdownPipeline.js.map

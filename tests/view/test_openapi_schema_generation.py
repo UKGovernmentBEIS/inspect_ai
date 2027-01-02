@@ -18,6 +18,7 @@ from pydantic import BaseModel, Discriminator, RootModel, Tag
 
 from inspect_ai._view._openapi import build_openapi_schema
 from inspect_ai._view.schema import _merge_same_shape_models
+from inspect_ai.scorer._metric import ScoreEdit
 
 # ---------------------------------------------------------------------------
 # Test models — each has a single `field` with a specific pattern
@@ -58,6 +59,16 @@ class DictOrNoneDefaultNone(BaseModel):
     field: dict[str, Any] | None = None
 
 
+class AnyNoDefault(BaseModel):
+    """`Any` admits None, which is omitted on write, so it is never required."""
+
+    field: Any
+
+
+class AnyDefaultNone(BaseModel):
+    field: Any = None
+
+
 ALL_MODELS = [
     StrRequired,
     StrWithDefault,
@@ -67,6 +78,8 @@ ALL_MODELS = [
     IntWithDefault,
     ListOrNoneDefaultNone,
     DictOrNoneDefaultNone,
+    AnyNoDefault,
+    AnyDefaultNone,
 ]
 
 
@@ -147,6 +160,9 @@ EXPECTATIONS: dict[type[BaseModel], Expect] = {
     StrOrNoneDefaultFoo: Expect(required=False, has_default=True, nullable=True),
     ListOrNoneDefaultNone: Expect(required=False, has_default=False, nullable=True),
     DictOrNoneDefaultNone: Expect(required=False, has_default=False, nullable=True),
+    # `Any` admits None but its schema is `{}`, so it has no `anyOf` with null.
+    AnyNoDefault: Expect(required=False, has_default=False, nullable=False),
+    AnyDefaultNone: Expect(required=False, has_default=False, nullable=False),
 }
 
 
@@ -428,6 +444,27 @@ def test_json_value_is_empty_schema() -> None:
 
     assert "JsonValue" in schemas
     assert schemas["JsonValue"] == {}
+
+
+def test_score_edit_openapi_schema_keeps_typed_fields() -> None:
+    app = FastAPI(title="test", version="0.1.0")
+
+    @app.post("/score-edit")
+    def _endpoint(edit: ScoreEdit) -> ScoreEdit:
+        return edit
+
+    schemas = build_openapi_schema(app)["components"]["schemas"]
+    schema = schemas["ScoreEdit"]
+
+    assert set(schema["properties"]) == {
+        "value",
+        "answer",
+        "explanation",
+        "reason",
+        "metadata",
+        "provenance",
+    }
+    assert not any(name.startswith("ScoreEdit-") for name in schemas)
 
 
 def _reference(description: str, extra: dict[str, Any] | None = None) -> Any:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import abc
 import ast
+import itertools
 import logging
 import math
 import operator
@@ -14,10 +15,13 @@ from typing import (
     TYPE_CHECKING,
     Callable,
     Generic,
+    Iterable,
     Iterator,
     Literal,
     Mapping,
     NamedTuple,
+    Sequence,
+    TypeAlias,
     TypeVar,
 )
 
@@ -25,11 +29,14 @@ import anyio
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing_extensions import Self, override
 
+from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.logger import warn_once
 from inspect_ai._util.working import SampleTiming, sample_timing, sample_wait
 
 if TYPE_CHECKING:
     # These imports are used as type hints only - prevent circular imports.
+    from inspect_ai.log._samples import ActiveSample
+    from inspect_ai.model._model import Model
     from inspect_ai.model._model_output import ModelUsage
     from inspect_ai.solver._task_state import TaskState
 
@@ -51,6 +58,11 @@ class LimitExceededError(Exception):
        limit: Limit applied.
        message (str | None): Optional. Human readable message.
        source (Limit | None): Optional. The `Limit` instance which was responsible for raising this error.
+       limits (Sequence[LimitExceededError] | None): Optional. The limit errors
+         this error combines, when several limits were reached together. Its other
+         fields should be those of the first of them in `limits` order. The
+         errors as given become this error's `__cause__`, an exception group,
+         so that their histories stay reachable from it.
     """
 
     def __init__(
@@ -63,6 +75,7 @@ class LimitExceededError(Exception):
         limit: float,
         message: str | None = None,
         source: Limit | None = None,
+        limits: Sequence[LimitExceededError] | None = None,
     ) -> None:
         self.type = type
         self.value = value
@@ -71,7 +84,20 @@ class LimitExceededError(Exception):
         self.limit_str = self._format_float_or_int(limit)
         self.message = message or f"Exceeded {type} limit: {limit:,}"
         self.source = source
+        self._limits = _ordered_limit_errors(limits) if limits else None
         super().__init__(self.message)
+        if limits:
+            self.__cause__ = ExceptionGroup("limits", list(limits))
+
+    @property
+    def limits(self) -> list[LimitExceededError]:
+        """Every limit this error stands for; `[self]` for one limit.
+
+        Ordered by when each limit was entered, the earliest first, then the
+        limits with no entry order (a time or working limit, or an error with
+        no `source`) in the order they arrived. Each limit appears once.
+        """
+        return list(self._limits) if self._limits is not None else [self]
 
     def with_state(self, state: TaskState) -> LimitExceededError:
         warn_once(
@@ -85,6 +111,102 @@ class LimitExceededError(Exception):
             return f"{value:,}"
         else:
             return f"{value:,.2f}"
+
+
+def _ordered_limit_errors(
+    errors: Iterable[LimitExceededError],
+) -> list[LimitExceededError]:
+    """Flatten combined errors, keep one error per limit, and order them.
+
+    Errors with a source are one per source node (the first to arrive); the
+    order is by entry number, then the errors with none in arrival order.
+    """
+    unique: list[LimitExceededError] = []
+    seen: set[int] = set()
+    for error in errors:
+        for member in error.limits:
+            key = id(member.source) if member.source is not None else id(member)
+            if key not in seen:
+                seen.add(key)
+                unique.append(member)
+    return sorted(unique, key=_entry_order)
+
+
+def _entry_order(error: LimitExceededError) -> tuple[bool, int]:
+    entry = error.source._entry_number if isinstance(error.source, _Node) else None
+    return (entry is None, entry or 0)
+
+
+def _combine_limit_errors(
+    errors: Sequence[LimitExceededError],
+) -> LimitExceededError | None:
+    """One error for `errors`: the only error itself, or a new error for their limits."""
+    if not errors:
+        return None
+    if len(errors) == 1:
+        return errors[0]
+    return _error_for_limits(errors)
+
+
+def _error_for_limits(errors: Sequence[LimitExceededError]) -> LimitExceededError:
+    """A new error for the limits in `errors`, with the first limit's fields."""
+    primary = _ordered_limit_errors(errors)[0]
+    return LimitExceededError(
+        primary.type,
+        value=primary.value,
+        limit=primary.limit,
+        message=primary.message,
+        source=primary.source,
+        limits=errors,
+    )
+
+
+def _limit_error_leaves(error: BaseException) -> list[LimitExceededError]:
+    if isinstance(error, BaseExceptionGroup):
+        return [leaf for e in error.exceptions for leaf in _limit_error_leaves(e)]
+    return [error] if isinstance(error, LimitExceededError) else []
+
+
+def combined_limit_error(error: BaseException) -> LimitExceededError | None:
+    """The limit errors in an error, as one error.
+
+    Returns a limit error (bare or combined) unchanged. For an exception
+    group, returns `None` when it holds no limit error, and otherwise a new
+    error for its limits (one or several), whose `__cause__` is the group so
+    that the group's history, and each member's, stays reachable from it.
+    Combined members are flattened.
+
+    Args:
+      error: A limit error, a combined error, or an exception group.
+    """
+    if isinstance(error, LimitExceededError):
+        return error
+    leaves = _limit_error_leaves(error)
+    if not leaves:
+        return None
+    combined = _error_for_limits(leaves)
+    combined.__cause__ = error
+    return combined
+
+
+def first_or_combined_limit(error: BaseException) -> BaseException:
+    """Reduce an error to its first leaf, or to its limits when that leaf is a limit.
+
+    A group whose first leaf is not a limit error reduces to that leaf; one
+    whose first leaf is a limit error reduces to the combined error of every
+    limit in the group. An error that is not a group is returned unchanged.
+
+    Args:
+      error: The error to reduce.
+    """
+    first = error
+    while isinstance(first, BaseExceptionGroup):
+        first = first.exceptions[0]
+    if first is error or not isinstance(first, LimitExceededError):
+        return first
+    combined = combined_limit_error(error)
+    assert combined is not None
+    return combined
 
 
 class Limit(abc.ABC):
@@ -155,9 +277,12 @@ def apply_limits(
     """
     Apply a list of limits within a context manager.
 
-    Optionally catches any `LimitExceededError` raised by the applied limits, while
-    allowing other limit errors from any other scope (e.g. the Sample level) to
-    propagate.
+    Optionally catches a `LimitExceededError` raised by the applied limits or by
+    limits entered inside the scope, while allowing other limit errors (e.g. the
+    Sample's) to propagate.
+
+    When the block ends normally, the token, cost and turn limits in `limits`
+    are checked, and those that are exceeded raise as if raised in the block.
 
     Yields a `LimitScope` object which can be used once the context manager is closed
     to determine which, if any, limits were exceeded.
@@ -165,26 +290,64 @@ def apply_limits(
     Args:
       limits: List of limits to apply while the context manager is open. Should a
         limit be exceeded, a `LimitExceededError` is raised.
-      catch_errors: If True, catch any `LimitExceededError` raised by the applied
-        limits. Callers can determine whether any limits were exceeded by checking the
-        limit_error property of the `LimitScope` object yielded by this function. If
-        False, all `LimitExceededError` exceptions will be allowed to propagate.
+      catch_errors: If True, catch a limit error (or an exception group of limit
+        errors) whose limits were all applied here or entered inside the scope.
+        An error that holds any other limit propagates unchanged. Callers can
+        determine whether any limits were exceeded by checking the limit_error
+        property of the `LimitScope` object yielded by this function, which holds
+        the combined error when several limits raised together (see
+        `LimitExceededError.limits`). If False, all `LimitExceededError`
+        exceptions will be allowed to propagate.
     """
     limit_scope = LimitScope()
     # Try scope is outside the `with ExitStack()` so that we can catch any errors raised
     # when exiting it (which will be where time_limit() would raise LimitExceededError).
     try:
-        with ExitStack() as stack:
+        with limit_scope_marker() as marker, ExitStack() as stack:
+            limit_scope._marker = marker
             for limit in limits:
                 stack.enter_context(limit)
             yield limit_scope
-    except LimitExceededError as e:
-        # If it was not one of the limits we applied.
-        if e.source is None or e.source not in limits:
+            check_limits_at_exit(limits)
+    except Exception as e:
+        error = _covered_limit_error(e, limits, limit_scope._marker)
+        if error is None:
             raise
-        limit_scope.limit_error = e
+        limit_scope.limit_error = error
         if not catch_errors:
             raise
+
+
+def _covered_limit_error(
+    error: BaseException, limits: Sequence[Limit], marker: object | None
+) -> LimitExceededError | None:
+    """The combined error of `error`'s limits when the scope covers all of them.
+
+    `error` is covered when every leaf of it is a `LimitExceededError` and
+    every limit in it is one of `limits` or was entered inside the scope with
+    `marker`. A limit with no source is never covered.
+    """
+    if not isinstance(error, (LimitExceededError, BaseExceptionGroup)):
+        return None
+    leaves = _limit_error_leaves(error)
+    if not leaves or len(leaves) != _leaf_count(error):
+        return None
+    for leaf in leaves:
+        for member in leaf.limits:
+            source = member.source
+            if source is None:
+                return None
+            if not any(source is limit for limit in limits) and (
+                marker is None or not entered_inside(source, marker)
+            ):
+                return None
+    return combined_limit_error(error)
+
+
+def _leaf_count(error: BaseException) -> int:
+    if isinstance(error, BaseExceptionGroup):
+        return sum(_leaf_count(e) for e in error.exceptions)
+    return 1
 
 
 class LimitScope:
@@ -195,6 +358,38 @@ class LimitScope:
 
     def __init__(self) -> None:
         self.limit_error: LimitExceededError | None = None
+        # the scope marker the limits entered inside the scope record
+        self._marker: object | None = None
+
+
+_scope_markers: ContextVar[tuple[object, ...]] = ContextVar(
+    "limit_scope_markers", default=()
+)
+"""Markers of the scopes enclosing the current context, outermost first."""
+
+_entry_numbers = itertools.count(1)
+"""Entry numbers of token, cost, turn and message limits, across kinds and tasks."""
+
+
+@contextmanager
+def limit_scope_marker() -> Iterator[object]:
+    """Open a scope that the limits entered inside it record.
+
+    Every limit entered while the scope is open, in this context or in a task
+    started inside it, records the scope's marker (and those of the scopes
+    around it). A sibling task's limits do not. See `entered_inside()`.
+    """
+    marker = object()
+    token = _scope_markers.set(_scope_markers.get() + (marker,))
+    try:
+        yield marker
+    finally:
+        _scope_markers.reset(token)
+
+
+def entered_inside(limit: Limit, marker: object) -> bool:
+    """Whether a limit was entered inside the scope with this marker."""
+    return isinstance(limit, _Node) and marker in limit._scope_markers
 
 
 @dataclass
@@ -584,10 +779,12 @@ def token_limit(
 
     These limits can be stacked.
 
-    This relies on "cooperative" checking - consumers must call `check_token_limit()`
-    themselves whenever tokens are consumed.
-
-    When a limit is exceeded, a `LimitExceededError` is raised.
+    Each model call records its tokens against every active token limit, then
+    the token, cost and turn limits are checked together. When a limit is
+    exceeded, a `LimitExceededError` is raised; several limits can raise as one
+    error (see `LimitExceededError.limits`). Once the limit is reached, later
+    requests to the provider in its scope are refused. Calls already in flight
+    can take token usage past the limit.
 
     Args:
       limit: The maximum number of tokens that can be used while the context manager is
@@ -599,7 +796,8 @@ def token_limit(
         arithmetic formula over the variables `input` and `output`, e.g.
         "(input * 0.1) + output". In a formula, `input` is the true prompt size
         (including cached tokens) and `output` includes reasoning tokens; the result is
-        floored to an integer.
+        floored to an integer. Use a formula whose value does not fall as tokens are
+        used, such as a sum of `input` and `output` with non-negative weights.
     """
     if isinstance(limit, TokenLimit):
         if type != "all":
@@ -653,7 +851,9 @@ def suspend_token_limit() -> AbstractContextManager[None]:
 
     - Token usage is not recorded against any active `token_limit()` scope
       (including sample-level, agent-scoped, and arbitrary block limits).
-    - Calls to `check_token_limit()` are no-ops.
+    - Token limits do not check or refuse the model calls made in the block,
+      and calls to `check_token_limit()` are no-ops. Other kinds of limits
+      still apply.
     - This applies to any `token_limit()` contexts opened inside the block
       as well — suspension wins over nested limits.
 
@@ -681,10 +881,18 @@ def cost_limit(limit: float | None) -> _CostLimit:
 
     These limits can be stacked.
 
-    This relies on "cooperative" checking - consumers must call `check_cost_limit()`
-    themselves whenever cost is recorded.
+    Each model call records its cost against every active cost limit, then the
+    token, cost and turn limits are checked together. When a limit is exceeded,
+    a `LimitExceededError` is raised; several limits can raise as one error
+    (see `LimitExceededError.limits`). Once the limit is reached, later
+    requests to the provider in its scope are refused. Calls already in flight
+    can take spend past the limit.
 
-    When a limit is exceeded, a `LimitExceededError` is raised.
+    A cost limit requires cost data for each model a request is sent to (see
+    `set_model_cost()` and `set_model_info()`), and reported usage in each
+    successful provider response. Missing required cost data or usage fails
+    the sample. Calls made while cost is suspended (see `suspend_cost_limit()`)
+    are not metered.
 
     Args:
       limit: The maximum cost (in dollars) that can be used while the context manager is
@@ -697,7 +905,11 @@ def record_model_cost(cost: float) -> None:
     """Record model cost against any active cost limits.
 
     Does not check if the limit has been exceeded.
+
+    No-op when cost limits are suspended (see `suspend_cost_limit()`).
     """
+    if cost_limit_tree.is_suspended():
+        return
     node = cost_limit_tree.get()
     if node is None:
         return
@@ -711,14 +923,124 @@ def check_cost_limit(raise_for_equal: bool = False) -> None:
 
     Note that all active cost limits are checked, not just the most recent one.
 
+    No-op when cost limits are suspended (see `suspend_cost_limit()`).
+
     Args:
       raise_for_equal: If True, also raise when cost equals a limit (used before a
         model call, which is guaranteed to exceed a limit that has been reached).
     """
+    if cost_limit_tree.is_suspended():
+        return
     node = cost_limit_tree.get()
     if node is None:
         return
     node.check(raise_for_equal)
+
+
+def suspend_cost_limit() -> AbstractContextManager[None]:
+    """Suspend cost limit metering within a block of code.
+
+    While this context manager is open:
+
+    - Model cost is not recorded against any active `cost_limit()` scope
+      (including sample-level, agent-scoped, and arbitrary block limits).
+    - Calls to `check_cost_limit()` are no-ops.
+    - This applies to any `cost_limit()` contexts opened inside the block
+      as well — suspension wins over nested limits.
+
+    Cost is still recorded in model and role usage. Useful for running
+    code whose spend should not count against an agent's budget, e.g.
+    monitoring or auxiliary judge calls.
+
+    Example:
+        with cost_limit(5.0):
+            # cost counts against the $5 budget
+            await generate()
+            with suspend_cost_limit():
+                # cost here does not count
+                await judge()
+            # cost counts again
+            await generate()
+    """
+    return cost_limit_tree.suspended()
+
+
+class UnmeteredCallError(PrerequisiteError):
+    """A model call under a cost limit that the limit cannot meter.
+
+    Raised before dispatch for a call to a model with no cost data of its
+    own, so nothing is spent, and for a provider reply without reported
+    usage (see `check_usage_reported()`). It is not a `LimitExceededError`:
+    no limit owner catches it, nothing is marked, and it is never retried as
+    a model attempt. When it reaches the sample runner the sample fails with
+    it.
+    """
+
+
+def under_cost_limit() -> bool:
+    """Whether a model call made here is under a cost limit.
+
+    True when cost is not suspended (see `suspend_cost_limit()`) and an
+    active cost limit has a budget (a limit that is not `None`).
+    """
+    if cost_limit_tree.is_suspended():
+        return False
+    node = cost_limit_tree.get()
+    while node is not None:
+        if node.limit is not None:
+            return True
+        node = node.parent
+    return False
+
+
+def usage_reported(usage: ModelUsage | None) -> bool:
+    """Whether `usage` is reported, so that a cost limit can meter it.
+
+    Usage is reported when it is present and at least one of its input,
+    output, total, cache-read or cache-write counts is above zero.
+    `reasoning_tokens` is part of output and `total_cost` is computed by
+    Inspect, so neither is read.
+    """
+    if usage is None:
+        return False
+    counts = (
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.total_tokens,
+        usage.input_tokens_cache_read,
+        usage.input_tokens_cache_write,
+    )
+    return any(count is not None and count > 0 for count in counts)
+
+
+def check_usage_reported(
+    model: Model, usage: ModelUsage | None, rejection: bool = False
+) -> None:
+    """Refuse a provider reply without reported usage under a cost limit.
+
+    Args:
+        model: The model that was called.
+        usage: The usage the provider returned for the whole call.
+        rejection: Whether the reply is a rejection: an output the provider
+            converted from an error it received before any output or usage.
+            A rejection is exempt.
+
+    Raises:
+        UnmeteredCallError: If the call is under a cost limit (see
+            `under_cost_limit()`), is not a rejection, and `usage` is not
+            reported (see `usage_reported()`).
+    """
+    if rejection or usage_reported(usage) or not under_cost_limit():
+        return
+    raise UnmeteredCallError(
+        "cost_limit requires usage for every model call made under it. "
+        f"The provider returned a response from '{model}' without usage, so "
+        "its cost is unknown. If the model streams its responses, its provider "
+        "may not report usage for streams; turn streaming off with "
+        "-M streaming=false (-M stream=false for OpenAI-compatible providers "
+        "and SageMaker) where the provider accepts it, or see the cost limit "
+        "documentation for providers that do not."
+    )
 
 
 def message_limit(limit: int | None) -> _MessageLimit:
@@ -771,10 +1093,13 @@ def turn_limit(limit: int | None) -> _TurnLimit:
 
     These limits can be stacked.
 
-    This relies on "cooperative" checking - the model generation path calls
-    `record_turn()` once per completed generation, which also checks the limit.
-
-    When a limit is exceeded, a `LimitExceededError` is raised.
+    Each generation records one turn against every active turn limit, then
+    the token, cost and turn limits are checked together. A generation that
+    exceeds a token or cost limit still counts as a turn. A limit of N allows N
+    generations: once it is reached, later model calls in its scope, including
+    `Model.compact()`, are refused with a `LimitExceededError`. Calls already in
+    flight, or served from the cache, can take the count past N. Several limits
+    can raise as one error (see `LimitExceededError.limits`).
 
     Args:
       limit: The maximum number of turns that can be used while the context
@@ -787,9 +1112,8 @@ def turn_limit(limit: int | None) -> _TurnLimit:
 def record_turn() -> None:
     """Record a turn (model generation) against any active turn limits.
 
-    Records the turn for the most recent turn limit and its ancestors, then
-    checks whether any of them have been exceeded (raising
-    `LimitExceededError` if so).
+    Records the turn for the most recent turn limit and its ancestors. Does
+    not check if a limit has been exceeded.
 
     No-op when turn limits are suspended (see `suspend_turn_limit()`).
     """
@@ -799,7 +1123,6 @@ def record_turn() -> None:
     if node is None:
         return
     node.record()
-    node.check()
 
 
 def check_turn_limit() -> None:
@@ -818,6 +1141,84 @@ def check_turn_limit() -> None:
     if node is None:
         return
     node.check()
+
+
+def check_limits(raise_for_equal: bool = False) -> None:
+    """Check the token, cost and turn limits active in this context.
+
+    Walks each tree from root to leaf, skipping the kinds that are suspended,
+    and raises every limit that has been exceeded: its own error for one
+    limit, their combined error (see `LimitExceededError.limits`) for several.
+    Each limit that raises records its `SampleLimitEvent`.
+
+    Args:
+      raise_for_equal: If True, also raise a limit whose usage equals its value
+        (used before a model call, which could only exceed a reached limit).
+    """
+    nodes: list[_CheckedNode] = []
+    for tree in _CHECKED_TREES:
+        if not tree.is_suspended():
+            nodes.extend(_root_to_leaf(tree.get()))
+    _raise_reached(nodes, raise_for_equal)
+
+
+def check_limits_at_exit(limits: Sequence[Limit]) -> None:
+    """Check an owner's own token, cost and turn limits as it ends.
+
+    Raises every one of `limits` that is exceeded (`>`), as `check_limits()`
+    raises, without checking their ancestors. Skips other kinds of limits and
+    the kinds that are suspended.
+
+    Args:
+      limits: The limits the owner entered.
+    """
+    nodes: list[_CheckedNode] = [
+        limit
+        for limit in limits
+        if isinstance(limit, (_TokenLimit, _CostLimit, _TurnLimit))
+        and not _tree_of(limit).is_suspended()
+    ]
+    _raise_reached(nodes, raise_for_equal=False)
+
+
+def check_sample_limits_at_exit() -> None:
+    """Check the sample's token, cost and turn limits as its solvers end.
+
+    Reads each limit from the root of its tree, as `sample_limits()` does,
+    and raises those that are exceeded (see `check_limits_at_exit()`).
+    """
+    check_limits_at_exit(
+        [
+            root
+            for root in (
+                _tree_root(token_limit_tree),
+                _tree_root(cost_limit_tree),
+                _tree_root(turn_limit_tree),
+            )
+            if root is not None
+        ]
+    )
+
+
+def _root_to_leaf(node: TNode | None) -> list[TNode]:
+    nodes: list[TNode] = []
+    while node is not None:
+        nodes.append(node)
+        node = node.parent
+    nodes.reverse()
+    return nodes
+
+
+def _raise_reached(nodes: Iterable[_CheckedNode], raise_for_equal: bool) -> None:
+    errors: list[LimitExceededError] = []
+    for node in nodes:
+        try:
+            node._check_self(raise_for_equal)
+        except LimitExceededError as ex:
+            errors.append(ex)
+    error = _combine_limit_errors(errors)
+    if error is not None:
+        raise error
 
 
 def suspend_turn_limit() -> AbstractContextManager[None]:
@@ -887,13 +1288,33 @@ def working_limit(limit: float | None) -> _WorkingLimit:
 
     These limits can be stacked.
 
-    When a limit is exceeded, a `LimitExceededError` is raised.
+    When a limit is exceeded, the code block is cancelled using anyio's cancellation
+    scopes and a `LimitExceededError` is raised at the level that the `working_limit()`
+    context manager was opened (mirroring `time_limit()`).
+
+    Enforcement depends on execution context:
+    - Inside a sample's solvers: checked against sample working time on the
+      working-limit monitor's 1 second tick.
+    - Inside a sample before solvers start or after solvers end (e.g. hooks or
+      scorers): entering `working_limit()` with a non-`None` limit raises
+      `RuntimeError` (use `time_limit()` there instead); `working_limit(None)`
+      remains allowed.
+    - During solver cleanup after the working-limit monitor exits (e.g. shielded
+      cleanup in a `finally` block): not enforced (no clock-time deadline and no
+      error).
+    - Outside any sample (e.g. standalone `run()`, scripts, or tests): enforces
+      wall-clock time directly.
 
     Args:
       limit: The maximum number of seconds of working that can pass while the context
         manager is open. A value of None means unlimited time.
     """
     return _WorkingLimit(limit)
+
+
+def sample_working_limit(limit: float | None) -> _WorkingLimit:
+    """Create the sample-root working limit enforced by `monitor_working_limit()`."""
+    return _WorkingLimit(limit, _is_sample_root=True)
 
 
 def suspend_working_limit() -> AbstractContextManager[None]:
@@ -924,6 +1345,29 @@ def suspend_working_limit() -> AbstractContextManager[None]:
     return sample_wait()
 
 
+@contextmanager
+def suspend_limits() -> Iterator[None]:
+    """Suspend cost, token, turn and working limits within a block of code.
+
+    Combines `suspend_cost_limit()`, `suspend_token_limit()`,
+    `suspend_turn_limit()` and `suspend_working_limit()`. Useful for work
+    that should not be charged to the agent's budget, such as a monitor or
+    judge that makes its own model calls.
+
+    Example:
+        with suspend_limits():
+            # cost, tokens, turns and working time here are not charged
+            await run_monitor()
+    """
+    with (
+        suspend_cost_limit(),
+        suspend_token_limit(),
+        suspend_turn_limit(),
+        suspend_working_limit(),
+    ):
+        yield
+
+
 def check_working_limit() -> None:
     from inspect_ai.event._sample_limit import SampleLimitEvent
     from inspect_ai.log._transcript import transcript
@@ -951,22 +1395,71 @@ def monitor_working_limit(interval: float = 1) -> None:
             "monitor_working_limit() must be called after sample has been started."
         )
 
+    root = working_limit_tree.get()
+    timing = root._timing if root is not None else sample_timing()
+    registry: dict[_WorkingLimit, None] | None = {} if timing is not None else None
+    if timing is not None:
+        timing._scoped_limits = registry
+
     # check every second
     async def run() -> None:
-        while True:
-            await anyio.sleep(interval)
+        try:
+            while True:
+                await anyio.sleep(interval)
 
-            # don't continue after the sample is completed
-            if sample.completed:
-                return
+                # don't continue after the sample is completed or cancelled
+                if sample.completed or (
+                    sample.tg is not None and sample.tg.cancel_scope.cancel_called
+                ):
+                    return
 
-            error = working_limit_exceeded()
-            if error is not None:
-                sample.limit_exceeded(error)
-                return
+                if _check_working_limits(sample, root, registry):
+                    return
+        finally:
+            if timing is not None and timing._scoped_limits is registry:
+                timing._scoped_limits = None
 
     # kick it off
-    sample.tg.start_soon(run)
+    try:
+        sample.tg.start_soon(run)
+    except BaseException:
+        if timing is not None and timing._scoped_limits is registry:
+            timing._scoped_limits = None
+        raise
+
+
+def _check_working_limits(
+    sample: ActiveSample,
+    root: _WorkingLimit | None,
+    scoped_limits: dict[_WorkingLimit, None] | None,
+) -> bool:
+    """Check the sample root and all active scoped working limits.
+
+    Checks the sample root first so a sample-level limit always takes precedence
+    over any inner scoped limit, then checks each active scoped limit in entry
+    order and cancels its cancel scope when exceeded. When an outer and inner
+    unshielded scope are both cancelled, anyio delivers only the outermost
+    cancel scope; shielded cleanup scopes and detached background tasks still
+    enforce their own limits independently.
+
+    Returns `True` if the sample root limit was exceeded and
+    `sample.limit_exceeded()` was called.
+    """
+    if root is not None:
+        root_error = root._check_self()
+        if root_error is not None:
+            sample.limit_exceeded(root_error)
+            return True
+
+    if scoped_limits is not None:
+        for node in list(scoped_limits):
+            cancel_scope = node._cancel_scope
+            if cancel_scope is None or cancel_scope.cancel_called:
+                continue
+            if node._check_self() is not None:
+                cancel_scope.cancel()
+
+    return False
 
 
 def working_limit_exceeded() -> LimitExceededError | None:
@@ -986,9 +1479,11 @@ class _Tree(Generic[TNode]):
     a stack and why a context variable is used to store the leaf node.
     """
 
-    def __init__(self, id: str) -> None:
+    def __init__(self, id: str, *, numbered: bool) -> None:
         self._leaf_node: ContextVar[TNode | None] = ContextVar(id, default=None)
         self._suspended: ContextVar[int] = ContextVar(f"{id}_suspended", default=0)
+        # whether this kind's nodes get an entry number
+        self._numbered = numbered
 
     def get(self) -> TNode | None:
         return self._leaf_node.get()
@@ -996,6 +1491,9 @@ class _Tree(Generic[TNode]):
     def push(self, new_node: TNode) -> None:
         current_leaf = self._leaf_node.get()
         new_node.parent = current_leaf
+        new_node._scope_markers = _scope_markers.get()
+        if self._numbered:
+            new_node._entry_number = next(_entry_numbers)
         self._leaf_node.set(new_node)
 
     def pop(self) -> TNode:
@@ -1017,12 +1515,32 @@ class _Tree(Generic[TNode]):
             self._suspended.reset(token)
 
 
-token_limit_tree: _Tree[_TokenLimit] = _Tree("token_limit_tree")
-cost_limit_tree: _Tree[_CostLimit] = _Tree("cost_limit_tree")
-message_limit_tree: _Tree[_MessageLimit] = _Tree("message_limit_tree")
-turn_limit_tree: _Tree[_TurnLimit] = _Tree("turn_limit_tree")
-working_limit_tree: _Tree[_WorkingLimit] = _Tree("working_limit_tree")
-time_limit_tree: _Tree[_TimeLimit] = _Tree("time_limit_tree")
+token_limit_tree: _Tree[_TokenLimit] = _Tree("token_limit_tree", numbered=True)
+cost_limit_tree: _Tree[_CostLimit] = _Tree("cost_limit_tree", numbered=True)
+message_limit_tree: _Tree[_MessageLimit] = _Tree("message_limit_tree", numbered=True)
+turn_limit_tree: _Tree[_TurnLimit] = _Tree("turn_limit_tree", numbered=True)
+working_limit_tree: _Tree[_WorkingLimit] = _Tree("working_limit_tree", numbered=False)
+time_limit_tree: _Tree[_TimeLimit] = _Tree("time_limit_tree", numbered=False)
+
+_CheckedNode: TypeAlias = "_TokenLimit | _CostLimit | _TurnLimit"
+_CHECKED_TREES: tuple[
+    _Tree[_TokenLimit] | _Tree[_CostLimit] | _Tree[_TurnLimit], ...
+] = (
+    token_limit_tree,
+    cost_limit_tree,
+    turn_limit_tree,
+)
+"""The trees `check_limits()` checks, in this order."""
+
+
+def _tree_of(
+    node: _TokenLimit | _CostLimit | _TurnLimit,
+) -> _Tree[_TokenLimit] | _Tree[_CostLimit] | _Tree[_TurnLimit]:
+    if isinstance(node, _TokenLimit):
+        return token_limit_tree
+    if isinstance(node, _CostLimit):
+        return cost_limit_tree
+    return turn_limit_tree
 
 
 class _Node:
@@ -1034,6 +1552,12 @@ class _Node:
 
     parent: Self | None
 
+    # set when the node is pushed on its tree: its order of entry (token, cost,
+    # turn and message limits only) and the markers of the scopes it was
+    # entered inside (see `limit_scope_marker()`)
+    _entry_number: int | None = None
+    _scope_markers: tuple[object, ...] = ()
+
     def _pop_and_check_identity(self, tree: _Tree[TNode]) -> None:
         popped = tree.pop()
         if popped is not self:
@@ -1042,6 +1566,24 @@ class _Node:
                 "tree. Make sure to open and close the context managers in a "
                 "stack-like manner using a `with` statement."
             )
+
+
+def _after_event(
+    error: LimitExceededError, value: float, limit: float
+) -> LimitExceededError:
+    """`error` with the usage and budget read after its `SampleLimitEvent`.
+
+    A synchronous transcript subscriber can change a node's budget or usage
+    while the event is delivered; the raised error reports the values read
+    afterwards, with the message built before.
+    """
+    return LimitExceededError(
+        error.type,
+        value=value,
+        limit=limit,
+        message=error.message,
+        source=error.source,
+    )
 
 
 class _TokenLimit(Limit, _Node):
@@ -1124,6 +1666,23 @@ class _TokenLimit(Limit, _Node):
 
         if self.limit is None:
             return
+        error = self._reached(raise_for_equal)
+        if error is not None:
+            transcript()._event(
+                SampleLimitEvent(type="token", limit=self.limit, message=error.message)
+            )
+            raise _after_event(error, value=error.value, limit=self.limit)
+
+    def _reached(self, raise_for_equal: bool = False) -> LimitExceededError | None:
+        """The error `_check_self()` would raise now, or `None`.
+
+        Logs no event and returns a reached limit rather than raising it. A
+        metering failure of a formula type propagates here, as it does from
+        `_check_self()`: for example, the `ValueError` of a division by zero
+        or a non-finite result.
+        """
+        if self.limit is None:
+            return None
         total = self._metering.value(self._usage)
         if total > self.limit or (raise_for_equal and total == self.limit):
             status = "reached" if total == self.limit else "exceeded"
@@ -1135,12 +1694,10 @@ class _TokenLimit(Limit, _Node):
                 message = f"Output token limit {status}. value: {total:,}; limit: {self.limit:,}"
             else:
                 message = f"Token limit {status} ({self._type}). value: {total:,}; limit: {self.limit:,}"
-            transcript()._event(
-                SampleLimitEvent(type="token", limit=self.limit, message=message)
-            )
-            raise LimitExceededError(
+            return LimitExceededError(
                 "token", value=total, limit=self.limit, message=message, source=self
             )
+        return None
 
 
 class _TurnLimit(Limit, _Node):
@@ -1205,26 +1762,39 @@ class _TurnLimit(Limit, _Node):
                 f"Turn limit value must be a non-negative integer or None: {value}"
             )
 
-    def _check_self(self) -> None:
+    def _check_self(self, raise_for_equal: bool = False) -> None:
         from inspect_ai.event._sample_limit import SampleLimitEvent
         from inspect_ai.log._transcript import transcript
 
         if self.limit is None:
             return
-        if self._turns > self.limit:
-            message = (
-                f"Turn limit exceeded. value: {self._turns:,}; limit: {self.limit:,}"
-            )
+        error = self._reached(raise_for_equal)
+        if error is not None:
             transcript()._event(
-                SampleLimitEvent(type="turn", limit=self.limit, message=message)
+                SampleLimitEvent(type="turn", limit=self.limit, message=error.message)
             )
-            raise LimitExceededError(
+            raise _after_event(error, value=self._turns, limit=self.limit)
+
+    def _reached(self, raise_for_equal: bool = False) -> LimitExceededError | None:
+        """The error `_check_self()` would raise now, or `None`.
+
+        Logs no event and raises nothing.
+        """
+        if self.limit is None:
+            return None
+        if self._turns > self.limit or (raise_for_equal and self._turns == self.limit):
+            status = "reached" if self._turns == self.limit else "exceeded"
+            message = (
+                f"Turn limit {status}. value: {self._turns:,}; limit: {self.limit:,}"
+            )
+            return LimitExceededError(
                 "turn",
                 value=self._turns,
                 limit=self.limit,
                 message=message,
                 source=self,
             )
+        return None
 
 
 class _CostLimit(Limit, _Node):
@@ -1295,19 +1865,31 @@ class _CostLimit(Limit, _Node):
 
         if self.limit is None:
             return
+        error = self._reached(raise_for_equal)
+        if error is not None:
+            transcript()._event(
+                SampleLimitEvent(type="cost", limit=self.limit, message=error.message)
+            )
+            raise _after_event(error, value=self._cost, limit=self.limit)
+
+    def _reached(self, raise_for_equal: bool = False) -> LimitExceededError | None:
+        """The error `_check_self()` would raise now, or `None`.
+
+        Logs no event and raises nothing.
+        """
+        if self.limit is None:
+            return None
         if self._cost > self.limit or (raise_for_equal and self._cost == self.limit):
             status = "reached" if self._cost == self.limit else "exceeded"
             message = f"Cost limit {status}. value: ${self._cost:,.4f}; limit: ${self.limit:,.4f}"
-            transcript()._event(
-                SampleLimitEvent(type="cost", limit=self.limit, message=message)
-            )
-            raise LimitExceededError(
+            return LimitExceededError(
                 "cost",
                 value=self._cost,
                 limit=self.limit,
                 message=message,
                 source=self,
             )
+        return None
 
 
 class _MessageLimit(Limit, _Node):
@@ -1501,7 +2083,7 @@ class _TimeLimit(Limit, _Node):
 
 
 class _WorkingLimit(Limit, _Node):
-    def __init__(self, limit: float | None) -> None:
+    def __init__(self, limit: float | None, *, _is_sample_root: bool = False) -> None:
         super().__init__()
         _validate_time_limit("Working time", limit)
         self._limit = limit
@@ -1513,12 +2095,74 @@ class _WorkingLimit(Limit, _Node):
         self._timing: SampleTiming | None = None
         # working time of prior attempts, restored on a normal resume
         self._prior_usage = 0.0
+        # True on the sample root entered by the sample runner and enforced via
+        # monitor_working_limit() -> ActiveSample.limit_exceeded()
+        self._is_sample_root = _is_sample_root
+        # cancel scope for enforced scoped working limits; None on the sample
+        # root, on unlimited limits, and during post-monitor solver cleanup
+        self._cancel_scope: anyio.CancelScope | None = None
 
     def __enter__(self) -> Limit:
+        from inspect_ai.log._samples import sample_active
+
+        sample = sample_active()
+        if (
+            self._limit is not None
+            and not self._is_sample_root
+            and sample is not None
+            and (sample.started is None or sample.solve_has_ended)
+        ):
+            raise RuntimeError(
+                "working_limit() can only be used in a sample's solvers "
+                "(not in hooks or scorers); use time_limit() instead."
+            )
+
         super()._check_reuse()
         self._timing = sample_timing()
         self._start_time = self._now()
+
+        # Enter the cancel scope before pushing onto working_limit_tree so an
+        # entry failure cannot strand `self` on the tree.
+        cancel_scope: anyio.CancelScope | None = None
+        registered = False
+        if self._limit is not None and not self._is_sample_root:
+            if sample is not None:
+                # Inside a sample's solvers: enforce only while the working
+                # limit monitor is running (registry present on SampleTiming).
+                # During solver cleanup after the monitor exits, do not arm a
+                # clock-time deadline and do not raise.
+                if self._timing is not None and self._timing._scoped_limits is not None:
+                    try:
+                        cancel_scope = anyio.CancelScope()
+                    except anyio.NoEventLoopError:
+                        cancel_scope = None
+                    if cancel_scope is not None:
+                        cancel_scope.__enter__()
+                        self._cancel_scope = cancel_scope
+                        registered = True
+            else:
+                # Outside any sample: enforce wall-clock time directly.
+                try:
+                    cancel_scope = anyio.CancelScope()
+                except anyio.NoEventLoopError:
+                    cancel_scope = None
+                if cancel_scope is not None:
+                    cancel_scope.__enter__()
+                    # Use anyio's clock epoch directly (Trio's clock epoch
+                    # differs from time.monotonic() used by SampleTiming).
+                    deadline_base = (
+                        self._start_time
+                        if self._timing is None
+                        else anyio.current_time()
+                    )
+                    cancel_scope.deadline = deadline_base + self._limit
+                    self._cancel_scope = cancel_scope
+
         working_limit_tree.push(self)
+        if registered:
+            assert self._timing is not None
+            assert self._timing._scoped_limits is not None
+            self._timing._scoped_limits[self] = None
         return self
 
     def __exit__(
@@ -1527,8 +2171,35 @@ class _WorkingLimit(Limit, _Node):
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ) -> None:
-        self._end_time = self._now()
-        self._pop_and_check_identity(working_limit_tree)
+        from inspect_ai.event._sample_limit import SampleLimitEvent
+        from inspect_ai.log._transcript import transcript
+
+        cancel_scope = self._cancel_scope
+        try:
+            if cancel_scope is not None:
+                cancel_scope.__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self._end_time = self._now()
+            if self._timing is not None and self._timing._scoped_limits is not None:
+                self._timing._scoped_limits.pop(self, None)
+            self._pop_and_check_identity(working_limit_tree)
+
+        if (
+            cancel_scope is not None
+            and cancel_scope.cancelled_caught
+            and self._limit is not None
+        ):
+            message = f"Working time limit exceeded. limit: {self._limit} seconds"
+            transcript()._event(
+                SampleLimitEvent(type="working", message=message, limit=self._limit)
+            )
+            raise LimitExceededError(
+                "working",
+                value=self.usage,
+                limit=self._limit,
+                message=message,
+                source=self,
+            ) from exc_val
 
     @property
     def limit(self) -> float | None:

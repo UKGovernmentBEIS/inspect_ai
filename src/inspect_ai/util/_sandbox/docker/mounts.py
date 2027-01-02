@@ -7,7 +7,7 @@ from typing import Any
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai.util._subprocess import subprocess
 
-from .config import auto_compose_dir
+from .config import auto_compose_dir, docker_sandbox_settings
 from .prereqs import (
     DOCKER_COMPOSE_REQUIRED_VERSION_READ_ONLY,
     validate_docker_compose,
@@ -41,14 +41,7 @@ def _unsafe_mounts_allowed(config: dict[str, Any]) -> bool:
     Compose preserves extension value types: interpolation produces a string,
     so only a literal boolean can authorize unsafe mounts.
     """
-    settings = config.get("x-inspect_docker_sandbox", {})
-    if not isinstance(settings, dict):
-        raise PrerequisiteError(
-            "Invalid 'x-inspect_docker_sandbox' section in the Compose configuration. "
-            "Put its options underneath the heading, for example:\n\n"
-            "x-inspect_docker_sandbox:\n"
-            "  unsafe_allow_writable_host_mounts: false"
-        )
+    settings = docker_sandbox_settings(config)
     allow_writes = settings.get("unsafe_allow_writable_host_mounts", False)
     if type(allow_writes) is not bool:
         raise PrerequisiteError(

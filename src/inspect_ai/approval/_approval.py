@@ -30,3 +30,19 @@ class Approval(BaseModel):
 
     metadata: dict[str, Any] | None = Field(default=None)
     """Additional approval metadata."""
+
+
+APPROVAL_CANCELLED = "cancelled"
+"""Metadata key of an approval that stands in for a person who didn't choose."""
+
+
+def cancelled_approval(decision: ApprovalDecision, explanation: str) -> Approval:
+    """The approval a surface answers with when its request was cancelled before a person chose, so that the call fails closed."""
+    return Approval(
+        decision=decision, explanation=explanation, metadata={APPROVAL_CANCELLED: True}
+    )
+
+
+def approval_cancelled(approval: Approval) -> bool:
+    """Whether the approval is a `cancelled_approval`, and not a person's choice."""
+    return bool((approval.metadata or {}).get(APPROVAL_CANCELLED))

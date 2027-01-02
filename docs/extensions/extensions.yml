@@ -81,16 +81,16 @@
   author: "[Debu Sinha](https://github.com/debu-sinha)"
   categories: ["Analysis"]
 
-- name: "[Inspect falsify](https://github.com/studio-11-co/falsify-inspect)"
+- name: "[Inspect falsify](https://github.com/falsify-dev/falsify-inspect)"
   description: |
-    Pre-register an evaluation's success criteria (metric, threshold, dataset hash, seed) as a tamper-evident PRML manifest before the run, then verify eval logs against the locked claim via installed hooks.
+    Record an evaluation's pass criteria (metric, threshold, dataset hash, seed) in a hashed PRML manifest, then check an eval log's result, model and dataset against them via an Inspect hook or a CI gate command.
   author: "[Cüneyt Öztürk](https://falsify.dev)"
   categories: ["Analysis"]
 
 - name: "[CJE](https://github.com/cimo-labs/cje)"
   description: |
     Calibrated judge evaluation — calibrate model-graded scorer accuracy using causal inference with optional oracle labels.
-  author: "[CIMO Labs](https://cimolabs.com)"
+  author: "[CIMO Labs](https://eddielandesberg.com)"
   categories: ["Analysis"]
 
 - name: "[Inspect Claim Support](https://github.com/avalyset/inspect-claim-support)"
@@ -105,6 +105,12 @@
   author: "[Eirik Botten Nicolaysen](https://github.com/avalyset)"
   categories: ["Analysis"]
 
+- name: "[Inspect Citations](https://github.com/ablancetheduke/inspect-citations)"
+  description: |
+    Scorers for answers that cite their sources by id: exact citation match, a no-judge check that every cited source was actually read, and a grader check that the cited source text supports the answer. Includes a helper to measure a scorer's agreement with labels.
+  author: "[ablancetheduke](https://github.com/ablancetheduke)"
+  categories: ["Analysis"]
+
 - name: "[Grader Variance](https://github.com/joanna-ciesielski/grader-variance)"
   description: |
     Grader-variance decomposition — repeatedly re-scores hash-verified frozen completions with one judge, separating grader noise from question and model-sampling variance and reporting the repeats a target dependability needs.
@@ -117,10 +123,22 @@
   author: "[Ivan Skachek](https://github.com/IvanSFlowGit)"
   categories: ["Analysis"]
 
-- name: "[Hermes Rubric](https://github.com/hermes-labs-ai/hermes-rubric/blob/v1.2.1/docs/ADAPTERS.md#inspect-ai-scorer)"
+- name: "[Hermes Rubric](https://github.com/hermes-labs-ai/hermes-rubric/blob/v1.3.2/docs/ADAPTERS.md#inspect-ai-scorer)"
   description: |
-    Rubric-based scorer that preserves assessment details in Inspect score metadata and can report assessment failures as unscored.
+    Rescore eval logs against a rubric without rerunning the evaluated agent. Keeps citations and coverage in score metadata and can report grader failures as unscored.
   author: "[Hermes Labs](https://hermes-labs.ai)"
+  categories: ["Analysis"]
+
+- name: "[Inspect Choice Probability](https://github.com/taziksh/inspect_choice_probability)"
+  description: |
+    Uses the model’s reported answer probabilities to estimate expected multiple-choice accuracy in one pass.
+  author: "[Tazik Shahjahan](https://github.com/taziksh)"
+  categories: ["Analysis"]
+
+- name: "[Scorio](https://github.com/mohsenhariri/scorio/blob/python-v0.2.4/docs/integrations/inspect.rst)"
+  description: |
+    Bayes@N posterior means and standard deviations for repeated binary scores.
+  author: "[Mohsen Hariri](https://github.com/mohsenhariri/scorio)"
   categories: ["Analysis"]
 
 - name: "[Inspect Flow](https://meridianlabs-ai.github.io/inspect_flow/)"
@@ -190,12 +208,11 @@
   author: "[Lizard](https://github.com/lizard-build)"
   categories: ["Sandboxes"]
 
-- name: "[EC2 Sandbox](https://github.com/UKGovernmentBEIS/inspect_ec2_sandbox)"
+- name: "[Amber Sandbox](https://pypi.org/project/inspect-amber/)"
   description: |
-    Python package that provides a EC2 virtual machine sandbox environment for Inspect.
-  author: "[UK AISI](https://github.com/UKGovernmentBEIS/inspect_ec2_sandbox)"
+    Run each Inspect sample in its own Firecracker microVM on Amber (sandbox.agent.cloud).
+  author: "[Summation AI](https://sandbox.agent.cloud)"
   categories: ["Sandboxes"]
-
 
 - name: "[Proxmox Sandbox](https://github.com/UKGovernmentBEIS/inspect_proxmox_sandbox)"
   description: Use virtual machines, running within a Proxmox instance, as Inspect sandboxes.
@@ -220,6 +237,24 @@
   author: "[Retnan Daser](https://github.com/32bitsret)"
   categories: ["Sandboxes"]
 
+- name: "[OpenShell K8s Sandbox](https://github.com/williamcaban/inspect-openshell-k8s-sandbox/)"
+  description: |
+    Runs each Inspect sample in a separate pod using NVIDIA OpenShell's Kubernetes compute driver.
+  author: "[William Caban](https://github.com/williamcaban)"
+  categories: ["Sandboxes"]
+
+
+- name: "[Platinum Sandbox](https://www.platinum.dev/docs/frameworks/inspect-ai)"
+  description: |
+    Runs each Inspect sample in its own Platinum cloud microVM (Cloud Hypervisor), from a template, an image or a one-service compose file, with optional network isolation. Install `platinum-sdk[inspect-ai]`.
+  author: "[Platinum](https://www.platinum.dev)"
+  categories: ["Sandboxes"]
+
+- name: "[ChronoVM Sandbox](https://chronovm.com/docs/inspect-ai)"
+  description: |
+    Runs each Inspect sample in its own ChronoVM bare-metal Linux KVM microVM with configurable CPU, memory, and template options. Install `chronovm`.
+  author: "[ChronoVM](https://chronovm.com)"
+  categories: ["Sandboxes"]
 
 - name: "[Policy Sandbox](https://github.com/Dedulus/inspect-policy-sandbox)"
   description: |
@@ -228,10 +263,64 @@
   author: "[Arnab Mitra](https://github.com/Dedulus)"
   categories: ["Sandboxes"]
 
-- name: "[Runtime Sandbox](https://withruntime.com/docs/inspect)"
+- name: "[Runtime Cloud](https://withruntime.com/docs/inspect)"
   description: |
-    Runs each sample in a Firecracker microVM on Runtime Cloud, from the same Dockerfile or single-service compose file as the Docker sandbox.
-  author: "[Runtime](https://github.com/withruntime/runtime)"
+    Runs each sample in its own virtual machine on Runtime Cloud, from the task's own Dockerfile or compose file, one service or several.
+  author: "[Runtime](https://withruntime.com)"
+  categories: ["Sandboxes"]
+
+- name: "[briq Sandbox](https://github.com/briq-cloud/inspect-briq)"
+  description: |
+    Runs each sample in its own briq microVM, destroyed when the sample ends.
+  author: "[briq](https://github.com/briq-cloud/inspect-briq)"
+  categories: ["Sandboxes"]
+
+- name: "[boxd Sandbox](https://github.com/boxd-sh/boxd-inspect)"
+  description: |
+    Runs each sample in its own boxd machine, a full Ubuntu VM. Tasks with a compose.yaml or Dockerfile run unchanged, with Docker inside the machine.
+  author: "[boxd](https://boxd.sh/?ref=inspect_ai)"
+  categories: ["Sandboxes"]
+
+- name: "[kosa8 Sandbox](https://github.com/kosa8ai/inspect-kosa8)"
+  description: |
+    Runs each sample in its own kosa8 Cloud microVM, deleted when the sample ends. Sandboxes can sleep and wake with their memory and files kept.
+  author: "[kosa8](https://kosa8.com/?ref=inspect_ai)"
+  categories: ["Sandboxes"]
+
+- name: "[Codewire Sandbox](https://codewire.sh/docs/integrations/inspect-ai)"
+  description: |
+    Runs each sample in a hardware-isolated Codewire Cloud Hypervisor microVM (`inspect-codewire`), with snapshots, egress policies, and multi-sandbox support.
+  author: "[Codewire](https://codewire.sh)"
+  categories: ["Sandboxes"]
+
+- name: "[Sandcovery Sandbox](https://pypi.org/project/sandcovery/)"
+  description: |
+    Runs each sample in its own Sandcovery sandbox and destroys it when the sample ends. Sandcovery routes sandbox creation requests to providers through one API.
+  author: "[Sandcovery](https://www.sandcovery.com)"
+  categories: ["Sandboxes"]
+
+- name: "[PC Place Sandbox](https://github.com/kay-pcplace/inspect-pcplace)"
+  description: |
+    Runs each sample on its own PC Place VM (Ubuntu, Docker, open internet), deleted when the sample ends. The VM runs supported Compose projects and Dockerfiles with Docker.
+  author: "[PC Place](https://pc.place/?ref=inspect_ai)"
+  categories: ["Sandboxes"]
+
+- name: "[Capsulate Sandbox](https://github.com/capsulatedev/inspect-capsulate)"
+  description: |
+    Runs each sample in its own KVM virtual machine on Capsulate, destroyed when the sample ends. Capsulate runs Docker inside the VM for supported Dockerfile and Compose configurations.
+  author: "[Capsulate](https://github.com/capsulatedev)"
+  categories: ["Sandboxes"]
+
+- name: "[Runcrate Sandbox](https://github.com/runcrateai/inspect-runcrate)"
+  description: |
+    Runs each Inspect sample in its own Runcrate GPU or CPU virtual machine (inspect-runcrate), with automatic SSH key setup, binary file transfer, and cleanup on sample completion.
+  author: "[Runcrate](https://www.runcrate.ai)"
+  categories: ["Sandboxes"]
+
+- name: "[Agent37 Sandbox](https://github.com/agentrohit37/inspect-agent37)"
+  description: |
+    Runs each sample in its own Agent37 Linux VM, deleted when the sample ends. Files stay between tool calls.
+  author: "[Agent37](https://www.agent37.com/?ref=inspect_ai)"
   categories: ["Sandboxes"]
 
 
@@ -273,3 +362,214 @@
     returns probabilities, so the pass threshold can be chosen after the run.
   author: "[Nace](https://github.com/nace-ai)"
   categories: ["Tooling"]
+
+- name: "[Inspect Grounding](https://github.com/Chris316-git/inspect-grounding)"
+  description: |
+    Deterministic numeric-grounding scorer — flags numbers in model output that do not appear in the input, tool results or metadata. No judge model or API calls.
+  author: "[Yanheng Li](https://github.com/Chris316-git)"
+  categories: ["Analysis"]
+
+- name: "[inspect-oscal](https://github.com/Johnbjoseph-cybersec/inspect-oscal)"
+  description: |
+    Converts Inspect eval logs into validated OSCAL assessment-results, mapping scores to NIST AI RMF subcategories, with each log's SHA-256 as evidence. Evidence for GRC teams, not a compliance verdict.
+  author: "[John B Joseph](https://github.com/Johnbjoseph-cybersec)"
+  categories: ["Analysis"]
+
+- name: "[anchorset](https://github.com/ogous/anchorset/blob/main/docs/INSPECT.md)"
+  description: |
+    Regression tests for your LLM evals, and checks on the judge that grades them. Re-grades the model_graded_qa
+    answers in an Inspect log with an old and a new judge and shows which labels moved.
+  author: "[Ogous Chan Ali](https://github.com/ogous)"
+  categories: ["Analysis"]
+
+- name: "[ARCI verdict](https://github.com/ajaysurya1221/agent-reliability-ci/blob/main/docs/recipes/verdict.md)"
+  description: |
+    Regression verdict from two eval logs — reads a baseline and a candidate Inspect JSON log (epochs as rounds) and returns PASS, BLOCK or INCONCLUSIVE from a rule file fixed before the runs, with an exact sequential test. The error bound is stated only under its conditions; a rule written after the logs exist is labelled descriptive.
+  author: "[Ajay Surya Senthilrajan](https://github.com/ajaysurya1221)"
+  categories: ["Analysis"]
+
+- name: "[tattlescan](https://github.com/Vidushi2709/tattletale/tree/main/tattlescan)"
+  description: |
+    Scanners for Inspect Scout that flag when an agent tells the user one thing and its tool calls do another: false success,
+    no consent, wrong details, unmentioned actions and wrong amounts. Built for τ²-bench airline transcripts.
+  author: "[Vidushi Anand](https://github.com/Vidushi2709)"
+  categories: ["Analysis"]
+
+- name: "[baseline-increment](https://github.com/Lakshmi-Chakradhar-Vijayarao/baseline-increment#from-your-evaluation-harness)"
+  description: |
+    Does a detector, judge or confidence score add information beyond cheap baselines (length, task, model, difficulty)? Reads Inspect logs (`baseline-increment from-inspect`), takes the label from one scorer and the detector from another, and runs a refit conditional-randomisation test whose false-flag rate is published from a simulation suite.
+  author: "[Lakshmi Chakradhar Vijayarao](https://github.com/Lakshmi-Chakradhar-Vijayarao)"
+  categories: ["Analysis"]
+
+- name: "[CalibRoute](https://github.com/Garyouki/calibroute/blob/main/docs/inspect.md)"
+  description: |
+    Choose a confidence threshold for human review using two Inspect logs. Fit the threshold on development scores, then compare coverage, accepted errors and review counts against a fixed cutoff on a separate holdout.
+  author: "[Zihao Zheng](https://github.com/Garyouki)"
+  categories: ["Analysis"]
+
+- name: "[Supposing](https://app.supposing.app/docs/guides/inspect/)"
+  description: |
+    Pairwise ranking scorer (`supposing/pairwise_rank`): places each sample's output among its reference answers by comparing them two at a time against a rubric with an LLM judge, and reports the output's place with a range. The judge can be the model bound to the `grader` role.
+  author: "[Supposing](https://github.com/simulplatform-ai)"
+  categories: ["Analysis"]
+
+- name: "[YORIAI](https://github.com/ogasurfproject-jpg/yoriai/blob/main/integrations/README.md#inspect-ai)"
+  description: |
+    How many independent judgements does a grader panel hold? Reads an Inspect log (`yoriai measure LOG.json --from inspect`), takes each grader of a `model_graded_qa` panel and each other scorer as a voter, and reports effective voters (1 when all always agree, N only when their vote vectors are orthogonal) against a baseline that keeps each question's mix of answers. Agreement is not correctness: with gold it also reports each grader's accuracy, the majority's, and how often all graders were wrong together.
+  author: "[Yakumo Co., Ltd.](https://yoriai-ai.com)"
+  categories: ["Analysis"]
+
+- name: "[UncensoredLabs Model API](https://github.com/xenxenxen00/inspect-uncensoredlabs)"
+  description: |
+    Model API provider (`uncensoredlabs/<model>`) for UncensoredLabs' OpenAI-compatible catalog of abliterated and standard open-weight models, with `reasoning_effort` normalization and native `max` effort support.
+  author: "[UncensoredLabs](https://uncensoredlabs.dev)"
+  
+- name: "[PACE (pace-eval)](https://github.com/mahmoudsajjadi/pace)"
+  description: |
+    Parity-Aware Compute Evaluation for comparing multi-agent LLM solvers against compute-matched single-agent baselines. Reads Inspect logs (`pace import-logs --format inspect`), classifies the baseline rung (Categories A to D), audits a resource vector with six dimensions, computes token-equated independent sample pool sizes (`pace pool-size`), and exports a seven-field PACE Evaluation Card (`pace card --latex`).
+  author: "[Seyed Mahmoud Sajjadi Mohammadabadi](https://github.com/mahmoudsajjadi)"
+  categories: ["Analysis"]
+
+- name: "[benchmark-disclosure](https://github.com/Krishnachaitanyakc/benchmark-disclosure#quick-start)"
+  description: |
+    Checks which items of Epoch AI's Benchmark Reviews rubric a set of Inspect logs can answer. `benchmark-disclosure report` reads `.eval` and `.json` logs plus an optional manifest of benchmark facts and marks each item found, incomplete or not found, with the log location of the evidence. An opt-in hook (`BENCHMARK_DISCLOSURE=1`) writes a report next to each local log. It reports evidence, not a verdict.
+  author: "[Krishna Balusu](https://github.com/Krishnachaitanyakc)"
+  categories: ["Analysis"]
+  
+- name: "[belay](https://github.com/Allexsen/belay/blob/main/python/README.md#using-belay-with-inspect)"
+  description: |
+    Checks that an agent left protected files alone (tests, graders, configs). A setup solver records the sandbox before the agent runs, and a scorer reports which protected files were modified, created or deleted by the end. No judge model.
+  author: "[Aleksi Svanidze](https://github.com/Allexsen)"
+  categories: ["Tooling"]
+
+- name: "[Eval Coverage Check](https://hermes-labs.ai/research/examples/eval-coverage-check/index.html#compare)"
+  description: |
+    Compare two Inspect JSON log dumps locally against a planned list of sample IDs and epochs. See which C/I scores changed and which records are missing from one or both runs.
+  author: "[Hermes Labs](https://hermes-labs.ai)"
+  categories: ["Analysis"]
+
+- name: "[STEM Trajectory](https://github.com/apex-mochen/stem-data-lab/tree/5882fce/inspect_extension)"
+  description: |
+    Tool-call scorer with result coverage, error and repetition rates, and source message indices for transcript review.
+  author: "[apex-mochen](https://github.com/apex-mochen)"
+  categories: ["Analysis"]
+
+- name: "[BF16 Model API](https://github.com/BF16-AI/inspect-bf16)"
+  description: |
+    Model API provider (`bf16/<model>`) for bf16.ai's OpenAI-compatible catalog of 1M-context uncensored open-weight models (DeepSeek V4.1 Flash, GLM-5.3, Kimi K3.1 Pro, Qwen4 35B-A3B) with tool calling, reasoning, vision, Responses API support, and zero prompt retention.
+  author: "[bf16.ai](https://bf16.ai)"
+  categories: ["Tooling"]
+
+- name: "[Idemcore Model API](https://github.com/idemcore/inspect-idemcore)"
+  description: |
+    Model API provider (`idemcore/<model>`) for the Idemcore chat API (greedy decoding). Stores the signed receipt of each model call with its sample and includes a command to check the receipts offline.
+  author: "[Idemcore](https://github.com/idemcore)"
+  categories: ["Tooling"]
+
+- name: "[Inspect Tinker](https://github.com/jammastergirish/inspect-tinker)"
+  description: |
+    Evaluate fine-tuned Tinker checkpoints with the `tinker/<checkpoint-path>` model provider. Install from the GitHub repository.
+  author: "[Girish Gupta](https://github.com/jammastergirish)"
+  categories: ["Tooling"]
+
+- name: "[ScopeLock](https://github.com/amirshaikh-sec/scopelock/blob/main/docs/inspect.md)"
+  description: |
+    Tests whether a model would reuse an approval after a payment destination, permission or ticket state changes. The Inspect task scores 61 synthetic cases and reports unsafe approvals, false stops and invalid answers separately.
+  author: "[Amir Shaikh](https://github.com/amirshaikh-sec)"
+  categories: ["Tooling"]
+
+- name: "[AIGov Inspect](https://github.com/AIGovDev/aigov-inspect)"
+  description: |
+    Synthetic tool-execution reference using AIGov Core's signed authorization and independent SQLite state readback in Inspect evaluations.
+  author: "[AIGovDev](https://github.com/AIGovDev)"
+  categories: ["Tooling"]
+
+- name: "[CacheCheck](https://github.com/aditi-p31/cache-divergence-study/blob/main/cachecheck/INSPECT.md)"
+  description: |
+    Compare two Inspect logs of the same task, one run with prompt caching and one without, and find samples whose grades changed, even when the overall score stayed the same. Uses the reported token counts to check that one run reused cached tokens and the other reused none.
+  author: "[Aditi Patodiya](https://github.com/aditi-p31)"
+  categories: ["Analysis"]
+
+- name: "[EffectProbe](https://github.com/plasticmemories-0823/effectprobe/blob/main/docs/inspect.md)"
+  description: |
+    Tests how agents recover when a dispatch tool times out before or after sending a parcel.
+    The scorer compares tool calls and final reports with a simulated ledger to flag unsafe retries, duplicate dispatches and unsupported claims of success.
+  author: "[infinity0823](https://github.com/plasticmemories-0823)"
+  categories: ["Tooling"]
+
+- name: "[evalgate](https://github.com/mojopoly/evalgate#with-inspect-ai)"
+  description: |
+    CI gate for LLM features over Inspect logs. Fails a run on mean absolute error against hand labels, on any flagged span you marked never flag, or on mean cost per sample over a cap. Loads its JSON fixtures as an Inspect dataset.
+  author: "[Cyrus Eslamian](https://github.com/mojopoly)"
+  categories: ["Analysis"]
+
+- name: "[inspect-receipts (ZAP1)](https://github.com/Zk-nd3r/inspect-receipts)"
+  description: |
+    Writes a local ZAP1 receipt when an evaluation task ends. Use inspect-receipts-verify to check the receipt against the evaluation log.
+  author: "[Zk-nd3r](https://github.com/Zk-nd3r)"
+  categories: ["Tooling"]
+
+- name: "[Inspect Ops MCP](https://github.com/balajeekalyan/inspect-ops-mcp)"
+  description: |
+    MCP server for launching, monitoring, comparing and debugging Inspect evals from Claude and other MCP clients. Compares two runs with paired per-sample differences, a confidence interval and a p-value, and asks for confirmation before expensive launches.
+  author: "[Balajee K](https://github.com/balajeekalyan)"
+  categories: ["Tooling"]
+
+- name: "[grader-check](https://github.com/tunassahin/grader-check)"
+  description: |
+    Scorer for numeric answers with units. If the target is 87.97 N·m, it accepts 0.088 kN·m and marks 87.97 kN·m as incorrect. Replies it can't settle, such as two different answers, are counted in a separate `unclear` metric.
+  author: "[Tuna Şahin](https://github.com/tunassahin)"
+  categories: ["Analysis"]
+
+- name: "[Inspect Trace Audit](https://github.com/kaustubhneemkar/inspect-trace-audit)"
+  description: Compare model refusals with trace annotations and log per-sample flags to JSONL.
+  author: "[kaustubhneemkar](https://github.com/kaustubhneemkar)"
+  categories: ["Analysis"]
+
+- name: "[Evidence Audit](https://github.com/DeepNeuron/open-recursion/tree/main/integrations/inspect_ai)"
+  description: |
+    Compares two Inspect logs against a separate answer key. Shows which exact-match scores change and whether the winner changes. Withholds the ranking if either run lacks a usable score for any planned sample and epoch.
+  author: "[Open Recursion](https://github.com/DeepNeuron/open-recursion)"
+  categories: ["Analysis"]
+
+- name: "[PopNow Model API](https://github.com/popnow-ai/inspect-popnow)"
+  description: |
+    Model API provider (`popnow/<publisher>/<model>/chat`) and multimodal tools for PopNow's OpenAI-compatible inference and media API (`inspect-popnow`).
+  author: "[PopNow](https://popnow.ai)"
+  categories: ["Tooling"]
+
+- name: "[SparkRay Model API](https://github.com/sparkray-ai/inspect-sparkray)"
+  description: |
+    Model API provider (sparkray/<model>) and read-only catalog and USD quoting tools for SparkRay's OpenAI-compatible inference endpoint and multimodal API, with direct USD pay-as-you-go metering.
+  author: "[SparkRay](https://sparkray.ai)"
+  categories: ["Tooling"]
+
+- name: "[Sidehop Sandbox](https://github.com/SidehopAI/inspect-sidehop)"
+  description: |
+    Runs each sample in its own Sidehop sandbox (`inspect-sidehop`), a CPU virtual machine or a container with a GPU, billed by the second and stopped when the sample ends.
+  author: "[Sidehop](https://sidehop.com)"
+  categories: ["Sandboxes"]
+
+- name: "[Afterword](https://github.com/swestfall/afterword)"
+  description: |
+    Saves model answers from Inspect logs before a model is retired, then replays them through a local server so the same evaluation can be rerun. Only exact repeat requests are answered.
+  author: "[Stephen Westfall](https://github.com/swestfall)"
+  categories: ["Analysis"]
+
+- name: "[Nodecode Model API](https://github.com/nodecode-ai/inspect-nodecode)"
+  description: |
+    Model API provider (`nodecode/<model>`) for Cyber v1, an uncensored DeepSeek V4.1 Flash for coding and authorized security testing, with a 1M-token context window, tool calling, reasoning and image input.
+  author: "[Nodecode](https://nodecode.ai)"
+  categories: ["Tooling"]
+
+- name: "[Judge Calibration Metrics](https://github.com/hiddenlif/inspect-judge-calibration)"
+  description: |
+    Calibration-aware `@metric` estimators (`inspect-judge-calibration`) for LLM-as-judge evaluations: Rogan-Gladen prevalence correction, calibration-propagated Rogan-Gladen intervals, Prediction-Powered Inference (PPI/PPI++), and clustered bootstrap confidence intervals.
+  author: "[Kalif Shear](https://github.com/hiddenlif)"
+  categories: ["Analysis"]
+
+- name: "[agentrial](https://github.com/alepot55/agentrial/blob/main/examples/inspect_gate/README.md)"
+  description: |
+    Compares the logs of an eval before and after a change and says if something got worse beyond chance, in the whole eval or in one group of samples. While the runs come in, it also says when they are enough.
+  author: "[Alessandro Potenza](https://github.com/alepot55)"
+  categories: ["Analysis"]

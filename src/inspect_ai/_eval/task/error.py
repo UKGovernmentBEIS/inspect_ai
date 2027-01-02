@@ -8,8 +8,9 @@ def _should_eval_fail(
     if fail_on_error is False:
         # if fail_on_error is False, we never fail
         return False
-    elif fail_on_error is None or fail_on_error is True:
-        # if fail_on_error is None or True, we fail if there is any error
+    elif fail_on_error is None or fail_on_error is True or fail_on_error == 0:
+        # if fail_on_error is None, True or 0 (no errors tolerated, as the CLI
+        # treats it), we fail if there is any error
         return sample_error_count > 0
     else:
         if fail_on_error < 1:
@@ -48,9 +49,20 @@ class SampleErrorHandler:
         self.total_samples = total_samples
         self.defer_fractional = defer_fractional
 
-    def __call__(self, ex: BaseException) -> tuple[EvalError, BaseException | None]:
-        # increment error count
-        self.error_count += 1
+    def __call__(
+        self, ex: BaseException, *, counted: bool = False
+    ) -> tuple[EvalError, BaseException | None]:
+        """Count a sample error and decide whether it fails the eval.
+
+        Args:
+            ex: The sample's error.
+            counted: The sample already counted toward `fail_on_error` with an
+                earlier error (eg. its `score_on_error` scoring raising after
+                the solver did). The threshold is checked without counting the
+                sample again.
+        """
+        if not counted:
+            self.error_count += 1
 
         # create error (we may return it)
         def sample_error(

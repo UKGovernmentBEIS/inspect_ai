@@ -86,14 +86,20 @@ Tools communicate through a two-layer RPC architecture:
 4. Server maintains state across requests and returns responses
 5. The stateless executable forwards the response back through Layer 1
 
+`exec_remote` stop and output guarantees: [design/exec_remote/README.md](design/exec_remote/README.md).
+
 ## Releasing
 
 See [RELEASING.md](design/RELEASING.md) for the end-to-end process for building, publishing, and distributing new sandbox tools versions.
 
 ## Testing
 
-To test a local version of `inspect_sandbox_tools` instead of the published binaries, pass `--local-inspect-tools`. This builds the tools from source and injects them into the test sandboxes:
+An editable install whose sandbox tools build inputs differ from `main` uses the `-dev` binary, not the published binary. The build inputs are the paths in `src/inspect_ai/tool/_sandbox_tools_utils/injectable_paths.txt`. A change to `src/inspect_ai/tool/_sandbox_tools_utils/sandbox_tools_version.txt` also selects the `-dev` binary. Build the `-dev` binaries before you run the tests. Use the architecture of your Docker host (`amd64` or `arm64`):
 
 ```sh
-pytest tests/tools/sandbox_tools_utils/test_sandbox_tools.py --runslow --local-inspect-tools
+python src/inspect_ai/tool/_sandbox_tools_utils/build_within_container.py --arch amd64
+python src/inspect_ai/tool/_sandbox_tools_utils/build_within_container.py --arch amd64 --musl
+pytest tests/tools/sandbox_tools_utils/test_sandbox_tools.py --runslow
 ```
+
+The tests reuse the existing `-dev` binaries and do not check that they are current. Rebuild both after each change. Without a `-dev` binary, the tests stop with a `PrerequisiteError`.

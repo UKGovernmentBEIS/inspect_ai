@@ -1,14 +1,33 @@
 import pytest
 
-from inspect_ai import Task, eval
+from inspect_ai import Task, eval, eval_async
+from inspect_ai.agent import handoff, react
 from inspect_ai.dataset import Sample
+from inspect_ai.event import ModelEvent, ScoreEvent
 from inspect_ai.log import EvalLog
-from inspect_ai.model import ChatMessageUser, ModelOutput, get_model
+from inspect_ai.model import (
+    ChatMessageAssistant,
+    ChatMessageTool,
+    ChatMessageUser,
+    ModelOutput,
+    get_model,
+)
 from inspect_ai.model._model_output import ModelUsage
-from inspect_ai.scorer import Score, Target, accuracy, includes, scorer
+from inspect_ai.scorer import (
+    CORRECT,
+    INCORRECT,
+    Score,
+    Scorer,
+    Target,
+    accuracy,
+    includes,
+    match,
+    scorer,
+)
 from inspect_ai.solver import Solver, TaskState, basic_agent, solver, system_message
 from inspect_ai.solver._solver import Generate
-from inspect_ai.tool import Tool, tool
+from inspect_ai.tool import Tool, ToolCall, tool
+from inspect_ai.util import time_limit
 
 
 @tool
@@ -40,6 +59,56 @@ AGENT_CONTINUE_MESSAGE = "Please proceed."
 
 AGENT_SUBMIT_TOOL_NAME = "agent_submit"
 AGENT_SUBMIT_TOOL_DESCRIPTION = "Submit an answer."
+
+
+@pytest.mark.parametrize(
+    ("message_limit", "parallel", "answer", "attempts", "expected_limit"),
+    [
+        pytest.param(5, False, "42", 1, "message", id="single-submit"),
+        pytest.param(6, True, "42", 1, "message", id="parallel-submit"),
+        pytest.param(5, False, "41", 2, "message", id="incorrect-with-attempts"),
+        pytest.param(6, False, "42", 1, None, id="within-limit"),
+        pytest.param(5, False, None, 1, "message", id="no-submit"),
+    ],
+)
+async def test_basic_agent_submit_at_message_limit(
+    message_limit: int,
+    parallel: bool,
+    answer: str | None,
+    attempts: int,
+    expected_limit: str | None,
+) -> None:
+    model_name = "mockllm/model"
+    arguments = {"x": 6, "y": 36}
+    first = ModelOutput.for_tool_call(model_name, "addition", arguments, content="")
+    last = (
+        ModelOutput.for_tool_call(model_name, "addition", arguments, content="working")
+        if answer is None
+        else ModelOutput.for_tool_call(
+            model_name, "submit", {"answer": answer}, content=""
+        )
+    )
+    if parallel:
+        assert last.message.tool_calls is not None
+        last.message.tool_calls.insert(
+            0, ToolCall(id="extra", function="addition", arguments=arguments)
+        )
+    task = Task(
+        dataset=[Sample(input="What is 6 + 36?", target="42")],
+        solver=basic_agent(tools=[addition()], max_attempts=attempts),
+        scorer=match(),
+        message_limit=message_limit,
+    )
+    model = get_model(model_name, custom_outputs=[first, last])
+    log = (await eval_async(task, model=model))[0]
+    assert log.status == "success"
+    assert log.samples
+    sample = log.samples[0]
+    assert (sample.limit.type if sample.limit else None) == expected_limit
+    assert sample.output.completion == (answer if answer is not None else "working")
+    assert sample.scores
+    assert sample.scores["match"].value == (CORRECT if answer == "42" else INCORRECT)
+    assert sum(isinstance(event, ScoreEvent) for event in sample.events) == 1
 
 
 def run_basic_agent(
@@ -116,6 +185,58 @@ def test_basic_agent_custom_text():
     assert model_event.tools[1].description == AGENT_SUBMIT_TOOL_DESCRIPTION
 
 
+async def test_basic_agent_handoff_shares_user_message() -> None:
+    numbers = "The numbers are 3 and 4."
+    question = "What is double their sum?"
+    doubler = react(name="doubler", description="Double a number.")
+    task = Task(
+        dataset=[
+            Sample(
+                input=[
+                    ChatMessageUser(content=numbers),
+                    ChatMessageUser(content=question),
+                ],
+                target="14",
+            )
+        ],
+        # Bound the child's wait for user input without timing eval startup.
+        solver=basic_agent(
+            tools=[addition(), handoff(doubler, limits=[time_limit(10)])]
+        ),
+        scorer=match(),
+    )
+    model_name = "mockllm/model"
+    add = ModelOutput.for_tool_call(model_name, "addition", {"x": 3, "y": 4})
+    model = get_model(
+        model_name,
+        custom_outputs=[
+            add,
+            ModelOutput.for_tool_call(model_name, "transfer_to_doubler", {}),
+            ModelOutput.for_tool_call(model_name, "submit", {"answer": "14"}),
+            ModelOutput.for_tool_call(model_name, "submit", {"answer": "14"}),
+        ],
+    )
+
+    log = (await eval_async(task, model=model))[0]
+    assert log.status == "success"
+    assert log.samples
+    sample = log.samples[0]
+    turns = [event for event in sample.events if isinstance(event, ModelEvent)]
+    assert len(turns) == 4
+    # the helper sees the user's messages, then the earlier tool call and result
+    received = [m for m in turns[2].input if m.role != "system"]
+    assert [(m.role, m.text) for m in received[:4]] == [
+        ("user", numbers),
+        ("user", question),
+        ("assistant", add.message.text),
+        ("tool", "7"),
+    ]
+    assert isinstance(received[2], ChatMessageAssistant)
+    assert received[2].tool_calls == add.message.tool_calls
+    assert sample.output.completion == "14"
+    assert sample.scores and sample.scores["match"].value == CORRECT
+
+
 def test_basic_agent_empty_string_submit():
     # an empty-string submission must be treated as a submission (and end the
     # loop) rather than being ignored as falsy and looping to message_limit
@@ -154,6 +275,29 @@ def test_basic_agent_retries():
         1 for event in log.samples[0].transcript.events if event.event == "model"
     )
     assert model_events == 3
+
+
+@scorer(metrics=[accuracy()])
+def abstain() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score | None:
+        return None
+
+    return score
+
+
+@pytest.mark.parametrize("abstain_only", [True, False])
+def test_basic_agent_attempts_when_first_scorer_abstains(abstain_only: bool) -> None:
+    task = Task(
+        dataset=[Sample(input="What is 1 + 1?", target=["2", "2.0", "Two"])],
+        solver=basic_agent(tools=[addition()], max_attempts=3, message_limit=30),
+        scorer=abstain() if abstain_only else [abstain(), includes()],
+    )
+    log = eval(task, mockllm_model(["5", "4", "2"]))[0]
+    assert log.status == "success"
+    assert log.samples
+    model_events = [e for e in log.samples[0].events if e.event == "model"]
+    # with no score the first submission is final; otherwise includes() drives retries
+    assert len(model_events) == (1 if abstain_only else 3)
 
 
 def test_basic_agent_retries_with_custom_incorrect_message():
@@ -336,6 +480,70 @@ def test_basic_agent_accepts_tuple_init():
     log = eval(task, model)[0]
 
     assert log.status == "success"
+
+
+@pytest.mark.parametrize(
+    "same_turn",
+    [pytest.param(False, id="next-turn"), pytest.param(True, id="same-turn")],
+)
+async def test_basic_agent_accepts_valid_submit_after_failed_submit(
+    same_turn: bool,
+) -> None:
+    model_name = "mockllm/model"
+    invalid = ModelOutput.for_tool_call(model_name, "submit", {})
+    valid = ModelOutput.for_tool_call(model_name, "submit", {"answer": "Paris"})
+    if same_turn:
+        assert invalid.message.tool_calls and valid.message.tool_calls
+        invalid.message.tool_calls.extend(valid.message.tool_calls)
+        outputs = [invalid]
+    else:
+        outputs = [invalid, valid]
+
+    task = Task(
+        dataset=[Sample(input="What is the capital of France?", target="Paris")],
+        solver=basic_agent(),
+        scorer=match(),
+    )
+    model = get_model(model_name, custom_outputs=outputs)
+    log = (await eval_async(task, model=model))[0]
+    assert log.status == "success"
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.scores
+    assert sample.scores["match"].value == CORRECT
+    assert sample.output.completion == "Paris"
+    tool_messages = [m for m in sample.messages if isinstance(m, ChatMessageTool)]
+    assert [m.error.type if m.error else None for m in tool_messages] == [
+        "parsing",
+        None,
+    ]
+    assert sum(event.event == "model" for event in sample.events) == len(outputs)
+
+
+async def test_basic_agent_failed_submit_does_not_consume_attempt() -> None:
+    task = Task(
+        dataset=[Sample(input="What is the capital of France?", target="Paris")],
+        solver=basic_agent(max_attempts=2),
+        scorer=match(),
+    )
+    model_name = "mockllm/model"
+    model = get_model(
+        model_name,
+        custom_outputs=[
+            ModelOutput.for_tool_call(model_name, "submit", arguments)
+            for arguments in ({}, {"answer": "London"}, {"answer": "Paris"})
+        ],
+    )
+    log = (await eval_async(task, model=model))[0]
+    assert log.status == "success"
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.scores
+    assert sample.scores["match"].value == CORRECT
+    assert sample.output.completion == "Paris"
+    assert [
+        event.score.value for event in sample.events if isinstance(event, ScoreEvent)
+    ] == [INCORRECT, CORRECT]
 
 
 if __name__ == "__main__":

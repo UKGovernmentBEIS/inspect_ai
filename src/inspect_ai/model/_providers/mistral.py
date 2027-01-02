@@ -298,14 +298,22 @@ class MistralAPI(ModelAPI):
                     request["max_tokens"] = config.max_tokens
                 if config.seed is not None:
                     request["random_seed"] = config.seed
+                if config.stop_seqs is not None:
+                    request["stop"] = config.stop_seqs
+                if config.presence_penalty is not None:
+                    request["presence_penalty"] = config.presence_penalty
+                if config.frequency_penalty is not None:
+                    request["frequency_penalty"] = config.frequency_penalty
+                if config.num_choices is not None:
+                    request["n"] = config.num_choices
                 if config.response_schema is not None:
                     request["response_format"] = MistralResponseFormat(
                         type="json_schema",
                         json_schema=MistralJSONSchema(
                             name=config.response_schema.name,
                             description=config.response_schema.description,
-                            schema_definition=config.response_schema.json_schema.model_dump(
-                                exclude_none=True
+                            schema_definition=json_schema_dump(
+                                config.response_schema.json_schema
                             ),
                             strict=config.response_schema.strict,
                         ),
@@ -348,7 +356,13 @@ class MistralAPI(ModelAPI):
                         as_error_response(ex.body), http_hooks.end_request(request_id)
                     )
                     if ex.status_code == 400:
-                        return self.handle_bad_request(ex), model_call
+                        converted = self.handle_bad_request(ex)
+                        if isinstance(converted, ModelOutput):
+                            # the SDK raises SDKError for an error status, before
+                            # any output or usage (stream errors are
+                            # MistralStreamError, which is never converted)
+                            converted._rejection = True
+                        return converted, model_call
                     else:
                         raise ex
                 except MistralStreamError as ex:
@@ -360,17 +374,36 @@ class MistralAPI(ModelAPI):
 
             # return model output (w/ tool calls if they exist)
             choices = await completion_choices_from_response(completion, tools)
+
+            # prompt_tokens includes cached tokens, so move them to
+            # input_tokens_cache_read and leave input_tokens as the
+            # full-rate count, as model_usage_from_openai() does. Read
+            # the details defensively, as the Groq provider does: SDK
+            # versions that do not declare them leave them absent or as
+            # a plain dict.
+            prompt_tokens_details = getattr(
+                completion.usage, "prompt_tokens_details", None
+            )
+            if isinstance(prompt_tokens_details, dict):
+                cached_tokens = prompt_tokens_details.get("cached_tokens")
+            else:
+                cached_tokens = getattr(prompt_tokens_details, "cached_tokens", None)
+            if not isinstance(cached_tokens, int):
+                cached_tokens = None
+
             return ModelOutput(
                 model=completion.model,
                 choices=choices,
                 usage=ModelUsage(
-                    input_tokens=completion.usage.prompt_tokens or 0,
+                    input_tokens=(completion.usage.prompt_tokens or 0)
+                    - (cached_tokens or 0),
                     output_tokens=(
                         completion.usage.completion_tokens
                         if completion.usage.completion_tokens
                         else (completion.usage.total_tokens or 0)
                         - (completion.usage.prompt_tokens or 0)
                     ),
+                    input_tokens_cache_read=cached_tokens,
                     total_tokens=completion.usage.total_tokens or 0,
                 ),
                 response_id=completion.id,

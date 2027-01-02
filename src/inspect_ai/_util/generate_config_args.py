@@ -23,11 +23,12 @@ is a mapping of everything rather than a parameter per option.
 """
 
 import json
+import re
 from typing import Any
 
 import click
 import yaml
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from inspect_ai._util.config import parse_cli_args, resolve_args
 from inspect_ai._util.error import PrerequisiteError
@@ -61,6 +62,11 @@ def config_from_locals(locals: dict[str, Any]) -> GenerateConfigArgs:
             raise PrerequisiteError(
                 f"Unexpected GenerateConfig fields in {generate_config_file}: {extra_keys}"
             )
+
+        # --cache replaces the entire policy, so validate only the policy
+        # that will be used. The override is parsed and validated below.
+        if locals.get("cache") is not None:
+            generate_config.pop("cache", None)
 
         # create base config
         base_config = adapter.validate_python(generate_config, strict=True)
@@ -104,8 +110,20 @@ def config_from_locals(locals: dict[str, Any]) -> GenerateConfigArgs:
                         policy = CachePolicy.from_string(value)
                         if policy is not None:
                             value = policy
+                        elif re.fullmatch(
+                            r"[+-]?[0-9]+[A-Za-z]+", value
+                        ) and not filesystem(value).exists(value):
+                            raise PrerequisiteError(
+                                f"Invalid expiry: {value}. Use s, m, h, D, W, M, or Y."
+                            )
                         else:
-                            value = CachePolicy.model_validate(resolve_args(value))
+                            cache_args = resolve_args(value)
+                            try:
+                                value = CachePolicy.model_validate(cache_args)
+                            except ValidationError as ex:
+                                raise PrerequisiteError(
+                                    f"Invalid cache policy in {value}: {ex}"
+                                ) from ex
                     case int():
                         value = CachePolicy(expiry=f"{value}D")
 
@@ -162,7 +180,9 @@ def parse_config_mapping(value: str, option: str) -> dict[str, Any]:
     `{key: value}` form. File paths are not accepted: the value itself is what
     the eval receives, so a command line reproduces it.
 
-    Error messages never quote the value: `--extra-headers` can carry a token.
+    Error messages never quote any part of the value, keys included:
+    `--extra-headers` can carry a token, and a mistyped mapping can put it in
+    a key (YAML reads `{Authorization:TOKEN}` as one key with a null value).
     """
     parsed: Any = None
     if value.strip():
@@ -171,7 +191,10 @@ def parse_config_mapping(value: str, option: str) -> dict[str, Any]:
         except json.JSONDecodeError:
             try:
                 parsed = yaml.safe_load(value)
-            except yaml.YAMLError:
+            except (yaml.YAMLError, ValueError, KeyError):
+                # PyYAML builds scalars with `int()`, `float()` and a bool
+                # lookup and does not wrap their errors, which quote a tagged
+                # scalar (`!!int x`)
                 parsed = None
     if not isinstance(parsed, dict):
         raise click.BadParameter(
@@ -179,24 +202,28 @@ def parse_config_mapping(value: str, option: str) -> dict[str, Any]:
             param_hint=option,
         )
     mapping: dict[Any, Any] = parsed
-    for field in mapping:
-        if not isinstance(field, str):
-            raise click.BadParameter(
-                f"key {field!r} is not a string (quote it).", param_hint=option
-            )
+    if not all(isinstance(field, str) for field in mapping):
+        raise click.BadParameter(
+            "every key must be a string (quote a key that is not, "
+            'e.g. \'{"1": "value"}\').',
+            param_hint=option,
+        )
     return mapping
 
 
 def parse_extra_headers(value: str) -> dict[str, str]:
-    """Parse `--extra-headers`, whose values must be strings (as sent on the wire)."""
+    """Parse `--extra-headers`, whose values must be strings (as sent on the wire).
+
+    Like `parse_config_mapping`, errors never quote any part of the value.
+    """
     headers = parse_config_mapping(value, "--extra-headers")
-    for name, header in headers.items():
-        if not isinstance(header, str):
-            raise click.BadParameter(
-                f"the value of header '{name}' must be a string (quote it, "
-                "e.g. '{X-Retry: \"3\"}').",
-                param_hint="--extra-headers",
-            )
+    if not all(isinstance(header, str) for header in headers.values()):
+        raise click.BadParameter(
+            "every header value must be a string (quote a value that is not, "
+            "e.g. '{X-Retry: \"3\"}'; in the YAML form, put a space after "
+            "the colon that follows each header name).",
+            param_hint="--extra-headers",
+        )
     return headers
 
 

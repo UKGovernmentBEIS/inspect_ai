@@ -341,8 +341,8 @@ The first two layers are described earlier in this article: defaults and [parame
 Every CLI flag can be set as an environment variable using the `INSPECT_EVAL_` prefix (with hyphens converted to underscores). Set these in the shell, or place them in a `.env` file that Inspect reads automatically from the current directory (searching parent directories if not found). Use this layer for project or session defaults you want applied across runs without specifying them each time:
 
 ``` {.makefile filename=".env"}
-INSPECT_EVAL_MODEL=anthropic/claude-sonnet-4-5
-INSPECT_EVAL_TEMPERATURE=0.0
+INSPECT_EVAL_MODEL=anthropic/claude-sonnet-5-5
+INSPECT_EVAL_REASONING_EFFORT=medium
 INSPECT_EVAL_MAX_CONNECTIONS=20
 INSPECT_EVAL_MAX_RETRIES=5
 ```
@@ -358,13 +358,13 @@ from inspect_ai import eval
 
 eval(
     simpleqa(),
-    model="anthropic/claude-sonnet-4-5",
-    temperature=0.0,
+    model="anthropic/claude-sonnet-5-5",
+    reasoning_effort="medium",
     max_tokens=4096,
     epochs=5,
     limit=100,
     message_limit=50,
-    model_roles={"grader": "google/gemini-2.0-flash"},
+    model_roles={"grader": "google/gemini-3.6-flash"},
 )
 ```
 
@@ -372,13 +372,13 @@ The same overrides on the command line:
 
 ``` bash
 inspect eval inspect_evals/simpleqa \
-    --model anthropic/claude-sonnet-4-5 \
-    --temperature 0.0 \
+    --model anthropic/claude-sonnet-5-5 \
+    --reasoning-effort medium \
     --max-tokens 4096 \
     --epochs 5 \
     --limit 100 \
     --message-limit 50 \
-    --model-role grader=google/gemini-2.0-flash
+    --model-role grader=google/gemini-3.6-flash
 ```
 
 See [Eval Options](options.qmd) for the full list of CLI flags.
@@ -541,7 +541,7 @@ Model roles assign models to named purposes within a task (for example, a "grade
 
 ``` python
 Task(..., model_roles={"grader": "openai/gpt-6-luna"})
-eval(my_task(), model_roles={"grader": "google/gemini-2.0-flash"})
+eval(my_task(), model_roles={"grader": "google/gemini-3.6-flash"})
 ```
 
 Inside a solver or scorer, resolve the role with `get_model()`:
@@ -556,6 +556,8 @@ For inline YAML/JSON examples and role-resolution details, see [Model Roles](mod
 
 The `--run-config` option specifies a single YAML or JSON file that captures a full eval configuration (task, model, model roles, generation parameters, solver, and eval settings) in one place. CLI flags still override values from the file.
 
+`-S` merges solver arguments by key with those in the file, as `-T` and `-M` do for task and model arguments, unless `--solver` replaces the solver and its arguments. When the file sets both `epochs` and `epochs_reducer`, `--epochs` alone changes the epoch count and keeps the file's reducer.
+
 ``` bash
 inspect eval --run-config run.yaml
 ```
@@ -569,7 +571,7 @@ task:
     split: test
 
 model:
-  model: anthropic/claude-sonnet-4-5
+  model: anthropic/claude-sonnet-5-5
   args:
     max_retries: 3
 
@@ -581,9 +583,8 @@ model_roles:
       temperature: 0.0
 
 generate_config:
-  temperature: 0.5
+  reasoning_effort: medium
   max_tokens: 4096
-  seed: 42
 
 solver:
   solver: my_solvers.py@chain_of_thought
@@ -601,14 +602,14 @@ All top-level keys are optional. This lets you create "paper config" files that 
 ``` bash
 # paper_config.yaml specifies only generate_config, eval_config, and model_roles
 inspect eval inspect_evals/simpleqa \
-    --model anthropic/claude-sonnet-4-5 \
+    --model anthropic/claude-sonnet-5-5 \
     --run-config paper_config.yaml
 ```
 
 To run with a different value than the file specifies, pass the corresponding flag:
 
 ``` bash
-inspect eval --run-config run.yaml --temperature 0.9
+inspect eval --run-config run.yaml --reasoning-effort high
 ```
 
 `--run-config` cannot be combined with `--generate-config`, `--task-config`, or `--solver-config`. Use `--run-config` for a single file; use the individual options to compose configuration from multiple files.
@@ -770,7 +771,10 @@ A dataset's `eval.yaml` file defines a list of tasks. Here are the fields that c
 - `field_spec.target` can be:
     - A literal value, specified as `literal:<value>`, where `<value>` will be used directly as the target.
     - A field name corresponding to a letter, or an integer; in this case, the integer (e.g., 0, 1, 2) will be mapped to a letter (`A`, `B`, `C`, etc.) for use as the target.
-- `field_spec.input_image` is an optional field name for multimodal tasks. When specified, it should reference a field containing image data as a data URI (base64 encoded). The image will be combined with the text input to create a multimodal chat message. For example:
+- `field_spec.input_image` is an optional field name for multimodal tasks. When specified, it should reference a field containing image data as a data URI (base64 encoded). The image will be combined with the text input to create a multimodal chat message. An http(s) URL is also accepted; a file path is refused, because the dataset is not trusted to name files on your machine.
+- `solvers` and `scorers` are lists of built-in solvers and scorers, each with a `name` and `args`. `prompt_template`, `system_message` and `user_message` need a `template` argument, and the `pattern` and `answer` scorers need a `pattern`; the others can omit `args`. Each one accepts a fixed set of arguments, and their values must be strings, numbers, booleans or lists of strings. Templates are used as literal text, not read as file paths or URLs. Template fields must be plain names such as `{prompt}`: a field with an attribute or index, such as `{prompt.x}` or `{choices[0]}`, is refused. A field can hold another field in its format spec, as in `{prompt:>{width}}`, but only one level deep. `generate` accepts only sampling settings such as `max_tokens` and `temperature`.
+
+Model-graded scorers use the eval's `grader` role when one is set (`--model-role grader=<model>`). When the spec omits `model` and the eval has no grader role, the evaluated model grades. A string `model` in the spec is ignored with a warning and makes the `grader` role required: without one, scoring fails and the eval may stop before every sample has run. To choose a grader after generation, run `inspect eval --no-score`, then score its log with `inspect score --model-role grader=<model>`, using the same version of Inspect or a later one so the scorers keep these rules. In Inspect Flow, set `model_roles.grader` on the task. For consistent grading, start a Hub run begun with an earlier version of Inspect afresh rather than retrying it.
 
 ### Multiple Tasks
 

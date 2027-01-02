@@ -97,7 +97,7 @@ def test_no_value_changed(name, scorer, completion, expected):
         # exact() and f1() with default settings the extracted answer IS the raw
         # completion, so moving the check onto the answer changed nothing and the
         # mutation stayed green.
-        # match(numeric=True) yields answer="" from first_number_normalized
+        # match(numeric=True) yields answer="" from match_str's numeric branch
         # whenever the completion holds no number, so a NON-empty completion
         # produces an empty extracted answer. Without this row the forbidden
         # implementation in _common.py passes the entire suite: the f1 rows
@@ -108,7 +108,19 @@ def test_no_value_changed(name, scorer, completion, expected):
             "I do not know",
         ),
         ("pattern, nullable group matches empty", pattern(r"(\d*)"), "abc"),
-        ("answer, ANSWER: with nothing after it", answer("line"), "ANSWER:  "),
+        # The row above extracts ""; this one extracts a whitespace-only but
+        # NON-empty answer, which is the other shape _common.py has to get
+        # right. Both are needed: with only the empty one, a check of
+        # `answer and not answer.strip()` survives.
+        ("pattern, group matches only whitespace", pattern(r"( +)"), "a b"),
+        # There was an answer("line") row here with the completion "ANSWER:  ".
+        # It covered that whitespace-only shape, because AnswerPattern.LINE
+        # reached an empty-after-strip answer by backtracking into a
+        # whitespace-only capture. That pattern's capture now has to begin
+        # with a non-space, so no completion makes answer("line") match with
+        # an empty extracted answer, and the row took the no-match branch
+        # instead -- still passing, covering nothing. The two pattern() rows
+        # above replace it, in this same file.
         (
             "f1, extractor returns empty",
             f1(answer_fn=lambda c: ""),

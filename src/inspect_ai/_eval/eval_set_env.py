@@ -425,6 +425,7 @@ which `INSPECT_EVAL_SENTINEL_ARGS` gives params.)
 # it without the exhaustiveness test noticing.
 GENERATE_CONFIG_VARIABLES: dict[str, Callable[[str, str], Any]] = {
     "max_retries": _integer,
+    "max_transient_retries": _integer,
     "timeout": _integer,
     "attempt_timeout": _integer,
     "stream_idle_timeout": _integer,
@@ -613,7 +614,7 @@ def _generate_config(environ: Mapping[str, str]) -> dict[str, Any] | None:
     # where a person typed it and wrong here, since a runner catching what the
     # docstring promises would let a `BadParameter` through as a crash
     try:
-        config = dict(config_from_locals(locals))
+        config = config_from_locals(locals)
     except PrerequisiteError:
         raise
     except click.ClickException as ex:

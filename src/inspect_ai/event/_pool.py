@@ -2,11 +2,12 @@
 
 Design note — hash-based dedup
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-Pool dedup keys on a murmur3 hash of the canonical JSON serialisation of
-each ChatMessage (pydantic field order; dict fields keep insertion order
-through a serialize/parse round-trip, so rebuild-time hashes match),
-excluding the ``id`` field so that messages with identical content but
-different UUIDs are treated as duplicates.
+Pool dedup keys on a ``content_key`` (SHA-256) of the canonical JSON
+serialisation of each ChatMessage (pydantic field order; dict fields keep
+insertion order through a serialize/parse round-trip, so rebuild-time
+hashes match), including the ``id`` field, so a message read back from a
+log keeps the id it was written with. Copies of one message (same id, same content) share an
+entry; messages with the same content and different ids do not.
 
 ``condense_model_event_inputs`` hashes every message and relies on a
 per-call ``id(obj)`` cache; that is O(N) only when a single call spans
@@ -28,9 +29,9 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Final, Literal, NamedTuple, TypeVar, cast
 
 from pydantic import JsonValue
-from pydantic_core import to_jsonable_python
+from pydantic_core import PydanticSerializationError, to_jsonable_python
 
-from inspect_ai._util.hash import mm3_hash
+from inspect_ai._util.hash import content_key
 from inspect_ai._util.lineage import eq_prefix_len, needs_strict_eq
 from inspect_ai.event._validate import validate_events
 from inspect_ai.model._chat_message import ChatMessage
@@ -52,12 +53,26 @@ def materialize_pooled_events(
 
 
 def _msg_hash(msg: ChatMessage) -> str:
-    # Hash pydantic's canonical serialization directly (field order is
-    # class-definition order; dict fields keep insertion order through a
-    # serialize/parse round-trip, so rebuild-time hashes match). A dict
-    # with different key insertion order hashes differently — that only
-    # costs a duplicate pool entry, never wrong dedup.
-    return mm3_hash(msg.model_dump_json(exclude={"id"}))
+    # Hash pydantic's canonical serialization (field order is class-definition
+    # order; dict fields keep insertion order through a serialize/parse
+    # round-trip, so rebuild-time hashes match). The stdlib encoder formats
+    # some finite floats differently, which would change persisted pool
+    # hashes, so fall back to it only when UTF-8 serialization rejects a lone
+    # surrogate; content_key encodes that losslessly in the fallback string.
+    try:
+        return content_key(msg.model_dump_json())
+    except PydanticSerializationError as ex:
+        if "surrogates not allowed" not in str(ex):
+            raise
+
+        dumped = msg.model_dump(mode="json")
+        return content_key(
+            json.dumps(
+                dumped,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+        )
 
 
 def _msg_pool_jsonable(msg: ChatMessage) -> JsonValue:
@@ -81,7 +96,7 @@ def _msg_pool_json(message_jsonable: JsonValue) -> str:
 
 
 def _call_hash(call_msg: JsonValue) -> str:
-    return mm3_hash(json.dumps(call_msg, sort_keys=True))
+    return content_key(json.dumps(call_msg, sort_keys=True))
 
 
 def _call_pool_json(call_msg: JsonValue) -> str:

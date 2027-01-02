@@ -1,5 +1,7 @@
 from copy import copy
 
+from test_helpers.message_ids import edited_id
+
 from inspect_ai._util.content import (
     Content,
     ContentImage,
@@ -60,7 +62,8 @@ async def test_converts_tool_messages_to_user() -> None:
 
     assert len(filtered) == 1
     assert isinstance(filtered[0], ChatMessageUser)
-    assert filtered[0].id == "tool-456"
+    assert filtered[0].id == edited_id("tool-456", filtered[0])
+    assert filtered[0].metadata is None
     assert filtered[0].content == "Tool result"
 
 
@@ -288,10 +291,11 @@ async def test_preserves_message_ids() -> None:
 
     filtered = await content_only(messages)
 
+    # unchanged content keeps its id; the tool message became a user message
     assert len(filtered) == 3
     assert filtered[0].id == "user-001"
     assert filtered[1].id == "assistant-002"
-    assert filtered[2].id == "tool-003"
+    assert filtered[2].id == edited_id("tool-003", filtered[2])
 
 
 async def test_handles_tool_use_with_error() -> None:
@@ -361,6 +365,31 @@ def recorder(seen: list[list[ChatMessage]]) -> Agent:
         return state
 
     return execute
+
+
+async def test_handoff_reuses_empty_filtered_history() -> None:
+    history: list[ChatMessage] = []
+    seen: list[list[ChatMessage]] = []
+
+    async def select(messages: list[ChatMessage]) -> list[ChatMessage]:
+        return history
+
+    tool = handoff(recorder(seen), input_filter=select)
+    for call_id in ("first", "second"):
+        call = ToolCall(id=call_id, function="transfer_to_recorder", arguments={})
+        await execute_tools(
+            [
+                ChatMessageUser(content="Start"),
+                ChatMessageAssistant(content="", tool_calls=[call]),
+            ],
+            [tool],
+        )
+
+    assert history == []
+    assert [[(m.role, m.text) for m in batch] for batch in seen] == [
+        [("user", "Successfully transferred to recorder.")],
+        [("user", "Successfully transferred to recorder.")],
+    ]
 
 
 async def test_handoff_input_filter_does_not_modify_conversation() -> None:

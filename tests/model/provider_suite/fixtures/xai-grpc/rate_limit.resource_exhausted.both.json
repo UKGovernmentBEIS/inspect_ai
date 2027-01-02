@@ -1,0 +1,18 @@
+{
+  "wire": "xai-grpc",
+  "case": "rate_limit",
+  "mode": "both",
+  "source": {
+    "kind": "documented",
+    "date": "2026-12-07",
+    "url": "https://docs.grok.com/developers/rate-limits",
+    "evidence": "'Exceeding any limit returns a 429 Too Many Requests error'; the page's xAI SDK example backs off when the gRPC call fails with grpc.StatusCode.RESOURCE_EXHAUSTED, the gRPC status for HTTP 429. The status is verbatim; the page gives no details text, so details are empty. A rate-limit status is returned before any message, in either mode, as a trailers-only response (xAI's errors carry their metadata in the trailers: recorded bad_request and model_length fixtures)."
+  },
+  "response": {
+    "status": 200,
+    "headers": {},
+    "grpc": {
+      "status": "RESOURCE_EXHAUSTED"
+    }
+  }
+}

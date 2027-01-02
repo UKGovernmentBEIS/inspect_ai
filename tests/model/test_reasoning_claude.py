@@ -123,6 +123,37 @@ async def test_reasoning_claude_haiku_5_5():
 
 @pytest.mark.anyio
 @skip_if_no_anthropic
+@pytest.mark.parametrize("model_name", ["claude-opus-5-6", "claude-sonnet-5-6"])
+async def test_reasoning_claude_5_6(model_name: str):
+    # same shape as the Opus 5.5 test above
+    model = get_model(f"anthropic/{model_name}")
+    output = await model.generate(
+        "Solve 3*x^3-5*x=1",
+        config=GenerateConfig(reasoning_effort="high", max_tokens=8192),
+    )
+    assert "<think>" not in output.completion
+    content = output.choices[0].message.content
+    assert isinstance(content, list)
+    assert isinstance(content[0], ContentReasoning)
+    assert content[0].reasoning.strip()
+
+
+@pytest.mark.anyio
+@skip_if_no_anthropic
+@pytest.mark.parametrize("model_name", ["claude-opus-5-6", "claude-sonnet-5-6"])
+async def test_reasoning_claude_5_6_none_keeps_thinking_on(model_name: str):
+    # both reject every setting that turns thinking off, so `none` must not
+    # send one (Sonnet 5.5's `between_tools` returns a 400 on Sonnet 5.6)
+    model = get_model(f"anthropic/{model_name}")
+    output = await model.generate(
+        "Reply with the word ok.",
+        config=GenerateConfig(reasoning_effort="none", max_tokens=4096),
+    )
+    assert output.completion
+
+
+@pytest.mark.anyio
+@skip_if_no_anthropic
 async def test_reasoning_claude_fable_5_1():
     # Fable 5.1 (like Fable 5) always thinks and rejects an explicit
     # reasoning_tokens budget, so drive thinking via reasoning_effort only. It
@@ -132,6 +163,24 @@ async def test_reasoning_claude_fable_5_1():
     # effort: at "low", 5.1 often answers a problem this size directly without
     # emitting a thinking block (verified live 2026-09-01).
     model = get_model("anthropic/claude-fable-5-1")
+    output = await model.generate(
+        "Solve 3*x^3-5*x=1",
+        config=GenerateConfig(reasoning_effort="high", max_tokens=8192),
+    )
+    assert "<think>" not in output.completion
+    content = output.choices[0].message.content
+    assert isinstance(content, list)
+    assert isinstance(content[0], ContentReasoning)
+    assert content[0].reasoning.strip()
+
+
+@pytest.mark.anyio
+@skip_if_no_anthropic
+async def test_reasoning_claude_fable_5_2():
+    # Fable 5.2 always thinks and default thinking.display to 'omitted'
+    # while Inspect requests 'summarized', so a non-empty summarized reasoning
+    # block must come back, without leaking into the visible response text.
+    model = get_model("anthropic/claude-fable-5-2")
     output = await model.generate(
         "Solve 3*x^3-5*x=1",
         config=GenerateConfig(reasoning_effort="high", max_tokens=8192),
@@ -185,7 +234,7 @@ def check_max_tokens(max_tokens: int | None, reasoning_tokens: int, check_tokens
     log = eval(
         task,
         log_format="json",
-        model="anthropic/claude-sonnet-4-5",
+        model="anthropic/claude-sonnet-4-6",
         max_tokens=max_tokens,
         reasoning_tokens=reasoning_tokens,
     )[0]

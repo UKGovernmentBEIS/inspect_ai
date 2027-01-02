@@ -5,19 +5,25 @@ import hashlib
 import json
 import os
 import ssl
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager, suppress
 from copy import copy
 from dataclasses import dataclass, field
+from datetime import datetime
 from io import BytesIO
 from logging import getLogger
 from typing import Any, Literal, NamedTuple, cast
+from urllib.parse import urlsplit
+from weakref import WeakSet
 
 # SDK Docs: https://googleapis.github.io/python-genai/
 import aiohttp
 import anyio
+import httpx
 from google.genai import Client
 from google.genai._extra_utils import (
-    StreamContinuation,
-    merge_continuation_responses,
+    StreamContinuation,  # noqa: PLC2701  # google-genai's continuation logic is not public; reusing StreamContinuation keeps continuation requests in step with the SDK's
+    merge_continuation_responses,  # noqa: PLC2701  # google-genai's continuation logic is not public; reusing it keeps merged continuation responses in step with the SDK's
 )
 from google.genai.errors import APIError, ClientError
 from google.genai.types import (
@@ -26,6 +32,7 @@ from google.genai.types import (
     ContentListUnion,
     ContentListUnionDict,
     ContentUnion,
+    CountTokensConfig,
     File,
     FinishReason,
     FunctionCall,
@@ -41,6 +48,7 @@ from google.genai.types import (
     HarmBlockThreshold,
     HarmCategory,
     HttpOptions,
+    HttpRetryOptions,
     Image,
     Language,
     Outcome,
@@ -55,10 +63,17 @@ from google.genai.types import (
     ToolListUnion,
     ToolType,
 )
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue
 from shortuuid import uuid
 from typing_extensions import override
 
+from inspect_ai._sentinel._sidecar._act import judged_before_next_request
+from inspect_ai._sentinel._sidecar._http import SidecarHttpClient
+from inspect_ai._sentinel._sidecar._received import (
+    current_receiving,
+    report_continued,
+    report_earlier_usage,
+)
 from inspect_ai._util.constants import BASE_64_DATA_REMOVED, NO_CONTENT
 from inspect_ai._util.content import (
     Content as InspectContent,
@@ -76,9 +91,11 @@ from inspect_ai._util.content import (
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.http import (
     is_retryable_http_status,
+    is_truncated_aiohttp_payload,
     parse_retry_after_from_exception,
 )
-from inspect_ai._util.http_defaults import default_async_client
+from inspect_ai._util.http_defaults import default_async_client, default_timeout
+from inspect_ai._util.httpx import httpx_should_retry_no_status_code
 from inspect_ai._util.images import inline_media_data
 from inspect_ai._util.kvstore import inspect_kvstore
 from inspect_ai._util.logger import warn_once
@@ -110,21 +127,41 @@ from inspect_ai.model._model_output import (
     sum_usage,
     usage_input_tokens,
 )
-from inspect_ai.model._providers._google_batch import GoogleBatcher, batch_request_dict
+from inspect_ai.model._providers._google_batch import (
+    GoogleBatcher,
+    batch_request_dict,
+    normalize_google_key,
+)
 from inspect_ai.model._providers._google_citations import (
     distribute_citations_to_text_parts,
     get_candidate_citations,
 )
 from inspect_ai.model._providers._google_computer_use import (
+    computer_result_actions as computer_result_actions,
+)
+from inspect_ai.model._providers._google_computer_use import (
     computer_tool_result_parts,
-    gemini_action_from_tool_call,
+    gemini_replay_action_name,
+    gemini_replay_args,
     maybe_computer_use_tool,
     tool_call_from_gemini_computer_action,
 )
+from inspect_ai.model._providers._google_computer_use_name import (
+    GEMINI_COMPUTER_ACTIONS,
+)
 from inspect_ai.model._providers._google_reasoning import (
+    GEMINI_COMPUTER_ACTION_KEY,
+    GEMINI_COMPUTER_ARGS_KEY,
+    GEMINI_FUNCTION_CALL_ID_KEY,
+    GEMINI_FUNCTION_KEY,
     gemini_3_plus,
+    gemini_anchor_fits,
+    gemini_anchors_with_functions,
+    gemini_computer_calls,
     gemini_is_latest,
+    gemini_shared_call_ids,
     gemini_supports_minimal_thinking,
+    gemini_supports_xhigh_thinking,
     gemini_thinking_budget,
     gemini_thinking_level,
     gemini_thinking_only,
@@ -157,6 +194,7 @@ from inspect_ai.tool import (
     ToolInfo,
 )
 from inspect_ai.util._json import json_schema_dump
+from inspect_ai.util._limit import usage_reported
 
 from ._first_party import FRONTIER_MODELS
 from ._gemini_function_calling import (
@@ -190,15 +228,123 @@ def _is_truthy(value: Any) -> bool:
     return str(value).lower() in ("true", "1", "yes")
 
 
+def _parse_optional_bool(value: Any, name: str) -> bool | None:
+    """Parse an optional boolean model arg (accepting bool or CLI string)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("true", "1", "yes"):
+            return True
+        if norm in ("false", "0", "no"):
+            return False
+    raise ValueError(f"{name} must be a boolean, got {value!r}.")
+
+
+def _might_be_interactions_exception(
+    ex: BaseException, *, used_interactions: bool
+) -> bool:
+    """Cheap pre-check avoiding eager import of `google_interactions` on GC errors."""
+    mod = type(ex).__module__
+    if (
+        mod.startswith("google.genai._interactions")
+        or mod.endswith(".google_interactions")
+        or "._google_interactions_" in mod
+    ):
+        return True
+    if type(ex).__name__ == "ContinuationInterruptedError":
+        return True
+    return used_interactions and mod.startswith(("httpx", "httpx2"))
+
+
+_INTERACTIONS_ONLY_HARM_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "jailbreak",
+        "image_hate",
+        "image_dangerous_content",
+        "image_harassment",
+        "image_sexually_explicit",
+    }
+)
+_INTERACTIONS_AUTO_ROUTE_VALUE_KEYS: frozenset[str] = frozenset(
+    {
+        "previous_interaction_id",
+        "agent",
+        "agent_config",
+        "environment",
+        "service_tier",
+    }
+)
+_INTERACTIONS_AUTO_ROUTE_BOOL_KEYS: frozenset[str] = frozenset({"background", "store"})
+_INTERACTIONS_BUILTIN_ONLY_TOOLS: frozenset[str] = frozenset(
+    {"file_search", "url_context", "google_maps"}
+)
+_INTERACTIONS_EXCEPTIONS: WeakSet[BaseException] = WeakSet()
+
+
+def _decode_thought_signature(signature: str) -> bytes | None:
+    """Decode a standard or URL-safe base64 thought signature without crashing."""
+    cleaned = signature.strip()
+    if not cleaned:
+        return None
+    padded = cleaned + "=" * (-len(cleaned) % 4)
+    try:
+        return base64.b64decode(
+            padded.replace("-", "+").replace("_", "/").encode("ascii"),
+            validate=True,
+        )
+    except (ValueError, UnicodeEncodeError):
+        logger.warning("Ignoring invalid base64 thought_signature during replay.")
+        return None
+
+
+class _SentCredentials(NamedTuple):
+    """The credentials google-genai sends with a model's requests."""
+
+    kind: Literal["oauth", "api_key", "vertex", "none"]
+    """OAuth on the Gemini API, an API key, a token on Vertex AI, or none, as to an API gateway."""
+    held: Any = None
+    """The OAuth credentials, the API key, or the `credentials` model arg of a Vertex AI model: None where Application Default Credentials are used."""
+
+    @property
+    def principal(self) -> tuple[str, object]:
+        """What is equal only for models that send the same credentials.
+
+        A sentinel sidecar's answer to a probe depends on the credentials the probe was sent with, so the task keeps one answer for each (`TaskSidecars`).
+        """
+        held = self.held
+        return (self.kind, held if isinstance(held, str) or held is None else id(held))
+
+
+@asynccontextmanager
+async def _closing(client: httpx.AsyncClient | None) -> AsyncIterator[None]:
+    """Close the client, if there is one, when the block exits."""
+    try:
+        yield
+    finally:
+        if client is not None:
+            await client.aclose()
+
+
 SAFETY_SETTINGS = "safety_settings"
 DEFAULT_GOOGLE_HTTP_TIMEOUT = 60 * 60
+
+# Per-document threshold for choosing inline over upload: documents whose
+# base64-encoded bytes (a third larger than the raw bytes) are at most this
+# size are sent inline; larger ones are uploaded through the Files API, which
+# only the Gemini Developer API provides (Vertex AI has none). This is not
+# Gemini's request limit: it measures a single document, so a request with
+# several inline parts can be larger.
+_MAX_INLINE_DOCUMENT_BYTES = 20 * 1024 * 1024
 
 
 # Key under ContentReasoning.internal that links a redacted reasoning block
 # to the function_call whose thought_signature it carries. Used to preserve
 # part ordering on replay when a function_call appears at a specific position
 # relative to other content blocks (visible thought, server tool calls).
-_GEMINI_FUNCTION_CALL_ID_KEY = "gemini_function_call_id"
+_GEMINI_FUNCTION_CALL_ID_KEY = GEMINI_FUNCTION_CALL_ID_KEY
 
 # Server-side tool_call types that we round-trip as ContentToolUse(tool_type="web_search").
 # Anything outside this set is warned-and-skipped by server_tool_use_from_tool_call.
@@ -234,13 +380,23 @@ class _ContinuationChain:
     """The requests sent so far for one generate call (continuations and retries)."""
 
     responses: list[GenerateContentResponse] = field(default_factory=list)
-    """Response of each request that returned one, in order."""
+    """Response of each request of this call that returned one, in order."""
 
     usage: ModelUsage | None = None
-    """Usage summed over those requests (each one is billed)."""
+    """Usage reported by every request of this call so far.
+
+    That includes a stream that failed (its last report). It is summed because
+    each request is billed.
+    """
+
+    answered_usage: ModelUsage | None = None
+    """Usage reported by the requests of this call that returned a response."""
 
     input_context_tokens: int | None = None
     """Input size of the first request, the one built from the generate input."""
+
+    delivered: bool = False
+    """Whether any request of this call so far delivered output or reported usage."""
 
     http_hooks: HttpHooks | None = None
     """Hooks tracking the requests under `request_id`."""
@@ -248,20 +404,96 @@ class _ContinuationChain:
     request_id: str | None = None
     """Request id the requests are sent with."""
 
+    record_sdk_responses: bool = False
+    """Whether to record HTTP status and headers from SDK responses and errors.
+
+    True on the `aiohttp` (`asyncio`) path where `HttpxHooks` sees no traffic,
+    and False when `httpx_async_client` or a custom httpx `transport` carries
+    requests.
+    """
+
     time: float = 0
     """Time spent on the requests that returned responses."""
 
-    def add(self, response: GenerateContentResponse) -> None:
-        """Add a request's response."""
+    def record_response(self, status: int, headers: Mapping[str, str] | None) -> bool:
+        """Record a response's HTTP status and headers when SDK recording is enabled."""
+        if (
+            not self.record_sdk_responses
+            or self.http_hooks is None
+            or self.request_id is None
+            or not isinstance(headers, Mapping)
+        ):
+            return False
+        self.http_hooks.record_response(self.request_id, status, headers)
+        return True
+
+    def record_sdk_response(self, response: GenerateContentResponse) -> bool:
+        """Record HTTP 200 status and headers attached to an SDK response.
+
+        `google.genai.types.HttpResponse` carries only headers and body;
+        non-200 responses raise `APIError` and go through `record_api_error`.
+        """
+        sdk_response = response.sdk_http_response
+        if sdk_response is None:
+            return False
+        return self.record_response(200, sdk_response.headers)
+
+    def record_api_error(self, ex: APIError) -> bool:
+        """Record HTTP status and headers attached to an SDK `APIError`."""
+        headers = getattr(ex.response, "headers", None)
+        if not isinstance(headers, Mapping):
+            return False
+        for raw_status in (
+            getattr(ex.response, "status", None),
+            getattr(ex.response, "status_code", None),
+            ex.code,
+        ):
+            if isinstance(raw_status, int) and not isinstance(raw_status, bool):
+                return self.record_response(raw_status, headers)
+        return False
+
+    def add(
+        self, response: GenerateContentResponse, delivered: bool | None = None
+    ) -> None:
+        """Add a request's response.
+
+        Args:
+            response: The response.
+            delivered: Whether the request delivered output or reported usage
+                (by default, whether the response has output, see
+                `_has_output`, or reported usage).
+        """
         self.responses.append(response)
         usage = usage_metadata_to_model_usage(response.usage_metadata)
         self.usage = sum_usage(self.usage, usage)
+        self.answered_usage = sum_usage(self.answered_usage, usage)
         if len(self.responses) == 1:
             self.input_context_tokens = usage_input_tokens(usage)
+        # A sentinel sidecar's refusal of a later request, such as a
+        # continuation, counts the requests before it too, whatever error the
+        # refusal reaches the provider's code as
+        report_earlier_usage(self.answered_usage, self.input_context_tokens)
+        self.delivered = self.delivered or (
+            _has_output(response) or usage_reported(usage)
+            if delivered is None
+            else delivered
+        )
         # the next request (a continuation or a malformed function call retry)
         # is a new one, not an HTTP retry of this one
         if self.http_hooks is not None and self.request_id is not None:
             self.time += self.http_hooks.restart_request(self.request_id)
+
+    def add_failed(self, leg: "_StreamedLeg") -> None:
+        """Add a streamed request that ended in an error, with what it received.
+
+        Its usage is the last the stream reported. As the first request, that
+        usage gives the call's input size.
+        """
+        usage = usage_metadata_to_model_usage(leg.usage)
+        self.usage = sum_usage(self.usage, usage)
+        if not self.responses:
+            self.input_context_tokens = usage_input_tokens(usage)
+        self.delivered = self.delivered or leg.delivered
 
     def end_request(self) -> float:
         """End the request id, returning the time spent on all its requests.
@@ -301,6 +533,8 @@ class _StreamedLeg:
         self.checkpoint_usage: GenerateContentResponseUsageMetadata | None = None
         self.prompt_feedback: GenerateContentResponsePromptFeedback | None = None
         self.last_chunk: GenerateContentResponse | None = None
+        # whether a chunk carried output or reported usage
+        self.delivered = False
 
     @property
     def finished(self) -> bool:
@@ -318,6 +552,10 @@ class _StreamedLeg:
         self.last_chunk = chunk
         if chunk.usage_metadata is not None:
             self.usage = chunk.usage_metadata
+        if _has_output(chunk) or usage_reported(
+            usage_metadata_to_model_usage(chunk.usage_metadata)
+        ):
+            self.delivered = True
         if chunk.prompt_feedback is not None:
             self.prompt_feedback = chunk.prompt_feedback
 
@@ -426,6 +664,18 @@ class _StreamedLeg:
                 - _output_token_count(self.usage),
             }
         )
+
+
+def _has_output(response: GenerateContentResponse) -> bool:
+    """Whether a response or chunk has output: a candidate's part or finish reason.
+
+    A candidate with neither only announces the message.
+    """
+    return any(
+        (candidate.content is not None and bool(candidate.content.parts))
+        or candidate.finish_reason is not None
+        for candidate in response.candidates or []
+    )
 
 
 def _output_token_count(usage: GenerateContentResponseUsageMetadata | None) -> int:
@@ -551,6 +801,10 @@ class GoogleGenAIAPI(ModelAPI):
         api_key: str | None,
         config: GenerateConfig = GenerateConfig(),
         api_version: str | None = None,
+        interactions_api: bool | None = None,
+        interactions_store: bool | None = None,
+        background: bool | None = None,
+        service_tier: str | None = None,
         **model_args: Any,
     ) -> None:
         super().__init__(
@@ -564,6 +818,41 @@ class GoogleGenAIAPI(ModelAPI):
         # record api version
         self.api_version = api_version
 
+        # Interactions API protocol toggles (mirroring OpenAIAPI responses_api)
+        self.interactions_api: bool | None = _parse_optional_bool(
+            interactions_api, "interactions_api"
+        )
+        self.interactions_store: bool | None = _parse_optional_bool(
+            interactions_store, "interactions_store"
+        )
+        self.background: bool | None = _parse_optional_bool(background, "background")
+        if service_tier is None:
+            self.service_tier: str | None = None
+        else:
+            from ._google_interactions_common import normalize_service_tier
+
+            self.service_tier = normalize_service_tier(service_tier)
+        if self.interactions_api is False:
+            for ignored_name, ignored_val in (
+                ("interactions_store", self.interactions_store),
+                ("background", self.background),
+                ("service_tier", self.service_tier),
+            ):
+                if ignored_val is not None:
+                    warn_once(
+                        logger,
+                        f"Google '{ignored_name}' only applies to the Interactions API "
+                        "and is ignored when interactions_api=False.",
+                    )
+        elif self.background is True and self.interactions_store is False:
+            raise ValueError(
+                "Interactions API background=True requires store=True "
+                "(cannot combine background=True with interactions_store=False)."
+            )
+
+        # the endpoint a client of this model resolves (`_client_endpoint`)
+        self._resolved_endpoint: str | None = None
+
         # set when the countTokens endpoint returns 404 (no route for this
         # configuration); later counts use the local estimate
         self._count_tokens_unavailable = False
@@ -574,8 +863,14 @@ class GoogleGenAIAPI(ModelAPI):
             model_args.pop("streaming", None), "streaming"
         )
 
-        # pick out user-provided safety settings and merge against default
-        self.safety_settings: list[SafetySettingDict] = DEFAULT_SAFETY_SETTINGS.copy()
+        # pick out user-provided safety settings and merge against defaults.
+        # Keep raw Interactions overrides without importing Interactions modules
+        # on default GenerateContent initialization.
+        self.safety_settings: list[SafetySettingDict] = [
+            setting.copy() for setting in DEFAULT_SAFETY_SETTINGS
+        ]
+        self._has_interactions_safety = False
+        self._raw_interactions_safety_overrides: dict[str, str] = {}
         if SAFETY_SETTINGS in model_args:
 
             def update_safety_setting(
@@ -586,14 +881,45 @@ class GoogleGenAIAPI(ModelAPI):
                         setting["threshold"] = threshold
                         break
 
-            user_safety_settings = parse_safety_settings(
-                model_args.get(SAFETY_SETTINGS)
-            )
-            for safety_setting in user_safety_settings:
-                if safety_setting["category"] and safety_setting["threshold"]:
-                    update_safety_setting(
-                        safety_setting["category"], safety_setting["threshold"]
+            raw_safety = model_args.get(SAFETY_SETTINGS)
+            if isinstance(raw_safety, str):
+                raw_safety = json.loads(raw_safety)
+            if not isinstance(raw_safety, dict):
+                raise ValueError(f"{SAFETY_SETTINGS} must be dictionary.")
+
+            standard_safety: dict[str, Any] = {}
+            interactions_overrides: dict[str, str] = {}
+            for key, value in raw_safety.items():
+                if not isinstance(key, str):
+                    raise ValueError(f"Unexpected type for harm category: {key}")
+                if not isinstance(value, str):
+                    raise ValueError(
+                        f"Unexpected type for harm block threshold: {value}"
                     )
+                norm_key = key.strip().lower().removeprefix("harm_category_")
+                interactions_overrides[key] = value
+                if (
+                    self.interactions_api is not False
+                    and norm_key in _INTERACTIONS_ONLY_HARM_CATEGORIES
+                ):
+                    self._has_interactions_safety = True
+                elif self.interactions_api is not True:
+                    standard_safety[key] = value
+
+            if standard_safety and not self._always_uses_interactions_api():
+                user_safety_settings = parse_safety_settings(standard_safety)
+                for safety_setting in user_safety_settings:
+                    if safety_setting["category"] and safety_setting["threshold"]:
+                        update_safety_setting(
+                            safety_setting["category"], safety_setting["threshold"]
+                        )
+            elif self._always_uses_interactions_api() and interactions_overrides:
+                from ._google_interactions_input import interactions_safety_settings
+
+                interactions_safety_settings(interactions_overrides)
+
+            if self.interactions_api is not False and interactions_overrides:
+                self._raw_interactions_safety_overrides = interactions_overrides
 
             del model_args[SAFETY_SETTINGS]
 
@@ -615,6 +941,10 @@ class GoogleGenAIAPI(ModelAPI):
                 f"Invalid service name for google: {self.service}. "
                 + "Currently 'vertex' is the only supported service."
             )
+
+        # raise if we are using trio (google-genai's Vertex async token refresh
+        # and Interactions async hook adapters rely on asyncio)
+        self._check_trio_supported()
 
         # OAuth / ADC state — only used on the Gemini Developer API path (set in
         # the standard-endpoint branch below, along with the class-level _oauth
@@ -726,13 +1056,108 @@ class GoogleGenAIAPI(ModelAPI):
         # initialize batcher
         self._batcher: GoogleBatcher | None = None
 
+        # made when a sentinel sidecar is first looked for (`proxy_endpoint`)
+        self._sidecar_client: SidecarHttpClient | None = None
+        self._vertex_credentials: GoogleOAuthCredentials | None = None
+
     def is_vertex(self) -> bool:
         return self.service == "vertex"
 
+    def _always_uses_interactions_api(self) -> bool:
+        """Whether this model instance routes every call to the Interactions API."""
+        if self.interactions_api is False:
+            return False
+        if self.interactions_api is True:
+            return True
+        return bool(
+            self.interactions_store is True
+            or self.background is True
+            or self.service_tier is not None
+            or self._has_interactions_safety
+        )
+
+    def _check_trio_supported(self, *, for_interactions: bool = False) -> None:
+        """Raise when Vertex AI or the Interactions API runs under Trio."""
+        from inspect_ai._util._async import current_async_backend
+
+        if current_async_backend() != "trio":
+            return
+        if self.is_vertex():
+            raise PrerequisiteError(
+                "ERROR: The Google Vertex AI provider does not work with the trio async backend."
+            )
+        if for_interactions or self._always_uses_interactions_api():
+            raise PrerequisiteError(
+                "ERROR: The Gemini Interactions API does not work with the trio async backend."
+            )
+
+    def uses_interactions_api(
+        self, tools: list[ToolInfo], config: GenerateConfig
+    ) -> bool:
+        """Whether `generate()` dispatches this request to the Interactions API.
+
+        Explicit `interactions_api=False` always stays on GenerateContent.
+        Explicit `interactions_api=True` always uses Interactions API.
+        When unset (`None`), auto-routes only when an Interactions-only feature
+        is configured (`interactions_store=True`, `background=True`,
+        `service_tier`, Interactions-only safety settings or `extra_body`, or
+        active Interactions-only built-in tools). Remote MCP execution requires
+        explicit `interactions_api=True` and does not auto-route.
+        """
+        if self.interactions_api is False:
+            return False
+        if self._always_uses_interactions_api():
+            return True
+        if isinstance(config.extra_body, Mapping) and config.extra_body:
+            for key in _INTERACTIONS_AUTO_ROUTE_VALUE_KEYS:
+                val = config.extra_body.get(key)
+                if val is not None and val != "":
+                    return True
+            if any(
+                config.extra_body.get(key) is True
+                for key in _INTERACTIONS_AUTO_ROUTE_BOOL_KEYS
+            ):
+                return True
+        if not tools or config.internal_tools is False:
+            return False
+        if not (self.is_gemini() and not self.is_gemini_1_5()):
+            return False
+
+        for tool in tools:
+            options = tool.options if isinstance(tool.options, Mapping) else {}
+            opt_type = options.get("type")
+            if opt_type in _INTERACTIONS_BUILTIN_ONLY_TOOLS or any(
+                (val := options.get(key)) is True or isinstance(val, Mapping)
+                for key in _INTERACTIONS_BUILTIN_ONLY_TOOLS
+            ):
+                return True
+        return False
+
+    def _effective_api_version(self) -> str | None:
+        """API version to pass to the SDK.
+
+        Default the Gemini Developer API to `v1beta` (the SDK defaults to `v1`).
+        Return `None` for Vertex or when `GOOGLE_GENAI_API_VERSION` is set so the
+        SDK resolves the version itself.
+        """
+        if self.api_version is not None:
+            return self.api_version
+        if self.is_vertex() or os.environ.get("GOOGLE_GENAI_API_VERSION"):
+            return None
+        return "v1beta"
+
     def _http_options(self, config: GenerateConfig | None = None) -> HttpOptions:
+        """HTTP options for a client that sends requests.
+
+        `retry_options` with one attempt turns off google-genai's own retries:
+        without it, the SDK's aiohttp transport retries a failed connection
+        once, after a sleep, where Inspect's retry loop never sees it.
+        `should_retry()` handles the connection error instead.
+        """
         http_options = HttpOptions(
             base_url=self.base_url,
-            api_version=self.api_version,
+            api_version=self._effective_api_version(),
+            retry_options=HttpRetryOptions(attempts=1),
         )
 
         if config is not None and config.timeout is not None:
@@ -749,7 +1174,64 @@ class GoogleGenAIAPI(ModelAPI):
         tool_choice: ToolChoice,
         config: GenerateConfig,
     ) -> ModelOutput | tuple[ModelOutput | Exception, ModelCall]:
+        extra_body = _google_config_extra_body(config)
+        use_interactions = self.uses_interactions_api(tools, config)
+        self._check_trio_supported(for_interactions=use_interactions)
+
         await self._ensure_oauth_token()
+
+        if use_interactions:
+            if normalized_batch_config(config.batch):
+                raise NotImplementedError(
+                    "Batch inference is not supported with the Gemini Interactions API."
+                )
+            from .google_interactions import generate_interactions
+
+            interactions_config = (
+                config.model_copy(update={"extra_body": extra_body})
+                if extra_body is not None
+                else config
+            )
+            http_options = self._http_options(interactions_config)
+            chain_scope = self._interactions_chain_scope(
+                http_options, interactions_config
+            )
+            async with self._managed_client(
+                http_options, for_interactions=True
+            ) as client:
+                async_httpx_client = _client_async_httpx(client)
+                interactions_hooks: HttpHooks = (
+                    HttpxHooks(async_httpx_client, api=self)
+                    if async_httpx_client is not None
+                    else HttpHooks(api=self)
+                )
+                try:
+                    return await generate_interactions(
+                        client=client,
+                        http_hooks=interactions_hooks,
+                        model_name=self.service_model_name(),
+                        input=input,
+                        tools=tools,
+                        tool_choice=tool_choice,
+                        config=interactions_config,
+                        model_info=self,
+                        explicit_safety_settings=self._raw_interactions_safety_overrides,
+                        interactions_store=self.interactions_store,
+                        background=self.background,
+                        service_tier=self.service_tier,
+                        streaming=self.streaming,
+                        refresh_oauth=(
+                            self._refresh_oauth_token
+                            if self._oauth and self._credentials is not None
+                            else None
+                        ),
+                        chain_scope=chain_scope,
+                        async_httpx_client=async_httpx_client,
+                    )
+                except Exception as ex:
+                    with suppress(TypeError):
+                        _INTERACTIONS_EXCEPTIONS.add(ex)
+                    raise
 
         # http options
         http_options = self._http_options(config)
@@ -757,11 +1239,29 @@ class GoogleGenAIAPI(ModelAPI):
         # resolve batcher as required
         self._resolve_batcher(config, http_options)
 
+        # An agent call through a sentinel sidecar is sent with httpx: the
+        # hooks that sign its requests and make sure of the sample's
+        # registration at the sidecar (`HttpxHooks`) run on httpx only, and
+        # google-genai sends with aiohttp under asyncio unless it is given an
+        # httpx client. google-genai doesn't close a client it was given. An
+        # httpx client the options already carry is kept, as `model_client`
+        # keeps one under trio.
+        sidecar_transport = (
+            default_async_client(verify=self._ssl_context())
+            if current_receiving() is not None
+            and http_options.httpx_async_client is None
+            else None
+        )
+        if sidecar_transport is not None:
+            http_options.httpx_async_client = sidecar_transport
+
         # create client and manage its lifetime to this call
-        client = self.model_client(http_options)
-        async with client.aio:
+        async with (
+            _closing(sidecar_transport),
+            self._managed_client(http_options) as client,
+        ):
             # create hooks and allocate request
-            async_httpx_client = client._api_client._async_httpx_client
+            async_httpx_client = _client_async_httpx(client)
             if async_httpx_client is not None:
                 http_hooks: HttpHooks = HttpxHooks(async_httpx_client, api=self)
             else:
@@ -798,7 +1298,8 @@ class GoogleGenAIAPI(ModelAPI):
                 parameters = GenerateContentConfig(
                     http_options=HttpOptions(
                         headers={HttpHooks.REQUEST_ID_HEADER: request_id}
-                        | (config.extra_headers or {})
+                        | (config.extra_headers or {}),
+                        extra_body=extra_body,
                     ),
                     temperature=config.temperature,
                     top_p=config.top_p,
@@ -808,6 +1309,7 @@ class GoogleGenAIAPI(ModelAPI):
                     candidate_count=config.num_choices,
                     presence_penalty=config.presence_penalty,
                     frequency_penalty=config.frequency_penalty,
+                    seed=config.seed,
                     response_logprobs=config.logprobs,
                     logprobs=config.top_logprobs,
                     safety_settings=safety_settings_to_list(self.safety_settings),
@@ -840,11 +1342,15 @@ class GoogleGenAIAPI(ModelAPI):
                 # every request of the retry loop below (and every continuation
                 # of each) is billed; the first one is the request built from
                 # the input
-                chain = _ContinuationChain(http_hooks=http_hooks, request_id=request_id)
-                # usage of the retry loop's completed attempts: as in the SDK, a
-                # continued attempt that fails partway fails like one request
-                attempts_usage: ModelUsage | None = None
-                attempts_input_context_tokens: int | None = None
+                record_sdk_responses = (
+                    http_options.httpx_async_client is None
+                    and (http_options.async_client_args or {}).get("transport") is None
+                )
+                chain = _ContinuationChain(
+                    http_hooks=http_hooks,
+                    request_id=request_id,
+                    record_sdk_responses=record_sdk_responses,
+                )
 
                 try:
                     # google sometimes requires retries for malformed function calls
@@ -854,8 +1360,6 @@ class GoogleGenAIAPI(ModelAPI):
                         legs = await self._generate_with_continuations(
                             client, gemini_contents, parameters, chain
                         )
-                        attempts_usage = chain.usage
-                        attempts_input_context_tokens = chain.input_context_tokens
                         response = _merge_continuation_legs(legs)
                         # retry for MALFORMED_FUNCTION_CALL
                         if (
@@ -874,6 +1378,9 @@ class GoogleGenAIAPI(ModelAPI):
                             # returned output, so its deltas must not be discarded
                             if tool_calling_attempts < MAX_TOOL_CALLING_ATTEMPTS:
                                 await report_model_stream_restart()
+                                # a sentinel sidecar is asked about the
+                                # malformed reply before the retry replaces it
+                                await judged_before_next_request(continues=False)
 
                             # apply retry context
                             retry_contents, retry_tool_config = (
@@ -893,8 +1400,12 @@ class GoogleGenAIAPI(ModelAPI):
                     )
                     handled = self.handle_client_error(ex)
                     if isinstance(handled, ModelOutput):
-                        handled.usage = attempts_usage
-                        handled.input_context_tokens = attempts_input_context_tokens
+                        # every request of the call is billed, the failed one
+                        # included; it is a rejection only if none of them
+                        # delivered output or usage
+                        handled.usage = chain.usage
+                        handled.input_context_tokens = chain.input_context_tokens
+                        handled._rejection = not chain.delivered
                     return handled, model_call
 
                 assert response is not None  # mypy confused by retry loop
@@ -968,16 +1479,27 @@ class GoogleGenAIAPI(ModelAPI):
         legs: list[GenerateContentResponse] = []
         leg_parameters = parameters
         while True:
+            # for a sentinel sidecar, which judges each request on its own:
+            # it is asked about the request just answered before the next
+            # one continues its reply
+            if legs:
+                await judged_before_next_request(continues=True)
+            report_continued(bool(legs))
             if self._batcher:
                 response = await self._batcher.generate_for_request(
                     batch_request_dict(leg_parameters, contents)
                 )
             else:
-                response = await client.aio.models.generate_content(
-                    model=self.service_model_name(),
-                    contents=contents,  # type: ignore[arg-type]
-                    config=leg_parameters,
-                )
+                try:
+                    response = await client.aio.models.generate_content(
+                        model=self.service_model_name(),
+                        contents=contents,  # type: ignore[arg-type]
+                        config=leg_parameters,
+                    )
+                except APIError as ex:
+                    chain.record_api_error(ex)
+                    raise
+                chain.record_sdk_response(response)
             legs.append(response)
             chain.add(response)
             continuation_token = _continuation_token(response, parameters)
@@ -1014,7 +1536,16 @@ class GoogleGenAIAPI(ModelAPI):
             parameters.model_copy(update={"automatic_continuation": None})
         )
         legs: list[GenerateContentResponse] = []
+        sent = False
+        error: Exception | None = None
         while True:
+            # for a sentinel sidecar, which judges each request on its own:
+            # it is asked about the request just sent before the next one
+            # continues its reply, or resumes it after the error it ended on
+            if sent:
+                await judged_before_next_request(continues=True, failed=error)
+            sent = True
+            report_continued(bool(legs))
             request_config = state.start_hop()
             assert isinstance(request_config, GenerateContentConfig)
             leg = _StreamedLeg()
@@ -1024,15 +1555,21 @@ class GoogleGenAIAPI(ModelAPI):
                 request_config.model_copy(update={"automatic_continuation": False}),
                 state,
                 leg,
+                chain,
             )
-            # several candidates are never continued (see `_continuation_token`),
-            # so a stream that drops or ends early is not resumed either
-            if len(leg.parts) > 1 or (parameters.candidate_count or 1) > 1:
-                if error is not None:
-                    raise error
-                resume = False
-            else:
-                resume = state.end_hop(error)
+            try:
+                # several candidates are never continued (see
+                # `_continuation_token`), so a stream that drops or ends early is
+                # not resumed either
+                if len(leg.parts) > 1 or (parameters.candidate_count or 1) > 1:
+                    if error is not None:
+                        raise error
+                    resume = False
+                else:
+                    resume = state.end_hop(error)
+            except Exception:
+                chain.add_failed(leg)
+                raise
             cut_off = resume and not leg.finished
             response = leg.response(cut_off=cut_off, continued=resume or bool(legs))
             if response is None:
@@ -1043,7 +1580,7 @@ class GoogleGenAIAPI(ModelAPI):
                     f"{self.service_model_name()}"
                 )
             legs.append(response)
-            chain.add(response)
+            chain.add(response, delivered=leg.delivered)
             if not resume:
                 _continuation_token(response, parameters)
                 return legs
@@ -1067,8 +1604,10 @@ class GoogleGenAIAPI(ModelAPI):
         config: GenerateContentConfig,
         state: StreamContinuation,
         leg: _StreamedLeg,
+        chain: _ContinuationChain,
     ) -> Exception | None:
         """Stream one request into `leg`, returning the error that ended it (if any)."""
+        recorded_response = False
         try:
             stream = await client.aio.models.generate_content_stream(
                 model=self.service_model_name(),
@@ -1077,6 +1616,8 @@ class GoogleGenAIAPI(ModelAPI):
             )
             iterator = aiter(stream)
         except Exception as ex:
+            if isinstance(ex, APIError):
+                chain.record_api_error(ex)
             return ex
 
         report_model_stream_start()
@@ -1086,7 +1627,11 @@ class GoogleGenAIAPI(ModelAPI):
             except StopAsyncIteration:
                 return None
             except Exception as ex:
+                if not recorded_response and isinstance(ex, APIError):
+                    chain.record_api_error(ex)
                 return ex
+            if not recorded_response and chain.record_sdk_response(chunk):
+                recorded_response = True
             state.observe(chunk)
             await leg.add(chunk)
 
@@ -1104,12 +1649,13 @@ class GoogleGenAIAPI(ModelAPI):
         again for this model. Retryable and auth errors propagate so that
         `Model.count_tokens` can retry them.
         """
+        self._check_trio_supported()
         if self._count_tokens_unavailable:
             return await super().count_tokens(input, config)
 
+        extra_headers = config.extra_headers if config is not None else None
         await self._ensure_oauth_token()
-        client = self.model_client(self._http_options(config))
-        async with client.aio:
+        async with self._managed_client(self._http_options(config)) as client:
             # normalize to messages
             if isinstance(input, str):
                 input = [ChatMessageUser(content=input)]
@@ -1121,17 +1667,44 @@ class GoogleGenAIAPI(ModelAPI):
                 else m
                 for m in input
             ]
-            count_contents = [
-                await content(
-                    client, m, emulate_reasoning=not self.is_gemini_thinking()
+            try:
+                count_contents = [
+                    await content(
+                        client, m, not self.is_gemini_thinking(), computer_action
+                    )
+                    for m, computer_action in zip(
+                        count_messages, computer_result_actions(count_messages)
+                    )
+                ]
+                acknowledge_safety_decisions(count_contents)
+            except ValueError as ex:
+                is_vertex_files_error = (
+                    "only supported in the gemini developer client" in str(ex).lower()
                 )
-                for m in count_messages
-            ]
-            acknowledge_safety_decisions(count_contents)
+                if not is_vertex_files_error or not self.uses_interactions_api(
+                    [], config or GenerateConfig()
+                ):
+                    raise
+                # Vertex AI rejects Files API calls in GenerateContent media
+                # conversion; Interactions sends media inline, so fall back to
+                # the local token estimate rather than crashing count_tokens.
+                warn_once(
+                    logger,
+                    f"Gemini countTokens input conversion failed for "
+                    f"{self.service_model_name()} ({ex}); using local token estimate.",
+                )
+                return await super().count_tokens(input, config)
             contents: list[ContentUnion] = list(count_contents)
+            count_config = (
+                CountTokensConfig(http_options=HttpOptions(headers=extra_headers))
+                if extra_headers
+                else None
+            )
             try:
                 response = await client.aio.models.count_tokens(
-                    model=self.service_model_name(), contents=contents
+                    model=self.service_model_name(),
+                    contents=contents,
+                    config=count_config,
                 )
             except APIError as ex:
                 # leave retryable and auth errors to Model.count_tokens' retry
@@ -1189,7 +1762,7 @@ class GoogleGenAIAPI(ModelAPI):
         # predeployment/codename models are treated as the current frontier;
         # restricted to the dev endpoint (vertex custom endpoints/deployments
         # have arbitrary names that say nothing about the model behind them).
-        # Mirrors OpenAI's is_latest_model() / Anthropic's is_claude_latest().
+        # Mirrors OpenAI's is_latest_model() and Anthropic's unlisted releases.
         if self.is_vertex():
             return False
         return gemini_is_latest(self.model_family())
@@ -1218,6 +1791,9 @@ class GoogleGenAIAPI(ModelAPI):
     def supports_minimal_thinking(self) -> bool:
         return gemini_supports_minimal_thinking(self.model_family())
 
+    def supports_xhigh_thinking(self) -> bool:
+        return gemini_supports_xhigh_thinking(self.model_family())
+
     def is_gemini_3_plus(self) -> bool:
         return gemini_3_plus(self.model_family(), self.is_latest())
 
@@ -1236,6 +1812,15 @@ class GoogleGenAIAPI(ModelAPI):
         # hook can rotate the key (see Model.should_retry).
         if self._oauth and isinstance(ex, Exception) and self.is_auth_failure(ex):
             return RetryDecision.transient()
+        from_interactions = ex in _INTERACTIONS_EXCEPTIONS or (
+            hasattr(self, "interactions_api") and self._always_uses_interactions_api()
+        )
+        if _might_be_interactions_exception(ex, used_interactions=from_interactions):
+            from .google_interactions import should_retry_interactions_error
+
+            interactions_decision = should_retry_interactions_error(ex)
+            if interactions_decision is not None:
+                return interactions_decision
         # HTTP 429 is always a rate-limit signal regardless of SDK status text.
         # 503 needs a guard: Google sometimes returns 503 RESOURCE_EXHAUSTED
         # for sustained capacity pressure on Gemini (rate-limit), while plain
@@ -1250,8 +1835,8 @@ class GoogleGenAIAPI(ModelAPI):
             if ex.code == 503 and "RESOURCE_EXHAUSTED" in status.upper():
                 return RetryDecision.rate_limit(retry_after=retry_after)
             return RetryDecision.transient(retry_after=retry_after)
-        # genai's _async_request_once retries these exactly once inline;
-        # without this branch a second failure terminates the sample.
+        # connection errors on genai's aiohttp transport; its own retry of
+        # them is off (see _http_options), so they are retried here
         if isinstance(
             ex,
             (
@@ -1262,17 +1847,154 @@ class GoogleGenAIAPI(ModelAPI):
             ),
         ):
             return RetryDecision.transient()
-        # A ClientPayloadError means the response body was truncated mid-stream
-        # (connection reset by peer / intermediary), not a request defect. aiohttp
-        # exposes the parser cause as __cause__; PayloadEncodingError covers both
-        # the chunked (TransferEncodingError) and Content-Length (ContentLengthError)
-        # framings of a cut-off stream, while leaving a corrupt-compression
-        # DecompressionError to fall through as non-retryable.
-        if isinstance(ex, aiohttp.ClientPayloadError) and isinstance(
-            ex.__cause__, aiohttp.http_exceptions.PayloadEncodingError
+        if is_truncated_aiohttp_payload(ex):
+            return RetryDecision.transient()
+        # the same errors on genai's httpx transport, which calls through a
+        # sentinel sidecar use under asyncio (see generate); other calls
+        # under trio keep the classification they had
+        if (
+            current_receiving() is not None
+            and httpx_should_retry_no_status_code(ex)
+            # a request httpx can't send as it is, such as one with a header
+            # value that isn't legal, fails the same way each time
+            and not isinstance(ex, httpx.LocalProtocolError)
         ):
             return RetryDecision.transient()
         return RetryDecision.no()
+
+    def proxy_endpoint(self) -> SidecarHttpClient | None:
+        """The client for a sentinel sidecar behind the model's base URL, or None where the model is called at Google's own address.
+
+        The base URL is the one someone set (`GOOGLE_BASE_URL`, `GOOGLE_VERTEX_BASE_URL`, the model's base URL, or on the Gemini API `GOOGLE_GEMINI_BASE_URL`, which google-genai reads), on the Gemini API or on Vertex AI. The client is the same on every call, as the sidecar client tells one model's way to the sidecar from another's by it, until the base URL or the credentials change: google-genai reads its base URL and `GEMINI_API_KEY` from the environment again for each client it makes, and an API key override replaces the key (`initialize`).
+        """
+        self._check_trio_supported()
+        base_url = self._custom_base_url()
+        if base_url is None:
+            return None
+        sent = self._sent_credentials(base_url)
+        client = self._sidecar_client
+        if client is None or (client.base_url, client.principal) != (
+            base_url,
+            sent.principal,
+        ):
+            client = self._sidecar_client = SidecarHttpClient(
+                base_url,
+                functools.partial(self._credential_headers, base_url, sent),
+                verify=self._ssl_context(),
+                principal=sent.principal,
+            )
+        return client
+
+    def _custom_base_url(self) -> str | None:
+        """The base URL google-genai sends the model's requests to in place of Google's own address, or None.
+
+        It is Inspect's, or else the one google-genai reads from the environment where it is given none: `GOOGLE_VERTEX_BASE_URL` on Vertex AI, and `GOOGLE_GEMINI_BASE_URL` on the Gemini API. Inspect reads the first itself, but only as the model is made, which is before `eval()` loads a `.env` file for a model made ahead of it. A default set in google-genai with `set_default_base_urls()` isn't seen, as the SDK keeps it private.
+        """
+        # an empty base URL, as Inspect's is where INSPECT_EVAL_MODEL_BASE_URL
+        # is exported empty, makes google-genai fall back to the environment
+        # variable below
+        if self.base_url:
+            return self.base_url
+        variable = (
+            "GOOGLE_VERTEX_BASE_URL" if self.is_vertex() else "GOOGLE_GEMINI_BASE_URL"
+        )
+        return os.environ.get(variable) or None
+
+    def _vertex_gateway(self, base_url: str) -> bool:
+        """Whether google-genai sends the model's Vertex AI requests to an API gateway at the base URL, with no credentials of its own.
+
+        It does where the base URL isn't Google's own and it was given neither an API key nor both a project and a location; a project or location it reads from the environment doesn't count, and it drops them.
+        """
+        return (
+            self.is_vertex()
+            and not self.api_key
+            and not base_url.endswith(".googleapis.com")
+            and not (self.model_args.get("project") and self.model_args.get("location"))
+        )
+
+    def _sent_credentials(self, base_url: str) -> _SentCredentials:
+        """The credentials google-genai sends with the model's requests to the base URL.
+
+        It sends an API key wherever it has one. On Vertex AI without one, it sends a token for the `credentials` model arg, or else for Application Default Credentials, unless it sends the requests to an API gateway (`_vertex_gateway`), which takes its credentials from headers someone configured.
+        """
+        if self._oauth and self._credentials is not None:
+            return _SentCredentials("oauth", self._credentials)
+        # Given no key, google-genai reads GOOGLE_API_KEY and then
+        # GEMINI_API_KEY, for each client it makes. On Vertex AI it sets aside
+        # a key from the environment for the project and location, which
+        # Inspect requires of a model with no key.
+        api_key = self.api_key or (
+            None
+            if self.is_vertex()
+            else os.environ.get(GOOGLE_API_KEY) or os.environ.get(GEMINI_API_KEY)
+        )
+        if api_key:
+            return _SentCredentials("api_key", api_key.strip())
+        if not self.is_vertex() or self._vertex_gateway(base_url):
+            return _SentCredentials("none")
+        return _SentCredentials("vertex", self.model_args.get("credentials"))
+
+    async def _credential_headers(
+        self,
+        base_url: str,
+        made_with: _SentCredentials,
+        refused: Mapping[str, str] | None,
+    ) -> dict[str, str]:
+        """The headers that carry the model's credentials, as google-genai sends them with its requests to the base URL.
+
+        A request to a sentinel sidecar carries them, as the proxy checks them as it checks a model request. They are the model's credentials as they are now, so that an API key replaced since the sidecar was found (`initialize`) isn't sent. Once the model's base URL is another, they are the ones the sidecar's client was made with, which aren't another proxy's.
+
+        Args:
+            base_url: The base URL the sidecar's client was made for.
+            made_with: The credentials it was made with.
+            refused: The headers a request was just refused with (a 401), or None. A token that is still the one refused is replaced, as a model request's is after a 401 (`should_retry`): the proxy may refuse a token that hasn't expired, such as a revoked one. A token of the `credentials` model arg is left alone. Those credentials are the caller's, google-genai sends the model's requests with them, and they may hold nothing to get another token with.
+        """
+        sent = (
+            self._sent_credentials(base_url)
+            if self._custom_base_url() == base_url
+            else made_with
+        )
+        if sent.kind == "api_key":
+            return {"x-goog-api-key": sent.held}
+        if sent.kind == "none":
+            return {}
+        if sent.kind == "oauth":
+            credentials: GoogleOAuthCredentials = sent.held
+            quota_project = self._quota_project_id
+        else:
+            if self._vertex_credentials is None:
+                self._vertex_credentials = (
+                    GoogleOAuthCredentials(sent.held)
+                    if sent.held is not None
+                    else await anyio.to_thread.run_sync(
+                        resolve_google_credentials, None
+                    )
+                )
+            credentials = self._vertex_credentials
+            quota_project = getattr(credentials.credentials, "quota_project_id", None)
+        renewable = sent.kind == "oauth" or sent.held is None
+        if renewable and credentials.headers(quota_project) == refused:
+            token = credentials.credentials.token
+            credentials.invalidate()
+            try:
+                await credentials.ensure_valid()
+            except BaseException:
+                # the model's requests may still be accepted with the token
+                if credentials.credentials.token is None:
+                    credentials.credentials.token = token
+                raise
+        await credentials.ensure_valid()
+        return credentials.headers(quota_project)
+
+    @override
+    def _client_endpoint(self) -> str | None:
+        # a client is constructed per call; one constructed here only reads
+        # the endpoint it resolves, and sends nothing
+        if self._resolved_endpoint is None:
+            client = self.model_client()
+            self._resolved_endpoint = client._api_client._http_options.base_url  # noqa: SLF001  # google-genai has no public accessor for the endpoint it resolves; the bridge compares endpoints to tell whether two models share a client
+            client.close()
+        return self._resolved_endpoint
 
     @override
     def connection_key(self) -> str:
@@ -1286,11 +2008,31 @@ class GoogleGenAIAPI(ModelAPI):
         return f"{self.initial_api_key}:{self.model_name}"
 
     @override
+    def supports_remote_mcp(self) -> bool:
+        return self.interactions_api is True
+
+    @override
+    def tools_required(self) -> bool:
+        return self._always_uses_interactions_api()
+
+    @override
     def tool_result_images(self) -> bool:
         return True
 
     @override
+    def tool_result_documents(self) -> bool:
+        return self._always_uses_interactions_api()
+
+    @override
     def is_auth_failure(self, ex: Exception) -> bool:
+        from_interactions = ex in _INTERACTIONS_EXCEPTIONS or (
+            hasattr(self, "interactions_api") and self._always_uses_interactions_api()
+        )
+        if _might_be_interactions_exception(ex, used_interactions=from_interactions):
+            from .google_interactions import is_interactions_auth_failure
+
+            if is_interactions_auth_failure(ex):
+                return True
         if isinstance(ex, APIError):
             return ex.code == 401
         return False
@@ -1307,6 +2049,11 @@ class GoogleGenAIAPI(ModelAPI):
 
     async def _ensure_oauth_token(self) -> None:
         if self._oauth and self._credentials is not None:
+            await self._credentials.ensure_valid()
+
+    async def _refresh_oauth_token(self) -> None:
+        if self._oauth and self._credentials is not None:
+            self._credentials.invalidate()
             await self._credentials.ensure_valid()
 
     @staticmethod
@@ -1339,12 +2086,19 @@ class GoogleGenAIAPI(ModelAPI):
         """
         return ssl.create_default_context(cafile=path)
 
-    def model_client(self, http_options: HttpOptions | None = None) -> Client:
+    def model_client(
+        self,
+        http_options: HttpOptions | None = None,
+        *,
+        for_interactions: bool = False,
+    ) -> Client:
         from inspect_ai._util._async import current_async_backend
+
+        self._check_trio_supported(for_interactions=for_interactions)
 
         http_options = http_options or HttpOptions(
             base_url=self.base_url,
-            api_version=self.api_version,
+            api_version=self._effective_api_version(),
         )
         # Seed both `client_args` and `async_client_args`: genai's SSL-context
         # resolution reads only the sync dict when it is non-empty, ignoring the
@@ -1372,13 +2126,37 @@ class GoogleGenAIAPI(ModelAPI):
         http_options.client_args = client_args
         http_options.async_client_args = async_client_args
         # aiohttp requires asyncio; use httpx under trio for compatibility.
-        # Only this path gets the shared HTTP defaults: the aiohttp path sets no
-        # connect deadline at all, so there is none there to be outlasted.
-        if (
-            current_async_backend() == "trio"
-            and http_options.httpx_async_client is None
-        ):
-            http_options.httpx_async_client = default_async_client()
+        # Interactions API always uses httpx inside google-genai's _gaos client,
+        # so supplying an httpx.AsyncClient ensures HttpxHooks attaches and
+        # shares the cached SSL context.
+        if http_options.httpx_async_client is None:
+            if for_interactions:
+                timeout_s = (
+                    http_options.timeout / 1000.0
+                    if http_options.timeout is not None
+                    else float(DEFAULT_GOOGLE_HTTP_TIMEOUT)
+                )
+                httpx_overrides = {
+                    k: v
+                    for k, v in async_client_args.items()
+                    if k not in ("ssl", "verify", "timeout")
+                }
+                # Do not follow redirects by default so Interactions requests
+                # (including OAuth bearer headers) stay on the target origin.
+                httpx_overrides.setdefault("follow_redirects", False)
+                http_options.httpx_async_client = default_async_client(
+                    verify=verify,
+                    timeout=async_client_args.get(
+                        "timeout", default_timeout(timeout_s)
+                    ),
+                    **httpx_overrides,
+                )
+                # Let _gaos inherit httpx_async_client's per-phase timeout (keeping
+                # default_timeout's 60s connect timeout); explicit config.timeout is
+                # passed per request by generate_interactions().
+                http_options.timeout = None
+            elif current_async_backend() == "trio":
+                http_options.httpx_async_client = default_async_client()
         api_key = self.api_key
         credentials = self._credentials
         oauth = self._oauth and credentials is not None
@@ -1401,9 +2179,155 @@ class GoogleGenAIAPI(ModelAPI):
             **self.model_args,
         )
         if oauth:
-            assert client._api_client._http_options.headers is not None
-            del client._api_client._http_options.headers["x-goog-api-key"]
+            api_client = client._api_client  # noqa: SLF001  # google-genai cannot omit the placeholder API key or its header; Google rejects the placeholder next to OAuth, so OAuth calls would fail
+            assert api_client._http_options.headers is not None
+            del api_client._http_options.headers["x-goog-api-key"]
+            if for_interactions:
+                # `client.aio.interactions` builds its own Security header from
+                # `api_client.api_key`; clear the placeholder so OAuth requests
+                # send only the Bearer token and quota-project headers.
+                api_client.api_key = None
+                async_httpx = _client_async_httpx(client)
+                if (
+                    async_httpx is not None
+                    and isinstance(getattr(async_httpx, "event_hooks", None), Mapping)
+                    and isinstance(async_httpx.event_hooks.get("request"), list)
+                ):
+                    assert credentials is not None
+                    creds = credentials
+                    quota_project = self._quota_project_id
+                    expected_origin = _url_origin(api_client._http_options.base_url)
+
+                    async def _inject_fresh_oauth(request: Any) -> None:
+                        # Guard against cross-origin redirects on caller-supplied
+                        # httpx clients that enable follow_redirects (httpx runs
+                        # request hooks after stripping Authorization).
+                        req_url = getattr(request, "url", None)
+                        if (
+                            expected_origin is None
+                            or _url_origin(
+                                str(req_url) if req_url is not None else None
+                            )
+                            != expected_origin
+                        ):
+                            return
+                        await creds.ensure_valid()
+                        for hk, hv in creds.headers(quota_project).items():
+                            request.headers[hk] = hv
+
+                    async_httpx.event_hooks["request"].append(_inject_fresh_oauth)
         return client
+
+    def _interactions_chain_scope(
+        self, http_options: HttpOptions, config: GenerateConfig
+    ) -> str:
+        """Compute the stateful Interactions chain scope without reading SDK internals."""
+        from ._google_interactions_chain import build_chain_scope
+
+        vertex = self.is_vertex()
+        raw_agent = (
+            config.extra_body.get("agent")
+            if isinstance(config.extra_body, Mapping)
+            else None
+        )
+        target_name = (
+            raw_agent.strip()
+            if isinstance(raw_agent, str) and raw_agent.strip()
+            else self.service_model_name()
+        )
+        oauth = self._oauth and self._credentials is not None
+        base_url = http_options.base_url or self._custom_base_url()
+        api_version = http_options.api_version or os.environ.get(
+            "GOOGLE_GENAI_API_VERSION"
+        )
+        project = (
+            self.model_args.get("project") or os.environ.get("GOOGLE_CLOUD_PROJECT")
+            if vertex
+            else None
+        )
+        location = (
+            self.model_args.get("location") or os.environ.get("GOOGLE_CLOUD_LOCATION")
+            if vertex
+            else None
+        )
+        if oauth:
+            api_key: str | None = None
+        elif vertex:
+            api_key = self.api_key
+        else:
+            api_key = (
+                self.api_key
+                or os.environ.get(GOOGLE_API_KEY)
+                or os.environ.get(GEMINI_API_KEY)
+            )
+        headers = (
+            http_options.headers if isinstance(http_options.headers, Mapping) else {}
+        )
+        # Match model_client(): OAuth credentials headers override http_options.headers.
+        quota_project: str | None = None
+        if oauth and self._credentials is not None:
+            quota_project = self._credentials.headers(self._quota_project_id).get(
+                "x-goog-user-project"
+            )
+        if not quota_project:
+            quota_project = headers.get("x-goog-user-project")
+        if not quota_project:
+            quota_project = self._quota_project_id
+        return build_chain_scope(
+            target_name,
+            vertex=vertex,
+            api_version=api_version,
+            project=project,
+            location=location,
+            base_url=base_url,
+            quota_project=quota_project,
+            api_key=api_key,
+        )
+
+    @asynccontextmanager
+    async def _managed_client(
+        self,
+        http_options: HttpOptions | None = None,
+        *,
+        for_interactions: bool = False,
+    ) -> AsyncIterator[Client]:
+        """Manage a per-call `Client` and close any `httpx.AsyncClient` Inspect created."""
+        effective_options = http_options or HttpOptions(
+            base_url=self.base_url,
+            api_version=self._effective_api_version(),
+        )
+        caller_httpx = effective_options.httpx_async_client
+        had_httpx = caller_httpx is not None
+        caller_req_hooks = (
+            caller_httpx.event_hooks["request"]
+            if caller_httpx is not None
+            and isinstance(getattr(caller_httpx, "event_hooks", None), Mapping)
+            and isinstance(caller_httpx.event_hooks.get("request"), list)
+            else None
+        )
+        prior_req_hooks = list(caller_req_hooks) if caller_req_hooks is not None else []
+        added_req_hooks: list[Any] = []
+        try:
+            client = (
+                self.model_client(effective_options, for_interactions=True)
+                if for_interactions
+                else self.model_client(effective_options)
+            )
+            if caller_req_hooks is not None:
+                added_req_hooks = [
+                    h for h in caller_req_hooks if h not in prior_req_hooks
+                ]
+            async with client.aio:
+                yield client
+        finally:
+            if caller_req_hooks is not None and added_req_hooks:
+                for hook in added_req_hooks:
+                    if hook in caller_req_hooks:
+                        caller_req_hooks.remove(hook)
+            owned_httpx = None if had_httpx else effective_options.httpx_async_client
+            if owned_httpx is not None:
+                with anyio.move_on_after(5, shield=True):
+                    await owned_httpx.aclose()
 
     def handle_client_error(self, ex: ClientError) -> ModelOutput | Exception:
         # exceeding a quota with a limit of 0 means no access to model or capability,
@@ -1444,6 +2368,16 @@ class GoogleGenAIAPI(ModelAPI):
             # user is attempting to turn off reasoning, this only works for some models
             # so we warn for those models where it can't be done.
             if config.reasoning_tokens == 0 or config.reasoning_effort == "none":
+                if self.model_family().rsplit("/", 1)[-1] == "gemini-3.5-flash-lite":
+                    warn_once(
+                        logger,
+                        f"Model {self.service_model_name()} does not support "
+                        "a zero thinking budget. Using minimal thinking instead.",
+                    )
+                    return ThinkingConfig(
+                        include_thoughts=False,
+                        thinking_level=ThinkingLevel.MINIMAL,
+                    )
                 if self.is_gemini_thinking_only():
                     # When reasoning_tokens is set to 0 and it's a thinking only model we don't
                     # bother trying to shut down thinking as this is not possible:
@@ -1469,6 +2403,12 @@ class GoogleGenAIAPI(ModelAPI):
                         logger,
                         f"Model {self.service_model_name()} does not "
                         "support minimal thinking; using low instead.",
+                    )
+                elif config.reasoning_effort in ("xhigh", "max") and tier == "high":
+                    warn_once(
+                        logger,
+                        "Inspect maps xhigh and max to high for model "
+                        f"{self.service_model_name()}.",
                     )
                 return ThinkingConfig(
                     include_thoughts=True,
@@ -1497,6 +2437,23 @@ class GoogleGenAIAPI(ModelAPI):
             else:
                 return ThinkingConfig(include_thoughts=True)
         else:
+            if (
+                self.is_vertex()
+                and not self.is_gemini()
+                and (
+                    config.reasoning_effort is not None
+                    or config.reasoning_tokens is not None
+                )
+            ):
+                warn_once(
+                    logger,
+                    "Ignoring reasoning_effort and reasoning_tokens for "
+                    f"{self.service_model_name()}, which is not recognized as a "
+                    "Gemini model. If it is one, call "
+                    f'set_model_info("{self.canonical_name()}", '
+                    'ModelInfo(family="<gemini model name>")), and include any other '
+                    "model info it needs, such as context_length.",
+                )
             return None
 
     def _use_native_search(self, tool: ToolInfo) -> bool:
@@ -1651,6 +2608,76 @@ class GoogleGenAIAPI(ModelAPI):
         )
 
 
+def _extra_body_json_default(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, BaseModel):
+        return value.model_dump(exclude_unset=True, mode="json", by_alias=True)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def _has_remote_mcp_tool(extra_body: Mapping[str, Any]) -> bool:
+    for key, value in extra_body.items():
+        if normalize_google_key(key) != "tools":
+            continue
+        entries = value if isinstance(value, list) else [value]
+        for entry in entries:
+            if isinstance(entry, Mapping) and any(
+                (normalize_google_key(k) == "mcpservers" and v not in (None, []))
+                or (normalize_google_key(k) == "type" and v == "mcp_server")
+                for k, v in entry.items()
+            ):
+                return True
+    return False
+
+
+def _google_config_extra_body(config: GenerateConfig) -> dict[str, Any] | None:
+    """`config.extra_body` normalized to JSON and checked for blocked fields.
+
+    Normalizing before passing to the SDK ensures the logged model call matches
+    what is checked and sent, and avoids mutating the caller's mapping. Remote
+    MCP server definitions in `tools` are rejected because they bypass Inspect's
+    tool approval policies and header redaction in logs.
+
+    Raises:
+        ValueError: If `extra_body` is not a mapping, is not JSON-serializable,
+            contains NaN or infinity, sets `continuation_token` or
+            `extra_headers`, or defines remote MCP servers in `tools`.
+    """
+    if config.extra_body is None:
+        return None
+    if not isinstance(config.extra_body, Mapping):
+        raise ValueError("extra_body must be a JSON object mapping.")
+    if not config.extra_body:
+        return None
+    try:
+        extra_body: dict[str, Any] = json.loads(
+            json.dumps(
+                config.extra_body, default=_extra_body_json_default, allow_nan=False
+            )
+        )
+    except (TypeError, ValueError) as ex:
+        raise ValueError(f"extra_body can't be serialized to JSON: {ex}") from ex
+    if any(normalize_google_key(k) == "continuationtoken" for k in extra_body):
+        raise ValueError(
+            "Inspect manages continuation_token internally; do not pass it in "
+            "extra_body."
+        )
+    if any(normalize_google_key(k) == "extraheaders" for k in extra_body):
+        raise ValueError(
+            "Pass extra HTTP headers via GenerateConfig.extra_headers, not extra_body."
+        )
+    if _has_remote_mcp_tool(extra_body):
+        raise ValueError(
+            "Inspect blocks remote MCP servers in extra_body['tools'] because "
+            "they bypass approval policies and auth header redaction in logs. "
+            "Pass the server using mcp_server_http() instead (default local "
+            'execution, execution="local", or execution="remote" with '
+            "interactions_api=True and no active approval policy)."
+        )
+    return extra_body
+
+
 def safety_settings_to_list(
     safety_settings: list[SafetySettingDict],
 ) -> list[SafetySetting]:
@@ -1710,8 +2737,10 @@ async def as_chat_messages(
 
     # build google chat messages
     chat_messages = [
-        await content(client, message, emulate_reasoning)
-        for message in supported_messages
+        await content(client, message, emulate_reasoning, action)
+        for message, action in zip(
+            supported_messages, computer_result_actions(supported_messages)
+        )
     ]
 
     # combine consecutive tool messages
@@ -1783,7 +2812,13 @@ async def content(
     client: Client,
     message: ChatMessageUser | ChatMessageAssistant | ChatMessageTool,
     emulate_reasoning: bool = False,
+    computer_action: str | None = None,
 ) -> Content:
+    """The Gemini content for a message.
+
+    `computer_action` is the action of the computer call a result answers
+    (`computer_result_actions`), which names its response.
+    """
     working_reasoning_block = None
     if isinstance(message, ChatMessageUser):
         if isinstance(message.content, str):
@@ -1797,20 +2832,27 @@ async def content(
             ),
         )
     elif isinstance(message, ChatMessageAssistant):
+        if (derived := gemini_anchors_with_functions(message)) is not None:
+            message = message.model_copy(update={"content": derived})
         content_parts: list[Part] = []
-        emitted_tool_call_ids: set[str] = set()
+        # by object, as calls can share an id: an anchor takes the next call
+        # under its id, and one naming an id several calls or anchors share
+        # gives it no signature, as the signatures can't be told apart by call
+        emitted_tool_calls: set[int] = set()
+        shared_ids = gemini_shared_call_ids(message)
+        sent_calls = gemini_computer_calls(message)
 
         def part_from_tool_call(tool_call: ToolCall) -> Part:
             if tool_call.function == "computer":
-                action_name = (
-                    tool_call.id.rsplit("_", 1)[0] if tool_call.id else "computer"
+                sent = sent_calls.get(tool_call.id)
+                action_name = gemini_replay_action_name(
+                    tool_call, sent.action if sent else None
                 )
-                _, action_args = gemini_action_from_tool_call(tool_call)
                 return Part(
                     function_call=FunctionCall(
                         id=tool_call.id,
                         name=action_name,
-                        args=action_args,
+                        args=gemini_replay_args(action_name, tool_call, sent),
                     )
                 )
             else:
@@ -1830,9 +2872,9 @@ async def content(
             if not reasoning_block.reasoning:
                 return
             if reasoning_block.redacted:
-                part.thought_signature = base64.b64decode(
-                    reasoning_block.reasoning.encode()
-                )
+                decoded = _decode_thought_signature(reasoning_block.reasoning)
+                if decoded is not None:
+                    part.thought_signature = decoded
             else:
                 logger.warning(
                     "Reasoning block must have a reasoning signature to set thought_signature."
@@ -1873,33 +2915,39 @@ async def content(
                                 if isinstance(content.internal, dict)
                                 else None
                             )
-                            if (
-                                isinstance(function_call_id, str)
-                                and message.tool_calls is not None
-                            ):
+                            if isinstance(function_call_id, str):
                                 tool_call = next(
                                     (
                                         tool_call
-                                        for tool_call in message.tool_calls
+                                        for tool_call in message.tool_calls or []
                                         if tool_call.id == function_call_id
+                                        and id(tool_call) not in emitted_tool_calls
                                     ),
                                     None,
                                 )
-                                if tool_call is not None:
-                                    part = part_from_tool_call(tool_call)
-                                    if content.reasoning:
-                                        apply_reasoning_signature(part, content)
-                                    # else: an unsigned call is a parallel
-                                    # sibling of the step's first (signed) call.
-                                    # Gemini accepts it unsigned at its original
-                                    # position and rejects any borrowed
-                                    # signature ("Corrupted thought signature",
-                                    # "Tool type of function_call part does not
-                                    # match with tool call context").
-                                    content_parts.append(part)
-                                    emitted_tool_call_ids.add(tool_call.id)
+                                # an anchor's signature and position are its
+                                # call's: with no call to its function under
+                                # its id, they go on no part, and no signature
+                                # before it is pending
+                                if tool_call is None or not gemini_anchor_fits(
+                                    content, tool_call
+                                ):
                                     working_reasoning_block = None
                                     continue
+                                part = part_from_tool_call(tool_call)
+                                if content.reasoning and tool_call.id not in shared_ids:
+                                    apply_reasoning_signature(part, content)
+                                # else: an unsigned call is a parallel
+                                # sibling of the step's first (signed) call.
+                                # Gemini accepts it unsigned at its original
+                                # position and rejects any borrowed
+                                # signature ("Corrupted thought signature",
+                                # "Tool type of function_call part does not
+                                # match with tool call context").
+                                content_parts.append(part)
+                                emitted_tool_calls.add(id(tool_call))
+                                working_reasoning_block = None
+                                continue
                             working_reasoning_block = content
                         else:
                             # unencrypted reasoning (for older models or debugging)
@@ -1940,9 +2988,11 @@ async def content(
                             working_reasoning_block.reasoning is not None
                             and working_reasoning_block.redacted
                         ):
-                            parts_to_append[0].thought_signature = base64.b64decode(
-                                working_reasoning_block.reasoning.encode()
+                            decoded = _decode_thought_signature(
+                                working_reasoning_block.reasoning
                             )
+                            if decoded is not None:
+                                parts_to_append[0].thought_signature = decoded
                         else:
                             logger.warning(
                                 "Reasoning block must have a reasoning signature to set thought_signature."
@@ -1959,13 +3009,14 @@ async def content(
             # New captures anchor every function_call by id in the content list,
             # so this loop is a fallback path for tool_calls that did NOT get
             # an anchor — typically legacy eval logs from before
-            # anchors-for-all, or any captured function_call without a name.
+            # anchors-for-all, any captured function_call without a name, or a
+            # call whose anchor is for another function (`gemini_anchor_fits`).
             #
             # If a working_reasoning_block is in flight (visible thought-text
             # consolidation), its signature goes on the first call; the rest
             # stay unsigned, as Gemini sends parallel calls.
             for tool_call in message.tool_calls:
-                if tool_call.id in emitted_tool_call_ids:
+                if id(tool_call) in emitted_tool_calls:
                     continue
 
                 part = part_from_tool_call(tool_call)
@@ -1987,7 +3038,7 @@ async def content(
                 "safety_acknowledgement": "true",
                 "url": "",
             }
-            response_name = (
+            response_name = computer_action or (
                 message.tool_call_id.rsplit("_", 1)[0]
                 if message.tool_call_id
                 else "computer"
@@ -2059,11 +3110,16 @@ async def chat_content_to_part(
     if isinstance(content, ContentImage):
         content_bytes, mime_type = inline_media_data(content.image, "image")
         return Part.from_bytes(mime_type=mime_type, data=content_bytes)
+    elif isinstance(content, ContentDocument):
+        media = _content_media_data(content)
+        if client.vertexai or _document_fits_inline(media.content_bytes):
+            return Part.from_bytes(mime_type=media.mime_type, data=media.content_bytes)
+        file = await _upload_file(client, media.content_bytes, media.mime_type)
     else:
         file = await file_for_content(client, content)
-        if file.uri is None:
-            raise RuntimeError(f"Failed to get URI for file: {file.display_name}")
-        return Part.from_uri(file_uri=file.uri, mime_type=file.mime_type)
+    if file.uri is None:
+        raise RuntimeError(f"Failed to get URI for file: {file.display_name}")
+    return Part.from_uri(file_uri=file.uri, mime_type=file.mime_type)
 
 
 async def extract_system_message_as_parts(
@@ -2247,11 +3303,31 @@ def completion_choice_from_candidate(
                         if part.thought_signature is not None
                         else ""
                     )
+                    internal: dict[str, JsonValue] = {
+                        _GEMINI_FUNCTION_CALL_ID_KEY: function_call_id,
+                        GEMINI_FUNCTION_KEY: part.function_call.name,
+                    }
+                    if (
+                        computer_use
+                        and part.function_call.name in GEMINI_COMPUTER_ACTIONS
+                    ):
+                        internal[GEMINI_FUNCTION_KEY] = "computer"
+                        # the Inspect call can't tell some actions apart
+                        # (`go_back`, `search`), so the anchor keeps the one sent
+                        internal[GEMINI_COMPUTER_ACTION_KEY] = part.function_call.name
+                        # and its arguments, with fields the Inspect call drops
+                        # (`intent`), for replay (`gemini_replay_args`); as for
+                        # other calls read from a response, not `safety_decision`
+                        internal[GEMINI_COMPUTER_ARGS_KEY] = {
+                            key: value
+                            for key, value in (part.function_call.args or {}).items()
+                            if key != "safety_decision"
+                        }
                     content.append(
                         ContentReasoning(
                             reasoning=signature_b64,
                             redacted=True,
-                            internal={_GEMINI_FUNCTION_CALL_ID_KEY: function_call_id},
+                            internal=internal,
                         )
                     )
                     working_reasoning_block = None
@@ -2403,23 +3479,11 @@ def completion_choice_from_candidate(
                         working_reasoning_block.redacted = True
                         working_reasoning_block = None
 
-                if computer_use and part.function_call.name in {
-                    "click_at",
-                    "type_text_at",
-                    "hover_at",
-                    "key_combination",
-                    "scroll_document",
-                    "scroll_at",
-                    "drag_and_drop",
-                    "navigate",
-                    "go_back",
-                    "go_forward",
-                    "open_web_browser",
-                    "search",
-                    "wait_5_seconds",
-                }:
+                if computer_use and part.function_call.name in GEMINI_COMPUTER_ACTIONS:
                     tool_calls.append(
-                        tool_call_from_gemini_computer_action(part.function_call)
+                        tool_call_from_gemini_computer_action(
+                            part.function_call, function_call_ids.get(i)
+                        )
                     )
                 else:
                     if part.function_call.args:
@@ -2591,6 +3655,10 @@ def usage_metadata_to_model_usage(
     # cached count from `input_tokens` and surface it separately.
     cached = metadata.cached_content_token_count or 0
     prompt = metadata.prompt_token_count or 0
+    # Prompt tokens from built-in tool results (search, code execution, URL
+    # context) are reported outside `prompt_token_count` but are input the
+    # model read, and are part of `total_token_count`.
+    tool_use_prompt = metadata.tool_use_prompt_token_count or 0
     # Gemini also reports thoughts separately from candidates. Fold them into
     # `output_tokens` to match the OpenAI/Anthropic convention — reasoning is
     # included in output (Gemini bills thinking at the output rate), with
@@ -2598,7 +3666,7 @@ def usage_metadata_to_model_usage(
     # token limits (`token_limit(type="output")`) counting thinking tokens.
     thoughts = metadata.thoughts_token_count or 0
     return ModelUsage(
-        input_tokens=max(prompt - cached, 0),
+        input_tokens=max(prompt - cached, 0) + tool_use_prompt,
         output_tokens=(metadata.candidates_token_count or 0) + thoughts,
         total_tokens=metadata.total_token_count or 0,
         input_tokens_cache_read=cached or None,
@@ -2743,6 +3811,63 @@ def parts_from_server_tool_use(tool: ContentToolUse) -> list[Part]:
     ):
         return [Part.model_validate(part) for part in gemini_parts]
 
+    # Cross-replay support for `code_execution` captured via the Interactions API.
+    if (
+        isinstance(tool.internal, dict)
+        and (interactions_steps := tool.internal.get("interactions_steps")) is not None
+        and isinstance(interactions_steps, list)
+    ):
+        from inspect_ai.model._compaction.edit import (
+            TOOL_RESULT_REMOVED,
+            is_result_cleared,
+        )
+
+        result_cleared = is_result_cleared(tool)
+        parts_out: list[Part] = []
+        for raw_step in interactions_steps:
+            if not isinstance(raw_step, dict):
+                continue
+            step_type = raw_step.get("type")
+            if step_type == "code_execution_call":
+                args = raw_step.get("arguments")
+                raw_code = (
+                    args.get("code") if isinstance(args, dict) else tool.arguments
+                )
+                code = "" if raw_code is None else str(raw_code)
+                lang_val = args.get("language") if isinstance(args, dict) else None
+                raw_lang = (
+                    str(lang_val).upper()
+                    if lang_val is not None and str(lang_val)
+                    else "PYTHON"
+                )
+                try:
+                    lang = Language(raw_lang)
+                except ValueError:
+                    lang = Language.LANGUAGE_UNSPECIFIED
+                exec_part = Part.from_executable_code(code=code, language=lang)
+                raw_sig = raw_step.get("signature")
+                if isinstance(raw_sig, str) and raw_sig:
+                    decoded_sig = _decode_thought_signature(raw_sig)
+                    if decoded_sig is not None:
+                        exec_part.thought_signature = decoded_sig
+                parts_out.append(exec_part)
+            elif step_type == "code_execution_result":
+                outcome = (
+                    Outcome.OUTCOME_FAILED
+                    if raw_step.get("is_error")
+                    else Outcome.OUTCOME_OK
+                )
+                res_val = raw_step.get("result")
+                output_str = (
+                    TOOL_RESULT_REMOVED
+                    if result_cleared
+                    else (res_val if isinstance(res_val, str) else tool.result)
+                )
+                parts_out.append(
+                    Part.from_code_execution_result(outcome=outcome, output=output_str)
+                )
+        return parts_out
+
     # Legacy fallback for eval logs captured before signatures were preserved
     # on executable_code: reconstruct from the typed fields. No signature is
     # available, so this only round-trips correctly in single-tool (non-mixed)
@@ -2774,6 +3899,9 @@ def finish_reason_to_stop_reason(finish_reason: FinishReason) -> StopReason:
             | FinishReason.BLOCKLIST
             | FinishReason.PROHIBITED_CONTENT
             | FinishReason.SPII
+            | FinishReason.IMAGE_SAFETY
+            | FinishReason.IMAGE_PROHIBITED_CONTENT
+            | FinishReason.IMAGE_RECITATION
         ):
             return "content_filter"
         case _:
@@ -2894,6 +4022,28 @@ def str_to_harm_block_threshold(threshold: str) -> HarmBlockThreshold:
     raise ValueError(f"Unknown HarmBlockThreshold: {threshold}")
 
 
+def _url_origin(url: str | None) -> tuple[str, str, int | None] | None:
+    """Return normalized `(scheme, host, port)` origin for a URL, or None."""
+    if not url:
+        return None
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return None
+    if not parsed.scheme or not parsed.hostname:
+        return None
+    scheme = parsed.scheme.lower()
+    if port is None:
+        port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+    return (scheme, parsed.hostname.lower(), port)
+
+
+def _client_async_httpx(client: Client) -> Any:
+    """Return the SDK client's active async httpx client, or None (e.g. Vertex mTLS)."""
+    return client._api_client._async_httpx_client  # noqa: SLF001  # google-genai has no public accessor for the active async httpx client; needed to attach HTTP hooks and skip them when the SDK clears it (e.g. Vertex mTLS)
+
+
 def _files_cache_key(client: Client, content_bytes: bytes, mime_type: str) -> str:
     """Key for the Files API upload cache.
 
@@ -2903,7 +4053,7 @@ def _files_cache_key(client: Client, content_bytes: bytes, mime_type: str) -> st
     is never stored. Keys from the older format (the sha256 of the bytes alone)
     never match, so their entries are not reused.
     """
-    api_client = client._api_client
+    api_client = client._api_client  # noqa: SLF001  # google-genai has no public accessor for the client's endpoint, project, location or key; without them an upload could be reused across accounts
     headers = api_client._http_options.headers or {}
     scope = [
         "vertex" if client.vertexai else "gemini",
@@ -2919,14 +4069,26 @@ def _files_cache_key(client: Client, content_bytes: bytes, mime_type: str) -> st
     return f"v2:{digest}"
 
 
-async def file_for_content(
-    client: Client, content: ContentAudio | ContentVideo | ContentDocument
-) -> File:
-    # helper to write trace messages
-    def trace(message: str) -> None:
-        trace_message(logger, "Google Files", message)
+def _document_fits_inline(content_bytes: bytes) -> bool:
+    """Whether a document's base64-encoded bytes are within the inline threshold.
 
-    # get the file bytes and mime type
+    Documents that fit are sent inline: Vertex AI has no Files API, and a
+    generateContent proxy need not expose one either. Larger documents are
+    uploaded through the Files API, which only the Gemini Developer API has.
+    """
+    encoded_bytes = 4 * ((len(content_bytes) + 2) // 3)
+    return encoded_bytes <= _MAX_INLINE_DOCUMENT_BYTES
+
+
+class _MediaData(NamedTuple):
+    content_bytes: bytes
+    mime_type: str
+
+
+def _content_media_data(
+    content: ContentAudio | ContentVideo | ContentDocument,
+) -> _MediaData:
+    """Decode audio, video or document content to its bytes and MIME type."""
     if isinstance(content, ContentAudio):
         file = content.audio
     elif isinstance(content, ContentVideo):
@@ -2952,6 +4114,21 @@ async def file_for_content(
             else content.mime_type
         ),
     )
+    return _MediaData(content_bytes, mime_type)
+
+
+async def file_for_content(
+    client: Client, content: ContentAudio | ContentVideo | ContentDocument
+) -> File:
+    media = _content_media_data(content)
+    return await _upload_file(client, media.content_bytes, media.mime_type)
+
+
+async def _upload_file(client: Client, content_bytes: bytes, mime_type: str) -> File:
+    # helper to write trace messages
+    def trace(message: str) -> None:
+        trace_message(logger, "Google Files", message)
+
     cache_key = _files_cache_key(client, content_bytes, mime_type)
     # we cache uploads for re-use, open the db where we track that
     # (track up to 1 million previous uploads)
@@ -3089,7 +4266,7 @@ def _merge_continuation_legs(
                 }
             )
         shifted_legs.append(leg)
-        text_length += len(_output_text(leg))
+        text_length += len(_output_text(leg).encode("utf-8"))
 
     merged = merge_continuation_responses(shifted_legs)
     if not merged.candidates:

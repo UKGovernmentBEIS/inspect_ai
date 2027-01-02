@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, MutableMapping
 from logging import getLogger
 from typing import Any, Literal, cast, get_args
 
 from pydantic import JsonValue, TypeAdapter
 from shortuuid import uuid as _shortuuid
 
+from inspect_ai._sentinel._scope import adds_no_turn
 from inspect_ai._util.constants import get_deserializing_context
 from inspect_ai._util.error import EvalError
 from inspect_ai.dataset._dataset import Sample
-from inspect_ai.event._compaction import CompactionEvent
+from inspect_ai.event._compaction import CompactionEvent, compaction_failed
 from inspect_ai.event._event import Event
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._pool import (
@@ -26,8 +27,9 @@ from inspect_ai.event._score import ScoreEvent
 from inspect_ai.event._validate import validate_events
 from inspect_ai.log._condense import (
     WalkContext,
+    escape_literal_input_refs,
     resolve_attachment_fn,
-    resolve_events_attachments,
+    walk_json_value,
     walk_model_output,
 )
 from inspect_ai.log._log import (
@@ -45,6 +47,7 @@ from inspect_ai.log._recorders.buffer.types import (
 from inspect_ai.model._chat_message import ChatMessage
 from inspect_ai.model._model_output import ModelOutput
 from inspect_ai.scorer._metric import Score
+from inspect_ai.util._store import store_from_events
 
 logger = getLogger(__name__)
 
@@ -182,20 +185,33 @@ def _limit_from_summary(summary: EvalSampleSummary) -> EvalSampleLimit | None:
 def dataset_sample_or_summary(
     summary: EvalSampleSummary,
     sample_init: SampleInitEvent | None,
-    attachments: Mapping[str, str],
+    attachments: MutableMapping[str, str],
 ) -> Sample | EvalSampleSummary:
     """Where a recovered sample's input, target and choices come from.
 
-    Shared by both recovery paths. The buffered summary is thinned
-    (`EvalSampleSummary.thin_data` truncates long text and drops images), so
-    prefer the dataset sample its `SampleInitEvent` recorded. The buffer stores
-    that event condensed; its `attachment://` refs are resolved here so the
-    write path condenses the input as a normal run does.
+    Shared by both recovery paths. The write path condenses a message-list
+    input again as a sample that holds references, and leaves a string input
+    as it is; the input returned is in the state each expects.
+
+    The buffered summary is thinned (`EvalSampleSummary.thin_data` truncates
+    long text and drops images), so prefer the dataset sample its
+    `SampleInitEvent` recorded. The buffer stores that event condensed: a
+    message-list input stays condensed, like the recovered messages, and a
+    string input's reference is resolved here. A sample interrupted before
+    it recorded the event (while its input media load) has only the summary,
+    which the buffer gives resolved: its literal reference text is stored as
+    attachments here.
     """
     if sample_init is None:
-        return summary
-    [resolved] = resolve_events_attachments([sample_init], attachments)
-    return cast(SampleInitEvent, resolved).sample
+        return summary.model_copy(
+            update={"input": escape_literal_input_refs(summary.input, attachments)}
+        )
+    sample = sample_init.sample
+    if isinstance(sample.input, str):
+        return sample.model_copy(
+            update={"input": resolve_attachment_fn(attachments)(sample.input)}
+        )
+    return sample
 
 
 def recovered_sample_scores(
@@ -223,11 +239,60 @@ def recovered_sample_scores(
     }
 
 
+def recovered_sample_store(
+    summary: EvalSampleSummary,
+    events: list[Event],
+    attachments: Mapping[str, str],
+    buffered_store: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """A recovered sample's store.
+
+    Shared by both recovery paths. A completed sample's final store, as its
+    log has it, is buffered when it completes (`buffered_store`). Not every
+    write to it has a `StoreEvent`: a solver may return a forked or copied
+    state, and task cleanup and the sidecar monitor-state copy run outside
+    the spans.
+
+    Otherwise (an in-progress sample, or a buffer from a version that didn't
+    keep the store) it is replayed from the `StoreEvent`s, so it reflects only
+    the top-level spans that ended, and changes made while `StoreEvent`s were
+    suspended (`suspend_store_events()`) are missing. The buffer stores events
+    condensed, so the
+    `attachment://` refs in the replayed values are resolved; a normal run's
+    log keeps the store inline. If the changes don't replay (older versions
+    could record `move` operations that don't), the store is left empty with
+    a warning rather than failing the recovery of every sample.
+    """
+    if buffered_store is not None:
+        return buffered_store
+    try:
+        data = dict(store_from_events(events).items())
+    # jsonpatch also raises jsonpointer's exceptions, which have no type stubs
+    except Exception as ex:
+        logger.warning(
+            "Could not replay the store changes of sample %s (epoch %s) during "
+            "recovery; recovering it with an empty store: %r",
+            summary.id,
+            summary.epoch,
+            ex,
+        )
+        return {}
+    return cast(
+        dict[str, Any],
+        walk_json_value(
+            data,
+            resolve_attachment_fn(attachments),
+            WalkContext(message_cache={}, only_core=False),
+        ),
+    )
+
+
 def reconstruct_eval_sample(
     summary: EvalSampleSummary,
     sample_data: SampleData,
     *,
     sample_metadata: dict[str, Any] | None = None,
+    sample_store: dict[str, Any] | None = None,
     cancelled: bool = False,
     incomplete_action: IncompleteAction = "retry",
     include_events: bool = True,
@@ -238,6 +303,7 @@ def reconstruct_eval_sample(
         summary: Sample summary from the buffer DB samples table.
         sample_data: Events and attachments from buffer.get_sample_data().
         sample_metadata: Full metadata stored separately from the thinned summary.
+        sample_store: The final store buffered when the sample completed.
         cancelled: If True, synthesize an EvalError per `incomplete_action`
             (for in-progress samples interrupted by a crash).
         incomplete_action: Disposition for in-progress samples (see
@@ -294,12 +360,14 @@ def reconstruct_eval_sample(
         messages=messages,
         output=output,
         scores=recovered_sample_scores(summary, events),
+        store=recovered_sample_store(summary, events, attachments, sample_store),
         events=events if include_events else [],
         timelines=None,
         attachments=attachments,
         model_usage=summary.model_usage,
         role_usage=summary.role_usage,
         model_fallbacks=summary.model_fallbacks,
+        sentinel_stats=summary.sentinel_stats,
         turn_count=summary.turn_count,
         token_limit=summary.token_limit,
         token_limit_type=summary.token_limit_type,
@@ -420,6 +488,11 @@ class MessageAccumulator:
     CompactionEvent carries its own role since it was added; a compaction
     from an older log without the field falls back to the most recent
     ModelEvent's role.
+
+    A call that is not an agent turn and returned no message, such as a
+    native compaction request, is not part of the conversation, so the last
+    turn before it stays the conversation and the output (see
+    `adds_no_turn`); a failed compaction is no boundary.
     """
 
     def __init__(self) -> None:
@@ -435,6 +508,8 @@ class MessageAccumulator:
         """Feed a batch of deserialized events (typically one segment)."""
         for event in events:
             if isinstance(event, ModelEvent):
+                if adds_no_turn(event):
+                    continue
                 if not self._primary_role_set:
                     self._primary_role = event.role
                     self._primary_role_set = True
@@ -453,6 +528,8 @@ class MessageAccumulator:
                 self._output = event.output
 
             elif isinstance(event, CompactionEvent):
+                if compaction_failed(event):
+                    continue
                 # older logs predate CompactionEvent.role; fall back to the
                 # most recent ModelEvent's role for those.
                 event_role = (

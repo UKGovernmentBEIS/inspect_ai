@@ -129,7 +129,7 @@ config = GenerateConfig(
 )
 ```
 
-Note that not all model providers support all of these options. In particular, only the Mistral and OpenAI providers support the `name`, `description`, and `strict` fields (the Google provider takes the `json_schema` only). 
+Note that not all model providers support all of these options. In particular, only the Mistral and OpenAI providers support the `name`, `description`, and `strict` fields (the Google provider takes the `json_schema` only, and Amazon Ergo on the Bedrock provider takes `name` and `description` but not `strict`). 
 
 You should therefore never assume that specifying `strict` gets your scorer off the hook for parsing and validating the model output as some models won't respect `strict`. Using `strict` may also impact task performance---as always it's best to experiment and measure!
 

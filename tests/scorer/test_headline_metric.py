@@ -25,6 +25,8 @@ from inspect_ai.scorer import (
     Scorer,
     Target,
     accuracy,
+    frequency,
+    grouped,
     includes,
     match,
     mean,
@@ -480,6 +482,60 @@ def test_progress_display_marks_only_the_first_of_two_identical_scores() -> None
     # undeclared, so the order must be exactly what it was before headlines
     assert [m.value for m in metrics] == [0.0, 1.0]
     assert task_metric(metrics) == "mean: 0.00"
+
+
+@pytest.mark.parametrize(
+    "metrics,expected_headline",
+    [
+        ([grouped(accuracy(), "category"), stderr()], ("all", 2 / 3)),
+        (
+            [grouped(accuracy(), "category", all="groups", all_label="overall")],
+            ("overall", 0.5),
+        ),
+        ([grouped(accuracy(), "category", all=False)], None),
+        ([frequency()], ("C", 2 / 3)),
+    ],
+    ids=["aggregate", "group-mean", "no-aggregate", "frequency"],
+)
+def test_default_headline_stable_across_order_and_recompute(
+    metrics: list[Metric], expected_headline: tuple[str, float] | None
+) -> None:
+    @scorer(metrics=metrics)
+    def verdict() -> Scorer:
+        async def score(state: TaskState, target: Target) -> Score:
+            return Score(value=target.text)
+
+        return score
+
+    samples = [
+        Sample(id=1, input="q", target="C", metadata={"category": "math"}),
+        Sample(id=2, input="q", target="C", metadata={"category": "math"}),
+        Sample(id=3, input="q", target="I", metadata={"category": "art"}),
+    ]
+    snapshots = []
+    for dataset in (samples, list(reversed(samples))):
+        (live,) = eval(
+            Task(dataset=dataset, scorer=verdict()),
+            model="mockllm/model",
+            display="none",
+        )
+        saved = read_eval_log(live.location)
+        recompute_metrics(saved)
+        for log in (live, saved):
+            assert log.results is not None
+            assert log.results.headline is not None
+            values = log.results.scores[0].metrics
+            key = log.results.headline.metric
+            assert key is not None
+            row = evals_df(log).iloc[0]
+            headline = (key, values[key].value)
+            assert (row.score_headline_metric, row.score_headline_value) == headline
+            if expected_headline is not None:
+                assert headline == expected_headline
+            if key == "all":
+                assert row.score_headline_stderr == pytest.approx(1 / 3)
+            snapshots.append((list(values), headline))
+    assert all(snapshot == snapshots[0] for snapshot in snapshots)
 
 
 def test_headline_survives_recompute_and_rescore() -> None:

@@ -139,6 +139,18 @@ TOTAL_MESSAGES_META_KEY = "inspect.total_messages"
 # cancelable.
 TOOL_CALL_CANCELABLE_META_KEY = "inspect.tool_call_cancelable"
 
+# Stamped on the ``ToolCallProgress.field_meta`` that finishes the card of an
+# approval request about something other than one tool call, such as a
+# sentinel's question about a whole turn. No tool event finishes such a card,
+# so the approval shim does (``finish_approval_card``). ACP can't withdraw a
+# permission request, so a client that was asked may still show the prompt:
+# the Inspect TUI reads this to retire it, since its buttons would answer
+# nothing and it hides what the finished card says. An ordinary tool call's
+# terminal update never carries the key, and leaves a pending prompt alone:
+# two calls can share an id, and one finishing says nothing of the other's
+# approval.
+APPROVAL_CARD_FINISHED_META_KEY = "inspect.approval_card_finished"
+
 
 # ---------------------------------------------------------------------------
 # inspect/* JSON-RPC methods (non-standard)
@@ -923,7 +935,11 @@ class PlanPolicyTransformer:
         ``priority="medium"`` since neither ``update_plan`` nor
         ``todo_write`` carry priority.
         """
-        from acp.helpers import plan_entry, session_notification, update_plan
+        from inspect_ai.agent._acp._schema_builders import (
+            plan_entry,
+            session_notification,
+            update_plan,
+        )
 
         if not isinstance(raw_input, dict) or self._state.wire_session_id is None:
             return None
@@ -971,7 +987,11 @@ def build_picker_notification(
     Both the text format and the ``_meta`` shape are Inspect-specific
     extensions on a standard ACP notification.
     """
-    from acp.helpers import session_notification, text_block, update_agent_message
+    from inspect_ai.agent._acp._schema_builders import (
+        session_notification,
+        text_block,
+        update_agent_message,
+    )
 
     if not targets:
         text = (

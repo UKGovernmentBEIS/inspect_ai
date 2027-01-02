@@ -1,0 +1,25 @@
+{
+  "wire": "openai-responses",
+  "case": "transient",
+  "mode": "both",
+  "source": {
+    "kind": "documented",
+    "date": "2026-12-04",
+    "url": "https://developers.openai.com/api/docs/guides/error-codes#503---model-temporarily-overloaded",
+    "evidence": "'503 - Model temporarily overloaded': status 503, type service_unavailable_error, code server_is_overloaded; the message is the documented description. The body uses the API's error envelope. A status error is sent before any response body, in either mode. The error-codes guide covers every endpoint of the API, the Responses API included."
+  },
+  "response": {
+    "status": 503,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": {
+        "message": "The requested model is temporarily overloaded.",
+        "type": "service_unavailable_error",
+        "param": null,
+        "code": "server_is_overloaded"
+      }
+    }
+  }
+}

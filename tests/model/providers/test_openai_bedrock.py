@@ -177,3 +177,20 @@ async def test_bedrock_generate_frontier() -> None:
         pytest.skip(f"gpt-5.5 not available for this account/region: {ex}")
     assert response.usage is not None
     assert response.usage.output_tokens > 0
+
+
+@pytest.mark.anyio
+@skip_if_no_openai_bedrock
+async def test_bedrock_chat_completions_max_effort_and_top_p() -> None:
+    # on Chat Completions, Bedrock takes `max` effort from gpt-5.6 and rejects
+    # `top_p` while the model reasons
+    model = get_model(
+        "openai/bedrock/gpt-5.6-sol",
+        responses_api=False,
+        config=GenerateConfig(reasoning_effort="max", top_p=0.9),
+    )
+    try:
+        response = await model.generate(input="Say hello in three words.")
+    except MODEL_UNAVAILABLE_ERRORS as ex:
+        pytest.skip(f"gpt-5.6-sol not available for this account/region: {ex}")
+    assert response.completion

@@ -11,15 +11,20 @@ from ._cli import SANDBOX_CLI
 from .environment import (
     SandboxEnvironment,
     SandboxEnvironmentConfigType,
+    SandboxTimeoutError,
     SandboxUserUnsupportedError,
 )
 from .limits import (
+    OutputLimitExceededError,
     SandboxEnvironmentLimits,
     verify_read_file_size,
 )
 from .registry import sandboxenv
 
 logger = getLogger(__name__)
+
+# Bytes requested per read once a file turns out longer than stat() reported.
+_READ_STEP_SIZE = 1024**2
 
 
 @sandboxenv(name="local")
@@ -100,15 +105,25 @@ class LocalSandboxEnvironment(SandboxEnvironment):
                 self._SANDBOX_TOOLS_DIR_ENV: str(self._sandbox_tools_dir),
             }
 
-        result = await subprocess(
-            args=cmd,
-            input=input,
-            cwd=final_cwd,
-            env=final_env,
-            timeout=timeout,
-            output_limit=SandboxEnvironmentLimits.MAX_EXEC_OUTPUT_SIZE,
-            concurrency=concurrency,
-        )
+        try:
+            result = await subprocess(
+                args=cmd,
+                input=input,
+                cwd=final_cwd,
+                env=final_env,
+                timeout=timeout,
+                output_limit=SandboxEnvironmentLimits.MAX_EXEC_OUTPUT_SIZE,
+                concurrency=concurrency,
+            )
+        except TimeoutError as ex:
+            # a single timer, on the same machine as the command, which ends
+            # the command when it expires: nothing but the command's own
+            # running time can explain the expiry.
+            raise SandboxTimeoutError(
+                f"Command timed out after {timeout} seconds",
+                truncated_output=getattr(ex, "truncated_output", None),
+                reason="command",
+            ) from ex
         return result
 
     async def _stop_sandbox_tools(self, *, timeout: int) -> None:
@@ -168,12 +183,32 @@ class LocalSandboxEnvironment(SandboxEnvironment):
             )
         file = self._resolve_file(file)
         verify_read_file_size(file)
-        if text:
-            with open(file, "r", newline="", encoding="utf-8") as f:
-                return f.read()
-        else:
-            with open(file, "rb") as f:
-                return f.read()
+        # stat() does not give the length of a device, a /proc entry or a file
+        # that grows after the check, so the read itself is bounded too.
+        limit = SandboxEnvironmentLimits.MAX_READ_FILE_SIZE
+        parts: list[bytes] = []
+        remaining = limit + 1
+        with open(file, "rb") as f:
+            # one request sized for the reported length, then fixed steps for
+            # whatever stat() did not account for
+            request = os.fstat(f.fileno()).st_size + 1
+            while remaining:
+                size = min(remaining, request)
+                chunk = f.read(size)
+                parts.append(chunk)
+                remaining -= len(chunk)
+                # a short buffered read means end of file; reading again can
+                # block on a terminal
+                if len(chunk) < size:
+                    break
+                request = _READ_STEP_SIZE
+        if not remaining:
+            raise OutputLimitExceededError(
+                limit_str=SandboxEnvironmentLimits.MAX_READ_FILE_SIZE_STR,
+                truncated_output=None,
+            )
+        contents = b"".join(parts)
+        return contents.decode("utf-8") if text else contents
 
     def default_polling_interval(self) -> float:
         return 0.2

@@ -17,6 +17,10 @@ from collections.abc import Generator
 import pytest
 from test_helpers.local_shell_sandbox import sandbox_path
 
+from checkpoint.transcript_store_cache import (
+    CACHE_DIR_ENV,
+    redirect_transcript_store_cache_dir,
+)
 from inspect_ai._util import asyncfiles
 from inspect_ai.util._checkpoint import _sandbox_dir
 from inspect_ai.util._sandbox import _privileged as privileged
@@ -29,13 +33,32 @@ from inspect_ai.util._subprocess import ExecResult
 
 
 @pytest.fixture(autouse=True)
-def _async_fs() -> Generator[None, None, None]:
+def _async_fs(request: pytest.FixtureRequest) -> Generator[None, None, None]:
+    """The shared ``AsyncFilesystem``, for tests that do not use S3.
+
+    Nothing closes it, so a test that uses S3 (``mock_s3``) opens and closes
+    its own. Otherwise its ``async with`` reuses this one, and the S3 client's
+    aiohttp sessions are left to the garbage collector, whose "Unclosed client
+    session" log records can land in a later test's transcript.
+    """
+    if "mock_s3" in request.fixturenames:
+        yield
+        return
     fs = asyncfiles.AsyncFilesystem()
     token = asyncfiles._current_async_fs.set(fs)
     try:
         yield
     finally:
         asyncfiles._current_async_fs.reset(token)
+
+
+@pytest.fixture(autouse=True)
+def _transcript_store_cache_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> Generator[None, None, None]:
+    monkeypatch.setenv(CACHE_DIR_ENV, str(tmp_path_factory.mktemp("cache")))
+    with redirect_transcript_store_cache_dir():
+        yield
 
 
 @pytest.fixture(autouse=True)

@@ -14,7 +14,10 @@ from bisect import bisect_left, bisect_right
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Callable, Iterator
+from typing import TYPE_CHECKING, Any, AsyncIterator, Callable, Iterator
+
+if TYPE_CHECKING:
+    from inspect_ai.util._limit import _WorkingLimit
 
 
 class _Timeline:
@@ -152,6 +155,11 @@ class SampleTiming:
     _timeline: _Timeline = field(default_factory=_Timeline)
     # spans whose work is not yet closed (open, or pending classification)
     _spans: dict["_WorkSpan", None] = field(default_factory=dict)
+    # active scoped working limits while monitor_working_limit() is running
+    # (`None` when the monitor is not running)
+    _scoped_limits: dict["_WorkingLimit", None] | None = field(
+        default=None, init=False, repr=False
+    )
 
     def now(self) -> float:
         return self.clock()
@@ -632,13 +640,19 @@ class ModelAttempts:
 
     def __init__(self) -> None:
         self._pending: list[_WorkSpan] = []
+        self.last_attempt: tuple[float, float] | None = None
+        """When the latest attempt started and ended, on the sample clock, once it has ended."""
 
     @contextlib.contextmanager
     def attempt(self) -> Iterator[None]:
         """Count the block as an attempt in flight."""
+        start = sample_clock()
         span = _open_work(deferred=True)
         if span is None:
-            yield
+            try:
+                yield
+            finally:
+                self.last_attempt = (start, sample_clock())
             return
         self._pending.append(span)
         token = _current_work.set(span)
@@ -647,6 +661,7 @@ class ModelAttempts:
         finally:
             _current_work.reset(token)
             span.close()
+            self.last_attempt = (start, sample_clock())
 
     def exclude_before(self, start: float) -> None:
         """Stop counting the pending attempts' time before `start` as work.
@@ -654,8 +669,17 @@ class ModelAttempts:
         Used for the time a successful attempt spent in the provider SDK's own
         retries. The attempts stay pending, so a later retry still drops them.
         """
+        self.exclude(-math.inf, start)
+
+    def exclude(self, start: float, end: float) -> None:
+        """Stop counting the pending attempts' time in `[start, end]` as work.
+
+        Used for time an attempt spent waiting on something other than the
+        model, such as a sentinel sidecar judging the call while the proxy
+        held it. The attempts stay pending.
+        """
         for span in self._pending:
-            span.withdraw(-math.inf, start, origins={span})
+            span.withdraw(start, end, origins={span})
 
     def commit(self) -> None:
         """Record the pending attempts as known work."""

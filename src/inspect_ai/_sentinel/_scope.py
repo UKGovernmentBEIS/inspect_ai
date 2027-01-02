@@ -1,7 +1,10 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
+
+if TYPE_CHECKING:
+    from inspect_ai.event._model import ModelEvent
 
 ModelOrigin = Literal[
     "agent",
@@ -17,6 +20,10 @@ ModelOrigin = Literal[
     "setup",
 ]
 """Where a model call was made (`ModelEvent.origin`); only `"agent"` is an agent turn."""
+
+# the name of an agent bridge's tool-stage check span (type `sentinel`), which
+# replay never assigns to a native call
+BRIDGE_CHECK_SPAN = "sentinel_bridge"
 
 
 class _Scope(NamedTuple):
@@ -59,12 +66,41 @@ def current_origin() -> ModelOrigin:
     return "setup" if origin == "agent" and not solving() else origin
 
 
+def classified_utility() -> bool:
+    """Whether an agent turn made here is for a bridged request its agent classified as utility (`ModelEvent.utility`).
+
+    The agent bridge context (`current_agent_bridge_context()`) is utility's, and a model call made here is an agent turn (a final region's origin is never `"agent"`). The call is still an agent turn: the classification comes from the agent's own requests, so it changes how the call is shown and nothing a sentinel checks.
+    """
+    # deferred: importing it loads `inspect_ai.agent`, which imports this module
+    from inspect_ai.agent._bridge.context import current_agent_bridge_context
+
+    if current_origin() != "agent":
+        return False
+    context = current_agent_bridge_context()
+    return context is not None and context.kind == "utility"
+
+
 def is_agent_turn(origin: str | None) -> bool:
     """Whether a model call with this origin is one of its conversation's agent turns.
 
     The one rule, live and from a log: a kind added later reads as not a turn.
     """
     return origin == "agent"
+
+
+def adds_no_turn(event: "ModelEvent") -> bool:
+    """Whether a model call returned no message outside the agent's turns.
+
+    Native compaction's events have no message and a non-agent origin, which
+    is `"compaction"` or, inside a final scope such as a scorer's, that
+    scope's origin. An agent turn with no message (e.g. a sentinel's refusal)
+    and logs that predate `origin` are kept.
+    """
+    return (
+        event.output.empty
+        and event.origin is not None
+        and not is_agent_turn(event.origin)
+    )
 
 
 def in_final_scope() -> bool:

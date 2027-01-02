@@ -16,7 +16,7 @@ For the former, we recommend you specify these options in a `.env` file within y
 
 ## .env Files
 
-While we can include all required options on the `inspect eval` command line, it's generally easier to use environment variables for commonly repeated options. To facilitate this, the `inspect` CLI will automatically read and process `.env` files located in the current working directory (also searching in parent directories if a `.env` file is not found in the working directory). This is done using the [python-dotenv](https://pypi.org/project/python-dotenv/) package).
+While we can include all required options on the `inspect eval` command line, it's generally easier to use environment variables for commonly repeated options. To facilitate this, the `inspect` CLI will automatically read and process `.env` files located in the current working directory (also searching in parent directories if a `.env` file is not found in the working directory). This is done using the [python-dotenv](https://pypi.org/project/python-dotenv/) package.
 
 For example, here's a `.env` file that makes available API keys for several providers and sets a bunch of defaults for a working session:
 
@@ -30,7 +30,7 @@ INSPECT_LOG_LEVEL=warning
 
 INSPECT_EVAL_MAX_RETRIES=5
 INSPECT_EVAL_MAX_CONNECTIONS=20
-INSPECT_EVAL_MODEL=anthropic/claude-3-5-sonnet-20240620
+INSPECT_EVAL_MODEL=anthropic/claude-sonnet-5-5
 ```
 
 All command line options can also be set via environment variable, most commonly by using the `INSPECT_EVAL_` prefix. Exceptions are noted below.
@@ -108,9 +108,10 @@ For more detail on the different methods of configuration, see [Configuration](t
 | `--max-tool-output` | Maximum size of tool output (in bytes). Defaults to 16 \* 1024. |
 | `--internal-tools` | Whether to automatically map tools to model internal implementations (e.g. 'computer' for Anthropic). |
 | `--max-retries` | Maximum number of times to retry generate request (defaults to unlimited) |
+| `--max-transient-retries` | Maximum retries per request for transient failures, excluding rate limits. The overall `--max-retries` limit still applies. |
 | `--timeout` | Generate timeout in seconds (defaults to no timeout) |
-| `--attempt-timeout` | Timeout (in seconds) for any given generate attempt (if exceeded, will abandon attempt and retry according to max_retries). |
-| `--stream-idle-timeout` | Timeout (in seconds) on silence within a streaming response (if a streaming attempt delivers no chunk for this long, will abandon attempt and retry according to max_retries). Setting it requests streaming; it has no effect on calls that do not stream. |
+| `--attempt-timeout` | Timeout (in seconds) for any given generate attempt (if exceeded, will abandon attempt and retry according to max_retries and max_transient_retries). |
+| `--stream-idle-timeout` | Timeout (in seconds) on silence within a streaming response (if a streaming attempt delivers no chunk for this long, will abandon attempt and retry according to max_retries and max_transient_retries). Setting it requests streaming; it has no effect on calls that do not stream. |
 
 ## Tasks and Solvers
 

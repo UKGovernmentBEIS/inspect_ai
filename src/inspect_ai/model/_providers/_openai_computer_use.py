@@ -26,7 +26,7 @@ from openai.types.responses.response_input_item_param import ComputerCallOutput
 from inspect_ai._util.content import Content, ContentImage
 from inspect_ai._util.images import inline_media_data_uri
 from inspect_ai.model._chat_message import ChatMessageTool
-from inspect_ai.model._openai import openai_gpt_version
+from inspect_ai.model._openai_models import openai_gpt_version
 from inspect_ai.tool._tool_call import ToolCall
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.tool._tools._computer import is_computer_tool_info
@@ -53,8 +53,8 @@ _PIXELS_PER_SCROLL_CLICK = 120
 # screenshot (e.g. error) but OpenAI's protocol requires one.
 _PLACEHOLDER_IMAGE = (
     "data:image/png;base64,"
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVQI12NgAAIABQAB"
-    "Nl7BcQAAAABJRU5ErkJggg=="
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8A"
+    "AAAASUVORK5CYII="
 )
 
 

@@ -1,0 +1,19 @@
+{
+  "wire": "xai-grpc",
+  "case": "transient",
+  "mode": "both",
+  "source": {
+    "kind": "incident",
+    "date": "2026-12-04",
+    "model": "grok-4.5",
+    "evidence": "https://github.com/meridianlabs-ai/inspect_ai/issues/660: scheduled live run https://github.com/meridianlabs-ai/actions/actions/runs/47435171628, every grok-4.5 call from 22:13Z to 22:23Z failed with AioRpcError StatusCode.UNAVAILABLE and these details, verbatim. The status was returned before any message; an error before any message is a trailers-only response, in either mode."
+  },
+  "response": {
+    "status": 200,
+    "headers": {},
+    "grpc": {
+      "status": "UNAVAILABLE",
+      "details": "Service temporarily unavailable. The model did not respond to this request."
+    }
+  }
+}

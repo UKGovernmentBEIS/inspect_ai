@@ -120,16 +120,18 @@ The `ModelAPI` base class defines a number of properties and methods you can ove
 | `max_tokens()` | `None` | Default `max_tokens` for generation when the user doesn't specify one. |
 | `should_retry(ex)` | `False` | Whether a given exception (e.g. a rate limit or transient server error) should trigger a retry. |
 | `is_auth_failure(ex)` | `False` | Whether an exception indicates an authentication failure (used to trigger an API key refresh). |
-| `refresh_credentials()` | close, then `initialize()` | Async. Called after an authentication failure to pick up new credentials. The OpenAI, OpenAI-compatible and Groq providers update the API key on their existing client instead. Anthropic does this for its own and Azure API keys; its `ANTHROPIC_AUTH_TOKEN`, Bedrock and Vertex clients still close and reinitialize. A subclass that keeps other credential state must update it here too. |
+| `refresh_credentials()` | wait for active model requests, close, then `initialize()` | Async. Called after an authentication failure to pick up new credentials. The OpenAI, OpenAI-compatible and Groq providers update the API key on their existing client instead. Anthropic does this for its own and Azure API keys; its `ANTHROPIC_AUTH_TOKEN`, Bedrock and Vertex clients still close and reinitialize. A subclass that keeps other credential state must update it here too. A nested call that needs the default rebuild while its outer call holds the same client raises a `RuntimeError`. Retry it after the outer call finishes. |
 | `collapse_user_messages()` | `False` | Collapse consecutive user messages into a single message (required by some providers). |
 | `collapse_assistant_messages()` | `False` | Collapse consecutive assistant messages into a single message. |
 | `tools_required()` | `False` | Whether tool definitions must be passed whenever the message stream contains tool use. |
 | `tool_result_images()` | `False` | Whether tool results may contain images. |
 
+`should_retry()` can also return a `RetryDecision`. Return `RetryDecision.rate_limit()` for a rate limit so that it doesn't count toward `max_transient_retries` (a plain `True` counts as a transient failure).
+
 For example, scoping connections per API key and retrying on rate limits:
 
 ``` python
-from tenacity import RetryCallState
+from inspect_ai.model import RetryDecision
 
 class CustomModelAPI(ModelAPI):
     ...
@@ -137,8 +139,10 @@ class CustomModelAPI(ModelAPI):
     def connection_key(self) -> str:
         return self.api_key or "default"
 
-    def should_retry(self, ex: Exception) -> bool:
-        return isinstance(ex, RateLimitError)
+    def should_retry(self, ex: Exception) -> RetryDecision:
+        if isinstance(ex, RateLimitError):
+            return RetryDecision.rate_limit()
+        return RetryDecision.no()
 ```
 
 Beyond these, there are further options for token counting (`count_text_tokens()`, `count_media_tokens()`, `tokenize()`), reasoning history (`force_reasoning_history()`, `auto_reasoning_history()`), and provider-native context compaction (`compact()`). See the [ModelAPI](https://github.com/UKGovernmentBEIS/inspect_ai/blob/main/src/inspect_ai/model/_model.py) source code for the complete set and full documentation.

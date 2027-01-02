@@ -14,6 +14,7 @@ from inspect_ai._util.lineage import (
     eq_prefix_len,
     strict_eq,
 )
+from inspect_ai._util.redact import redact_credentials
 
 
 def as_error_response(body: object | None) -> dict[str, JsonValue]:
@@ -115,7 +116,7 @@ class ModelCall(BaseModel):
            filter (ModelCallFilter): Function for filtering model call data.
            time: Time taken for underlying ModelCall
         """
-        request_dict: Any = jsonable_python(request)
+        request_dict: Any = _redact_request_headers(jsonable_python(request))
         interner = _call_interner.get()
         interned = (
             interner.intern_request(request_dict, filter)
@@ -159,6 +160,30 @@ class ModelCall(BaseModel):
     def set_error(self, response: Any, time: float | None = None) -> None:
         self.error = True
         self.set_response(response, time)
+
+
+def _redact_request_headers(request: Any) -> Any:
+    """`request` with credentials in its header maps redacted.
+
+    Providers carry the headers sent with a request under `extra_headers`,
+    `http_headers` (Mistral), `headers` or
+    `generation_config.httpOptions.headers` (Google, by alias or by name).
+    The recorded request is a copy made for the log, so the request sent to
+    the provider keeps its headers.
+    """
+    if not isinstance(request, dict):
+        return request
+    for key in ("extra_headers", "http_headers", "headers"):
+        if key in request:
+            request = request | {key: redact_credentials(request[key])}
+    config = request.get("generation_config")
+    for key in ("httpOptions", "http_options"):
+        options = config.get(key) if isinstance(config, dict) else None
+        if isinstance(options, dict) and "headers" in options:
+            options = options | {"headers": redact_credentials(options["headers"])}
+            config = config | {key: options}
+            request = request | {"generation_config": config}
+    return request
 
 
 def _walk_json_value(

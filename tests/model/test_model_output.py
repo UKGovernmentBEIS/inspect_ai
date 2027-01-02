@@ -1,9 +1,11 @@
 import json
 import math
+import pickle
 from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import PrivateAttr
 
 from inspect_ai import Task, eval
 from inspect_ai.dataset import Sample
@@ -360,3 +362,43 @@ def test_old_log_context_falls_back_after_round_trip(writer: str) -> None:
 
     assert restored.input_context_tokens is None
     assert output_input_context_tokens(restored) == 53
+
+
+def test_rejection_label_is_in_memory_only() -> None:
+    output = ModelOutput.from_content(model="m", content="too long")
+    assert output._rejection is False
+    output._rejection = True
+
+    # kept by copies, never serialized
+    assert output.model_copy()._rejection is True
+    assert "_rejection" not in output.model_dump_json()
+    assert ModelOutput.model_validate_json(output.model_dump_json())._rejection is False
+
+
+def test_rejection_label_unset_on_pickle_without_private_state() -> None:
+    """An output pickled before the label existed reads it as unset."""
+    output = ModelOutput.from_content(model="m", content="hello")
+    state = output.__getstate__()
+    state["__pydantic_private__"] = None
+    restored = ModelOutput.__new__(ModelOutput)
+    restored.__setstate__(state)
+    assert restored._rejection is False
+    assert pickle.loads(pickle.dumps(restored)).completion == "hello"
+
+
+class _OutputWithPrivateState(ModelOutput):
+    _extra: int = PrivateAttr(default=0)
+
+
+def test_rejection_label_missing_from_private_state_is_refused() -> None:
+    """A subclass pickled with private state but no label is refused, not half restored."""
+    state = _OutputWithPrivateState(model="m").__getstate__()
+    state["__pydantic_private__"] = {"_extra": 1}
+    restored = _OutputWithPrivateState.__new__(_OutputWithPrivateState)
+    with pytest.raises(ValueError, match="had no rejection label"):
+        restored.__setstate__(state)
+
+    # current pickles of the subclass, labelled ones included, still restore
+    labelled = _OutputWithPrivateState(model="m")
+    labelled._rejection = True
+    assert pickle.loads(pickle.dumps(labelled))._rejection is True

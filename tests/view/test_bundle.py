@@ -2,23 +2,30 @@ import base64
 import hashlib
 import json
 import os
+import shutil
+import sys
 import tempfile
+import threading
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Any
 
 import pytest
-from test_helpers.utils import skip_if_trio
+from test_helpers.utils import skip_if_link_followed, skip_if_trio, symlink_or_skip
 
 from inspect_ai import Task, eval
 from inspect_ai._util.error import PrerequisiteError
 from inspect_ai._util.file import filesystem
+from inspect_ai._view import _dist
 from inspect_ai._view._csp import CSP_FILENAME, read_content_security_policy
 from inspect_ai._view._dist import resolve_dist_directory
 from inspect_ai.dataset import Sample
 from inspect_ai.log._bundle import (
+    _copy_viewer_to_log_dir,
     _insert_content_security_policy,
     _prepare_viewer,
     bundle_log_dir,
+    copy_log_files,
     embed_log_dir,
 )
 from inspect_ai.scorer import match
@@ -196,6 +203,87 @@ def test_bundle_hf_output_dir_allowed(monkeypatch) -> None:
     bundle_log_dir(log_dir=".", output_dir="hf/username/myspace")
 
 
+_LOG_NAME = "2024-01-01T00-00-00+00-00_task_abc.eval"
+
+
+@pytest.fixture
+def memory_fs(monkeypatch: pytest.MonkeyPatch) -> Any:
+    fs = filesystem("memory://").fs
+    monkeypatch.setattr(type(fs), "store", {})
+    monkeypatch.setattr(type(fs), "pseudo_dirs", [""])
+    return fs
+
+
+def test_bundle_copies_nested_log_names(memory_fs: Any, tmp_path: Path) -> None:
+    memory_fs.pipe(f"/logs/sub/{_LOG_NAME}", b"log")
+    memory_fs.pipe("/logs/sub/eval-set.json", b"{}")
+    bundle_logs = tmp_path / "bundle" / "logs"
+
+    copy_log_files("memory://logs", str(bundle_logs), lambda _: None)
+
+    assert (bundle_logs / "sub" / _LOG_NAME).read_bytes() == b"log"
+    assert (bundle_logs / "sub" / "eval-set.json").read_bytes() == b"{}"
+
+
+def test_bundle_leaves_out_logs_in_excluded_dirs(
+    memory_fs: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    memory_fs.pipe(f"/logs/{_LOG_NAME}", b"log")
+    memory_fs.pipe(f"/logs/artifacts/sample/{_LOG_NAME}", b"other")
+    bundle_logs = tmp_path / "bundle" / "logs"
+    monkeypatch.setenv("INSPECT_LOG_EXCLUDE_DIRS", "artifacts")
+
+    copy_log_files("memory://logs", str(bundle_logs), lambda _: None)
+
+    assert [path.name for path in bundle_logs.iterdir()] == [_LOG_NAME]
+
+
+@pytest.mark.parametrize("name", [f"sub/../../escaped/{_LOG_NAME}", f"./{_LOG_NAME}"])
+def test_bundle_refuses_dot_components_in_log_names(
+    memory_fs: Any, tmp_path: Path, name: str
+) -> None:
+    memory_fs.pipe(f"/logs/{name}", b"log")
+    bundle_logs = tmp_path / "bundle" / "logs"
+
+    with pytest.raises(ValueError, match="has an invalid path"):
+        copy_log_files("memory://logs", str(bundle_logs), lambda _: None)
+
+    assert not (tmp_path / "bundle" / "escaped").exists()
+
+
+@pytest.mark.parametrize(
+    "name,target,error",
+    [
+        ("s3://b/logs/../x.eval", "s3://b/out", "has an invalid path"),
+        ("s3://b/logs/a/./x.eval", "s3://b/out", "has an invalid path"),
+        ("s3://b/logs//etc/x.eval", "s3://b/out", "has an invalid path"),
+        ("s3://b/logs/a::b/x.eval", "s3://b/out", "has an invalid path"),
+        ("s3://b/other/x.eval", "s3://b/out", "is not inside"),
+        # file:// targets are percent-decoded when written locally
+        ("s3://b/logs/%2e%2e/x.eval", "file:///tmp/out", "would be written outside"),
+    ],
+)
+def test_contained_log_destination_refuses(name: str, target: str, error: str) -> None:
+    from inspect_ai.log._file import contained_log_destination
+
+    with pytest.raises(ValueError, match=error):
+        contained_log_destination(name, "s3://b/logs", target)
+
+
+def test_contained_log_destination_nested(tmp_path: Path) -> None:
+    from inspect_ai.log._file import LogDestination, contained_log_destination
+
+    assert contained_log_destination(
+        "s3://b/logs/a/b/x.eval", "s3://b/logs/", str(tmp_path / "out")
+    ) == LogDestination(
+        relative="a/b/x.eval",
+        destination=str(tmp_path.resolve() / "out" / "a" / "b" / "x.eval"),
+    )
+    assert contained_log_destination(
+        "s3://b/logs/a/b/x.eval", "s3://b/logs/", "s3://c/out"
+    ) == LogDestination(relative="a/b/x.eval", destination="s3://c/out/a/b/x.eval")
+
+
 _FIXTURE_INDEX_HTML = """<!doctype html>
 <html lang="en">
   <head>
@@ -342,6 +430,23 @@ class _InlineScripts(HTMLParser):
             self._current = None
 
 
+def test_resolve_dist_directory_returns_shipped_viewer() -> None:
+    dist_dir = resolve_dist_directory()
+    assert dist_dir == Path(_dist.__file__).parent / "dist"
+    assert (dist_dir / "index.html").is_file()
+
+
+def test_resolve_dist_directory_without_built_viewer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_dist, "_DIST_DIR", tmp_path)
+    with pytest.raises(RuntimeError, match="log viewer is not built") as excinfo:
+        resolve_dist_directory()
+    assert "git submodule update --init src/inspect_ai/_view/ts-mono" in str(
+        excinfo.value
+    )
+
+
 def test_shipped_viewer_csp_matches_its_index_html() -> None:
     dist_dir = resolve_dist_directory()
     policy = read_content_security_policy(dist_dir)
@@ -365,3 +470,105 @@ def test_shipped_viewer_csp_matches_its_index_html() -> None:
     charset = bundled.find(b"<meta charset")
     assert charset != -1
     assert bundled.index(b">", charset) < 1024
+
+
+@skip_if_link_followed
+@pytest.mark.parametrize("referent_exists", [True, False])
+@pytest.mark.parametrize(
+    "name",
+    ["index.html", "robots.txt", "listing.json", CSP_FILENAME, "assets/index.js"],
+)
+def test_embed_refuses_a_linked_viewer_file(
+    tmp_path: Path, name: str, referent_exists: bool
+) -> None:
+    log_dir = tmp_path / "logs"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    referent = outside / "referent"
+    if referent_exists:
+        referent.write_text("original")
+    (log_dir / name).parent.mkdir(parents=True)
+    symlink_or_skip((log_dir / name), referent)
+
+    with pytest.raises(OSError, match="symbolic link"):
+        embed_log_dir(str(log_dir))
+
+    assert (log_dir / name).is_symlink()
+    if referent_exists:
+        assert referent.read_text() == "original"
+    assert [path.name for path in outside.iterdir()] == (
+        ["referent"] if referent_exists else []
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no `:` in a Windows file name")
+def test_embed_in_a_log_dir_that_fsspec_reads_as_a_chain(tmp_path: Path) -> None:
+    # `file()` reads `::` as a chain of filesystems; the viewer copy does not
+    log_dir = tmp_path / "a::b"
+    log_dir.mkdir()
+
+    embed_log_dir(str(log_dir))
+
+    assert (log_dir / "index.html").is_file()
+    assert (log_dir / "assets" / "index.js").is_file()
+    assert not (tmp_path / "a").exists()
+
+
+def test_viewer_copy_keeps_a_file_whose_source_cannot_be_read(tmp_path: Path) -> None:
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    symlink_or_skip(staged / "index.html", staged / "missing")
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "index.html").write_text("previous")
+
+    with pytest.raises(OSError):
+        _copy_viewer_to_log_dir(str(staged), str(log_dir), filesystem(str(log_dir)))
+
+    assert (log_dir / "index.html").read_text() == "previous"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes here")
+def test_viewer_copy_refuses_a_named_pipe_without_waiting(tmp_path: Path) -> None:
+    staged = tmp_path / "staged"
+    staged.mkdir()
+    (staged / "index.html").write_text("new")
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    pipe = log_dir / "index.html"
+    os.mkfifo(pipe)
+
+    # the pipe has no reader; the copy runs in a thread so that a copy that
+    # waits on it fails this test and does not hang it
+    raised: list[Exception] = []
+
+    def copy() -> None:
+        try:
+            _copy_viewer_to_log_dir(str(staged), str(log_dir), filesystem(str(log_dir)))
+        except Exception as ex:
+            raised.append(ex)
+
+    thread = threading.Thread(target=copy, daemon=True)
+    thread.start()
+    thread.join(timeout=30)
+    waited = thread.is_alive()
+    if waited:
+        # a reader lets the open return, which ends the thread
+        reader = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+        thread.join(timeout=30)
+        os.close(reader)
+
+    assert not waited
+    assert len(raised) == 1 and isinstance(raised[0], shutil.SpecialFileError)
+
+
+def test_embed_writes_through_a_linked_log_dir(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    log_dir = tmp_path / "logs"
+    symlink_or_skip(log_dir, real, directory=True)
+
+    embed_log_dir(str(log_dir))
+
+    assert log_dir.is_symlink()
+    assert (real / "index.html").is_file() and (real / "assets" / "index.js").is_file()

@@ -6,6 +6,7 @@ via the MCP protocol using BridgedToolsSpec and sandbox_agent_bridge.
 
 import json
 from contextlib import contextmanager
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Iterator
 from unittest.mock import MagicMock, patch
@@ -28,7 +29,7 @@ from inspect_ai._util.exception import TerminateSampleError
 from inspect_ai._util.json import to_json_str_safe
 from inspect_ai.agent import BridgedToolsSpec, sandbox_agent_bridge
 from inspect_ai.agent._bridge.sandbox.host_tool import _raised
-from inspect_ai.agent._bridge.sandbox.service import call_tool
+from inspect_ai.agent._bridge.sandbox.service import call_tool, list_tools
 from inspect_ai.dataset import Sample
 from inspect_ai.event._model import ModelEvent
 from inspect_ai.event._span import SpanBeginEvent
@@ -48,7 +49,14 @@ from inspect_ai.tool._mcp._config import MCPServerConfigHTTP
 from inspect_ai.tool._tool import ToolParsingError
 from inspect_ai.tool._tool_def import ToolDef
 from inspect_ai.util import sandbox
-from inspect_ai.util._limit import LimitExceededError
+from inspect_ai.util._limit import (
+    LimitExceededError,
+    UnmeteredCallError,
+    message_limit,
+    time_limit,
+    token_limit,
+    turn_limit,
+)
 from inspect_ai.util._sandbox.environment import SandboxUnavailableError
 from inspect_ai.util._sandbox.limits import OutputLimitExceededError
 
@@ -305,11 +313,11 @@ def test_single_tool_call_returns_correct_result(
 @skip_if_no_docker
 @pytest.mark.slow
 def test_single_tool_call_with_nonroot_default_user() -> None:
-    """The model service runs as the non-root default user while the proxy runs as root.
+    """The bridge works in a sandbox whose default user is not root.
 
-    The service's request/response queues are private (0700) to the default user;
-    the proxy inside the sandbox-tools daemon runs as root and must still be able to
-    file requests into them and collect the responses.
+    The service's request/response queues are private (0700) to the tools user,
+    root here, which the proxy runs as, so the default user cannot file requests
+    past the proxy.
     """
     call_log: list[dict] = []
 
@@ -339,10 +347,11 @@ def test_single_tool_call_with_nonroot_default_user() -> None:
                         "-c",
                         "stat -c '%U %a' /var/tmp/sandbox-services/bridge_model_service/*/requests "
                         "/var/tmp/sandbox-services/bridge_model_service/*/responses",
-                    ]
+                    ],
+                    user="root",
                 )
                 assert queues.success, queues.stderr
-                assert queues.stdout.split("\n")[:-1] == ["nonroot 700"] * 2, queues
+                assert queues.stdout.split("\n")[:-1] == ["root 700"] * 2, queues
 
             return state
 
@@ -1068,6 +1077,147 @@ def test_sandbox_bridge_terminate_ends_the_sample() -> None:
     assert completed == []
 
 
+@pytest.mark.parametrize("terminate", [False, True])
+@skip_if_no_docker
+@pytest.mark.slow
+@pytest.mark.usefixtures("fake_sentinel")
+def test_sandbox_bridge_runs_the_sentinel_for_a_host_tool(terminate: bool) -> None:
+    """Both tool stages run for a bridged host tool, across the RPC boundary.
+
+    The tool_call stage runs on the model's response; the tool_result stage runs
+    once, when the agent sends the result back to the model, and not when the
+    host tool executes. A tool_result terminate ends the sample before the
+    model is called.
+    """
+    from test_helpers.fake_sentinel import (
+        AfterToolCall,
+        BeforeToolCall,
+        Context,
+        Decision,
+        Escalations,
+        Monitor,
+        Observation,
+        ProtocolGroup,
+        monitor,
+        protocol,
+    )
+
+    from inspect_ai.event import SentinelEvent
+    from inspect_ai.model._chat_message import ChatMessageAssistant
+    from inspect_ai.model._model_output import ChatCompletionChoice, ModelOutput
+    from inspect_ai.tool._tool_call import ToolCall
+
+    outputs_seen: list[object] = []
+
+    @monitor
+    def host_output_monitor() -> Monitor:
+        async def after(context: Context, step: AfterToolCall) -> Observation:
+            outputs_seen.append(step.output)
+            return Observation.score(0.0)
+
+        return after
+
+    @protocol
+    def host_result_terminate() -> ProtocolGroup:
+        async def before(
+            context: Context, step: BeforeToolCall, escalations: Escalations
+        ) -> Decision | None:
+            return None
+
+        async def after(
+            context: Context, step: AfterToolCall, escalations: Escalations
+        ) -> Decision | None:
+            return Decision.terminate(f"saw {step.result.text}")
+
+        return ProtocolGroup(before, after)
+
+    call_log: list[dict] = []
+    responses: list[dict] = []
+    completed: list[bool] = []
+    calculator = {
+        "type": "function",
+        "function": {
+            "name": "calculator_add",
+            "description": "Add two numbers.",
+            "parameters": {
+                "type": "object",
+                "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
+                "required": ["x", "y"],
+            },
+        },
+    }
+
+    @solver
+    def test_solver():
+        async def solve(state, generate):
+            async with sandbox_agent_bridge(
+                state,
+                bridged_tools=[
+                    BridgedToolsSpec(name="calc", tools=[calculator_add(call_log)])
+                ],
+            ) as bridge:
+                messages: list[dict] = [{"role": "user", "content": "Add 5 and 3."}]
+                response = await post_completions(
+                    bridge.port,
+                    {"model": "inspect", "messages": messages, "tools": [calculator]},
+                )
+                messages.append(response["choices"][0]["message"])
+                responses.append(
+                    await call_mcp_tool(
+                        bridge.mcp_server_configs[0],
+                        "calculator_add",
+                        {"x": 5, "y": 3},
+                    )
+                )
+                messages.append(
+                    {"role": "tool", "tool_call_id": "proposed", "content": "8"}
+                )
+                await post_completions(
+                    bridge.port,
+                    {"model": "inspect", "messages": messages, "tools": [calculator]},
+                )
+                completed.append(True)
+            return state
+
+        return solve
+
+    proposed = ToolCall(
+        id="proposed", function="calculator_add", arguments={"x": 5, "y": 3}
+    )
+    outputs = [
+        ModelOutput(
+            model="mockllm/model",
+            choices=[
+                ChatCompletionChoice(
+                    message=ChatMessageAssistant(content="", tool_calls=[proposed]),
+                    stop_reason="tool_calls",
+                )
+            ],
+        ),
+        ModelOutput.from_content(model="mockllm/model", content="It is 8."),
+    ]
+    task = bridged_tools_task(test_solver())
+    task.sentinel = host_result_terminate() if terminate else [host_output_monitor()]
+    log = eval(task, model=get_model("mockllm/model", custom_outputs=outputs))[0]
+
+    assert log.status == "success", log.error
+    assert log.samples is not None
+    assert call_log == [{"tool": "calculator_add", "x": 5, "y": 3}]
+    events = [e for e in log.samples[0].events if isinstance(e, SentinelEvent)]
+    assert {e.step_id for e in events} == {"proposed"}
+    if terminate:
+        assert completed == []
+        assert [(e.stage, e.action) for e in events if e.kind == "decision"] == [
+            ("tool_result", "terminate")
+        ]
+        assert events[-1].explanation == "saw 8"
+    else:
+        assert completed == [True]
+        assert responses[0]["result"]["content"][0]["text"] == "8"
+        assert outputs_seen == ["8"]
+        assert [e.stage for e in events] == ["tool_result"]
+
+
 # =============================================================================
 # Host tool exceptions
 # =============================================================================
@@ -1142,19 +1292,36 @@ def test_bridged_tool_model_facing_errors_follow_the_native_mapping(
 
 @pytest.mark.parametrize(
     "error",
-    [KeyError("missing"), TypeError("bad call"), ValueError("other"), RuntimeError()],
+    [
+        KeyError("missing"),
+        TypeError("bad call"),
+        ValueError("other"),
+        RuntimeError(),
+        UnmeteredCallError("No cost data for 'mockllm/model'."),
+    ],
     ids=lambda e: type(e).__name__,
 )
 def test_unexpected_exceptions_have_no_native_mapping(error: Exception) -> None:
     assert tool_call_error(error, "t") is None
 
 
-async def test_bridged_tool_unexpected_exception_fails_the_sample() -> None:
+@pytest.mark.parametrize(
+    "error",
+    [
+        KeyError("missing"),
+        # a model call in the tool refused for an unpriced model under a cost
+        # limit
+        UnmeteredCallError("No cost data for 'mockllm/model'."),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+async def test_bridged_tool_unexpected_exception_fails_the_sample(
+    error: Exception,
+) -> None:
     """A bug in a host tool answers the RPC with an error and fails the sample."""
-    error = KeyError("missing")
     bridge = _bridge_with_tools([raising_tool(error)])
 
-    with pytest.raises(KeyError):
+    with pytest.raises(type(error)):
         await call_tool(bridge)("srv", "raising_tool", {"text": "hi"})
 
     assert bridge._failure_requested.is_set()
@@ -1170,6 +1337,34 @@ async def test_bridged_tool_error_is_reported_to_the_model_only() -> None:
 
     assert not bridge._failure_requested.is_set()
     assert bridge._failure is None
+
+
+class Unit(Enum):
+    CELSIUS = "celsius"
+    FAHRENHEIT = "fahrenheit"
+
+
+@tool
+def weather_tool():
+    async def execute(city: str, unit: Unit = Unit.CELSIUS) -> str:
+        """Get the current temperature for a city.
+
+        Args:
+            city: City name.
+            unit: Temperature unit.
+        """
+        return f"21 degrees {unit.value} in {city}"
+
+    return execute
+
+
+async def test_bridged_tools_list_encodes_enum_default() -> None:
+    """The tool list goes to the scaffold as JSON, so an Enum default is its value."""
+    tools = await list_tools(_bridge_with_tools([weather_tool()]))("srv")
+
+    encoded = json.loads(json.dumps(tools))
+    assert encoded == tools
+    assert encoded[0]["inputSchema"]["properties"]["unit"]["default"] == "celsius"
 
 
 async def test_bridged_tool_malformed_arguments_are_a_parsing_error() -> None:
@@ -1419,7 +1614,9 @@ async def test_bridged_tool_fatal_group_member_is_not_mapped_from_its_context(
     for _ in range(20):
         with pytest.raises(ExceptionGroup) as excinfo:
             await fail_in_a_group_with_handled_context(outer_cause)
-        outcome = _raised(excinfo.value, "srv_tool", None)
+        outcome = _raised(
+            excinfo.value, "srv_tool", None, _bridge_with_tools([]), object()
+        )
         assert outcome.error is None
         assert outcome.fatal is excinfo.value.exceptions[0]
 
@@ -1427,14 +1624,18 @@ async def test_bridged_tool_fatal_group_member_is_not_mapped_from_its_context(
 class _IdleProxy:
     """A model proxy process that runs until killed and emits nothing."""
 
+    def __init__(self) -> None:
+        self._killed = anyio.Event()
+
     def __aiter__(self) -> "_IdleProxy":
         return self
 
     async def __anext__(self) -> None:
-        await anyio.sleep_forever()
+        await self._killed.wait()
+        raise StopAsyncIteration
 
     async def kill(self) -> None:
-        pass
+        self._killed.set()
 
 
 async def test_bridged_termination_survives_the_scaffold_exiting_on_its_reply(
@@ -1547,14 +1748,17 @@ def _grouped_host_tool(leaves: Callable[[], list[Exception]] | Exception) -> Too
 
 
 async def _serve_grouped(
-    monkeypatch: pytest.MonkeyPatch, host_tool: Tool
+    monkeypatch: pytest.MonkeyPatch,
+    host_tool: Tool,
+    bridge: "SandboxAgentBridge | None" = None,
 ) -> tuple[str | None, MagicMock, "SandboxAgentBridge"]:
     """Serve one host tool call through the real dispatcher.
 
     Returns the RPC error reply, the mock active sample the dispatcher routes
-    limits to, and the bridge (whose `_failure` is the requested failure).
+    limits to, and the bridge (whose `_failure` is the requested failure): a
+    new one serving `host_tool`, unless `bridge` (already serving it) is given.
     """
-    bridge = _bridge_with_tools([host_tool])
+    bridge = bridge or _bridge_with_tools([host_tool])
     replies: list[str | None] = []
     service = dispatching_service(
         monkeypatch,
@@ -1632,6 +1836,124 @@ async def test_bridged_group_of_expected_errors_replies_as_today(
         )
         assert active.limit_exceeded.call_count == 0
         assert bridge._failure is None
+
+
+async def test_bridged_limit_the_call_does_not_own_is_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A turn limit entered outside the host tool is kept beside a message limit.
+
+    The scaffold gets the same tool error text either way, from the combined
+    error's primary limit, the message limit entered first. A message limit
+    alone is the call's own, so nothing is kept.
+    """
+    with message_limit(10) as messages, turn_limit(5) as turns:
+        message_error = LimitExceededError(
+            "message", value=11, limit=10, source=messages
+        )
+        turn_error = LimitExceededError("turn", value=6, limit=5, source=turns)
+        reply, active, bridge = await _serve_grouped(
+            monkeypatch, _grouped_host_tool(lambda: [message_error, turn_error])
+        )
+        assert reply == (
+            "Error calling method call_tool: The tool exceeded its message limit of 10."
+        )
+        assert bridge.generation_limit is not None
+        assert bridge.generation_limit.limits == [message_error, turn_error]
+        assert active.limit_exceeded.call_count == 0
+        # a limit already kept is kept once
+        kept = bridge.generation_limit
+        bridge.keep_limits(turn_error)
+        assert bridge.generation_limit is kept
+
+        reply, _, bridge = await _serve_grouped(
+            monkeypatch, _grouped_host_tool(lambda: [message_error])
+        )
+        assert reply == (
+            "Error calling method call_tool: The tool exceeded its message limit of 10."
+        )
+        assert bridge.generation_limit is None
+
+
+async def test_bridged_limits_the_calls_do_not_own_accumulate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Host tool calls admitted together add the limits they do not own to those kept.
+
+    The kept limits are in entry order, whatever order the calls reached them
+    in, and a limit already kept is not added again. A later call runs no tool
+    and gets a tool error naming the first kept limit.
+    """
+    with turn_limit(5) as turns, token_limit(100) as tokens:
+        token_error = LimitExceededError("token", value=101, limit=100, source=tokens)
+        turn_error = LimitExceededError("turn", value=6, limit=5, source=turns)
+        raised = [token_error, turn_error, turn_error]
+        entered = 0
+        all_entered = anyio.Event()
+
+        async def execute() -> str:
+            """Raise once every call has entered.
+
+            Returns:
+                Never returns.
+            """
+            nonlocal entered
+            entered += 1
+            if entered == 3:
+                all_entered.set()
+            with anyio.fail_after(10):
+                await all_entered.wait()
+            raise raised.pop(0)
+
+        tool = ToolDef(
+            execute, name="grouped", description="Raise.", parameters={}
+        ).as_tool()
+        bridge = _bridge_with_tools([tool])
+        execute_call = call_tool(bridge)
+
+        async def one_call() -> None:
+            with pytest.raises(ToolError):
+                await execute_call("srv", "grouped", {})
+
+        async with anyio.create_task_group() as tg:
+            for _ in range(3):
+                tg.start_soon(one_call)
+        kept = bridge.generation_limit
+        assert kept is not None
+        assert kept.limits == [turn_error, token_error]
+
+        reply, active, _ = await _serve_grouped(monkeypatch, tool, bridge)
+        assert reply == (
+            "Error calling method call_tool: Tool was not run because a turn limit "
+            "of 5 was reached."
+        )
+        assert entered == 3
+        assert bridge.generation_limit is kept
+        assert active.limit_exceeded.call_count == 0
+
+
+async def test_bridged_limit_entered_in_the_call_is_not_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A limit the host tool enters and reaches is the call's own: a tool error, nothing kept."""
+
+    async def execute() -> str:
+        """Run out of time.
+
+        Returns:
+            Never returns.
+        """
+        with time_limit(0.01):
+            await anyio.sleep(10)
+        return "done"
+
+    tool = ToolDef(execute, name="grouped", description="Wait.", parameters={})
+    reply, active, bridge = await _serve_grouped(monkeypatch, tool.as_tool())
+    assert reply == (
+        "Error calling method call_tool: The tool exceeded its time limit of 0.01."
+    )
+    assert bridge.generation_limit is None
+    assert active.limit_exceeded.call_count == 0
 
 
 async def test_bridged_nested_group_with_fatal_leaf_fails_the_sample(
@@ -1775,6 +2097,14 @@ async def test_bridge_exit_keeps_a_termination_the_scaffold_outran(
     replies: list[str | None] = []
 
     class Proxy:
+        """A proxy with no output that ends when killed."""
+
+        def __aiter__(self) -> "Proxy":
+            return self
+
+        async def __anext__(self) -> object:
+            raise StopAsyncIteration
+
         async def kill(self) -> None:
             proxy_killed.set()
             if not service_cancelled:
@@ -1789,7 +2119,7 @@ async def test_bridge_exit_keeps_a_termination_the_scaffold_outran(
     async def sandbox_with_injected_tools(**kwargs: object) -> Sandbox:
         return Sandbox()
 
-    async def monitor_proxy(proxy: Proxy) -> None:
+    async def monitor_proxy(*args: object) -> None:
         await anyio.sleep_forever()
 
     async def run_model_service(

@@ -111,9 +111,14 @@ def subtask(
             else:
                 log_input = {}
                 if len(args) > 0:
-                    params = list(inspect.signature(func).parameters.keys())
-                    for i, arg in enumerate(args):
-                        log_input[params[i]] = arg
+                    signature = inspect.signature(func)
+                    try:
+                        bound = signature.bind_partial(*args)
+                    except TypeError as ex:
+                        raise TypeError(
+                            f"'{subtask_name}' could not bind arguments: {ex}"
+                        ) from ex
+                    log_input = dict(bound.arguments)
                 log_input = dict_jsonable(log_input | kwargs)
 
             # create coroutine so we can provision a subtask contextvars

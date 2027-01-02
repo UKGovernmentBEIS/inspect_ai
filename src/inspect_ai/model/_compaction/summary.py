@@ -19,7 +19,7 @@ from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._model import Model, get_model
 from inspect_ai.model._model_info import get_model_input_tokens
 from inspect_ai.model._tokens import count_media_tokens
-from inspect_ai.model._trim import partition_messages
+from inspect_ai.model._trim import _is_summary_message, partition_messages
 from inspect_ai.tool._tool_info import ToolInfo
 
 from .memory import has_memory_calls
@@ -91,10 +91,7 @@ class CompactionSummary(CompactionStrategy):
         # if there is an existing summary in the 'conversation' then take only
         # the summary and subsequent messages
         conversation_start_index = (
-            find_last_match(
-                partitioned.conversation, lambda m: "summary" in (m.metadata or {})
-            )
-            or 0
+            find_last_match(partitioned.conversation, _is_summary_message) or 0
         )
 
         # create addendums

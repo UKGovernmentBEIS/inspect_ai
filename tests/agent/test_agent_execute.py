@@ -1,7 +1,8 @@
-from typing import Callable, TypeAlias
+from typing import Callable, Literal, TypeAlias
 
+import anyio
 import pytest
-from test_helpers.limits import check_limit_event
+from test_helpers.limits import check_limit_event, priced_models
 
 from inspect_ai import eval
 from inspect_ai._eval.task.task import Task
@@ -9,7 +10,9 @@ from inspect_ai._util.registry import registry_create
 from inspect_ai.agent import Agent, AgentState, agent, as_solver, as_tool
 from inspect_ai.agent._handoff import handoff
 from inspect_ai.agent._run import run
+from inspect_ai.dataset import Sample
 from inspect_ai.event._span import SpanBeginEvent
+from inspect_ai.log import EvalSample
 from inspect_ai.log._transcript import transcript
 from inspect_ai.model._call_tools import execute_tools
 from inspect_ai.model._chat_message import ChatMessageAssistant, ChatMessageTool
@@ -21,7 +24,14 @@ from inspect_ai.solver._use_tools import use_tools
 from inspect_ai.tool import ToolDef
 from inspect_ai.tool._tool import Tool
 from inspect_ai.tool._tool_call import ToolCall
-from inspect_ai.util._limit import LimitExceededError, message_limit, token_limit
+from inspect_ai.util._limit import (
+    Limit,
+    LimitExceededError,
+    cost_limit,
+    message_limit,
+    time_limit,
+    token_limit,
+)
 
 
 @agent
@@ -236,6 +246,35 @@ def test_agent_as_tool_respects_limits() -> None:
     check_limit_event(log, "message")
 
 
+def test_agent_as_tool_does_not_reuse_limits() -> None:
+    agent_tool = as_tool(looping_agent(), limits=[message_limit(10)])
+
+    log = eval(
+        Task(
+            solver=[
+                use_tools(agent_tool),
+                call_looping_agent(),
+                call_looping_agent(),
+            ]
+        )
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples
+    tool_messages = [
+        m for m in log.samples[0].messages if isinstance(m, ChatMessageTool)
+    ]
+    assert len(tool_messages) == 2
+    # each invocation gets a fresh limit, so both hit the message limit
+    # (rather than the second failing because the limit was already used)
+    for tool_message in tool_messages:
+        assert tool_message.error is not None
+        assert (
+            "The tool exceeded its message limit of 10." in tool_message.error.message
+        )
+    check_limit_event(log, "message")
+
+
 def test_agent_as_tool_respects_sample_limits() -> None:
     agent_tool = as_tool(looping_agent())
 
@@ -256,6 +295,176 @@ def test_agent_as_tool_respects_sample_limits() -> None:
     assert tool_message.error is not None
     assert tool_message.error.message == "The tool exceeded its message limit of 10."
     check_limit_event(log, "message")
+
+
+def test_agent_as_tool_passes_on_a_sample_token_limit() -> None:
+    """A sample limit reached inside the tool ends the sample, with no further generation."""
+    log = eval(
+        Task(
+            solver=[use_tools(as_tool(looping_agent())), call_looping_agent()],
+            token_limit=5,
+        )
+    )[0]
+
+    assert log.samples
+    sample = log.samples[0]
+    assert sample.limit is not None and sample.limit.type == "token"
+    assert not isinstance(sample.messages[-1], ChatMessageTool)
+    assert sample.model_usage["mockllm/model"].total_tokens == 5
+
+
+def test_agent_as_tool_own_token_limit_is_a_tool_error() -> None:
+    log = eval(
+        Task(
+            solver=[
+                use_tools(as_tool(looping_agent(), limits=[token_limit(5)])),
+                call_looping_agent(),
+            ],
+        )
+    )[0]
+
+    assert log.samples
+    assert log.samples[0].limit is None
+    tool_message = log.samples[0].messages[-1]
+    assert isinstance(tool_message, ChatMessageTool) and tool_message.error is not None
+    assert tool_message.error.message == "The tool exceeded its token limit of 5."
+
+
+def test_agent_handoff_passes_on_a_foreign_limit_and_answers_its_own() -> None:
+    def run_handoff(limits: list[Limit], token_limit: int | None) -> EvalSample:
+        log = eval(
+            Task(
+                solver=[
+                    use_tools(handoff(looping_agent(), limits=limits)),
+                    call_looping_agent("transfer_to_looping_agent", arguments={}),
+                ],
+                token_limit=token_limit,
+            )
+        )[0]
+        assert log.samples
+        return log.samples[0]
+
+    foreign = run_handoff([], token_limit=5)
+    assert foreign.limit is not None and foreign.limit.type == "token"
+
+    own = run_handoff([token_limit(5)], token_limit=None)
+    assert own.limit is None
+    assert (
+        own.messages[-1].content == "The looping_agent exceeded its token limit of 5."
+    )
+
+
+@agent
+def self_limiting_agent(kind: Literal["token", "time", "custom"]) -> Agent:
+    async def execute(state: AgentState) -> AgentState:
+        """An agent which reaches a limit entered (or raised) inside it.
+
+        Args:
+            state: Input state (conversation)
+        """
+        if kind == "token":
+            with token_limit(3):
+                await looping_agent()(state)
+        elif kind == "time":
+            with time_limit(0.01):
+                await anyio.sleep(10)
+        else:
+            raise LimitExceededError("custom", value=1, limit=0)
+        return state
+
+    return execute
+
+
+@pytest.mark.parametrize(
+    "kind,reply",
+    [
+        ("token", "token limit of 3"),
+        ("time", "time limit of 0.01"),
+        ("custom", "custom limit of 0"),
+    ],
+)
+def test_agent_handoff_answers_limits_entered_inside_it(
+    kind: Literal["token", "time", "custom"], reply: str
+) -> None:
+    """Limits the handed-off agent entered, and a sourceless limit, are the handoff's own."""
+    log = eval(
+        Task(
+            solver=[
+                use_tools(handoff(self_limiting_agent(kind))),
+                call_looping_agent("transfer_to_self_limiting_agent", arguments={}),
+            ]
+        )
+    )[0]
+
+    assert log.status == "success"
+    assert log.samples and log.samples[0].limit is None
+    assert (
+        log.samples[0].messages[-1].content
+        == f"The self_limiting_agent exceeded its {reply}."
+    )
+
+
+@agent
+def one_call_agent() -> Agent:
+    async def execute(state: AgentState) -> AgentState:
+        """An agent which makes one model call of 1,000 tokens.
+
+        Args:
+            state: Input state (conversation)
+        """
+        output = ModelOutput.from_content("mockllm/model", "hello")
+        output.usage = ModelUsage(output_tokens=1000, total_tokens=1000)
+        result = await get_model("mockllm/model", custom_outputs=[output]).generate(
+            state.messages
+        )
+        state.messages.append(result.message)
+        return state
+
+    return execute
+
+
+@agent
+def tool_calling_agent(tool: Tool) -> Agent:
+    async def execute(state: AgentState) -> AgentState:
+        """An agent which calls `one_call_agent` as a tool.
+
+        Args:
+            state: Input state (conversation)
+        """
+        call = ToolCall(id="1", function="one_call_agent", arguments={"input": "go"})
+        state.messages.append(ChatMessageAssistant(content="", tool_calls=[call]))
+        result = await execute_tools(state.messages, [tool])
+        state.messages.extend(result.messages)
+        return state
+
+    return execute
+
+
+@pytest.mark.anyio
+async def test_agent_as_tool_passes_on_a_limit_of_its_caller() -> None:
+    """One call crossing the tool's cost limit and its caller's token limit leaves the tool.
+
+    `run()` returns their combined error, its token limit first. A call
+    crossing only the tool's cost limit is the tool's `limit` error.
+    """
+    tool = as_tool(one_call_agent(), limits=[cost_limit(0.0005)])
+    with priced_models({"model": 1.0}):
+        state, error = await run(
+            tool_calling_agent(tool), "input", limits=[token_limit(500)]
+        )
+        assert error is not None
+        assert [limit.type for limit in error.limits] == ["token", "cost"]
+        assert error.type == "token"
+        assert not isinstance(state.messages[-1], ChatMessageTool)
+
+        state, error = await run(
+            tool_calling_agent(tool), "input", limits=[token_limit(5000)]
+        )
+        assert error is None
+        tool_message = state.messages[-1]
+        assert isinstance(tool_message, ChatMessageTool)
+        assert tool_message.error is not None
+        assert tool_message.error.message == "The tool exceeded its cost limit of 0.00."
 
 
 def test_agent_handoff():
@@ -370,6 +579,27 @@ def test_agent_as_solver_respects_limits() -> None:
     assert log.status == "success"
     assert log.samples
     assert len(log.samples[0].messages) == 10
+    check_limit_event(log, "message")
+
+
+def test_agent_as_solver_does_not_reuse_limits() -> None:
+    agent_solver = as_solver(looping_agent(), limits=[message_limit(10)])
+
+    log = eval(
+        Task(
+            dataset=[Sample(id=1, input="a"), Sample(id=2, input="b")],
+            solver=agent_solver,
+        )
+    )[0]
+
+    # each sample gets a fresh limit, so every sample hits the message limit
+    # (rather than later samples erroring because the limit was already used)
+    assert log.status == "success"
+    assert log.samples
+    assert len(log.samples) == 2
+    for sample in log.samples:
+        assert sample.error is None
+        assert len(sample.messages) == 10
     check_limit_event(log, "message")
 
 

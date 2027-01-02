@@ -263,7 +263,17 @@ class ModelUsageData:
     task_name: str | None = None
     """The name of the task that generated this usage (if any)."""
     retries: int = 0
-    """The number of HTTP retries made before the successful call."""
+    """The number of HTTP retries made within the attempt that reported this usage.
+
+    Retries made by Inspect's outer retry loop, and those made within the
+    call's other attempts, are not counted -- so this plus the number of
+    `on_model_retry` firings is not the call's total.
+    """
+    event_id: str | None = None
+    """The `uuid` of the `ModelEvent` for the call attempt that reported this usage.
+
+    Each attempt of a retried call has its own event; this is the successful one's.
+    """
 
 
 @dataclass(frozen=True)
@@ -471,6 +481,15 @@ class Hooks:
     async def on_task_end(self, data: TaskEnd) -> None:
         """On task end.
 
+        Called once for every `on_task_start` call (each task retry attempt
+        has its own pair), with the task's final log: on success, and also
+        when the task errors or is cancelled. `data.log.status` is then
+        `"error"` or `"cancelled"`, and `data.log.results` may be partial or
+        missing. If the final log could not be written, or `debug_errors`
+        re-raised an exception before it was written, `data.log` is an
+        errored log that was not written to the log directory. A log that
+        was written is passed as is.
+
         Args:
            data: Task end data.
         """
@@ -495,8 +514,11 @@ class Hooks:
     async def on_sample_start(self, data: SampleStart) -> None:
         """On sample start.
 
-        Called when a sample is about to be start. If the sample errors and retries,
-        this will not be called again.
+        Called when a sample is about to start, after its sandbox environments
+        are created. Called once, by the first attempt that starts: an attempt
+        that fails before it starts (for example, in sandbox setup) does not call
+        it, and a retry after an attempt that started does not call it again. A
+        sample whose every attempt fails before it starts never calls it.
 
         If a sample is run for multiple epochs, this will be called once per epoch.
 
@@ -561,8 +583,10 @@ class Hooks:
     async def on_sample_attempt_start(self, data: SampleAttemptStart) -> None:
         """On sample attempt start.
 
-        Fired at the beginning of every attempt (including the first).
+        Fired at the beginning of every attempt that starts (including the first).
         Unlike on_sample_start which fires once per sample, this fires on retries too.
+        Not fired for an attempt that fails before it starts (for example, in
+        sandbox setup).
 
         Args:
            data: Sample attempt start data.
@@ -572,7 +596,7 @@ class Hooks:
     async def on_sample_attempt_end(self, data: SampleAttemptEnd) -> None:
         """On sample attempt end.
 
-        Fired at the end of every attempt (including the last).
+        Fired at the end of every attempt that started (including the last).
         Unlike on_sample_end which fires once per sample, this fires on retries too.
 
         Args:
@@ -628,7 +652,9 @@ class Hooks:
 T = TypeVar("T", bound=Hooks)
 
 
-def hooks(name: str, description: str) -> Callable[..., Type[T]]:
+def hooks(
+    name: str, description: str
+) -> Callable[[Type[T] | Callable[[], Type[T]]], Type[T]]:
     """Decorator for registering a hook subscriber.
 
     Either decorate a subclass of `Hooks`, or a function which returns the type
@@ -646,7 +672,7 @@ def hooks(name: str, description: str) -> Callable[..., Type[T]]:
             S3 bucket for auditing.").
     """
 
-    def wrapper(hook_type: Type[T] | Callable[..., Type[T]]) -> Type[T]:
+    def wrapper(hook_type: Type[T] | Callable[[], Type[T]]) -> Type[T]:
         # Resolve the hook type if it's a function.
         if not isinstance(hook_type, type):
             hook_type = hook_type()
@@ -700,7 +726,15 @@ async def emit_run_end(
     await _emit_to_all(lambda hook: hook.on_run_end(data))
 
 
-async def emit_task_start(logger: TaskLogger, plan: EvalPlan) -> None:
+async def emit_task_start(
+    logger: TaskLogger, plan: EvalPlan, started: list[Hooks]
+) -> None:
+    """Call `on_task_start` on every enabled hook.
+
+    Each hook is appended to `started` before its `on_task_start` is called,
+    so the hooks that were entered are known even when a hook raises or the
+    call is cancelled. Pass the same list to `emit_task_end`.
+    """
     data = TaskStart(
         eval_set_id=logger.eval.eval_set_id,
         run_id=logger.eval.run_id,
@@ -708,17 +742,43 @@ async def emit_task_start(logger: TaskLogger, plan: EvalPlan) -> None:
         spec=logger.eval,
         plan=plan,
     )
-    await _emit_to_all(lambda hook: hook.on_task_start(data))
+
+    async def start(hook: Hooks) -> None:
+        started.append(hook)
+        await hook.on_task_start(data)
+
+    await _emit_to_all(start)
 
 
-async def emit_task_end(logger: TaskLogger, log: EvalLog) -> None:
+async def emit_task_end(
+    logger: TaskLogger, log: EvalLog, pending: list[Hooks], *, raise_limits: bool
+) -> None:
+    """Call `on_task_end` on each hook in `pending`, removing it first.
+
+    `pending` holds the hooks `emit_task_start` entered, so each gets exactly
+    one end, even when this is called again after an interrupted call.
+
+    With `raise_limits=False` (the error, cancel and fallback paths), the
+    calls run shielded, so an abort cannot discard a log already written, and
+    a `LimitExceededError` or cancellation exception raised by one hook is
+    logged and the remaining hooks are still called. Under the shield such a
+    cancellation can only come from the hook; a cancelled enclosing scope is
+    delivered again after the shield exits.
+    """
     data = TaskEnd(
         eval_set_id=logger.eval.eval_set_id,
         run_id=logger.eval.run_id,
         eval_id=logger.eval.eval_id,
         log=log,
     )
-    await _emit_to_all(lambda hook: hook.on_task_end(data))
+    with anyio.CancelScope(shield=not raise_limits):
+        while pending:
+            await _call_hook_safely(
+                pending.pop(0),
+                lambda hook: hook.on_task_end(data),
+                raise_limits,
+                contain_cancellation=not raise_limits,
+            )
 
 
 async def emit_sample_init(
@@ -985,7 +1045,11 @@ async def emit_sample_attempt_end(
 
 
 async def emit_model_usage(
-    model_name: str, usage: ModelUsage, call_duration: float
+    model_name: str,
+    usage: ModelUsage,
+    call_duration: float,
+    retries: int,
+    event_id: str | None = None,
 ) -> None:
     from inspect_ai.log._samples import sample_active
 
@@ -995,19 +1059,11 @@ async def emit_model_usage(
     run_id: str | None = None
     eval_id: str | None = None
     task_name: str | None = None
-    retries: int = 0
     if active is not None:
         eval_set_id = active.eval_set_id
         run_id = active.run_id
         eval_id = active.eval_id
         task_name = active.task
-
-    # Read retry count from the active model event (if available).
-    from inspect_ai.log._samples import _active_model_event
-
-    model_event = _active_model_event.get()
-    if model_event is not None and model_event.retries is not None:
-        retries = model_event.retries
 
     data = ModelUsageData(
         model_name=model_name,
@@ -1018,6 +1074,7 @@ async def emit_model_usage(
         eval_id=eval_id,
         task_name=task_name,
         retries=retries,
+        event_id=event_id,
     )
     await _emit_to_all(lambda hook: hook.on_model_usage(data))
 
@@ -1167,10 +1224,25 @@ async def _emit_to_all(callable: Callable[[Hooks], Awaitable[None]]) -> None:
     for hook in get_all_hooks():
         if not hook.enabled():
             continue
-        try:
-            await callable(hook)
+        await _call_hook_safely(hook, callable)
+
+
+async def _call_hook_safely(
+    hook: Hooks,
+    callable: Callable[[Hooks], Awaitable[None]],
+    raise_limits: bool = True,
+    contain_cancellation: bool = False,
+) -> None:
+    try:
+        await callable(hook)
+    except LimitExceededError as ex:
         # We propagate LimitExceededError so that limits can be enforced via hooks.
-        except LimitExceededError:
+        if raise_limits:
             raise
-        except Exception as ex:
-            logger.warning(f"Exception calling hook '{hook.__class__.__name__}': {ex}")
+        logger.warning(f"Limit exceeded in hook '{hook.__class__.__name__}': {ex}")
+    except anyio.get_cancelled_exc_class():
+        if not contain_cancellation:
+            raise
+        logger.warning(f"Cancellation raised in hook '{hook.__class__.__name__}'")
+    except Exception as ex:
+        logger.warning(f"Exception calling hook '{hook.__class__.__name__}': {ex}")

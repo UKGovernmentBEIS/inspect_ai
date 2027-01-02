@@ -81,7 +81,7 @@ async def mistral_conversation_generate(
 ) -> ModelOutput | tuple[ModelOutput | Exception, ModelCall]:
     # build request
     with http_hooks.request() as request_id:
-        instructions, inputs = await mistral_conversation_inputs(input, config)
+        instructions, inputs = await mistral_conversation_inputs(input)
         completion_args = mistral_conversation_completion_args(
             config, tool_choice if len(tools) > 0 else None
         )
@@ -112,7 +112,12 @@ async def mistral_conversation_generate(
                 {"error": {"message": str(ex)}}, http_hooks.end_request(request_id)
             )
             if ex.status_code == 400:
-                return handle_bad_request(ex), model_call
+                converted = handle_bad_request(ex)
+                if isinstance(converted, ModelOutput):
+                    # the SDK raises SDKError for an error status, before any
+                    # output or usage
+                    converted._rejection = True
+                return converted, model_call
             else:
                 raise ex
 
@@ -179,9 +184,7 @@ def mistral_conversation_completion_args(
             json_schema=JSONSchema(
                 name=config.response_schema.name,
                 description=config.response_schema.description,
-                schema_definition=config.response_schema.json_schema.model_dump(
-                    exclude_none=True
-                ),
+                schema_definition=json_schema_dump(config.response_schema.json_schema),
                 strict=config.response_schema.strict,
             ),
         )
@@ -238,20 +241,16 @@ def is_internal_code_execution_tool(tool: ToolInfo) -> bool:
 
 
 async def mistral_conversation_inputs(
-    messages: list[ChatMessage], config: GenerateConfig
+    messages: list[ChatMessage],
 ) -> tuple[str | None, list[InputEntries]]:
     # cleave out system messages
     system_messages, other_messages = split_system_messages(messages)
 
-    # create instructions based on config and system messages
-    if config.system_message is not None or len(system_messages) > 0:
-        message_text: list[str] = []
-        if config.system_message is not None:
-            message_text.append(config.system_message)
-        message_text.extend(m.text for m in system_messages)
-        instructions: str | None = "\n\n".join(message_text)
-    else:
-        instructions = None
+    # create instructions from system messages (which already include any
+    # config.system_message, added by Model.generate())
+    instructions = (
+        "\n\n".join(m.text for m in system_messages) if system_messages else None
+    )
 
     # now build inputs
     inputs: list[InputEntries] = []
@@ -469,7 +468,7 @@ async def completion_choices_from_conversation_response(
                 tool_calls=tool_calls if len(tool_calls) > 0 else None,
                 model=model,
             ),
-            stop_reason="stop",
+            stop_reason="tool_calls" if tool_calls else "stop",
         )
     ]
 

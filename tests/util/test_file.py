@@ -21,11 +21,13 @@ from inspect_ai._util.file import (
     acquire_exclusive_lock,
     basename,
     cleanup_s3_sessions,
+    file,
     filesystem,
     local_path,
     size_in_mb,
     strip_trailing_sep,
     to_uri,
+    url_protocol,
 )
 
 
@@ -44,12 +46,55 @@ def test_basename():
     assert basename(f"C:\\Documents\\{MYDIR}\\") == MYDIR
 
 
+@pytest.mark.parametrize(
+    "url,protocol",
+    [
+        ("s3://bucket/a.eval", "s3"),
+        ("file:///tmp/a.eval", "file"),
+        ("data:text/plain,a.eval", "data"),
+        ("simplecache::s3://bucket/a.eval", "simplecache::s3"),
+        ("/tmp/a.eval", None),
+        ("C:\\logs\\a.eval", None),
+        ("C://logs/a.eval", None),
+        ("logs/a:b.eval", None),
+    ],
+)
+def test_url_protocol(url: str, protocol: str | None) -> None:
+    assert url_protocol(url) == protocol
+
+
 def test_filesystem_file_info():
     memory_filesystem = filesystem("memory://")
     memory_filesystem.touch("test_file")
     info = memory_filesystem.info("test_file")
     assert info.name == "memory:///test_file"
     assert info.size == 0
+
+
+@pytest.mark.parametrize(
+    ("fs_options", "checks_bucket"),
+    [({}, False), ({"auto_mkdir": True}, True)],
+)
+def test_s3_write_checks_bucket_only_when_asked(
+    fs_options: dict[str, Any],
+    checks_bucket: bool,
+    mock_s3: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    s3_class = importlib.import_module("s3fs").S3FileSystem
+    original_call = s3_class._call_s3
+    calls: list[str] = []
+
+    async def recording_call(self: Any, method: str, *args: Any, **kwargs: Any) -> Any:
+        calls.append(method)
+        return await original_call(self, method, *args, **kwargs)
+
+    monkeypatch.setattr(s3_class, "_call_s3", recording_call)
+
+    with file("s3://test-bucket/bucket-check.txt", "w", fs_options=fs_options) as f:
+        f.write("x")
+
+    assert ("head_bucket" in calls) is checks_bucket
 
 
 def test_is_writeable_strips_trailing_sep():

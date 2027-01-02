@@ -1,0 +1,27 @@
+{
+  "wire": "anthropic-messages",
+  "case": "model_length",
+  "mode": "non_streamed",
+  "source": {
+    "kind": "recorded",
+    "date": "2026-12-03",
+    "model": "claude-sonnet-4-6",
+    "sdk_version": "anthropic 2.16.0"
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json",
+      "x-should-retry": "false",
+      "request-id": "req_011ChfdMT9Kvpg5Jy7qWGM5G"
+    },
+    "body": {
+      "type": "error",
+      "error": {
+        "type": "invalid_request_error",
+        "message": "prompt is too long: 1500025 tokens > 1000000 maximum"
+      },
+      "request_id": "req_011ChfdMT9Kvpg5Jy7qWGM5G"
+    }
+  }
+}

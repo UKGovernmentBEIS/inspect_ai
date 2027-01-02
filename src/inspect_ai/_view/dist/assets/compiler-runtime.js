@@ -1,5 +1,5 @@
 import { t as __commonJSMin } from "./rolldown-runtime.js";
-//#region ../../node_modules/.pnpm/react@19.3.1/node_modules/react/cjs/react-jsx-runtime.production.js
+// ../../node_modules/.pnpm/react@19.3.1/node_modules/react/cjs/react-jsx-runtime.production.js
 /**
 * @license React
 * react-jsx-runtime.production.js
@@ -11,7 +11,6 @@ import { t as __commonJSMin } from "./rolldown-runtime.js";
 */
 var require_react_jsx_runtime_production = /* @__PURE__ */ __commonJSMin(((exports) => {
 	var REACT_ELEMENT_TYPE = Symbol.for("react.transitional.element");
-	var REACT_FRAGMENT_TYPE = Symbol.for("react.fragment");
 	function jsxProd(type, config, maybeKey) {
 		var key = null;
 		void 0 !== maybeKey && (key = "" + maybeKey);
@@ -29,17 +28,15 @@ var require_react_jsx_runtime_production = /* @__PURE__ */ __commonJSMin(((expor
 			props: maybeKey
 		};
 	}
-	exports.Fragment = REACT_FRAGMENT_TYPE;
+	exports.Fragment = Symbol.for("react.fragment");
 	exports.jsx = jsxProd;
 	exports.jsxs = jsxProd;
 }));
-//#endregion
-//#region ../../node_modules/.pnpm/react@19.3.1/node_modules/react/jsx-runtime.js
+// ../../node_modules/.pnpm/react@19.3.1/node_modules/react/jsx-runtime.js
 var require_jsx_runtime = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 	module.exports = require_react_jsx_runtime_production();
 }));
-//#endregion
-//#region ../../node_modules/.pnpm/react@19.3.1/node_modules/react/cjs/react.production.js
+// ../../node_modules/.pnpm/react@19.3.1/node_modules/react/cjs/react.production.js
 /**
 * @license React
 * react.production.js
@@ -201,7 +198,7 @@ var require_react_production = /* @__PURE__ */ __commonJSMin(((exports) => {
 	}
 	function lazyInitializer(payload) {
 		if (-1 === payload._status) {
-			var ctor = payload._result, thenable = ctor();
+			var thenable = (0, payload._result)();
 			thenable.then(function(moduleObject) {
 				if (0 === payload._status || -1 === payload._status) payload._status = 1, payload._result = moduleObject, void 0 === thenable.status && (thenable.status = "fulfilled", thenable.value = moduleObject);
 			}, function(error) {
@@ -425,13 +422,11 @@ var require_react_production = /* @__PURE__ */ __commonJSMin(((exports) => {
 	};
 	exports.version = "19.3.1";
 }));
-//#endregion
-//#region ../../node_modules/.pnpm/react@19.3.1/node_modules/react/index.js
+// ../../node_modules/.pnpm/react@19.3.1/node_modules/react/index.js
 var require_react = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 	module.exports = require_react_production();
 }));
-//#endregion
-//#region ../../node_modules/.pnpm/react@19.3.1/node_modules/react/cjs/react-compiler-runtime.production.js
+// ../../node_modules/.pnpm/react@19.3.1/node_modules/react/cjs/react-compiler-runtime.production.js
 /**
 * @license React
 * react-compiler-runtime.production.js
@@ -447,8 +442,7 @@ var require_react_compiler_runtime_production = /* @__PURE__ */ __commonJSMin(((
 		return ReactSharedInternals.H.useMemoCache(size);
 	};
 }));
-//#endregion
-//#region ../../node_modules/.pnpm/react@19.3.1/node_modules/react/compiler-runtime.js
+// ../../node_modules/.pnpm/react@19.3.1/node_modules/react/compiler-runtime.js
 /**
 * Copyright (c) Meta Platforms, Inc. and affiliates.
 *
@@ -458,7 +452,6 @@ var require_react_compiler_runtime_production = /* @__PURE__ */ __commonJSMin(((
 var require_compiler_runtime = /* @__PURE__ */ __commonJSMin(((exports, module) => {
 	module.exports = require_react_compiler_runtime_production();
 }));
-//#endregion
 export { require_react as n, require_jsx_runtime as r, require_compiler_runtime as t };
 
 //# sourceMappingURL=compiler-runtime.js.map

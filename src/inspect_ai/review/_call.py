@@ -18,7 +18,7 @@ async def call_reviewer(
     history: list[ChatMessage],
 ) -> Review:
     review = await reviewer(message, call, result, output, view, history)
-    record_review(registry_log_name(reviewer), message, call, review)
+    record_review(registry_log_name(reviewer), message, call, review, result)
     return review
 
 
@@ -27,7 +27,9 @@ def record_review(
     message: str,
     call: ToolCall,
     review: Review,
+    result: ChatMessageTool,
 ) -> None:
+    """Log a reviewer's decision about `result`, with the execution it records (`ReviewEvent.execution_id`, set while a sentinel checks the call)."""
     from inspect_ai.log._transcript import transcript
 
     transcript()._event(
@@ -37,6 +39,7 @@ def record_review(
             reviewer=reviewer_name,
             decision=review.decision,
             explanation=review.explanation,
+            execution_id=result.execution_id,
             metadata=review.metadata,
         )
     )

@@ -6,6 +6,7 @@ from inspect_ai._util.registry import has_registry_params, registry_params
 from inspect_ai.model._conversation import ModelConversation
 from inspect_ai.model._model import sample_model_usage, sample_role_usage
 from inspect_ai.solver._task_state import TaskState, sample_state
+from inspect_ai.util._sandbox._framework_operation import framework_sandbox_operation
 
 from ._metric import Score
 from ._scorer import Scorer, unique_scorer_name
@@ -31,6 +32,7 @@ async def score(conversation: ModelConversation) -> list[Score]:
         a task that does not have a scorer.
 
     """
+    from inspect_ai._sentinel._sidecar._state import copy_sidecar_monitor_state
     from inspect_ai.event._score import ScoreEvent
     from inspect_ai.log._transcript import transcript
 
@@ -50,18 +52,18 @@ async def score(conversation: ModelConversation) -> list[Score]:
 
     # get current scorers and target
     scorers = _scorers.get(None)
+    scorer_names = _scorer_names.get(None)
     target = _target.get(None)
-    if scorers is None or target is None:
+    if scorers is None or scorer_names is None or target is None:
         raise RuntimeError(
             "The score() function can only be called while executing a task with a scorer."
         )
 
+    await copy_sidecar_monitor_state(state)
+
     scores: list[Score] = []
-    used_names: list[str] = []
-    for scorer in scorers:
-        scorer_name = unique_scorer_name(scorer, used_names)
-        used_names.append(scorer_name)
-        with sentinel_scope("scorer", final=True):
+    for scorer, scorer_name in zip(scorers, scorer_names, strict=True):
+        with sentinel_scope("scorer", final=True), framework_sandbox_operation():
             score = await scorer(state, target)
         if score is not None:
             scores.append(score)
@@ -82,10 +84,24 @@ async def score(conversation: ModelConversation) -> list[Score]:
     return scores
 
 
-def init_scoring_context(scorers: list[Scorer], target: Target) -> None:
+def init_scoring_context(
+    scorers: list[Scorer], target: Target, scorer_names: list[str] | None = None
+) -> None:
+    """Bind the scorers `score()` runs, with the score name of each.
+
+    `scorer_names` are the names final scoring uses, so intermediate score
+    events carry the same names as the sample's scores. Names are generated
+    from the scorers when it is omitted.
+    """
+    if scorer_names is None:
+        scorer_names = []
+        for scorer in scorers:
+            scorer_names.append(unique_scorer_name(scorer, scorer_names))
     _scorers.set(scorers)
+    _scorer_names.set(scorer_names)
     _target.set(target)
 
 
 _scorers: ContextVar[list[Scorer]] = ContextVar("scorers")
+_scorer_names: ContextVar[list[str]] = ContextVar("scorer_names")
 _target: ContextVar[Target] = ContextVar("target")

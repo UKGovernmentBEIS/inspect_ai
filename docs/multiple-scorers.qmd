@@ -88,6 +88,34 @@ This is useful when there is more than one way to score a result and you would l
 
 With multiple scorers, tools that show a single number for the eval default to the first metric of the first scorer. Use [`headline_metric`](metrics.qmd#headline-metric) on the `Task` to nominate a different one.
 
+### Naming Scores
+
+By default each score is named for its scorer, with a number added when a scorer is used more than once (the two graders above are recorded as `model_graded_qa` and `model_graded_qa1`). To choose the names yourself, pass a dict of scorers keyed by score name:
+
+``` python
+Task(
+    dataset=dataset,
+    solver=[
+        system_message(SYSTEM_MESSAGE),
+        generate()
+    ],
+    scorer={
+        "gpt4": model_graded_qa(model="openai/gpt-4"),
+        "gemini": model_graded_qa(model="google/gemini-2.5-pro")
+    },
+)
+```
+
+The scores for each sample and the results for the eval are then recorded as `gpt4` and `gemini`. Use the same names to refer to a score elsewhere (e.g. `headline_metric="gemini"`).
+
+The names are saved in the log. To keep the task’s score names when you [re-score the log](scoring-workflow.qmd#score-command), run `inspect score` with `--action overwrite` and omit `--scorer`. Appending scores or supplying `--scorer` generates names for the new scores.
+
+A retry (`inspect eval-retry`, or `eval_set()` resuming a log) scores the remaining samples under the task's current names. Samples it reuses keep the scores they already have, so keep the names the same between a run and its retry. `inspect eval-retry` reloads the task from its definition, so it does not see names applied with `task_with()`.
+
+Names must be non-empty strings.
+
+To name the scores of an existing task, pass a dict to `task_with()` or assign one to `task.scorer`. Reading `task.scorer` always gives a list of scorers, which doesn't include the names: `Task(scorer=other_task.scorer)` records default names, and assigning a scorer or a list to `task.scorer` drops the names of the dict it replaces.
+
 ## Scorer with Multiple Values
 
 You may also create a scorer which yields multiple scores. This is useful when the scores use data that is shared or expensive to compute. For example:
@@ -121,6 +149,8 @@ task = Task(
 2.  The score value itself is a dictionary, with keys corresponding to the keys defined in the metrics on the `@scorer` decorator.
 
 The above example will produce two scores, `a_count` and `e_count`, each of which will have metrics for `mean` and `stderr`.
+
+Each key has its own `scored_samples` and `unscored_samples` counts. A key whose value is `NaN` or `None` is left out of that key's metrics and counted as unscored. To decide how a `None` (missing) value counts, for example as `0`, use [`aggregate()`](metrics.qmd#per-key-aggregation) instead. See [Missing and unscored values](scoring-policy.qmd#missing-and-unscored-values).
 
 When working with complex score values and metrics, you may use globs as keys for mapping metrics to scores. For example, a more succinct way to write the previous example:
 

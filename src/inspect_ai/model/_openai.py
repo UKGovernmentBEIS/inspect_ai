@@ -1,10 +1,11 @@
 import functools
 import json
 import logging
-import re
-from collections.abc import AsyncIterable, Collection, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Collection, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Literal, NamedTuple, TypeAlias, cast
 
 if TYPE_CHECKING:
@@ -57,9 +58,11 @@ from inspect_ai._util.constants import BASE_64_DATA_REMOVED, NO_CONTENT
 from inspect_ai._util.content import (
     Content,
     ContentAudio,
+    ContentDocument,
     ContentImage,
     ContentReasoning,
     ContentText,
+    ContentVideo,
 )
 from inspect_ai._util.http import (
     is_retryable_http_status,
@@ -71,7 +74,7 @@ from inspect_ai.model._generate_config import GenerateConfig
 from inspect_ai.model._internal import (
     CONTENT_INTERNAL_TAG,
     content_internal_tag,
-    parse_content_with_internal,
+    parse_content_with_internal_blocks,
 )
 from inspect_ai.model._model_output import (
     ChatCompletionChoice,
@@ -90,6 +93,7 @@ from inspect_ai.model._reasoning import (
 )
 from inspect_ai.tool import ToolCall, ToolChoice, ToolFunction, ToolInfo
 from inspect_ai.util._json import json_schema_dump
+from inspect_ai.util._limit import usage_reported
 
 from ._chat_message import (
     ChatMessage,
@@ -106,7 +110,9 @@ from ._model_output import (
     StopReason,
     as_stop_reason,
     collect_stop_details,
+    truncated_stop_reason,
 )
+from ._openai_models import is_gpt_5_model, is_o_series_model, openai_gpt_version
 from ._stream import (
     NoStreamDataError,
     StreamReasoningEvent,
@@ -131,86 +137,22 @@ class OpenAIResponseError(OpenAIError):
         return f"{self.code}: {self.message}"
 
 
-# single-digit major so Azure's dot-less `gpt-35-turbo` doesn't parse as major 35
-# (a future `gpt-10` would need this widened)
-_GPT_VERSION_RE = re.compile(r"gpt-(\d)(?!\d)(?:\.(\d+))?")
-
-
-def openai_gpt_version(model_name: str) -> tuple[int, int] | None:
-    """(major, minor) of the `gpt-N[.M]` token in a model name, or None.
-
-    Searches rather than anchors so hosting prefixes (`openai.gpt-6-astra`) and
-    Azure deployment names (`my-gpt-6-deployment`) resolve too.
-    """
-    match = _GPT_VERSION_RE.search(model_name.lower())
-    if match is None:
-        return None
-    return (int(match.group(1)), int(match.group(2) or 0))
-
-
-def is_gpt_5_model(model_name: str) -> bool:
-    """gpt-5 or any later major version (frontier request shape and reasoning)."""
-    version = openai_gpt_version(model_name)
-    return version is not None and version >= (5, 0)
-
-
-def is_gpt_5_plus_model(model_name: str) -> bool:
-    """gpt-5.1 or later: reasoning can be turned off with `none` effort (except the models in `always_reasons_model`)."""
-    version = openai_gpt_version(model_name)
-    return version is not None and version >= (5, 1)
-
-
-def is_gpt_6_model(model_name: str) -> bool:
-    """gpt-6 or any later major version (family detection only; see `always_reasons_model` for which members can't disable reasoning)."""
-    version = openai_gpt_version(model_name)
-    return version is not None and version >= (6, 0)
-
-
-def always_reasons_model(model_name: str) -> bool:
-    """Models whose reasoning can't be turned off with `none` effort.
-
-    The API rejects `none` and, since reasoning is always on, rejects sampling
-    params (`temperature`, `top_p`, logprobs) outright: o-series, gpt-5.0,
-    GPT-6 Astra, and GPT-6.1 Sol. GPT-6 Sol, GPT-6 Luna, and GPT-6.1 Terra
-    accept `none` like gpt-5.1+ (see
-    https://developers.openai.com/api/docs/guides/latest-model). The GPT-6
-    checks are substring matches so hosting prefixes and Azure deployment names
-    resolve. Codenames don't match, so they keep the gpt-5.x sampling-param
-    behavior.
-    """
-    name = model_name.lower()
-    return (
-        is_o_series_model(model_name)
-        or (is_gpt_5_model(model_name) and not is_gpt_5_plus_model(model_name))
-        or "gpt-6-astra" in name
-        or "gpt-6.1-sol" in name
-    )
-
-
-def is_o_series_model(model_name: str) -> bool:
-    name = model_name.lower()
-    if bool(re.match(r"^o\d+", name)):
-        return True
-    return "gpt" not in name and bool(re.search(r"o\d+", name))
-
-
-def supports_native_max_reasoning_effort(model_name: str) -> bool:
-    """`max` reasoning effort shipped with gpt-5.6; earlier gpt-5.x top out at `xhigh`."""
-    version = openai_gpt_version(model_name)
-    return version is not None and version >= (5, 6)
-
-
 def supports_explicit_prompt_cache(model_name: str) -> bool:
     """Explicit (marked) prompt-cache breakpoints shipped with gpt-5.6; earlier models are implicit-only."""
     version = openai_gpt_version(model_name)
     return version is not None and version >= (5, 6)
 
 
-# Roles this provider actually emits `prompt_cache_breakpoint` for (user,
-# system/developer). Keep in sync with `_openai_system_content` and
-# `_openai_responses_content_param` — `resolve_explicit_prompt_cache` uses
-# this to detect a mark in an unsupported position.
+# Roles this provider emits `prompt_cache_breakpoint` for in Chat Completions
+# (user, system/developer). Keep in sync with `_openai_system_content` and
+# `openai_chat_completion_part`; `resolve_explicit_prompt_cache` uses this to
+# detect a mark in an unsupported position.
 _CACHE_BREAKPOINT_SUPPORTED_ROLES = {"user", "system"}
+# Responses API also emits `prompt_cache_breakpoint` on tool-result text parts
+# (`_openai_responses_function_call_output`, `_openai_responses_custom_tool_call_output`);
+# tool errors and native-replay bypasses are excluded separately in
+# `resolve_explicit_prompt_cache` and `has_bypassed_cache_breakpoint`.
+_RESPONSES_CACHE_BREAKPOINT_SUPPORTED_ROLES = {"user", "system", "tool"}
 
 
 def _cache_breakpoint(block: ContentText) -> bool:
@@ -254,15 +196,19 @@ def resolve_explicit_prompt_cache(
     messages: list[ChatMessage],
     model_name: str,
     cache_prompt: Literal["auto"] | bool | None,
+    *,
+    responses_api: bool = False,
 ) -> bool:
     """Whether `messages` should switch this request to OpenAI's explicit prompt-cache mode.
 
     True only when every `ContentText.cache_breakpoint` mark in `messages` is
-    in a supported position (non-empty user/system text blocks), the model
-    is gpt-5.6+, and `cache_prompt` hasn't disabled caching. Any mark in an
-    unsupported position (assistant, tool content, empty text block) forces
-    the whole request back to normal implicit caching, rather than honoring
-    some marks and silently dropping others.
+    in a supported position (non-empty user/system text blocks, plus non-error
+    tool result text blocks when `responses_api` is True), the model is
+    gpt-5.6+, and `cache_prompt` hasn't disabled caching. Any mark in an
+    unsupported position (assistant, tool content on Chat Completions, errored
+    tool result, empty text block) forces the whole request back to normal
+    implicit caching, rather than honoring some marks and silently dropping
+    others.
 
     No cap is applied on the number of marks: OpenAI documents a per-request
     write budget but not a hard limit on `prompt_cache_breakpoint` count.
@@ -274,8 +220,22 @@ def resolve_explicit_prompt_cache(
     total_marks = count_cache_breakpoints(messages)
     if total_marks == 0:
         return False
+    supported_roles = (
+        _RESPONSES_CACHE_BREAKPOINT_SUPPORTED_ROLES
+        if responses_api
+        else _CACHE_BREAKPOINT_SUPPORTED_ROLES
+    )
+    representable_messages = (
+        [
+            m
+            for m in messages
+            if not (isinstance(m, ChatMessageTool) and m.error is not None)
+        ]
+        if responses_api
+        else messages
+    )
     representable_marks = count_cache_breakpoints(
-        messages, roles=_CACHE_BREAKPOINT_SUPPORTED_ROLES, require_text=True
+        representable_messages, roles=supported_roles, require_text=True
     )
     return representable_marks == total_marks
 
@@ -359,8 +319,8 @@ def is_latest_model(model_name: str) -> bool:
 
     OpenAI sometimes exposes pre-release models under internal code names (e.g.
     `foo-bar-22`) that match none of the known naming conventions. Treat any such
-    unrecognized name as the latest model so it gets frontier behavior. Mirrors
-    the Anthropic provider's `is_claude_latest()`.
+    unrecognized name as the latest model so it gets frontier behavior. The
+    Anthropic provider does the same for a Claude release it doesn't list.
     """
     name = model_name.lower().removeprefix("openai.")  # bedrock api_model_name prefix
     if any(token in name for token in _NON_GENERATIVE_TOKENS):
@@ -489,6 +449,9 @@ async def openai_chat_message(
     reasoning_handler: Callable[[ContentReasoning], dict[str, JsonValue] | str]
     | None = None,
     cache_breakpoints: bool = False,
+    *,
+    video_handler: Callable[[ContentVideo], ChatCompletionContentPartParam]
+    | None = None,
 ) -> ChatCompletionMessageParam:
     if message.role == "system":
         match system_role:
@@ -514,7 +477,9 @@ async def openai_chat_message(
                 message.content
                 if isinstance(message.content, str)
                 else [
-                    await openai_chat_completion_part(content, cache_breakpoints)
+                    video_handler(content)
+                    if isinstance(content, ContentVideo) and video_handler is not None
+                    else await openai_chat_completion_part(content, cache_breakpoints)
                     for content in message.content
                 ]
             ),
@@ -715,7 +680,7 @@ def openai_chat_choices(choices: list[ChatCompletionChoice]) -> list[Choice]:
         )
         oai_choices.append(
             Choice(
-                finish_reason=openai_finish_reason(choice.stop_reason),
+                finish_reason=openai_finish_reason(truncated_stop_reason(choice)),
                 index=index,
                 message=message,
                 logprobs=ChoiceLogprobs(**choice.logprobs.model_dump())
@@ -855,8 +820,19 @@ async def messages_from_openai(
                 if smuggled_content is not None:
                     content = smuggled_content
                 else:
-                    content, _ = parse_content_with_internal(
+                    internal_blocks = parse_content_with_internal_blocks(
                         asst_content, CONTENT_INTERNAL_TAG
+                    )
+                    text_content: list[Content] = [
+                        ContentText(text=block.text, internal=block.internal)
+                        for block in internal_blocks
+                        if block.text or block.internal is not None
+                    ]
+                    block = internal_blocks[0]
+                    content = (
+                        block.text
+                        if len(internal_blocks) == 1 and block.internal is None
+                        else text_content
                     )
             elif asst_content is None:
                 content = message.get("refusal", None) or ""
@@ -874,7 +850,11 @@ async def messages_from_openai(
                     content = [
                         c
                         for c in content
-                        if not (isinstance(c, ContentText) and c.text == "")
+                        if not (
+                            isinstance(c, ContentText)
+                            and c.text == ""
+                            and c.internal is None
+                        )
                     ]
 
             # resolve reasoning (OpenAI doesn't suport this however OpenAI-compatible
@@ -1020,13 +1000,13 @@ def content_from_smuggled_reasoning(text: str) -> list[Content] | None:
                 )
             )
         else:
-            segment_text, segment_internal = parse_content_with_internal(
+            for block in parse_content_with_internal_blocks(
                 segment, CONTENT_INTERNAL_TAG
-            )
-            if segment_text:
-                content.append(
-                    ContentText(text=segment_text, internal=segment_internal)
-                )
+            ):
+                if block.text or block.internal is not None:
+                    content.append(
+                        ContentText(text=block.text, internal=block.internal)
+                    )
     return content
 
 
@@ -1043,8 +1023,10 @@ def content_from_openai(
             smuggled_content = content_from_smuggled_reasoning(text)
             if smuggled_content is not None:
                 return smuggled_content
-        text, content_internal = parse_content_with_internal(text, CONTENT_INTERNAL_TAG)
-        return [ContentText(text=text, internal=content_internal)]
+        return [
+            ContentText(text=block.text, internal=block.internal)
+            for block in parse_content_with_internal_blocks(text, CONTENT_INTERNAL_TAG)
+        ]
     elif content["type"] == "reasoning":  # type: ignore[comparison-overlap]
         return [ContentReasoning(reasoning=content["reasoning"])]
     elif content["type"] == "image_url":
@@ -1065,9 +1047,33 @@ def content_from_openai(
         ]
     elif content["type"] == "refusal":
         return [ContentText(text=content["refusal"], refusal=True)]
+    elif content["type"] == "file":
+        return [_content_document_from_openai_file(content["file"])]
     else:
         content_type = content["type"]
         raise ValueError(f"Unexpected content type '{content_type}' in message.")
+
+
+def _content_document_from_openai_file(file: FileFile) -> ContentDocument:
+    """Read a Chat Completions `file` content part as a `ContentDocument`.
+
+    Only inline `file_data` can be read. A `file_id` refers to a file uploaded
+    to the provider's Files API, which Inspect has no way to resolve, so it is
+    rejected with an error that says so.
+    """
+    file_data = file.get("file_data")
+    if not file_data:
+        if file.get("file_id"):
+            raise ValueError(
+                "A 'file' content part that references an uploaded file "
+                f"(file_id={file['file_id']!r}) is not supported; send the "
+                "file inline as 'file_data' (a base64 'data:' URI) instead."
+            )
+        raise ValueError("A 'file' content part must include 'file_data'.")
+    filename = file.get("filename")
+    if filename:
+        return ContentDocument(document=file_data, filename=filename)
+    return ContentDocument(document=file_data)
 
 
 CompletionsReasoningSource: TypeAlias = Literal[
@@ -1122,11 +1128,15 @@ def chat_message_assistant_from_openai(
         if reasoning is None:
             reasoning = content_reasoning_from_openai_reasoning(reasoning_content)
 
+        # an empty remainder means the reply was only a <think> block: keep
+        # it empty unless there is a refusal string to show instead
+        if remaining_content is None or (not remaining_content and refusal):
+            text = msg_content
+        else:
+            text = remaining_content
         content: str | list[Content] = [
             reasoning,
-            ContentText(
-                text=remaining_content or msg_content, refusal=True if refusal else None
-            ),
+            ContentText(text=text, refusal=True if refusal else None),
         ]
 
     elif refusal is not None:
@@ -1186,51 +1196,194 @@ def model_output_from_openai(
     completion: ChatCompletion,
     choices: list[ChatCompletionChoice],
 ) -> ModelOutput:
-    cached_tokens = (
-        completion.usage.prompt_tokens_details.cached_tokens
-        if completion.usage
-        and completion.usage.prompt_tokens_details is not None
-        and completion.usage.prompt_tokens_details.cached_tokens is not None
-        else 0
-    )
-    cache_write_tokens = (
-        completion.usage.prompt_tokens_details.cache_write_tokens
-        if completion.usage
-        and completion.usage.prompt_tokens_details is not None
-        and completion.usage.prompt_tokens_details.cache_write_tokens is not None
-        else 0
-    )
     return ModelOutput(
         model=completion.model,
         choices=choices,
-        usage=(
-            ModelUsage(
-                input_tokens=(
-                    completion.usage.prompt_tokens - cached_tokens - cache_write_tokens
-                ),
-                output_tokens=completion.usage.completion_tokens,
-                input_tokens_cache_read=(
-                    completion.usage.prompt_tokens_details.cached_tokens
-                    if completion.usage.prompt_tokens_details is not None
-                    else None
-                ),
-                input_tokens_cache_write=(
-                    completion.usage.prompt_tokens_details.cache_write_tokens
-                    if completion.usage.prompt_tokens_details is not None
-                    else None
-                ),
-                reasoning_tokens=(
-                    completion.usage.completion_tokens_details.reasoning_tokens
-                    if completion.usage.completion_tokens_details is not None
-                    else None
-                ),
-                total_tokens=completion.usage.total_tokens,
-            )
-            if completion.usage
-            else None
-        ),
+        usage=model_usage_from_openai(completion.usage),
         response_id=completion.id,
     )
+
+
+def model_usage_from_openai(usage: CompletionUsage | None) -> ModelUsage | None:
+    """Convert Chat Completions usage to `ModelUsage` (`None` when absent)."""
+    if usage is None:
+        return None
+    cached_tokens = (
+        usage.prompt_tokens_details.cached_tokens
+        if usage.prompt_tokens_details is not None
+        and usage.prompt_tokens_details.cached_tokens is not None
+        else 0
+    )
+    cache_write_tokens = (
+        usage.prompt_tokens_details.cache_write_tokens
+        if usage.prompt_tokens_details is not None
+        and usage.prompt_tokens_details.cache_write_tokens is not None
+        else 0
+    )
+    return ModelUsage(
+        input_tokens=(usage.prompt_tokens - cached_tokens - cache_write_tokens),
+        output_tokens=usage.completion_tokens,
+        input_tokens_cache_read=(
+            usage.prompt_tokens_details.cached_tokens
+            if usage.prompt_tokens_details is not None
+            else None
+        ),
+        input_tokens_cache_write=(
+            usage.prompt_tokens_details.cache_write_tokens
+            if usage.prompt_tokens_details is not None
+            else None
+        ),
+        reasoning_tokens=(
+            usage.completion_tokens_details.reasoning_tokens
+            if usage.completion_tokens_details is not None
+            else None
+        ),
+        total_tokens=usage.total_tokens,
+    )
+
+
+@dataclass
+class ChatCompletionStreamReceipt:
+    """What a Chat Completions stream delivered, for an error that ends it."""
+
+    output: bool = False
+    """Whether any chunk carried output (see `_chunk_has_output()`)."""
+
+    usage: CompletionUsage | None = None
+    """The last non-zero usage a chunk carried, or the last usage if no non-zero usage was reported yet."""
+
+    model: str | None = None
+    """The last model a chunk named: the model that served the request."""
+
+    _zero_usage_after_usage: bool = field(default=False, init=False, repr=False)
+    _zero_usage_model: str | None = field(default=None, init=False, repr=False)
+
+    def record(self, chunk: ChatCompletionChunk) -> None:
+        """Record a chunk's output, usage and model."""
+        if chunk.model:
+            self.model = chunk.model
+        if chunk.usage is not None:
+            if usage_reported(model_usage_from_openai(chunk.usage)):
+                self.usage = chunk.usage
+                self._zero_usage_after_usage = False
+                self._zero_usage_model = None
+            elif usage_reported(model_usage_from_openai(self.usage)):
+                # Some providers (e.g. Cloudflare) emit an intermediate 0-usage
+                # chunk before a final chunk with the real totals; keep the
+                # prior non-zero usage and validate at stream end instead.
+                self._zero_usage_after_usage = True
+                self._zero_usage_model = chunk.model or self.model
+            else:
+                self.usage = chunk.usage
+        if not self.output and _chunk_has_output(chunk):
+            self.output = True
+
+    def validate(self) -> None:
+        """Raise if the stream ended with zero usage after reporting usage.
+
+        Raises:
+            ValueError: If a chunk reported zero usage after an earlier chunk
+                reported usage and no subsequent chunk reported non-zero usage.
+        """
+        if self._zero_usage_after_usage:
+            raise ValueError(
+                f"A Chat Completions stream from '{self._zero_usage_model}' reported "
+                "usage and then reported zero usage. Inspect does not "
+                "support streams whose usage goes back to zero."
+            )
+
+    def settle(self, output: ModelOutput | Exception) -> None:
+        """Settle an output converted from an error that ended this request (see `settle_converted_error()`).
+
+        Raises:
+            ValueError: If the usage to carry reports cache writes only as
+                `cache_creation_input_tokens`, which this conversion cannot
+                count (an unsupported shape).
+        """
+        if (
+            isinstance(output, ModelOutput)
+            and output.usage is None
+            and self.usage is not None
+        ):
+            details = self.usage.prompt_tokens_details
+            cache_creation = (self.usage.model_extra or {}).get(
+                "cache_creation_input_tokens"
+            )
+            if (
+                isinstance(cache_creation, int)
+                and cache_creation > 0
+                and not (details is not None and details.cache_write_tokens)
+            ):
+                raise ValueError(
+                    f"A Chat Completions stream from '{self.model}' reported "
+                    "cache writes only as cache_creation_input_tokens before an "
+                    "error. Inspect cannot count them for the converted error."
+                )
+        settle_converted_error(
+            output, self.output, model_usage_from_openai(self.usage), self.model
+        )
+
+
+_chat_completion_stream_receipt: ContextVar[ChatCompletionStreamReceipt | None] = (
+    ContextVar("_chat_completion_stream_receipt", default=None)
+)
+
+
+@contextmanager
+def chat_completion_stream_receipt() -> Iterator[ChatCompletionStreamReceipt]:
+    """Record what `openai_chat_completion_stream_final()` receives in this context.
+
+    A provider's `generate()` holds the receipt around one request so that an
+    error it converts can be settled with `settle_converted_error()`. A
+    context variable carries it because subclasses consume the stream through
+    their own overrides (`stream_completion()`, `_generate_completion()`).
+    """
+    receipt = ChatCompletionStreamReceipt()
+    token = _chat_completion_stream_receipt.set(receipt)
+    try:
+        yield receipt
+    finally:
+        _chat_completion_stream_receipt.reset(token)
+
+
+async def record_chat_completion_chunks(
+    stream: AsyncIterable[ChatCompletionChunk],
+) -> AsyncIterator[ChatCompletionChunk]:
+    """Pass `stream` through, recording each chunk in the current receipt.
+
+    For a provider that removes content from chunks before
+    `openai_chat_completion_stream_final()` sees them, so that the receipt
+    still counts that content as output.
+    """
+    receipt = _chat_completion_stream_receipt.get()
+    async for chunk in stream:
+        if receipt is not None:
+            receipt.record(chunk)
+        yield chunk
+
+
+def settle_converted_error(
+    output: ModelOutput | Exception,
+    received_output: bool,
+    usage: ModelUsage | None,
+    model: str | None,
+) -> None:
+    """Settle an output a provider converted from an error, for a cost limit.
+
+    The output carries `usage` (what the request reported before the error)
+    unless it has usage of its own, and then names `model`, the model that
+    served the request when the provider reported one, so the usage is priced
+    at that model's rates. It is labelled a rejection when the request
+    delivered no output (`received_output`) and no reported usage before the
+    error. An `Exception` (an error not converted) is left as is.
+    """
+    if not isinstance(output, ModelOutput):
+        return
+    if output.usage is None and usage is not None:
+        output.usage = usage
+        if model:
+            output.model = model
+    output._rejection = not received_output and not usage_reported(output.usage)
 
 
 async def openai_chat_completion_stream_final(
@@ -1257,12 +1410,14 @@ async def openai_chat_completion_stream_final(
     # are read from the raw completion), and parseable input would make the
     # accumulator raise mid-stream on length/content_filter finish reasons
     state: ChatCompletionStreamState[Any] = ChatCompletionStreamState()
+    receipt = _chat_completion_stream_receipt.get() or ChatCompletionStreamReceipt()
     report_model_stream_start()
     tool_calls: dict[int, _StreamToolCallInfo] = {}
     saw_chunk = False
     async for chunk in stream:
         saw_chunk = True
         state.handle_chunk(chunk)
+        receipt.record(chunk)
         await _report_chat_completion_chunk(chunk, tool_calls)
     if not saw_chunk:
         # get_final_completion() would fail on a bare assert; raise a
@@ -1271,14 +1426,40 @@ async def openai_chat_completion_stream_final(
         raise NoStreamDataError(
             "Streaming response ended without delivering any chunks."
         )
+    receipt.validate()
+    completion: ChatCompletion
     try:
-        return state.get_final_completion()
+        completion = state.get_final_completion()
     except LengthFinishReasonError as ex:
-        return ex.completion
+        completion = ex.completion
     except ContentFilterFinishReasonError:
         # the SDK raises without a payload; the snapshot carries
         # finish_reason and any partial content
-        return state.current_completion_snapshot
+        completion = state.current_completion_snapshot
+    # the accumulator takes each chunk's usage, so a usage-less chunk after
+    # the usage chunk would drop it
+    if completion.usage is None:
+        completion.usage = receipt.usage
+    return completion
+
+
+def _chunk_has_output(chunk: ChatCompletionChunk) -> bool:
+    """Whether a chunk carries output: any delta field but the role, a finish reason or logprobs.
+
+    Empty values do not count, so a first chunk that carries only the
+    assistant role (often with empty content or empty logprobs) is not output.
+    """
+    for choice in chunk.choices:
+        if choice.finish_reason is not None:
+            return True
+        if choice.logprobs is not None and (
+            choice.logprobs.content or choice.logprobs.refusal
+        ):
+            return True
+        delta = choice.delta.model_dump(exclude={"role"}, exclude_none=True)
+        if any(value not in ("", [], {}) for value in delta.values()):
+            return True
+    return False
 
 
 class _StreamToolCallInfo(NamedTuple):
@@ -1671,6 +1852,7 @@ def openai_refusal_model_output(
         or code == "content_filter"  # seems to happen on azure
         or code == "bio_policy"
         or code == "cyber_policy"  # seems to happen for 5.4
+        or error_type == "content_filter"  # moonshot (type, numeric code)
         or (error_type == "invalid_request_error" and "blocked" in message)
     ):
         stop_reason = "content_filter"
@@ -1746,7 +1928,7 @@ def openai_media_filter(key: JsonValue | None, value: JsonValue) -> JsonValue:
         for v in value:
             if isinstance(v, dict) and "image_url" in v:
                 v.update(image_url=BASE_64_DATA_REMOVED)
-    if key == "image_url" and isinstance(value, dict) and "url" in value:
+    if key in ("image_url", "video_url") and isinstance(value, dict) and "url" in value:
         url = str(value.get("url"))
         if url.startswith("data:"):
             value = copy(value)

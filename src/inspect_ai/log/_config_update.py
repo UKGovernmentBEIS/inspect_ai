@@ -130,6 +130,11 @@ def effective_generate_config(log: EvalLog) -> "GenerateConfig":
     but folds in regardless; consult that metadata when the process hosted
     several models.
 
+    A `max_connections` record means the knob was retuned, not that this
+    log's model ran at that value: a retune is recorded in every log live
+    when it is made (and in later logs), whether or not this log's model
+    has an adaptive controller the retune selects.
+
     Args:
         log: Eval log.
 

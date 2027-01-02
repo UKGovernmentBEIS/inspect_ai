@@ -1,0 +1,24 @@
+{
+  "wire": "anthropic-messages",
+  "case": "model_length",
+  "mode": "both",
+  "source": {
+    "kind": "incident",
+    "date": "2026-10-12",
+    "model": "claude-haiku-4-5-20251001",
+    "evidence": "UKGovernmentBEIS/inspect_ai#5826 (Inspect 0.3.277): the Anthropic API answered HTTP 400 'prompt is too long: 528239 tokens > 200000 maximum', 16 times in a row. No request id was recorded. The error type is the one errors.md gives a 400 (invalid_request_error). A status error is sent before any response body, in either mode."
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "type": "error",
+      "error": {
+        "type": "invalid_request_error",
+        "message": "prompt is too long: 528239 tokens > 200000 maximum"
+      }
+    }
+  }
+}

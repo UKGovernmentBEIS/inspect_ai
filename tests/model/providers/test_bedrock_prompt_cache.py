@@ -15,7 +15,7 @@ import pytest
 pytest.importorskip("aiobotocore")
 pytest.importorskip("botocore")
 
-from test_helpers.utils import skip_if_no_bedrock  # noqa: E402
+from test_helpers.utils import skip_if_no_bedrock, skip_if_trio  # noqa: E402
 
 from inspect_ai.model import (  # noqa: E402
     ChatMessageAssistant,
@@ -62,6 +62,11 @@ UNSUPPORTED_MODELS = [
     "anthropic.claude-3-5-sonnet-20240620-v1:0",
     "anthropic.claude-instant-v1",
     "anthropic.claude-v2:1",
+    # Bedrock caches Ergo prompts implicitly (see
+    # test_bedrock_live_ergo_caches_implicitly), and Ergo rejects explicit
+    # cache points on tools, on assistant messages and after toolResult blocks.
+    "global.amazon.ergo-1.0",
+    "us.amazon.ergo-1.0",
 ]
 
 
@@ -241,6 +246,40 @@ async def test_single_message_marks_only_the_static_prefix() -> None:
 
     assert request["system"][-1] == CACHE_POINT
     assert not any("cachePoint" in b for m in request["messages"] for b in m["content"])
+
+
+@pytest.mark.parametrize(
+    "model_name,signature",
+    [("anthropic.claude-sonnet-4-6", "sig-1"), ("amazon.nova-2-lite-v1:0", None)],
+)
+async def test_no_cache_point_after_a_reasoning_block(
+    model_name: str, signature: str | None
+) -> None:
+    """Converse: "Cache point cannot be inserted after reasoning block"."""
+    from inspect_ai._util.content import ContentReasoning
+
+    request = await _request(
+        model_name=model_name,
+        input=[
+            ChatMessageUser(content="question"),
+            # the model spent its whole output on reasoning
+            ChatMessageAssistant(
+                content=[
+                    ContentReasoning(
+                        reasoning="plan",
+                        internal={"bedrock_reasoning_signature": signature}
+                        if signature
+                        else None,
+                    )
+                ]
+            ),
+            ChatMessageUser(content="go on"),
+        ],
+    )
+
+    assistant, user = request["messages"][1:]
+    assert [next(iter(block)) for block in assistant["content"]] == ["reasoningContent"]
+    assert user["content"][-1] == CACHE_POINT
 
 
 async def test_falls_back_to_tools_when_there_is_no_system_prompt() -> None:
@@ -468,3 +507,29 @@ async def test_bedrock_live_nova_accepts_cache_points() -> None:
     ]
     output = await model.generate(messages, tools=[_lookup_tool()], cache=False)
     assert output.usage is not None
+
+
+@pytest.mark.anyio
+@skip_if_no_bedrock
+@skip_if_trio
+async def test_bedrock_live_ergo_caches_implicitly() -> None:
+    """Ergo reads the previous turn's prefix from cache with no cache points."""
+    model = get_model(
+        "bedrock/global.amazon.ergo-1.0", config=GenerateConfig(max_tokens=256)
+    )
+    messages: list[Any] = [
+        ChatMessageSystem(content="You are an auditor. " + _filler("live-ergo", 1500)),
+        ChatMessageUser(content="Audit aisle 1. " + _filler("live-ergo-u0", 600)),
+    ]
+    first = await model.generate(messages, tools=[_lookup_tool()], cache=False)
+    assert first.usage is not None
+
+    messages += [
+        ChatMessageAssistant(content="Checked. " + _filler("live-ergo-a0", 400)),
+        ChatMessageUser(content="Next please."),
+    ]
+    second = await model.generate(messages, tools=[_lookup_tool()], cache=False)
+    assert second.usage is not None
+    assert (second.usage.input_tokens_cache_read or 0) > 0, (
+        "second turn did not read the prefix cached by the first"
+    )

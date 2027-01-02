@@ -280,13 +280,13 @@ def test_openai_responses_tool_types() -> None:
 @skip_if_no_anthropic
 @flaky_retry(max_retries=3)
 def test_anthropoic_tool_types() -> None:
-    check_tool_types("anthropic/claude-sonnet-4-5")
+    check_tool_types("anthropic/claude-sonnet-5")
 
 
 @skip_if_no_google
 @pytest.mark.flaky
 def test_google_tool_types() -> None:
-    check_tool_types("google/gemini-2.5-pro")
+    check_tool_types("google/gemini-3.5-flash-lite")
 
 
 @skip_if_no_mistral

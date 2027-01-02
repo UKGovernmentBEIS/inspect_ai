@@ -1,0 +1,93 @@
+{
+  "wire": "bedrock-converse",
+  "case": "max_tokens",
+  "mode": "streamed",
+  "source": {
+    "kind": "recorded",
+    "date": "2026-12-10",
+    "model": "amazon.nova-pro-v1:0",
+    "sdk_version": "botocore 1.43.117"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/vnd.amazon.eventstream",
+      "x-amzn-requestid": "ea04ddbf-d16e-4544-bb04-294a8b7f271d"
+    },
+    "events": [
+      {
+        "event": "messageStart",
+        "message_type": "event",
+        "data": {
+          "p": "abcdefghi",
+          "role": "assistant"
+        }
+      },
+      {
+        "event": "contentBlockDelta",
+        "message_type": "event",
+        "data": {
+          "contentBlockIndex": 0,
+          "delta": {
+            "text": "Sure"
+          },
+          "p": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWX"
+        }
+      },
+      {
+        "event": "contentBlockDelta",
+        "message_type": "event",
+        "data": {
+          "contentBlockIndex": 0,
+          "delta": {
+            "text": ", here are"
+          },
+          "p": "abcdefghijklmnopqrstuvwxyzABCD"
+        }
+      },
+      {
+        "event": "contentBlockDelta",
+        "message_type": "event",
+        "data": {
+          "contentBlockIndex": 0,
+          "delta": {
+            "text": " the numbers from 1 to"
+          },
+          "p": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123"
+        }
+      },
+      {
+        "event": "contentBlockStop",
+        "message_type": "event",
+        "data": {
+          "contentBlockIndex": 0,
+          "p": "ab"
+        }
+      },
+      {
+        "event": "messageStop",
+        "message_type": "event",
+        "data": {
+          "p": "abcdefghijklmnopqrstuvwxyzABCD",
+          "stopReason": "max_tokens"
+        }
+      },
+      {
+        "event": "metadata",
+        "message_type": "event",
+        "data": {
+          "metrics": {
+            "latencyMs": 567
+          },
+          "p": "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWX",
+          "usage": {
+            "inputTokens": 13,
+            "outputTokens": 10,
+            "serverToolUsage": {},
+            "totalTokens": 23
+          }
+        }
+      }
+    ]
+  }
+}

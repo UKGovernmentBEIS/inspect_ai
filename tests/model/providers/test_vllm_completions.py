@@ -287,3 +287,19 @@ async def test_extra_body_passthrough() -> None:
         for lp in choice.prompt_logprobs.content
     )
     assert has_alternatives
+
+
+async def test_invalid_prompt_does_not_launch_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.model._providers.vllm_completions import VLLMCompletionsAPI
+
+    def unexpected_start(self: VLLMCompletionsAPI) -> None:
+        pytest.fail("invalid prompt started the server")
+
+    monkeypatch.setattr(VLLMCompletionsAPI, "_resolve_server", unexpected_start)
+    async with get_model("vllm-completions/acme/invalid", memoize=False) as model:
+        with pytest.raises(ValueError, match="prompt_token_ids"):
+            await model.generate(
+                [ChatMessageUser(content="", metadata={"prompt_token_ids": []})]
+            )

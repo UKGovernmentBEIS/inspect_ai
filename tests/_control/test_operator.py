@@ -689,6 +689,18 @@ def test_cli_message_file_takes_an_s3_url(
     assert group.members["worker-1"].calls == [("message", "from s3", False, False)]
 
 
+def test_cli_message_stdin_is_utf8_with_universal_newlines(
+    server: _Server, sample: _FakeSample
+) -> None:
+    group = _group("swarm", "worker-1")
+    sample.operator_groups["swarm"] = group
+    result = _message_from("-", input="héllo\r\nwörld\r".encode())
+    assert result.exit_code == 0, result.output
+    assert group.members["worker-1"].calls == [
+        ("message", "héllo\nwörld\n", False, False)
+    ]
+
+
 _FILE_READ_FAILURES: dict[str, tuple[str, bytes | None, Exception | None]] = {
     # case: (--file value, stdin, error the reader raises instead of reading)
     "stdin not UTF-8": ("-", b"\xff", None),
@@ -827,6 +839,27 @@ def test_cli_message_with_a_lost_response_is_sent_once(
     assert "inspect ctl sample agent list t1 s1 1" in error["message"]
     assert len(server.requests) == 1
     assert group.members["worker-1"].calls == [("message", "stop that", False, False)]
+
+
+def test_cli_lost_response_gives_no_command_for_a_non_printable_sample_id(
+    server: _Server, sample: _FakeSample
+) -> None:
+    server.after_response = _lose_response
+    result = _invoke(
+        *("message", "t1", "s\t1", "2", "--agent", "worker-1"),
+        *("--text", "stop that", "--json"),
+    )
+    assert result.exit_code == 1
+    check = (
+        "Check with `inspect ctl sample agent list TASK SAMPLE_ID 2` "
+        "(arguments not shown: one holds non-printable characters) before sending "
+        "it again."
+    )
+    assert result.stderr.endswith(check + "\n")
+    error = json.loads(result.stdout)["error"]
+    assert error["kind"] == "unknown_outcome"
+    assert error["message"].endswith(check)
+    assert len(server.requests) == 1
 
 
 @pytest.mark.parametrize("action", ["pause", "resume", "stop"])

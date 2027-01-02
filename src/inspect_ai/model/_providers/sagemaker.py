@@ -3,13 +3,7 @@ import json
 from logging import getLogger
 from typing import Any
 
-from botocore.exceptions import (  # type: ignore[import-untyped]
-    ClientError,
-    ConnectionClosedError,
-    ConnectTimeoutError,
-    EndpointConnectionError,
-    ReadTimeoutError,
-)
+from botocore.exceptions import ClientError  # type: ignore[import-untyped]
 from openai.types.chat import ChatCompletion
 from typing_extensions import override
 
@@ -47,6 +41,7 @@ from .._stream import (
     report_model_stream_start,
 )
 from .util import normalize_stream_arg
+from .util.botocore_retry import BOTOCORE_TRANSPORT_ERRORS
 from .util.hooks import header_recording_config
 
 logger = getLogger(__name__)
@@ -78,19 +73,6 @@ SAGEMAKER_RETRY_STREAM_ERROR_CODES = {
     "ModelStreamError",
     "InternalStreamFailure",
 }
-
-# botocore transport-layer exceptions raised before a response is received —
-# the connection could not be established, was dropped mid-flight, or timed
-# out. These are transient (a redialed request typically succeeds) and are not
-# ClientErrors, so they must be classified for retry separately. Since the
-# runtime client is configured with botocore retries disabled
-# (total_max_attempts=1), retrying these is left to Inspect's own retry loop.
-SAGEMAKER_RETRY_TRANSPORT_ERRORS = (
-    EndpointConnectionError,
-    ConnectionClosedError,
-    ConnectTimeoutError,
-    ReadTimeoutError,
-)
 
 # https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/sagemaker-runtime/client/invoke_endpoint.html
 
@@ -213,7 +195,7 @@ class SagemakerAPI(ModelAPI):
         # Transport-layer failures (connection could not be established/was
         # dropped/timed out) are transient — the request never reached the
         # model, so a redial typically succeeds.
-        elif isinstance(ex, SAGEMAKER_RETRY_TRANSPORT_ERRORS):
+        elif isinstance(ex, BOTOCORE_TRANSPORT_ERRORS):
             return RetryDecision.transient()
         # backstop for in-band stream error events (see the class docstring)
         elif isinstance(ex, SageMakerStreamError):

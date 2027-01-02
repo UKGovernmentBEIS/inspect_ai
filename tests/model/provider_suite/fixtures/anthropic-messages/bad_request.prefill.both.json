@@ -1,0 +1,24 @@
+{
+  "wire": "anthropic-messages",
+  "case": "bad_request",
+  "mode": "both",
+  "source": {
+    "kind": "documented",
+    "date": "2026-12-03",
+    "url": "https://platform.claude.com/docs/en/api/errors#prefill-not-supported",
+    "evidence": "'Common validation errors' > 'Prefill not supported': the 400 invalid_request_error body, verbatim. A status error is sent before any response body, in either mode."
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "type": "error",
+      "error": {
+        "type": "invalid_request_error",
+        "message": "This model does not support assistant message prefill. The conversation must end with a user message."
+      }
+    }
+  }
+}

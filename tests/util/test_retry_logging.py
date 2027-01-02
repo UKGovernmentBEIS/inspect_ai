@@ -1,12 +1,13 @@
 """Tests for retry log enrichment helpers."""
 
+import logging
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import anyio
 import httpx
 import pytest
-from tenacity import RetryError
+from tenacity import RetryCallState, RetryError
 
 from inspect_ai._util.constants import HTTP
 from inspect_ai._util.retry import (
@@ -246,3 +247,32 @@ class TestLogModelRetry:
         assert "[Abc12xY mmlu/42/1 openai/gpt-4o]" in msg
         assert "retry 2" in msg
         assert "[Exception 429]" in msg
+
+
+class _AuthFailure(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("failure", "wait", "level"),
+    [
+        # an auth failure warns once its wait has reached the 10-minute cap
+        pytest.param(_AuthFailure(), 600, logging.WARNING, id="auth-at-cap"),
+        pytest.param(_AuthFailure(), 384, HTTP, id="auth-below-cap"),
+        # other failures still warn from a 20-minute wait
+        pytest.param(Exception(), 600, HTTP, id="other"),
+    ],
+)
+async def test_log_model_retry_level(
+    caplog: pytest.LogCaptureFixture, failure: Exception, wait: float, level: int
+) -> None:
+    from inspect_ai.model._model import log_model_retry
+
+    state = RetryCallState(cast(Any, None), None, (), {})
+    state.set_exception((type(failure), failure, None))
+    state.upcoming_sleep = wait
+    with caplog.at_level(HTTP):
+        await log_model_retry(
+            "m", state, is_auth_failure=lambda ex: isinstance(ex, _AuthFailure)
+        )
+    assert [record.levelno for record in caplog.records] == [level]

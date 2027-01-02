@@ -14,6 +14,7 @@ description: Data frames for analysis.
 ### EvalConfiguration
 ### EvalResults
 ### EvalScores
+### EvalSentinelStats
 
 ## Samples
 
@@ -22,6 +23,7 @@ description: Data frames for analysis.
 ### SampleSummary
 ### SampleMessages
 ### SampleScores
+### SampleSentinelStats
 
 ## Messages
 
@@ -40,6 +42,7 @@ description: Data frames for analysis.
 ### EventTiming
 ### ModelEventColumns
 ### ToolEventColumns
+### SentinelEventColumns
 
 ## Prepare
 

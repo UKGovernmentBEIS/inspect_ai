@@ -8,11 +8,13 @@ remote sample checkpoints dir minus the network.
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
 
+from inspect_ai._util.nofollow import UnsafePathError, is_temp_name, temp_name
 from inspect_ai.util._checkpoint._host_egress import (
     MANIFEST_FILENAME,
     _safe_order,
@@ -232,3 +234,102 @@ def test_seed_manifest_skips_torn_checkpoint_file(tmp_path: Path) -> None:
 
     manifest = (staging / MANIFEST_FILENAME).read_text().splitlines()
     assert manifest == ["restic/host/config"]
+
+
+@pytest.fixture
+def outside(tmp_path: Path) -> Path:
+    d = tmp_path / "outside"
+    d.mkdir()
+    (d / "target").write_text("outside")
+    return d
+
+
+def _symlink(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except OSError as ex:
+        pytest.skip(f"cannot create symbolic links here: {ex}")
+
+
+async def test_egress_refuses_link_at_staged_file(
+    staging: Path, dest: Path, outside: Path
+) -> None:
+    _write(staging / "restic" / "host" / "config")
+    _symlink(staging / "restic" / "host" / "keys" / "k1", outside / "target")
+    with pytest.raises(UnsafePathError, match="it is a link"):
+        await host_egress(staging_dir=str(staging), destination_dir=str(dest))
+    assert list(dest.iterdir()) == []
+
+
+async def test_egress_refuses_link_at_staged_directory(
+    staging: Path, dest: Path, outside: Path
+) -> None:
+    _write(staging / "restic" / "host" / "config")
+    _symlink(staging / "restic" / "host" / "data", outside)
+    with pytest.raises(UnsafePathError, match="it is a link"):
+        await host_egress(staging_dir=str(staging), destination_dir=str(dest))
+    assert list(dest.iterdir()) == []
+
+
+async def test_egress_refuses_linked_staging_dir(
+    tmp_path: Path, dest: Path, outside: Path
+) -> None:
+    _symlink(tmp_path / "linked", outside)
+    with pytest.raises(UnsafePathError, match="it is a link"):
+        await host_egress(
+            staging_dir=str(tmp_path / "linked"), destination_dir=str(dest)
+        )
+    assert list(dest.iterdir()) == []
+
+
+async def test_egress_refuses_link_at_manifest(
+    staging: Path, dest: Path, outside: Path
+) -> None:
+    _write(staging / "restic" / "host" / "config")
+    _symlink(staging / MANIFEST_FILENAME, outside / "target")
+    with pytest.raises(UnsafePathError, match="it is a link"):
+        await host_egress(staging_dir=str(staging), destination_dir=str(dest))
+    assert (outside / "target").read_text() == "outside"
+
+
+async def test_egress_manifest_write_ignores_link_at_old_temp_name(
+    staging: Path, dest: Path, outside: Path
+) -> None:
+    """The manifest goes through an unpredictable temp file, not ``<name>.tmp``."""
+    _write(staging / "restic" / "host" / "config")
+    _symlink(staging / f"{MANIFEST_FILENAME}.tmp", outside / "target")
+    await host_egress(staging_dir=str(staging), destination_dir=str(dest))
+    assert (outside / "target").read_text() == "outside"
+    manifest = staging / MANIFEST_FILENAME
+    assert not manifest.is_symlink()
+    assert manifest.read_text() == "restic/host/config\n"
+    assert not [p for p in staging.iterdir() if is_temp_name(p.name)]
+
+
+async def test_egress_does_not_ship_temp_files(staging: Path, dest: Path) -> None:
+    """A temp file a hard kill left beside the manifest is never shipped."""
+    _write(staging / "restic" / "host" / "config")
+    _write(staging / temp_name(), "partial manifest")
+    await host_egress(staging_dir=str(staging), destination_dir=str(dest))
+    assert sorted(p.name for p in dest.iterdir()) == ["restic"]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+async def test_egress_refuses_non_regular_file(staging: Path, dest: Path) -> None:
+    (staging / "restic").mkdir()
+    os.mkfifo(staging / "restic" / "fifo")
+    with pytest.raises(UnsafePathError, match="not a regular file"):
+        await host_egress(staging_dir=str(staging), destination_dir=str(dest))
+
+
+def test_seed_manifest_refuses_link_at_checkpoint_file(
+    tmp_path: Path, outside: Path
+) -> None:
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    (outside / "ckpt.json").write_text(_checkpoint_json(1))
+    _symlink(staging / "ckpt-00001.json", outside / "ckpt.json")
+    with pytest.raises(UnsafePathError, match="it is a link"):
+        seed_manifest(str(staging), ["ckpt-00001.json"])
+    assert not (staging / MANIFEST_FILENAME).exists()
