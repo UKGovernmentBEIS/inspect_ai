@@ -34,6 +34,7 @@ def view(
     unsafe_allow_unauthenticated: bool = False,
     show_shards: bool = False,
     trust_content: bool | None = None,
+    restrict_to_log_dir: bool | None = None,
 ) -> None:
     """Run the Inspect View server.
 
@@ -59,6 +60,12 @@ def view(
             whatever the log's own `ViewerConfig(trust_content=...)`. `None`
             (the default) or `True` defers to each log; it never shows an
             untrusted log richly.
+        restrict_to_log_dir: Serve only paths inside `log_dir`. This always
+            applies without `authorization` and when `host` is not a loopback
+            address. With `authorization` on a loopback host (how the VS Code
+            extension runs the viewer) it applies by default only when a
+            trusted origin or host is given; `True` or `False` overrides
+            that default there. `False` anywhere else is an error.
     """
     init_dotenv()
     init_logger(log_level)
@@ -74,6 +81,7 @@ def view(
         trusted_origins=trusted_origins,
         authorization=authorization,
         unsafe_allow_unauthenticated=unsafe_allow_unauthenticated,
+        restrict_to_log_dir=restrict_to_log_dir,
     )
 
     # acquire the requested port

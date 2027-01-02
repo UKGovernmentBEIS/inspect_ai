@@ -80,6 +80,7 @@ from .network import (
     SecurityHeadersMiddleware,
     ViewerNetworkPolicy,
     resolve_viewer_network_policy,
+    serves_only_log_dir,
     unsafe_network_warning,
 )
 from .notify import view_last_eval_time
@@ -902,7 +903,7 @@ def standalone_view_app(
         mapping_policy=None,
         access_policy=(
             OnlyDirAccessPolicy(log_dir)
-            if network_policy.authorization is None
+            if serves_only_log_dir(network_policy)
             else None
         ),
         default_dir=log_dir,
@@ -962,6 +963,7 @@ def view_server(
     network_policy: ViewerNetworkPolicy | None = None,
     show_shards: bool = False,
     trust_content: bool | None = None,
+    restrict_to_log_dir: bool | None = None,
 ) -> None:
     network_policy = network_policy or resolve_viewer_network_policy(
         bind_host=host,
@@ -970,6 +972,7 @@ def view_server(
         trusted_origins=trusted_origins,
         authorization=authorization,
         unsafe_allow_unauthenticated=unsafe_allow_unauthenticated,
+        restrict_to_log_dir=restrict_to_log_dir,
     )
 
     # get filesystem and resolve log_dir to full path

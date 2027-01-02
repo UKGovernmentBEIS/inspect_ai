@@ -30,17 +30,30 @@ def resolve_trust_content(trust_content: bool | None) -> bool | None:
     The subcommand's own command-line value wins; otherwise the environment
     (or default) value it already has applies.
     """
+    return _start_or_group_flag("trust_content", trust_content)
+
+
+def resolve_restrict_log_dir(restrict_log_dir: bool | None) -> bool | None:
+    """A subcommand's --restrict-log-dir, else one given before the subcommand.
+
+    As `resolve_trust_content()`, so `inspect view --restrict-log-dir start`
+    does not silently drop the setting.
+    """
+    return _start_or_group_flag("restrict_log_dir", restrict_log_dir)
+
+
+def _start_or_group_flag(name: str, value: bool | None) -> bool | None:
     ctx = click.get_current_context()
-    if ctx.get_parameter_source("trust_content") == ParameterSource.COMMANDLINE:
-        return trust_content
+    if ctx.get_parameter_source(name) == ParameterSource.COMMANDLINE:
+        return value
     parent = ctx.parent
     if (
         parent is not None
-        and parent.get_parameter_source("trust_content") == ParameterSource.COMMANDLINE
+        and parent.get_parameter_source(name) == ParameterSource.COMMANDLINE
     ):
-        parent_value: bool | None = parent.params["trust_content"]
+        parent_value: bool | None = parent.params[name]
         return parent_value
-    return trust_content
+    return value
 
 
 def start_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
@@ -78,6 +91,14 @@ def start_options(func: Callable[..., Any]) -> Callable[..., click.Context]:
         "--unsafe-allow-unauthenticated",
         is_flag=True,
         help="Acknowledge unauthenticated access when binding beyond loopback.",
+    )
+    @click.option(
+        "--restrict-log-dir/--no-restrict-log-dir",
+        type=bool,
+        default=None,
+        is_flag=True,
+        help="Serve only paths inside the log directory. Always on without request authorization and when binding beyond loopback. With authorization on a loopback bind, on by default only when a trusted origin or host is given.",
+        envvar="INSPECT_VIEW_RESTRICT_LOG_DIR",
     )
     @click.option(
         "--trust-content/--no-trust-content",
@@ -130,6 +151,7 @@ def start(
     trusted_origin: tuple[str, ...],
     trusted_host: tuple[str, ...],
     unsafe_allow_unauthenticated: bool,
+    restrict_log_dir: bool | None,
     trust_content: bool | None,
     **common: Unpack[CommonOptions],
 ) -> None:
@@ -159,6 +181,7 @@ def start(
             trusted_hosts=trusted_host,
             authorization=authorization,
             unsafe_allow_unauthenticated=unsafe_allow_unauthenticated,
+            restrict_to_log_dir=resolve_restrict_log_dir(restrict_log_dir),
             log_level=common["log_level"],
             show_shards=show_shards,
             trust_content=resolve_trust_content(trust_content),
