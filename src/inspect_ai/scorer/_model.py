@@ -16,12 +16,7 @@ from inspect_ai.model._chat_message import (
     ChatMessageTool,
     ChatMessageUser,
 )
-from inspect_ai.model._model import (
-    Model,
-    get_model,
-    model_refusal_message,
-    model_roles,
-)
+from inspect_ai.model._model import Model, get_model, model_roles
 from inspect_ai.model._model_output import ModelOutput
 from inspect_ai.model._model_role import ModelRole, as_model_role
 from inspect_ai.solver._task_state import TaskState
@@ -385,11 +380,16 @@ def _model_graded_qa_single(
                 ),
             )
         else:
+            explanation = f"Grade not found in model output: {result.completion}"
             if result.stop_reason == "content_filter":
-                refusal = model_refusal_message(result, str(grader), grader.role)
-                explanation = f"Grader returned no grade. {refusal}"
-            else:
-                explanation = f"Grade not found in model output: {result.completion}"
+                stop = result.choices[0].stop_details
+                category = (
+                    f", category {stop.category}" if stop and stop.category else ""
+                )
+                # result.model is the fallback model if that is what refused
+                explanation = (
+                    f"Grader refused ({result.model}{category}). {explanation}"
+                )
             return Score.unscored(
                 reason="grader_failed",
                 answer=state.output.completion,
