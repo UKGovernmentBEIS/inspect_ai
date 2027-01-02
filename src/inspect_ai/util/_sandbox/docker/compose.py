@@ -26,8 +26,9 @@ from inspect_ai.util._subprocess import (
     subprocess,
 )
 
-from .config import is_auto_compose_file
+from .config import auto_compose_dir, is_auto_compose_file
 from .failure import classify_exec_failure, raise_for_unsupported_user
+from .internet import validate_compose_internet_access
 from .mounts import validate_compose_mounts
 from .prereqs import (
     DOCKER_COMPOSE_REQUIRED_VERSION_PULL_POLICY,
@@ -364,12 +365,23 @@ async def compose_exec(
     )
 
 
+def _user_compose_file(project: ComposeProject) -> str | None:
+    """The project's Compose file, unless Inspect generated it."""
+    if project.config is None or is_auto_compose_file(project.config):
+        return None
+    # a generated file's path is resolved, and the data directory may be a link
+    if Path(project.config).parent == auto_compose_dir().resolve():
+        return None
+    return project.config
+
+
 async def compose_services(project: ComposeProject) -> dict[str, ComposeService]:
     result = await compose_command(["config"], project=project, timeout=300)
     if not result.success:
         raise RuntimeError(f"Error reading docker config: {result.stderr}")
     config = yaml.safe_load(result.stdout)
     await validate_compose_mounts(config, project.name)
+    validate_compose_internet_access(config, project.name, _user_compose_file(project))
     check_project_prefix(config, project.name)
     return cast(dict[str, ComposeService], config["services"])
 

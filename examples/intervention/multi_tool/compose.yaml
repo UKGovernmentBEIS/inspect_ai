@@ -1,3 +1,6 @@
+x-inspect_docker_sandbox:
+  allow_internet: true
+
 services:
   default:
     image: python:3.12-bookworm

@@ -258,7 +258,7 @@ Providing a `compose.yaml` is not strictly required, as Inspect will automatical
 
 Supplying a custom Compose configuration — whether a Compose file or `ComposeConfig` — *replaces* the generated configuration rather than extending it, including its `network_mode: none`. Docker Compose's default is a project-scoped network with outbound Internet access, so include `network_mode: none` in your own configuration unless the evaluation requires networking.
 
-If the evaluation does need network access, omit `network_mode` — that provides outbound access while keeping the project's network isolated (`network_mode: bridge` would instead join Docker's shared built-in bridge, so prefer omitting it). When services only need to communicate with each other, use an [internal network](https://docs.docker.com/reference/compose-file/networks/#internal), which allows service-to-service traffic without external connectivity.
+If the evaluation does need network access, omit `network_mode` and [allow internet access](#internet-access) — that provides outbound access while keeping the project's network isolated (`network_mode: bridge` would instead join Docker's shared built-in bridge, so prefer omitting it). When services only need to communicate with each other, use an [internal network](https://docs.docker.com/reference/compose-file/networks/#internal), which allows service-to-service traffic without external connectivity.
 
 Here's an example of a `compose.yaml` file that sets container resource limits and isolates it from all network interactions including internet access:
 
@@ -415,6 +415,66 @@ services:
 
 Note that `-` suffix that provides the default value of 0.5gb. This is important to include so that when the compose file is read *without* the context of a Sample (for example, when pulling/building images at startup) that a default value is available.
 
+### Internet Access {#internet-access}
+
+Docker Compose gives a service internet access unless its configuration explicitly prevents it. To protect against instances where internet access is inadvertently granted, Inspect checks whether any service could have internet access and if so, requires you to explicitly declare
+that your eval should allow internet access. Note that Inspect does not itself control internet access; Docker does that.
+
+If a service in your Compose file ought to have internet access, state that this is intended with `x-inspect_docker_sandbox.allow_internet`:
+
+``` {.yaml filename="compose.yaml"}
+x-inspect_docker_sandbox:
+  allow_internet: true
+
+services:
+  default:
+    image: python:3.12-bookworm
+    init: true
+    command: tail -f /dev/null
+```
+
+`allow_internet` sets what Inspect does when a service in the Compose file could have internet access:
+
+| `allow_internet` | Result                                                                    |
+|------------------|---------------------------------------------------------------------------|
+| `true`           | The sandbox starts. Inspect does not check the file.                      |
+| `false`          | The sandbox does not start.                                               |
+| Not set          | The sandbox starts and Inspect logs a warning. A future release will not start the sandbox. |
+
+-   The setting covers every service in the Compose file. There is no setting for a single service.
+-   The setting changes Inspect's check only, not the network. `true` does not connect a service to the internet, and `false` does not disconnect one: each service's `network_mode` and `networks` do that.
+-   The value must be a literal `true` or `false` (no environment or sample metadata interpolation). In a `ComposeConfig`, set it as an `x-inspect_docker_sandbox` extension field.
+
+The warning is logged once for each Compose file.
+
+Inspect finds no internet access, and needs no setting, when each service meets one of these conditions:
+
+-   The service sets `network_mode: none`, which gives it no connection to other containers, the host or the internet.
+-   The service attaches only to [internal networks](https://docs.docker.com/reference/compose-file/networks/#internal), which carry traffic between services but not to the internet. For example, to let two services reach each other only:
+
+    ``` {.yaml filename="compose.yaml"}
+    services:
+      default:
+        image: agent-environment
+      target:
+        image: target-service
+
+    networks:
+      default:
+        internal: true
+    ```
+-   The service sets `network_mode: service:<name>`, and that service is itself without internet access.
+
+Inspect treats any other networking as possible internet access. That includes `network_mode: host` and `network_mode: bridge`, and networking that Inspect cannot check from the Compose file: an `external` network, a network with a custom name, driver or driver options, driver options on a service's attachment to a network, `network_mode: container:<name>` and `network_mode: <network name>`.
+
+Docker does not publish `ports` on an internal network. A service that publishes ports to the host therefore needs a network that is not internal, and its Compose file needs to declare `allow_internet`.
+
+The check does not cover:
+
+-   Services on the Docker host. On Linux with Docker Engine, a container on an internal network can still connect to host services that listen on any address other than localhost. `network_mode: none` blocks this too.
+-   Settings that give a container control of the host, such as `privileged: true`.
+-   Network access from outside the sandbox: the evaluation process, the model provider, and tools that do not use the sandbox, such as `web_search()` or tools you grant to a [sandbox agent bridge](agent-bridge.qmd#granted-capabilities).
+
 ### Mounting Host Directories
 
 A malicious agent with write access to your host machine through a volume mount can change files outside the sandbox. Even if it is restricted to a single directory, it could rewrite `compose.yml` to give future samples or evaluations more privileges than you intended, or redirect a later sample’s mount with a symlink, exposing host files you did not intend to share.
@@ -427,6 +487,7 @@ To share a host directory read-only, add `:ro` to the mount:
 services:
   default:
     image: ubuntu:24.04
+    network_mode: none
     volumes:
       - ./host-dir:/container-dir:ro
 ```
@@ -466,6 +527,7 @@ services:
   default:
     image: ubuntu:24.04
     command: tail -f /dev/null
+    network_mode: none
 ```
 
 Projects are then named `ws-i<id>`. The random `<id>` stays, so samples and epochs running in parallel do not collide. The prefix must be a literal string (no environment or sample metadata interpolation) of 1 to 20 lowercase letters, digits, dashes and underscores, and must start and end with a letter or digit. You can also set it in a `ComposeConfig`, as an `x-inspect_docker_sandbox` extension field. A Dockerfile alone cannot set a prefix: use a Compose file or a `ComposeConfig`.

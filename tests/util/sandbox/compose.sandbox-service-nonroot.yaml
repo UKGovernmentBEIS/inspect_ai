@@ -6,3 +6,4 @@ services:
     user: nonroot
     working_dir: /home/nonroot
     init: true
+    network_mode: none
