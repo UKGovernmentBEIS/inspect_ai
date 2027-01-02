@@ -69,6 +69,7 @@ from .common import (
     get_log_info,
     get_log_size,
     get_logs,
+    log_dir_uri,
     normalize_uri,
     parse_log_token,
     read_eval_set_info_async,
@@ -240,6 +241,90 @@ def view_server_app(
         # file can be a symlink to somewhere else), so check the file too.
         await _validate_read(request, f"{dir.rstrip('/')}/{name}" if dir else name)
 
+    default_dir_uri = log_dir_uri(default_dir) if default_dir else None
+
+    def _resolve_log_dir(log_dir: str | None) -> str:
+        """Resolve an incoming `log_dir` parameter before access checks.
+
+        Values matching the server's configured `default_dir` or its unencoded
+        canonical URI (`log_dir_uri(default_dir)`) are kept as-is so literal
+        `%` or `#` characters in the directory name survive viewer round-trips.
+        All other values are normalized via `normalize_uri()`.
+        """
+        if not log_dir:
+            return default_dir
+        if default_dir and (
+            log_dir == default_dir
+            or (default_dir_uri is not None and log_dir == default_dir_uri)
+        ):
+            return log_dir
+        return normalize_uri(log_dir)
+
+    def _join_sub_dir(base_dir: str, sub_dir: str | None) -> str:
+        if sub_dir and base_dir:
+            return base_dir + "/" + sub_dir.lstrip("/")
+        elif sub_dir:
+            return sub_dir.lstrip("/")
+        else:
+            return base_dir
+
+    async def _raw_sub_dir_exists(
+        request: Request,
+        raw_dir: str,
+        mapped_raw: str,
+        filename: str,
+        afs: AsyncFilesystem | None,
+    ) -> bool:
+        if afs is None:
+            return filesystem(mapped_raw, fs_options).exists(mapped_raw)
+        if filesystem(mapped_raw).is_s3():
+            # S3 has no directory objects, so AsyncFilesystem.exists() on a
+            # prefix always returns False; check the target file after verifying
+            # read access so unauthorized keys are never probed.
+            if access_policy is not None and not await access_policy.can_read(
+                request, f"{raw_dir.rstrip('/')}/{filename}" if raw_dir else filename
+            ):
+                return False
+            return await afs.exists(f"{mapped_raw.rstrip('/')}/{filename}")
+        return await afs.exists(mapped_raw)
+
+    async def _resolve_sub_dir(
+        request: Request,
+        log_dir: str | None,
+        sub_dir: str | None,
+        filename: str,
+        afs: AsyncFilesystem | None = None,
+    ) -> str:
+        """Resolve, authorize, and map the target directory for `/flow` and `/eval-set`.
+
+        Always validates the normalized candidate first so percent-encoded
+        traversals (e.g. `%2e%2e/outside`) fail with 403 regardless of what
+        exists on disk. When `sub_dir` changes under `normalize_uri()` (e.g. a
+        literal `a%20b` subfolder vs a percent-encoded `"a b"`), prefers the
+        literal path if it is authorized and exists; otherwise falls back to
+        the normalized path.
+        """
+        base_dir = _resolve_log_dir(log_dir)
+        normalized_sub_dir = normalize_uri(sub_dir) if sub_dir else None
+        normalized_dir = _join_sub_dir(base_dir, normalized_sub_dir)
+
+        await _validate_list(request, normalized_dir)
+
+        if sub_dir:
+            raw_dir = _join_sub_dir(base_dir, sub_dir)
+            if raw_dir != normalized_dir and (
+                access_policy is None or await access_policy.can_list(request, raw_dir)
+            ):
+                mapped_raw = await _map_file(request, raw_dir)
+                if await _raw_sub_dir_exists(
+                    request, raw_dir, mapped_raw, filename, afs
+                ):
+                    await _validate_read_in_dir(request, raw_dir, filename)
+                    return mapped_raw
+
+        await _validate_read_in_dir(request, normalized_dir, filename)
+        return await _map_file(request, normalized_dir)
+
     def _validate_mutating_request(request: Request) -> None:
         if request.headers.get(VIEW_REQUEST_HEADER) != VIEW_REQUEST_HEADER_VALUE:
             raise HTTPException(status_code=HTTP_403_FORBIDDEN)
@@ -406,8 +491,7 @@ def view_server_app(
         request: Request,
         log_dir: str | None = Query(None, alias="log_dir"),
     ) -> LogDirResponse:
-        if log_dir is None:
-            log_dir = default_dir
+        log_dir = _resolve_log_dir(log_dir)
         await _validate_list(request, log_dir)
         return get_log_dir(log_dir)
 
@@ -416,8 +500,7 @@ def view_server_app(
         request: Request,
         log_dir: str | None = Query(None, alias="log_dir"),
     ) -> LogFilesResponse:
-        if log_dir is None:
-            log_dir = default_dir
+        log_dir = _resolve_log_dir(log_dir)
         await _validate_list(request, log_dir)
 
         client_etag = request.headers.get("If-None-Match")
@@ -445,8 +528,7 @@ def view_server_app(
         request: Request,
         log_dir: str | None = Query(None, alias="log_dir"),
     ) -> LogListingResponse | Response:
-        if log_dir is None:
-            log_dir = default_dir
+        log_dir = _resolve_log_dir(log_dir)
         await _validate_list(request, log_dir)
         listing = await get_logs(
             await _map_file(request, log_dir),
@@ -474,25 +556,15 @@ def view_server_app(
         log_dir: str = Query(None, alias="log_dir"),
         sub_dir: str = Query(None, alias="dir"),
     ) -> EvalSet | None:
-        # resolve the eval-set directory (using the log_dir and dir params)
-        base_dir = log_dir if log_dir else default_dir
-        if sub_dir and base_dir:
-            eval_set_dir = base_dir + "/" + sub_dir.lstrip("/")
-        elif sub_dir:
-            eval_set_dir = sub_dir.lstrip("/")
-        else:
-            eval_set_dir = base_dir
-
-        # validate that the directory can be listed
-        await _validate_list(request, eval_set_dir)
-        await _validate_read_in_dir(request, eval_set_dir, "eval-set.json")
-
         # return the eval set info for this directory (async fs, not to_thread —
         # see the fsspec/to_thread warning in AGENTS.md)
-        mapped = await _map_file(request, eval_set_dir)
         if fs_options:
+            mapped = await _resolve_sub_dir(request, log_dir, sub_dir, "eval-set.json")
             return read_eval_set_info(mapped, fs_options=fs_options)
         async with AsyncFilesystem() as afs:
+            mapped = await _resolve_sub_dir(
+                request, log_dir, sub_dir, "eval-set.json", afs=afs
+            )
             return await read_eval_set_info_async(mapped, afs)
 
     @app.get("/flow")
@@ -501,25 +573,13 @@ def view_server_app(
         log_dir: str = Query(None, alias="log_dir"),
         sub_dir: str = Query(None, alias="dir"),
     ) -> Response:
-        # resolve the eval-set directory (using the log_dir and dir params)
-        base_dir = log_dir if log_dir else default_dir
-        if sub_dir and base_dir:
-            flow_dir = base_dir + "/" + sub_dir.lstrip("/")
-        elif sub_dir:
-            flow_dir = sub_dir.lstrip("/")
-        else:
-            flow_dir = base_dir
-
-        # validate that the directory can be listed
-        await _validate_list(request, flow_dir)
-        await _validate_read_in_dir(request, flow_dir, "flow.yaml")
-
-        mapped_dir = await _map_file(request, flow_dir)
-        sep = filesystem(mapped_dir).sep
-        flow_file = f"{mapped_dir.rstrip('/').rstrip(sep)}{sep}flow.yaml"
-
         # async fs, not to_thread — see the fsspec/to_thread warning in AGENTS.md
         async with AsyncFilesystem() as afs:
+            mapped_dir = await _resolve_sub_dir(
+                request, log_dir, sub_dir, "flow.yaml", afs=afs
+            )
+            sep = filesystem(mapped_dir).sep
+            flow_file = f"{mapped_dir.rstrip('/').rstrip(sep)}{sep}flow.yaml"
             content = (
                 await afs.read_file(flow_file) if await afs.exists(flow_file) else None
             )
