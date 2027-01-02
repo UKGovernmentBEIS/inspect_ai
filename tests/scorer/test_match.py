@@ -721,3 +721,112 @@ async def test_numeric_near_miss_scores_incorrect_with_unchanged_answer() -> Non
     assert result is not None
     assert result.text == INCORRECT
     assert result.answer == "1.875e+05"
+
+
+@pytest.mark.parametrize(
+    "value,target,location,expected",
+    [
+        # one label is the tail of the other, so a plain endswith or
+        # substring test grades the wrong label as correct
+        ("invalid", "valid", "end", False),
+        ("So the answer is invalid.", "valid", "end", False),
+        ("untrue", "true", "end", False),
+        ("disagree", "agree", "any", False),
+        ("validity", "valid", "begin", False),
+        ("validity", "valid", "any", False),
+        # the label itself still matches, including with punctuation
+        ("valid", "valid", "end", True),
+        ("Answer: valid.", "valid", "end", True),
+        ("So the answer is valid.", "valid", "end", True),
+        ("valid, because the premises hold", "valid", "begin", True),
+        ("the argument is valid overall", "valid", "any", True),
+        ("invalid", "invalid", "end", True),
+        # the same suffix trap in a cased script beyond Latin: the
+        # Cyrillic word for incorrect ends with the word for correct
+        ("Это неверно", "верно", "end", False),
+        ("Это неверно", "верно", "any", False),
+        ("неверно", "верно", "any", False),
+        # a standalone Cyrillic label still matches
+        ("верно", "верно", "end", True),
+        ("Это верно", "верно", "end", True),
+        ("Это верно.", "верно", "end", True),
+        ("верно, потому что посылки верны", "верно", "begin", True),
+        # a digit next to a letter does not split a word or a number,
+        # so a unit written against the number still matches
+        ("The weight is 60kg", "60", "any", True),
+        ("60kg", "60", "begin", True),
+        ("The distance is 5km", "km", "end", True),
+        ("5km", "km", "any", True),
+        ("верно2", "верно", "begin", True),
+        # splitting a number or a word still does not match
+        ("The weight is 160kg", "60", "any", False),
+        ("The weight is 60.5kg", "60", "any", False),
+        ("The distance is 5kms", "km", "any", False),
+        # a standalone label wrapped in underscores as emphasis still
+        # matches, at every location
+        ("_valid_ because the premises hold", "valid", "begin", True),
+        ("__valid__ because the premises hold", "valid", "begin", True),
+        ("Answer: _valid_.", "valid", "end", True),
+        ("Answer: __valid__.", "valid", "end", True),
+        ("the answer is _valid_ overall", "valid", "any", True),
+        ("the answer is __valid__ overall", "valid", "any", True),
+        # a target in a script written without spaces can still be
+        # found inside a longer string
+        ("答案是巴黎", "巴黎", "end", True),
+        ("答案是巴黎", "巴黎", "any", True),
+        ("巴黎是首都", "巴黎", "begin", True),
+        # exact is unchanged
+        ("invalid", "valid", "exact", False),
+        ("valid", "valid", "exact", True),
+    ],
+)
+def test_text_match_does_not_split_a_word(
+    value: str,
+    target: str,
+    location: Literal["begin", "end", "any", "exact"],
+    expected: bool,
+) -> None:
+    assert match_str(value, target, location=location)[1] is expected
+
+
+@pytest.mark.anyio
+async def test_suffix_label_scores_incorrect() -> None:
+    scorer = match()
+    state = simple_task_state(model_output="invalid")
+    result = await scorer(state, Target(["valid"]))
+
+    assert result is not None
+    assert result.text == INCORRECT
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "location,model_output",
+    [
+        ("begin", "_valid_ because the premises hold"),
+        ("begin", "__valid__ because the premises hold"),
+        ("end", "Answer: _valid_."),
+        ("end", "Answer: __valid__."),
+        ("any", "the answer is _valid_ overall"),
+        ("any", "the answer is __valid__ overall"),
+    ],
+)
+async def test_underscore_wrapped_label_scores_correct(
+    location: Literal["begin", "end", "any"], model_output: str
+) -> None:
+    scorer = match(location=location)
+    state = simple_task_state(model_output=model_output)
+    result = await scorer(state, Target(["valid"]))
+
+    assert result is not None
+    assert result.text == CORRECT
+
+
+@pytest.mark.anyio
+async def test_underscore_wrapped_percent_scores_correct() -> None:
+    scorer = match(numeric=True)
+    state = simple_task_state(model_output="Answer: _60%_.")
+    result = await scorer(state, Target(["60", "60%"]))
+
+    assert result is not None
+    assert result.text == CORRECT

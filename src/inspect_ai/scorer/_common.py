@@ -117,18 +117,13 @@ def match_str(
         v = strip_punctuation(v)
         t = strip_punctuation(t)
 
-    if numeric and t:
-        return answer, _match_text_at_number_boundary(v, t, location)
-
-    # comparisons
-    if location == "begin":
-        return answer, v.startswith(t)
-    elif location == "end":
-        return answer, v.endswith(t)
-    elif location == "exact":
+    if location == "exact":
         return answer, v == t
-    else:
-        return answer, t in v
+    if not t:
+        # Preserve the long-standing behaviour for a target that normalizes
+        # to empty (for example "."): it is contained in any value.
+        return answer, True
+    return answer, _match_text_at_boundary(v, t, location)
 
 
 # Sentence/enclosing punctuation only, including the full-width forms of
@@ -142,26 +137,88 @@ def match_str(
 _NUMERIC_PUNCTUATION_TRIM = "!?:;()[]{}'\"`！？：；（）［］｛｝＇＂｀。「」『』【】"
 
 
-def _match_text_at_number_boundary(
+def _is_cased_letter(char: str) -> bool:
+    # Letters in scripts with an upper and lower case distinction, such as
+    # Latin, Greek and Cyrillic. Letters without case, such as Chinese
+    # characters, return False.
+    return char.isalpha() and char.lower() != char.upper()
+
+
+def _splits_word_or_number(edge: str, neighbour: str) -> bool:
+    # A match is blocked only where it would split two letters or a
+    # number. A digit next to a letter is not a split: "60kg" still
+    # matches a target of "60", and "5km" still matches "km", as both
+    # are correct answers with the unit written against the number.
+    if _is_cased_letter(edge) and _is_cased_letter(neighbour):
+        return True
+    return edge.isdigit() and neighbour.isdigit()
+
+
+def _match_text_at_boundary(
     value: str, target: str, location: Literal["begin", "end", "any", "exact"]
 ) -> bool:
-    """Match a non-numeric target under `numeric=True` without splitting a number.
+    """Match a text target without splitting a word or a number.
 
-    A target such as "60%" is compared as text, but a plain suffix, prefix or
-    substring test would accept "160%" (or "5%" in "25"), so the match may not
-    continue a digit run or decimal on the side where the target has a digit.
+    A plain suffix, prefix or substring test grades the wrong label as
+    correct when one label is the tail of another: "invalid" ends with
+    "valid", and "disagree" contains "agree". It likewise accepts "160%"
+    for a target of "60%". So a match may not split two cased letters or
+    a number: where the target begins or ends with a cased letter, the
+    neighbouring character may not be a cased letter, and where it begins
+    or ends with a digit, the neighbour may not be a digit or continue a
+    decimal. A digit next to a letter does not block the match, so
+    "60kg" still matches a target of "60" and "5km" still matches "km".
+
+    Only cased letters count towards a word boundary, so a target in a
+    script written without spaces can still be found inside a longer
+    string, where a word boundary is not defined by spacing. The same rule
+    covers labels in cased scripts beyond Latin: "неверно" does not match
+    a target of "верно", while a standalone "верно" still does.
     """
     if location == "exact":
         return value == target
-    before = r"(?<!\d)(?<!\d[.,])" if target[0].isdigit() else ""
-    after = r"(?![.,]?\d)" if target[-1].isdigit() else ""
-    pattern = before + re.escape(target) + after
     if location == "begin":
-        return re.match(pattern, value) is not None
+        starts = [0] if value.startswith(target) else []
     elif location == "end":
-        return re.search(pattern + r"\Z", value) is not None
+        start = len(value) - len(target)
+        starts = [start] if start >= 0 and value.endswith(target) else []
     else:
-        return re.search(pattern, value) is not None
+        starts = []
+        start = value.find(target)
+        while start != -1:
+            starts.append(start)
+            start = value.find(target, start + 1)
+    return any(
+        _has_boundary_before(value, target, start)
+        and _has_boundary_after(value, target, start + len(target))
+        for start in starts
+    )
+
+
+def _has_boundary_before(value: str, target: str, start: int) -> bool:
+    if start == 0:
+        return True
+    first = target[0]
+    previous = value[start - 1]
+    if _splits_word_or_number(first, previous):
+        return False
+    if first.isdigit():
+        return not (previous in ".," and start >= 2 and value[start - 2].isdecimal())
+    return True
+
+
+def _has_boundary_after(value: str, target: str, end: int) -> bool:
+    if end == len(value):
+        return True
+    last = target[-1]
+    following = value[end]
+    if _splits_word_or_number(last, following):
+        return False
+    if last.isdigit():
+        return not (
+            following in ".," and end + 1 < len(value) and value[end + 1].isdecimal()
+        )
+    return True
 
 
 def _clean_numeric_word(s: str) -> str:
