@@ -380,11 +380,23 @@ def _model_graded_qa_single(
                 ),
             )
         else:
+            explanation = f"Grade not found in model output: {result.completion}"
+            stop = result.choices[0].stop_details
+            # OpenAI reports an explicit refusal with a "stop" stop reason
+            if result.stop_reason == "content_filter" or (
+                stop and stop.type == "refusal"
+            ):
+                category = (
+                    f", category {stop.category}" if stop and stop.category else ""
+                )
+                # result.model is the fallback model if that is what refused
+                explanation = (
+                    f"Grader refused ({result.model}{category}). {explanation}"
+                )
             return Score.unscored(
                 reason="grader_failed",
                 answer=state.output.completion,
-                explanation="Grade not found in model output: "
-                + f"{result.completion}",
+                explanation=explanation,
                 metadata=dict(
                     grading=[
                         scoring_prompt,
