@@ -149,7 +149,17 @@ def _remove_punc(text: str) -> str:
         if leading.endswith(".") and is_finite_number("." + stripped):
             stripped, leading = "." + stripped, leading[:-1]
         return f"-{stripped}" if leading.endswith("-") else stripped
-    return "".join(ch for ch in text if not _is_punctuation(ch))
+    # Unicode punctuation between digits can carry meaning ("3·14", "5′10"), so
+    # deleting it would make a different number; keep it
+    kept = {
+        index
+        for match in re.finditer(r"(?<=\d)[^\w\s]+(?=\d)", text)
+        if not match.group().isascii()
+        for index in range(*match.span())
+    }
+    return "".join(
+        ch for index, ch in enumerate(text) if index in kept or not _is_punctuation(ch)
+    )
 
 
 def _strip_boundary(text: str) -> str:
@@ -163,8 +173,12 @@ def _strip_boundary(text: str) -> str:
 
 def _is_punctuation(ch: str) -> bool:
     # string.punctuation is ASCII only; curly quotes, en/em dashes and other
-    # Unicode punctuation (category P*) must normalize away the same way.
-    return ch in string.punctuation or unicodedata.category(ch).startswith("P")
+    # Unicode punctuation (category P*) must normalize away the same way. Per mille
+    # and per ten thousand signs are in P* too, but they change a number's value.
+    return ch in string.punctuation or (
+        unicodedata.category(ch).startswith("P")
+        and ch not in "\u2030\u2031\u0609\u060a"
+    )
 
 
 def _normalize_whitespace(text: str) -> str:
@@ -179,9 +193,11 @@ def _normalize_number(text: str) -> str:
 
 
 # dashes that are also written as a minus sign ("–5" from autocorrect, "−5", "－5") read
-# as "-", so the minus-sign rule below decides whether they are a sign or a separator
-_MINUS_LIKE = str.maketrans(
+# as "-", so the minus-sign rule below decides whether they are a sign or a separator;
+# full-width, small and Arabic decimal points ("３．１４", "٣٫١٤") read as "."
+_ASCII_FORMS = str.maketrans(
     dict.fromkeys("\u2010\u2011\u2012\u2013\u2212\ufe63\uff0d", "-")
+    | dict.fromkeys("\uff0e\ufe52\u066b", ".")
 )
 
 
@@ -221,7 +237,7 @@ def _is_minus_sign(text: str, index: int) -> bool:
 def _normalize(text: str, stop_words: list[str] | None = None) -> str:
     """Normalize text to remove extraneous characters and words."""
     tokens = []
-    tokenized_answer = _tokenize(text.translate(_MINUS_LIKE))
+    tokenized_answer = _tokenize(text.translate(_ASCII_FORMS))
 
     # Process stop words, if present
     if stop_words is not None:

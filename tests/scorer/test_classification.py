@@ -1,3 +1,6 @@
+import sys
+import unicodedata
+
 import pytest
 from test_helpers.utils import simple_task_state
 
@@ -370,3 +373,36 @@ def test_a_leading_decimal_point_inside_quotes_is_kept(quoted: str) -> None:
     for score in (max_exact_score, max_f1_score):
         assert score(quoted, [value]) == 1.0
         assert score(quoted, ["5"]) == 0.0
+
+
+@pytest.mark.parametrize("number", ["３．１４", "٣٫١٤", "3﹒14", "“３．１４”"])
+def test_unicode_decimal_points_keep_the_value(number: str) -> None:
+    for score in (max_exact_score, max_f1_score):
+        assert score(number, ["3.14"]) == 1.0
+        assert score("3.14", [number]) == 1.0
+        assert score(number, ["314"]) == 0.0
+        assert score("314", [number]) == 0.0
+
+
+def test_a_leading_unicode_decimal_point_is_kept() -> None:
+    for score in (max_exact_score, max_f1_score):
+        assert score("．5", ["0.5"]) == 1.0
+        assert score("．5", ["5"]) == 0.0
+
+
+def test_no_unicode_punctuation_joins_two_numbers() -> None:
+    marks = [
+        chr(code)
+        for code in range(128, sys.maxunicode + 1)
+        if unicodedata.category(chr(code)).startswith("P")
+    ]
+    for score in (max_exact_score, max_f1_score):
+        assert [m for m in marks if score(f"3{m}14", ["314"]) > 0] == []
+        assert [m for m in marks if score("314", [f"3{m}14"]) > 0] == []
+
+
+@pytest.mark.parametrize("sign", ["‰", "‱", "؉", "؊"])
+def test_per_mille_signs_are_not_dropped(sign: str) -> None:
+    for score in (max_exact_score, max_f1_score):
+        assert score(f"5{sign}", ["5"]) == 0.0
+        assert score("5", [f"5{sign}"]) == 0.0
