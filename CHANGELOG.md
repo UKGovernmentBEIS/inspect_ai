@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.3.300](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.299...0.3.300) (2027-01-02)
+
+
+### Features
+
+* **google:** add Gemini Interactions API support for Gemini Developer API and Vertex AI ([#6862](https://github.com/UKGovernmentBEIS/inspect_ai/issues/6862)) ([0d87071](https://github.com/UKGovernmentBEIS/inspect_ai/commit/0d87071c832bc22db420d25ebdb1b365dc163399))
+
+
+### Bug Fixes
+
+* **agent:** IndexError when a handoff's input filter returns no messages ([#7725](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7725)) ([d8894b2](https://github.com/UKGovernmentBEIS/inspect_ai/commit/d8894b2cf8741f1d59a5eca7265d90e7d789c984))
+* **anthropic:** batch evals stop when the model name is wrong ([#7730](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7730)) ([68fba4a](https://github.com/UKGovernmentBEIS/inspect_ai/commit/68fba4aebbf165de831d3a7955113945f4055327))
+* **anthropic:** report output that fails its requested schema as an error, and don't cache it ([#7775](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7775)) ([a80dc08](https://github.com/UKGovernmentBEIS/inspect_ai/commit/a80dc0866e5156162aa94946e2bab138de393cae))
+* **anthropic:** the refusal warning suggests the fallback model recommended for the refusal category ([#7792](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7792)) ([95a422a](https://github.com/UKGovernmentBEIS/inspect_ai/commit/95a422acd3285fc7d71853e36f449800acfab518))
+* free host disk space during samples that checkpoint to S3 ([#7648](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7648)) ([4d2ede4](https://github.com/UKGovernmentBEIS/inspect_ai/commit/4d2ede423f21d4e1cd7a590390046c3798d18d1b))
+* **litellm-proxy:** send Gemini xhigh reasoning effort instead of clamping to high ([#7591](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7591)) ([95c1e32](https://github.com/UKGovernmentBEIS/inspect_ai/commit/95c1e32ff99a99b37536d7b4e14c1c42859d1b4f))
+* **mistral:** report tool_calls when a Conversations reply requests a client tool ([#7726](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7726)) ([3808c2e](https://github.com/UKGovernmentBEIS/inspect_ai/commit/3808c2e2d5806d58297a7504ecc24bfb4f0bc204))
+* **mistral:** send a configured system message once instead of twice ([#7727](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7727)) ([69499b3](https://github.com/UKGovernmentBEIS/inspect_ai/commit/69499b324698840619e96d02f6554dd802b6926a))
+* **ollama:** send reasoning_effort "none" to turn thinking off ([#7671](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7671)) ([9fb4c9e](https://github.com/UKGovernmentBEIS/inspect_ai/commit/9fb4c9e259c7981e3b54b242a73eb2bcacd569d3))
+* **openai:** allow transient zero-usage chunks in Chat Completions streams ([#7645](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7645)) ([85f59c4](https://github.com/UKGovernmentBEIS/inspect_ai/commit/85f59c41418fc276b59dea1f9ab65458db1a6bdd))
+* **openai:** Azure deployments accept your own Azure AD token ([#7707](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7707)) ([2b7955e](https://github.com/UKGovernmentBEIS/inspect_ai/commit/2b7955e6e5cd4da5ddf21ed4487cde91eb5f7523))
+* **openai:** don't turn on response storage when computer() is sent as a function tool ([#7372](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7372)) ([2a84860](https://github.com/UKGovernmentBEIS/inspect_ai/commit/2a84860b3580a740586b10550af7ac3aacef4266))
+* Prefill creates a new message for HF provider ([#7475](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7475)) ([ef8f567](https://github.com/UKGovernmentBEIS/inspect_ai/commit/ef8f567ddb3452e4d218c585a31f2ef9a38e4bb2))
+* scan filter example matches samples without an error on inspect-scout 0.7.4 ([#7737](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7737)) ([a28d4a6](https://github.com/UKGovernmentBEIS/inspect_ai/commit/a28d4a63167a615738fa6d192573b3b73cfd90d3))
+* **scorer:** math() no longer ends the eval on an equation with a percentage ([#7706](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7706)) ([fa859c8](https://github.com/UKGovernmentBEIS/inspect_ai/commit/fa859c8748818c93dcd6e8c6554d85235d3dddef))
+* **scorer:** model-graded scores say when the grader refused instead of reporting a missing grade ([#7791](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7791)) ([d0f4d23](https://github.com/UKGovernmentBEIS/inspect_ai/commit/d0f4d23f7385c02ceb6db0a8f9942b6fa1113b12))
+* **sentinel:** an ACP card says when a sidecar's question expired unanswered ([#7221](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7221)) ([4fa9c91](https://github.com/UKGovernmentBEIS/inspect_ai/commit/4fa9c916f1a9657aa6903559430e4c25cf8f6107))
+* **solver:** basic_agent() no longer hangs when it hands off to a react() agent ([#7728](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7728)) ([bf73810](https://github.com/UKGovernmentBEIS/inspect_ai/commit/bf73810a32ed35b213142f003ada43fe7ca1c1f0))
+* the log schema no longer requires a `default` on tool parameters ([#7759](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7759)) ([483f614](https://github.com/UKGovernmentBEIS/inspect_ai/commit/483f614e87f5cfd41f4068d482800352a571bc51))
+* use each vLLM and SGLang server's context window from the first compaction ([#7385](https://github.com/UKGovernmentBEIS/inspect_ai/issues/7385)) ([bcc464e](https://github.com/UKGovernmentBEIS/inspect_ai/commit/bcc464e6b1937985d36e652ed25a4828a3857dc8))
+
 ## [0.3.299](https://github.com/UKGovernmentBEIS/inspect_ai/compare/0.3.298...0.3.299) (2026-12-29)
 
 
