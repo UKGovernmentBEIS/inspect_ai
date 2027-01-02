@@ -468,9 +468,10 @@ def test_retry_cleanup_keeps_owned_started_log_while_its_buffer_is_in_use(
     assert not older.exists() and not buffer.db_path.exists()
 
 
+@pytest.mark.parametrize("retry_status", ["success", "error"])
 @pytest.mark.parametrize("retry_listed_first", [False, True])
 def test_retry_cleanup_keeps_the_retry_log_when_modification_times_tie(
-    tmp_path: Path, retry_listed_first: bool
+    tmp_path: Path, retry_listed_first: bool, retry_status: str
 ) -> None:
     """A retry's log is its task's newest when its mtime equals its prior log's.
 
@@ -497,7 +498,7 @@ def test_retry_cleanup_keeps_the_retry_log_when_modification_times_tie(
             retry,
             "a2",
             mtime=1000.0,
-            status="success",
+            status=retry_status,
             run_id="pass-2",
             created="2026-01-01T00:00:01+00:00",
         ),
