@@ -1,6 +1,6 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, TextIO
 
 import rich
 from acp.schema import (
@@ -14,7 +14,7 @@ from acp.schema import (
 from rich.console import Console
 from rich.prompt import Prompt
 
-from inspect_ai.util._console import input_screen
+from inspect_ai.util._console import _console_prompt, input_screen
 
 from ._types import InputRequest, InputResult
 from ._validate import (
@@ -46,9 +46,14 @@ async def console_handler(request: InputRequest) -> InputResult:
     `accepted` with structured content on success, `declined` if the
     user types `:decline`, or `cancelled` on `KeyboardInterrupt`.
     """
+    # Importing approval at module load would cycle through inspect_ai.util.
+    from inspect_ai.approval._human.console import blocking_prompt_stream
+
     try:
-        with _ask_console() as console:
-            return _ask_schema(request.message, request.schema, console)
+        async with _console_prompt():
+            stream = blocking_prompt_stream()
+            with _ask_console() as console:
+                return _ask_schema(request.message, request.schema, console, stream)
     except KeyboardInterrupt:
         return InputResult(outcome="cancelled")
 
@@ -70,7 +75,10 @@ def _ask_console() -> Iterator[Console]:
 
 
 def _ask_schema(
-    message: str, schema: ElicitationSchema, console: Console
+    message: str,
+    schema: ElicitationSchema,
+    console: Console,
+    stream: TextIO | None = None,
 ) -> InputResult:
     # Model-authored text is printed with soft_wrap so a long command stays on
     # one line for the terminal to wrap: Rich's hard wrap breaks copy/paste.
@@ -86,7 +94,9 @@ def _ask_schema(
 
     try:
         for name, prop in (schema.properties or {}).items():
-            value = _ask_property(name, known_property(prop), name in required, console)
+            value = _ask_property(
+                name, known_property(prop), name in required, console, stream
+            )
             if value is not _OMIT:
                 content[name] = value
     except _Declined:
@@ -96,22 +106,26 @@ def _ask_schema(
 
 
 def _ask_property(
-    name: str, prop: PropertySchema, required: bool, console: Console
+    name: str,
+    prop: PropertySchema,
+    required: bool,
+    console: Console,
+    stream: TextIO | None = None,
 ) -> Any:
     label = prop.title or name
     if prop.description:
         console.print(f"[dim]{prop.description}[/dim]", soft_wrap=True)
 
     if isinstance(prop, ElicitationStringPropertySchema):
-        return _ask_string(label, prop, required, console)
+        return _ask_string(label, prop, required, console, stream)
     if isinstance(prop, ElicitationIntegerPropertySchema):
-        return _ask_integer(label, prop, required, console)
+        return _ask_integer(label, prop, required, console, stream)
     if isinstance(prop, ElicitationNumberPropertySchema):
-        return _ask_number(label, prop, required, console)
+        return _ask_number(label, prop, required, console, stream)
     if isinstance(prop, ElicitationBooleanPropertySchema):
-        return _ask_boolean(label, prop, required, console)
+        return _ask_boolean(label, prop, required, console, stream)
     if isinstance(prop, ElicitationMultiSelectPropertySchema):
-        return _ask_multiselect(label, prop, required, console)
+        return _ask_multiselect(label, prop, required, console, stream)
     raise ValueError(f"Unsupported property type: {type(prop).__name__}")
 
 
@@ -125,6 +139,7 @@ def _ask_string(
     prop: ElicitationStringPropertySchema,
     required: bool,
     console: Console,
+    stream: TextIO | None = None,
 ) -> Any:
     if prop.format:
         console.print(f"[dim](format: {prop.format})[/dim]", soft_wrap=True)
@@ -149,6 +164,7 @@ def _ask_string(
             console=console,
             default=prop.default if prop.default is not None else "",
             show_default=prop.default is not None,
+            stream=stream,
         )
         _check_decline(value)
 
@@ -170,8 +186,9 @@ def _ask_integer(
     prop: ElicitationIntegerPropertySchema,
     required: bool,
     console: Console,
+    stream: TextIO | None = None,
 ) -> Any:
-    return _ask_numeric(label, prop, required, console)
+    return _ask_numeric(label, prop, required, console, stream)
 
 
 def _ask_number(
@@ -179,8 +196,9 @@ def _ask_number(
     prop: ElicitationNumberPropertySchema,
     required: bool,
     console: Console,
+    stream: TextIO | None = None,
 ) -> Any:
-    return _ask_numeric(label, prop, required, console)
+    return _ask_numeric(label, prop, required, console, stream)
 
 
 def _ask_numeric(
@@ -188,6 +206,7 @@ def _ask_numeric(
     prop: ElicitationIntegerPropertySchema | ElicitationNumberPropertySchema,
     required: bool,
     console: Console,
+    stream: TextIO | None = None,
 ) -> Any:
     # Ask as a string so we can detect blank (optional → omit) and `:decline`,
     # then dispatch to the type-appropriate validator.
@@ -207,6 +226,7 @@ def _ask_numeric(
             console=console,
             default="" if prop.default is None else str(prop.default),
             show_default=prop.default is not None,
+            stream=stream,
         )
         _check_decline(raw)
 
@@ -232,6 +252,7 @@ def _ask_boolean(
     prop: ElicitationBooleanPropertySchema,
     required: bool,
     console: Console,
+    stream: TextIO | None = None,
 ) -> Any:
     # Drive boolean prompts through Prompt.ask (not Confirm.ask) so we can
     # support `:decline` and blank-means-omit on optional booleans.
@@ -245,6 +266,7 @@ def _ask_boolean(
             console=console,
             default=default_str,
             show_default=bool(default_str),
+            stream=stream,
         )
         _check_decline(raw)
 
@@ -266,6 +288,7 @@ def _ask_multiselect(
     prop: ElicitationMultiSelectPropertySchema,
     required: bool,
     console: Console,
+    stream: TextIO | None = None,
 ) -> Any:
     options = multiselect_options(prop)
 
@@ -299,6 +322,7 @@ def _ask_multiselect(
             console=console,
             default=default_text,
             show_default=bool(default_text),
+            stream=stream,
         )
         _check_decline(raw)
 

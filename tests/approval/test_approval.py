@@ -1,18 +1,30 @@
+import errno
 import fnmatch
+import io
 import json
 import logging
 import math
 import ntpath
-from collections.abc import Iterable
+import os
+import queue
+import select
+import subprocess
+import sys
+import tempfile
+import threading
+from collections.abc import Iterable, Iterator
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from textwrap import dedent
 from types import SimpleNamespace
-from typing import Any, Literal, NamedTuple
+from typing import Any, BinaryIO, Literal, NamedTuple
 
 import anyio
 import pytest
+from acp.schema import ElicitationSchema, ElicitationStringPropertySchema
 from pydantic import (
     BaseModel,
     Field,
@@ -24,6 +36,7 @@ from pydantic import (
     model_validator,
 )
 from pydantic_core import PydanticSerializationError
+from rich.console import Console
 from test_helpers.limits import find_limit_event, priced_models, with_usage
 from test_helpers.utils import skip_if_trio
 from textual.app import App, ComposeResult
@@ -48,6 +61,13 @@ from inspect_ai.approval import (
     approver,
     auto_approver,
     read_approval_policies,
+)
+from inspect_ai.approval._human import console as console_module
+from inspect_ai.approval._human.console import (
+    _read_stdin_line,
+    _ThreadedStdinReader,
+    _ThreadedTextReader,
+    console_approval,
 )
 from inspect_ai.approval._human.manager import (
     ApprovalRequest,
@@ -86,6 +106,8 @@ from inspect_ai.tool._tool_call import ToolCall, ToolCallContent, ToolCallView
 from inspect_ai.tool._tool_def import ToolDef
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.tool._tool_params import ToolParam, ToolParams
+from inspect_ai.util import InputRequest, InputResult
+from inspect_ai.util._input.console import console_handler
 from inspect_ai.util._panel import InputPanel
 
 
@@ -2093,7 +2115,7 @@ async def test_human_approver_drops_modify_from_choices(
         presented.append(choices)
         return Approval(decision="approve")
 
-    def console(
+    async def console(
         message: str,
         view: ToolCallView,
         choices: list[ApprovalDecision],
@@ -2158,13 +2180,11 @@ async def test_console_waits_for_an_explicit_offered_choice(
 ) -> None:
     from inspect_ai._display.core.active import clear_task_screen, init_task_screen
     from inspect_ai._display.core.display import TaskScreen
-    from inspect_ai.approval._human.console import console_approval
 
-    answers = iter(["", selected[0]])
-    monkeypatch.setattr("builtins.input", lambda *args: next(answers))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(f"\n{selected[0]}\n"))
     init_task_screen(TaskScreen())
     try:
-        approval = console_approval(
+        approval = await console_approval(
             "Continue?",
             ToolCallView(),
             choices,
@@ -2174,12 +2194,731 @@ async def test_console_waits_for_an_explicit_offered_choice(
         clear_task_screen()
 
     assert approval.decision == selected
-    assert next(answers, None) is None
+    assert sys.stdin.read() == ""
     shown = capsys.readouterr().out
     assert f"Decision: {selected.capitalize()}" in shown
     if len(choices) == 1:
         assert f"{selected.capitalize()} ({selected[0]})" in shown
         assert ", or " not in shown
+
+
+@pytest.fixture
+def approval_console(monkeypatch: pytest.MonkeyPatch, fresh_display: None) -> Console:
+    console = Console(file=io.StringIO(), record=True, width=100)
+    monkeypatch.setattr(
+        console_module, "input_screen", lambda **kw: nullcontext(console)
+    )
+    return console
+
+
+@pytest.fixture
+def stdin_pipe(monkeypatch: pytest.MonkeyPatch) -> Iterator[BinaryIO]:
+    read_fd, write_fd = os.pipe()
+    with (
+        os.fdopen(read_fd, encoding="utf-8") as stream,
+        os.fdopen(write_fd, "wb", buffering=0) as writer,
+    ):
+        monkeypatch.setattr(sys, "stdin", stream)
+        monkeypatch.setattr(console_module, "_threaded_stdin", _ThreadedStdinReader())
+        yield writer
+
+
+@pytest.fixture
+def stdin_terminal(monkeypatch: pytest.MonkeyPatch) -> Iterator[BinaryIO]:
+    if sys.platform == "win32":
+        pytest.skip("requires a POSIX terminal")
+    import pty
+
+    master, slave = pty.openpty()
+    with os.fdopen(master, "wb", buffering=0) as writer, os.fdopen(slave) as stream:
+        monkeypatch.setattr(sys, "stdin", stream)
+        monkeypatch.setattr(console_module, "_threaded_stdin", _ThreadedStdinReader())
+        yield writer
+        # closing the terminal would block while a thread still reads it
+        writer.write(b"\n")
+
+
+async def _ask_console(message: str = "Continue?") -> Approval:
+    return await console_approval(
+        message,
+        ToolCallView(),
+        ["approve", "reject", "terminate"],
+        ToolCall(id="t1", function="example", arguments={}),
+    )
+
+
+async def _withdraw_prompt(console: Console) -> None:
+    async def ask() -> None:
+        await _ask_console()
+        pytest.fail("The withdrawn prompt returned a decision")
+
+    async with anyio.create_task_group() as group:
+        group.start_soon(ask)
+        await anyio.wait_all_tasks_blocked()
+        assert "Approve (a)" in console.export_text(clear=False)
+        group.cancel_scope.cancel()
+
+    assert console.export_text().count("Approval withdrawn.") == 1
+
+
+@pytest.mark.parametrize(
+    "threaded", [True] if sys.platform == "win32" else [False, True]
+)
+async def test_console_cancellation_leaves_the_next_answer_for_the_next_prompt(
+    approval_console: Console,
+    stdin_pipe: BinaryIO,
+    monkeypatch: pytest.MonkeyPatch,
+    threaded: bool,
+) -> None:
+    if threaded:
+        monkeypatch.setattr(console_module, "is_windows", lambda: True)
+    with anyio.fail_after(5):
+        await _withdraw_prompt(approval_console)
+        if not threaded:
+            stdin_pipe.write(b"r\n")
+            assert (await _ask_console()).decision == "reject"
+            return
+
+        async def answer() -> None:
+            await anyio.wait_all_tasks_blocked()
+            stdin_pipe.write(b"r\n")
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(answer)
+            assert (await _ask_console()).decision == "reject"
+
+
+@pytest.mark.parametrize("cancel_queued", [True, False])
+async def test_console_only_shows_one_prompt_at_a_time(
+    approval_console: Console, stdin_pipe: BinaryIO, cancel_queued: bool
+) -> None:
+    answers: dict[str, ApprovalDecision] = {}
+
+    async def ask(message: str) -> None:
+        answers[message] = (await _ask_console(message)).decision
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as first:
+            first.start_soon(ask, "First question")
+            await anyio.wait_all_tasks_blocked()
+            shown = approval_console.export_text(clear=False)
+            assert "First question" in shown
+            async with anyio.create_task_group() as second:
+                second.start_soon(ask, "Second question")
+                await anyio.wait_all_tasks_blocked()
+                assert approval_console.export_text(clear=False) == shown
+                if cancel_queued:
+                    second.cancel_scope.cancel()
+                else:
+                    stdin_pipe.write(b"a\nr\n")
+            if cancel_queued:
+                assert approval_console.export_text(clear=False) == shown
+                stdin_pipe.write(b"a\n")
+
+    recorded = approval_console.export_text()
+    assert "Approval withdrawn." not in recorded
+    if cancel_queued:
+        assert "Second question" not in recorded
+        assert answers == {"First question": "approve"}
+    else:
+        assert recorded.index("Decision: Approve") < recorded.index("Second question")
+        assert answers == {"First question": "approve", "Second question": "reject"}
+
+
+@pytest.mark.parametrize("answered_first", [True, False])
+async def test_input_screen_opened_during_a_console_approval(
+    fresh_display: None, stdin_pipe: BinaryIO, answered_first: bool
+) -> None:
+    from inspect_ai._display.core.active import clear_task_screen, init_task_screen
+    from inspect_ai._display.rich.display import RichDisplay
+    from inspect_ai.event import InputEvent
+    from inspect_ai.log._transcript import Transcript, init_transcript, transcript
+    from inspect_ai.util import input_screen
+
+    decisions: list[ApprovalDecision] = []
+    decided = anyio.Event()
+
+    async def ask() -> None:
+        decisions.append((await _ask_console("Run it?")).decision)
+        decided.set()
+
+    async def answer() -> None:
+        stdin_pipe.write(b"r\n")
+        await decided.wait()
+
+    init_transcript(Transcript())
+    display = RichDisplay()
+    async with display.task_screen([], parallel=False) as screen:
+        assert display.live is not None
+        init_task_screen(screen)
+        try:
+            with anyio.fail_after(5):
+                async with anyio.create_task_group() as group:
+                    group.start_soon(ask)
+                    await anyio.wait_all_tasks_blocked()
+                    with input_screen() as console:
+                        console.print("Another question")
+                        if answered_first:
+                            await answer()
+                            assert not display.live.is_started
+                        console.print("Another answer")
+                    if not answered_first:
+                        assert not display.live.is_started
+                        assert not decisions
+                        await answer()
+            assert display.live.is_started
+            assert not console.record
+        finally:
+            clear_task_screen()
+
+    assert decisions == ["reject"]
+    inputs = {
+        "Run it?" in event.input: event.input
+        for event in transcript().history.resident_events
+        if isinstance(event, InputEvent)
+    }
+    assert "Another" not in inputs[True]
+    assert "Another question" in inputs[False] and "Another answer" in inputs[False]
+
+
+async def _request_name(default: str | None = None) -> InputResult:
+    schema = ElicitationSchema(
+        properties={
+            "name": ElicitationStringPropertySchema(type="string", default=default)
+        },
+        required=["name"],
+    )
+    return await console_handler(InputRequest(message="Who?", schema=schema))
+
+
+def _write_as_threaded_read_waits(
+    monkeypatch: pytest.MonkeyPatch, writer: BinaryIO, answer: bytes
+) -> None:
+    """Type `answer` once a blocking prompt waits for the shared stdin read."""
+    reader = console_module._threaded_stdin
+    original = reader._read_next_sync
+
+    def read_next(fd: int) -> bytes:
+        writer.write(answer)
+        return original(fd)
+
+    monkeypatch.setattr(reader, "_read_next_sync", read_next)
+    monkeypatch.setattr(
+        "builtins.input", lambda *args: pytest.fail("input() competes for stdin")
+    )
+
+
+async def test_request_input_waits_for_a_console_approval(
+    approval_console: Console, stdin_pipe: BinaryIO
+) -> None:
+    order: list[str] = []
+
+    async def approve() -> None:
+        order.append((await _ask_console()).decision)
+
+    async def request() -> None:
+        assert (await _request_name()).content == {"name": "alice"}
+        order.append("input")
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as group:
+            group.start_soon(approve)
+            await anyio.wait_all_tasks_blocked()
+            group.start_soon(request)
+            await anyio.wait_all_tasks_blocked()
+            assert order == []
+            stdin_pipe.write(b"a\nalice\n")
+    assert order == ["approve", "input"]
+
+
+@pytest.mark.parametrize(
+    "threaded", [True] if sys.platform == "win32" else [False, True]
+)
+@pytest.mark.parametrize(
+    "script,default,name",
+    [
+        (b"alice\na\n", None, "alice"),
+        (b"alice\r\na\r\n", None, "alice"),
+        (b"\na\n", "bob", "bob"),
+    ],
+)
+async def test_request_input_leaves_the_next_scripted_line_for_an_approval(
+    approval_console: Console,
+    stdin_pipe: BinaryIO,
+    monkeypatch: pytest.MonkeyPatch,
+    threaded: bool,
+    script: bytes,
+    default: str | None,
+    name: str,
+) -> None:
+    monkeypatch.setattr(console_module, "is_windows", lambda: threaded)
+    stdin_pipe.write(script)
+    stdin_pipe.close()
+    result = await _request_name(default)
+    assert (result.outcome, result.content) == ("accepted", {"name": name})
+    assert (await _ask_console()).decision == "approve"
+    with pytest.raises(EOFError, match="EOF when reading a line"):
+        await _request_name(default)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX descriptors")
+async def test_request_input_waits_on_a_nonblocking_pipe(
+    fresh_display: None, stdin_pipe: BinaryIO, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    os.set_blocking(sys.stdin.fileno(), False)
+    answers = iter([b"ali", b"ce\n"])
+    monkeypatch.setattr(
+        console_module,
+        "_wait_nonblocking_fd",
+        lambda fd: stdin_pipe.write(next(answers)),
+    )
+    assert (await _request_name()).content == {"name": "alice"}
+
+
+@pytest.mark.parametrize("stale", [False, True])
+@pytest.mark.parametrize("source", ["stdin_pipe", "stdin_terminal"])
+async def test_request_input_takes_over_a_withdrawn_prompts_threaded_read(
+    approval_console: Console,
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    stale: bool,
+) -> None:
+    writer: BinaryIO = request.getfixturevalue(source)
+    monkeypatch.setattr(console_module, "is_windows", lambda: True)
+    with anyio.fail_after(5):
+        await _withdraw_prompt(approval_console)
+        pending = console_module._threaded_stdin._pending
+        assert pending is not None
+        if stale:
+            writer.write(b"a\n")
+            assert await anyio.to_thread.run_sync(pending.result, 2) == b"a\n"
+        _write_as_threaded_read_waits(monkeypatch, writer, b"alice\n")
+        result = await _request_name()
+    assert (result.outcome, result.content) == ("accepted", {"name": "alice"})
+
+
+async def test_request_input_interrupted_during_a_threaded_read(
+    fresh_display: None, stdin_pipe: BinaryIO, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(console_module, "is_windows", lambda: True)
+    reader = console_module._threaded_stdin
+
+    def interrupt(fd: int) -> bytes:
+        reader._pending_read(fd)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reader, "_read_next_sync", interrupt)
+        assert (await _request_name()).outcome == "cancelled"
+    pending = reader._pending
+    assert pending is not None
+    stdin_pipe.write(b"stale\n")
+    assert await anyio.to_thread.run_sync(pending.result, 2) == b"stale\n"
+    stdin_pipe.write(b"alice\n")
+    assert (await _request_name()).content == {"name": "alice"}
+
+
+async def test_request_input_discards_an_answer_typed_for_a_withdrawn_approval(
+    approval_console: Console,
+    stdin_terminal: BinaryIO,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = input
+
+    def type_answer(*args: object) -> str:
+        stdin_terminal.write(b"alice\n")
+        return original(*args)
+
+    with anyio.fail_after(5):
+        await _withdraw_prompt(approval_console)
+        stdin_terminal.write(b"a\n")
+        await anyio.wait_readable(sys.stdin.fileno())
+        monkeypatch.setattr("builtins.input", type_answer)
+        result = await _request_name()
+    assert (result.outcome, result.content) == ("accepted", {"name": "alice"})
+
+
+async def test_console_records_invalid_and_valid_answers(
+    approval_console: Console, stdin_pipe: BinaryIO
+) -> None:
+    stdin_pipe.write(b"invalid\r\nr\r\n")
+    assert (await _ask_console()).decision == "reject"
+    recorded = approval_console.export_text()
+    assert recorded.count("Approve (a)") == 2
+    assert "invalid" in recorded
+    assert "Please select one of the available options" in recorded
+    assert "rDecision: Reject" in recorded
+    assert "\r" not in recorded
+
+
+async def test_console_asks_again_after_an_answer_that_is_not_utf8(
+    approval_console: Console, stdin_pipe: BinaryIO
+) -> None:
+    stdin_pipe.write(b"\xe9\nr\n")
+    assert (await _ask_console()).decision == "reject"
+    assert approval_console.export_text().count("Approve (a)") == 2
+
+
+async def test_console_scripted_pipe_answers_consecutive_prompts(
+    approval_console: Console, stdin_pipe: BinaryIO
+) -> None:
+    stdin_pipe.write(b"a\nr\n")
+    stdin_pipe.close()
+    assert (await _ask_console()).decision == "approve"
+    assert (await _ask_console()).decision == "reject"
+    with pytest.raises(EOFError, match="EOF when reading a line"):
+        await _ask_console()
+
+
+async def test_console_pipe_reads_split_utf8_and_unterminated_final_line(
+    stdin_pipe: BinaryIO,
+) -> None:
+    async def finish_line() -> None:
+        await anyio.wait_all_tasks_blocked()
+        stdin_pipe.write(b"\xa9\nt")
+        stdin_pipe.close()
+
+    stdin_pipe.write(b"\xc3")
+    async with anyio.create_task_group() as group:
+        group.start_soon(finish_line)
+        assert await _read_stdin_line() == "é"
+    assert await _read_stdin_line() == "t"
+    with pytest.raises(EOFError):
+        await _read_stdin_line()
+
+
+async def test_console_reads_a_text_stream_without_a_descriptor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with io.TextIOWrapper(io.BytesIO(b"r\r\n"), newline="") as stream:
+        monkeypatch.setattr(sys, "stdin", stream)
+        assert await _read_stdin_line() == "r"
+        with pytest.raises(EOFError):
+            await _read_stdin_line()
+
+
+class _BlockingStream:
+    """A stream with no descriptor, whose reads wait for a line to be queued."""
+
+    def __init__(self) -> None:
+        self.lines: queue.Queue[str] = queue.Queue()
+        self.reads = 0
+
+    def readline(self) -> str:
+        self.reads += 1
+        return self.lines.get()
+
+
+async def test_console_withdraws_a_prompt_on_a_blocking_text_stream(
+    approval_console: Console, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stream = _BlockingStream()
+    reader = _ThreadedTextReader()
+    monkeypatch.setattr(sys, "stdin", stream)
+    monkeypatch.setattr(console_module, "_threaded_text", reader)
+    decisions: list[ApprovalDecision] = []
+
+    async def ask() -> None:
+        decisions.append((await _ask_console()).decision)
+
+    with anyio.fail_after(5):
+        await _withdraw_prompt(approval_console)
+        async with anyio.create_task_group() as group:
+            group.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            assert stream.reads == 1  # still the withdrawn prompt's read
+            stream.lines.put("r\n")
+        assert decisions == ["reject"]
+
+        await _withdraw_prompt(approval_console)
+        pending = reader._pending
+        assert pending is not None
+        stream.lines.put("a\n")
+        assert await anyio.to_thread.run_sync(pending.result, 2) == "a\n"
+        async with anyio.create_task_group() as group:
+            group.start_soon(ask)
+            await anyio.wait_all_tasks_blocked()
+            assert decisions == ["reject"]
+            stream.lines.put("t\n")
+        assert decisions == ["reject", "terminate"]
+
+
+def test_console_cancelled_text_stream_read_lets_the_process_exit() -> None:
+    script = """
+        import io, sys, threading
+        import anyio
+        from inspect_ai.approval._human.console import _read_stdin_line
+
+        class Blocking(io.TextIOBase):
+            def readline(self, size=-1, /):
+                threading.Event().wait()
+
+        async def main():
+            async with anyio.create_task_group() as group:
+                group.start_soon(_read_stdin_line)
+                await anyio.wait_all_tasks_blocked()
+                group.cancel_scope.cancel()
+            print("withdrawn", flush=True)
+
+        sys.stdin = Blocking()
+        anyio.run(main)
+    """
+    done = subprocess.run(
+        [sys.executable, "-c", dedent(script)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (done.returncode, done.stdout) == (0, "withdrawn\n"), done.stderr
+
+
+async def test_console_notebook_input_is_recorded_once(
+    monkeypatch: pytest.MonkeyPatch, approval_console: Console
+) -> None:
+    from inspect_ai._display.core.rich import record_console_input
+
+    monkeypatch.setattr(console_module, "running_in_notebook", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda *args: "r")
+    with record_console_input():
+        assert (await _ask_console()).decision == "reject"
+    assert "Terminate (t): rDecision: Reject" in approval_console.export_text()
+
+
+async def test_console_regular_file_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", newline="") as stream:
+        stream.write("é" * 256 + "\r\nt")
+        stream.seek(0)
+        monkeypatch.setattr(sys, "stdin", stream)
+        assert await _read_stdin_line() == "é" * 256
+        assert await _read_stdin_line() == "t"
+        with pytest.raises(EOFError):
+            await _read_stdin_line()
+
+
+async def test_console_regular_file_keeps_lines_an_earlier_prompt_buffered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stream:
+        stream.write("alice\na\nbob\n")
+        stream.seek(0)
+        monkeypatch.setattr(sys, "stdin", stream)
+        assert stream.readline() == "alice\n"  # as `Prompt.ask` reads it
+        assert await _read_stdin_line() == "a"
+        assert stream.readline() == "bob\n"
+
+
+async def test_console_empty_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
+    with open(os.devnull) as devnull:
+        for stream in (None, io.StringIO(), devnull):
+            monkeypatch.setattr(sys, "stdin", stream)
+            with pytest.raises(EOFError, match="EOF when reading a line"):
+                await _read_stdin_line()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires a POSIX terminal")
+async def test_console_terminal_discards_an_answer_typed_for_a_withdrawn_prompt(
+    monkeypatch: pytest.MonkeyPatch, approval_console: Console
+) -> None:
+    import pty
+    import termios
+
+    master, slave = pty.openpty()
+    with os.fdopen(master, "wb", buffering=0) as writer, os.fdopen(slave) as stream:
+        monkeypatch.setattr(sys, "stdin", stream)
+        before = termios.tcgetattr(slave)
+        modes = termios.ICANON | termios.ECHO
+        assert before[3] & modes == modes
+        decisions: list[ApprovalDecision] = []
+
+        async def ask() -> None:
+            decisions.append((await _ask_console()).decision)
+
+        with anyio.fail_after(5):
+            await _withdraw_prompt(approval_console)
+            assert termios.tcgetattr(slave) == before
+            # typed for the withdrawn prompt, before the next one is shown
+            writer.write(b"a\n")
+            await anyio.wait_readable(slave)
+            async with anyio.create_task_group() as group:
+                group.start_soon(ask)
+                await anyio.wait_all_tasks_blocked()
+                assert "Approve (a)" in approval_console.export_text(clear=False)
+                assert decisions == []
+                writer.write(b"r\n")
+            assert decisions == ["reject"]
+            assert termios.tcgetattr(slave) == before
+
+
+def _selector_rejects_descriptors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail as macOS does for /dev/tty, which kqueue cannot watch."""
+
+    async def wait_readable(fd: object) -> None:
+        raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+
+    monkeypatch.setattr(anyio, "wait_readable", wait_readable)
+
+
+def _signal_reads(monkeypatch: pytest.MonkeyPatch, fd: int) -> threading.Semaphore:
+    """A semaphore released as each `os.read` of `fd` starts."""
+    started = threading.Semaphore(0)
+    original = os.read
+
+    def read(source: int, length: int, /) -> bytes:
+        if source == fd:
+            started.release()
+        return original(source, length)
+
+    monkeypatch.setattr(os, "read", read)
+    return started
+
+
+async def _wait_for_reads(started: threading.Semaphore, count: int) -> None:
+    for _ in range(count):
+        assert await anyio.to_thread.run_sync(started.acquire, True, 5)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX descriptors")
+@pytest.mark.parametrize("nonblocking", [False, True])
+async def test_console_prompt_on_a_descriptor_the_selector_rejects(
+    approval_console: Console,
+    stdin_pipe: BinaryIO,
+    monkeypatch: pytest.MonkeyPatch,
+    nonblocking: bool,
+) -> None:
+    _selector_rejects_descriptors(monkeypatch)
+    fd = sys.stdin.fileno()
+    os.set_blocking(fd, not nonblocking)
+    reads = _signal_reads(monkeypatch, fd)
+    waits: list[float] = []
+    original = select.select
+
+    def wait(*args: Any) -> Any:
+        waits.append(args[3])
+        return original(*args)
+
+    monkeypatch.setattr(select, "select", wait)
+    with anyio.fail_after(5):
+        # this needs the event loop to go on running while the prompt waits
+        await _withdraw_prompt(approval_console)
+        # a non-blocking read is retried, with a wait before each retry
+        retries = 2 if nonblocking else 0
+        await _wait_for_reads(reads, 1 + retries)
+        assert len(waits) >= retries
+        assert all(seconds > 0 for seconds in waits)
+
+        async def answer() -> None:
+            await anyio.wait_all_tasks_blocked()
+            stdin_pipe.write(b"r\n")
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(answer)
+            assert (await _ask_console()).decision == "reject"
+
+        with open(os.devnull) as devnull:
+            monkeypatch.setattr(sys, "stdin", devnull)
+            with pytest.raises(EOFError, match="EOF when reading a line"):
+                await _ask_console()
+
+
+async def test_threaded_stdin_preserves_buffered_lines(stdin_pipe: BinaryIO) -> None:
+    reader = _ThreadedStdinReader()
+    fd = sys.stdin.fileno()
+    stdin_pipe.write(b"a\r\nr\nt")
+    stdin_pipe.close()
+    for line in ("a", "r", "t"):
+        assert await reader.read_line(sys.stdin, fd, "utf-8", eof_delay=0) == line
+    with pytest.raises(EOFError):
+        await reader.read_line(sys.stdin, fd, "utf-8", eof_delay=0)
+
+
+async def test_threaded_stdin_does_not_carry_lines_over_to_a_reused_descriptor() -> (
+    None
+):
+    reader = _ThreadedStdinReader()
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd) as stream, os.fdopen(write_fd, "wb") as writer:
+        writer.write(b"first\nstale\n")
+        writer.flush()
+        assert await reader.read_line(stream, read_fd, "utf-8", eof_delay=0) == "first"
+
+    next_fd, write_fd = os.pipe()
+    if next_fd != read_fd:
+        if write_fd == read_fd:
+            write_fd = os.dup(write_fd)
+        os.dup2(next_fd, read_fd)
+        os.close(next_fd)
+    with os.fdopen(read_fd) as stream, os.fdopen(write_fd, "wb") as writer:
+        writer.write(b"second\n")
+        writer.flush()
+        assert await reader.read_line(stream, read_fd, "utf-8", eof_delay=0) == "second"
+
+
+async def test_threaded_stdin_assembles_split_chunks(
+    stdin_pipe: BinaryIO, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reader = _ThreadedStdinReader()
+    fd = sys.stdin.fileno()
+    reads = _signal_reads(monkeypatch, fd)
+    stdin_pipe.write(b"\xc3")
+
+    async def finish_line() -> None:
+        await _wait_for_reads(reads, 2)  # the second read follows the first chunk
+        stdin_pipe.write(b"\xa9\r\n")
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as group:
+            group.start_soon(finish_line)
+            assert await reader.read_line(sys.stdin, fd, "utf-8", eof_delay=0) == "é"
+
+
+async def test_threaded_stdin_discards_stale_input_after_cancellation(
+    stdin_pipe: BinaryIO, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reader = _ThreadedStdinReader()
+    fd = sys.stdin.fileno()
+    reads = _signal_reads(monkeypatch, fd)
+    stdin_pipe.write(b"partial")
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as group:
+            group.start_soon(reader.read_line, sys.stdin, fd, "utf-8", 0)
+            await _wait_for_reads(reads, 2)  # the second read follows the first chunk
+            group.cancel_scope.cancel()
+
+        assert reader._orphaned
+        pending = reader._pending
+        assert pending is not None
+        stdin_pipe.write(b"stale\n")
+        assert await anyio.to_thread.run_sync(pending.result, 2) == b"stale\n"
+        stdin_pipe.write(b"r\n")
+        assert await reader.read_line(sys.stdin, fd, "utf-8", eof_delay=0) == "r"
+        assert not reader._orphaned
+
+
+async def test_threaded_stdin_cancelled_at_eof_is_not_an_eof_error(
+    stdin_pipe: BinaryIO, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reader = _ThreadedStdinReader()
+    at_eof = anyio.Event()
+    original = reader._read_next
+
+    async def read_next(fd: int) -> bytes:
+        chunk = await original(fd)
+        assert chunk == b""
+        at_eof.set()
+        return chunk
+
+    monkeypatch.setattr(reader, "_read_next", read_next)
+    stdin_pipe.close()
+    with anyio.fail_after(5):
+        # an EOFError would fail the task group
+        async with anyio.create_task_group() as group:
+            group.start_soon(
+                reader.read_line, sys.stdin, sys.stdin.fileno(), "utf-8", 60
+            )
+            await at_eof.wait()
+            group.cancel_scope.cancel()
+    assert group.cancel_scope.cancelled_caught
 
 
 async def test_panel_approval_answered_after_cancel_stays_cancelled(

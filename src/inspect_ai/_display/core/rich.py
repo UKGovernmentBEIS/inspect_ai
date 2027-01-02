@@ -1,7 +1,7 @@
 import os
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 import rich
 from rich.console import Console, ConsoleOptions, RenderResult
@@ -304,6 +304,16 @@ def rich_theme() -> RichTheme:
 _theme: RichTheme | None = None
 
 
+_capture_suspend_depth = 0
+"""Input screens open with a caller's capture suspended.
+
+They can overlap and close in any order, all on the event loop's thread.
+"""
+
+_suspended_capture: tuple[list[Segment], int] = ([], 0)
+"""The caller's pending output and capture depth, while suspended."""
+
+
 @contextmanager
 def input_screen_capture_suspended(console: Console) -> Iterator[None]:
     """Show an input screen inside a caller's `console.capture()`.
@@ -311,19 +321,47 @@ def input_screen_capture_suspended(console: Console) -> Iterator[None]:
     Only after a display type change, when the console (with a capture opened
     before the change) is kept rather than replaced, so the capture would hide
     the screen's prompt. Output the capture holds is set aside for the screen
-    and restored after it. Without a change, a capture behaves as before.
+    and restored after it, or after the last of several screens that overlap.
+    Without a change, a capture behaves as before.
     """
+    global _capture_suspend_depth, _suspended_capture
     if not _reconfigure_in_place:
         yield
         return
 
     thread_locals = console._thread_locals  # noqa: SLF001  # rich has no public way to set aside a capture's pending output; without it the capture hides the input screen's prompt
-    pending, pending_index = thread_locals.buffer, thread_locals.buffer_index
-    thread_locals.buffer, thread_locals.buffer_index = [], 0
+    if _capture_suspend_depth == 0:
+        _suspended_capture = (thread_locals.buffer, thread_locals.buffer_index)
+        thread_locals.buffer, thread_locals.buffer_index = [], 0
+    _capture_suspend_depth += 1
     try:
         yield
     finally:
-        thread_locals.buffer, thread_locals.buffer_index = pending, pending_index
+        _capture_suspend_depth -= 1
+        if _capture_suspend_depth == 0:
+            thread_locals.buffer, thread_locals.buffer_index = _suspended_capture
+            _suspended_capture = ([], 0)
+
+
+@dataclass(eq=False)
+class _ScreenRecording:
+    buffer: list[Segment]
+    """Records this input screen's output and input."""
+
+    caller_record: bool
+    """`console.record` to restore when the screen closes."""
+
+    caller_buffer: list[Segment]
+    """The console's record buffer to restore when the screen closes."""
+
+
+_open_recordings: list[_ScreenRecording] = []
+"""Recordings of the input screens that are open, oldest first.
+
+An approval prompt yields to the event loop, so other screens can open and
+close while it waits, in any order. Screens only run on the event loop's
+thread, so this needs no lock.
+"""
 
 
 @contextmanager
@@ -335,52 +373,91 @@ def input_screen_recording(console: Console, record_event: bool) -> Iterator[Non
     caller's recording is restored afterwards, with the interaction added if
     it was on. Without a change, the screen records to the console's buffer
     and ends the recording, as before.
+
+    A screen opened while another is open also records to a buffer of its own,
+    and its interaction stays out of the other screen's event.
     """
     from inspect_ai.event._input import InputEvent
     from inspect_ai.log._transcript import transcript
 
-    isolate = _reconfigure_in_place
+    nested = len(_open_recordings) > 0
+    isolate = _reconfigure_in_place or nested
     with console._record_buffer_lock:  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
         caller_record, caller_buffer = console.record, console._record_buffer  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
-        if isolate:
-            console._record_buffer = []  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
+        screen = _ScreenRecording(
+            [] if isolate else caller_buffer, caller_record, caller_buffer
+        )
+        console._record_buffer = screen.buffer  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
     console.record = True
+    _open_recordings.append(screen)
     try:
         yield
     finally:
-        if isolate:
-            with console._record_buffer_lock:  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
-                interaction = list(console._record_buffer)  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
-            input = console.export_text(clear=False, styles=False)
-            input_ansi = console.export_text(clear=False, styles=True)
-            with console._record_buffer_lock:  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
-                if caller_record:
-                    caller_buffer.extend(interaction)
-                console._record_buffer = caller_buffer  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
-            console.record = caller_record
-        else:
-            input = console.export_text(clear=False, styles=False)
-            input_ansi = console.export_text(clear=True, styles=True)
-            console.record = False
+        _open_recordings.remove(screen)
+        with console._record_buffer_lock:  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
+            current, console._record_buffer = console._record_buffer, screen.buffer  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
+        input = console.export_text(clear=False, styles=False)
+        input_ansi = console.export_text(clear=not isolate, styles=True)
+        if not isolate:
+            screen.caller_record = False
+
+        with console._record_buffer_lock:  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
+            if caller_record and isolate and not nested:
+                caller_buffer.extend(screen.buffer)
+            # a screen opened over this one may still be open: it goes on
+            # recording, and restores this one's caller when it closes
+            above = next(
+                (s for s in _open_recordings if s.caller_buffer is screen.buffer), None
+            )
+            if above is not None:
+                above.caller_record = screen.caller_record
+                above.caller_buffer = screen.caller_buffer
+            else:
+                current = screen.caller_buffer
+                console.record = screen.caller_record
+            console._record_buffer = current  # noqa: SLF001  # rich has no public way to swap the record buffer; the swap must hold rich's lock, or the screen's output mixes into the caller's recording
         if record_event:
             transcript()._event(InputEvent(input=input, input_ansi=input_ansi))
 
 
+def record_console_line(console: Console, line: str) -> None:
+    """Include a line of operator input in an active console recording."""
+    if console.record:
+        with console._record_buffer_lock:  # noqa: SLF001  # rich has no public way to append to the record buffer; without it typed input is missing from the recorded console text, and the append must hold rich's lock
+            console._record_buffer.append(Segment(line))  # noqa: SLF001  # rich has no public way to append to the record buffer; without it typed input is missing from the recorded console text
+
+
+_console_input: Callable[..., str] | None = None
+"""The original `Console.input` while `record_console_input` has it patched."""
+
+_console_input_recorders = 0
+
+
 @contextmanager
 def record_console_input() -> Iterator[None]:
+    """Record `Console.input` answers while any of these contexts is open.
+
+    Input screens can overlap, so the first one patches the method and the last
+    one restores it. An answer is recorded once however many are open.
+    """
+    global _console_input, _console_input_recorders
+
     # monkey patch .input method to record inputs
-    input_original = Console.input
+    if _console_input is None:
+        input_original = _console_input = Console.input
 
-    def input_with_record(self: Console, *args: Any, **kwargs: Any) -> str:
-        result = input_original(self, *args, **kwargs)
-        if self.record:
-            with self._record_buffer_lock:  # noqa: SLF001  # rich has no public way to append to the record buffer; without it typed input is missing from the recorded console text, and the append must hold rich's lock
-                self._record_buffer.append(Segment(result))  # noqa: SLF001  # rich has no public way to append to the record buffer; without it typed input is missing from the recorded console text
-        return result
+        def input_with_record(self: Console, *args: Any, **kwargs: Any) -> str:
+            result = input_original(self, *args, **kwargs)
+            record_console_line(self, result)
+            return result
 
-    Console.input = input_with_record  # type: ignore
+        Console.input = input_with_record  # type: ignore
 
+    _console_input_recorders += 1
     try:
         yield
     finally:
-        Console.input = input_original  # type: ignore
+        _console_input_recorders -= 1
+        if _console_input_recorders == 0:
+            Console.input = _console_input  # type: ignore
+            _console_input = None

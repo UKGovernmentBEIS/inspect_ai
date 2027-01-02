@@ -1,4 +1,4 @@
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import anyio
 import pytest
@@ -19,7 +19,7 @@ async def test_unoffered_answer_is_blocked_from_every_surface(
     panel = AsyncMock(return_value=unexpected)
     if surface == "console":
         panel.side_effect = NotImplementedError
-    console = Mock(return_value=unexpected)
+    console = AsyncMock(return_value=unexpected)
     monkeypatch.setattr(acp, "request_human_approval_via_acp", editor)
     monkeypatch.setattr(approver, "panel_approval", panel)
     monkeypatch.setattr(approver, "console_approval", console)
@@ -36,7 +36,7 @@ async def test_unoffered_answer_is_blocked_from_every_surface(
     assert "reject, terminate" in answer.explanation
     assert editor.await_count == 1
     assert panel.await_count == (surface != "editor")
-    assert console.call_count == (surface == "console")
+    assert console.await_count == (surface == "console")
 
 
 @pytest.mark.parametrize("decision", ["approve", "reject", "escalate", "terminate"])
