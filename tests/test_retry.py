@@ -1813,6 +1813,35 @@ def test_eval_retry_reruns_invalidated_sample_of_finalized_recovery() -> None:
             buffer.cleanup()
 
 
+def test_eval_retry_recovers_a_crashed_log_whatever_the_summary_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The summary size limit does not stop recovery before a retry.
+
+    Were the crashed log's journal summaries refused, recovery would report
+    nothing to recover and the retry would rerun the stalled sample.
+    """
+    from inspect_ai.log._recorders.eval import MAX_SUMMARY_SIZE_ENV
+
+    with tempfile.TemporaryDirectory() as log_dir:
+        started_log, buffer = _setup_crashed_retry_log(log_dir, flushed_sample_1=True)
+        try:
+            monkeypatch.setenv(MAX_SUMMARY_SIZE_ENV, "16")
+            (final,) = eval_retry(
+                started_log.location, log_dir=log_dir, incomplete_action="error"
+            )
+            # the finalized recovered log is returned, not a re-run
+            assert final.status == "success"
+            assert final.location is not None
+            assert "-recovered" in final.location
+            assert final.samples is not None
+            assert sorted(s.id for s in final.samples) == [1, 2]
+            resolved = next(s for s in final.samples if s.id == 2)
+            assert resolved.error is not None
+        finally:
+            buffer.cleanup()
+
+
 def test_eval_retry_incomplete_max_inert_under_retry(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

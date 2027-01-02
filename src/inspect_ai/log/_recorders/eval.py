@@ -412,7 +412,15 @@ class EvalRecorder(FileRecorder):
         location: str,
         header_only: bool = False,
         exclude_fields: set[str] | None = None,
+        *,
+        read_reductions: bool = True,
     ) -> EvalLog:
+        """Read a log.
+
+        `read_reductions=False` leaves `reductions.json` unread (the log's
+        `reductions` are then `None`). It is for a writer that already holds
+        the reductions it wrote and reads the rest of its log back.
+        """
         async with AsyncFilesystem() as async_fs:
             # if the log is not stored in the local filesystem then download it
             # first, and then read it from a temp file (eliminates the possiblity
@@ -443,7 +451,12 @@ class EvalRecorder(FileRecorder):
                 reader = AsyncZipReader(async_fs, read_location)
                 cd = await reader.entries()
                 log = await _read_log(
-                    reader, cd.entries, location, header_only, exclude_fields
+                    reader,
+                    cd.entries,
+                    location,
+                    header_only,
+                    exclude_fields,
+                    read_reductions=read_reductions,
                 )
 
                 if etag is not None:
@@ -978,12 +991,16 @@ def _read_all_summaries(zip: ZipFile) -> list[EvalSampleSummary]:
     """
     names = set(zip.namelist())
     if SUMMARIES_JSON in names:
-        with zip.open(SUMMARIES_JSON, "r") as f:
-            return _dedupe_summaries(_parse_summaries(json.load(f), SUMMARIES_JSON))
+        return _dedupe_summaries(
+            _parse_summaries(
+                _read_summary_member_json_sync(zip, SUMMARIES_JSON), SUMMARIES_JSON
+            )
+        )
     summaries: list[EvalSampleSummary] = []
     for name in _sorted_journal_entries(names, _journal_summary_path()):
-        with zip.open(name, "r") as f:
-            summaries.extend(_parse_summaries(json.load(f), name))
+        summaries.extend(
+            _parse_summaries(_read_summary_member_json_sync(zip, name), name)
+        )
     return _dedupe_summaries(summaries)
 
 
@@ -1641,23 +1658,31 @@ class ZipLogFile:
                 # read_eval_log(), which raises in a trio async context.
                 if not header_only and current_async_backend() == "trio":
                     eval_log = _read_log_from_bytes(
-                        self._temp_file, self._file, header_only=False
+                        self._temp_file,
+                        self._file,
+                        header_only=False,
+                        limit_reductions=False,
                     )
                     eval_log.etag = self._etag
                     return eval_log
                 # Always read header only from temp file (fast path)
                 eval_log = _read_log_from_bytes(
-                    self._temp_file, self._file, header_only=True
+                    self._temp_file,
+                    self._file,
+                    header_only=True,
+                    limit_reductions=False,
                 )
                 if not header_only:
                     # Attach lazy lists that load samples/reductions on first access.
                     # The lazy load inspects zip contents and only populates what exists.
-                    lazy_data = _LazyLogData(self._file)
+                    lazy_data = _LazyLogData(self._file, eval_log.reductions or [])
                     samples_lazy: LazyList[EvalSample] = LazyList(lazy_data)
                     lazy_data.samples_list = samples_lazy
                     eval_log.samples = samples_lazy  # type: ignore[assignment]
 
-                    # Only attach lazy reductions if reductions were actually written
+                    # Only attach lazy reductions if reductions were actually
+                    # written. They fill from the ones read above, not from
+                    # the file: see _LazyLogData.
                     has_reductions = (
                         self._zip is not None
                         and REDUCTIONS_JSON in self._zip.namelist()
@@ -2063,13 +2088,15 @@ async def _read_log(
     location: str,
     header_only: bool = False,
     exclude_fields: set[str] | None = None,
+    *,
+    read_reductions: bool = True,
 ) -> EvalLog:
     entry_names = {e.filename for e in entries}
 
     eval_log = await _read_header_async(reader, entry_names, location)
 
-    if REDUCTIONS_JSON in entry_names:
-        data = await _read_member_json(reader, REDUCTIONS_JSON)
+    if read_reductions and REDUCTIONS_JSON in entry_names:
+        data = await _read_summary_member_json(reader, REDUCTIONS_JSON)
         reductions = [
             EvalSampleReductions.model_validate(
                 reduction, context=get_deserializing_context()
@@ -2110,20 +2137,35 @@ async def _read_log(
 
 
 def _read_log_from_bytes(
-    log: IO[bytes], location: str, header_only: bool = False
+    log: IO[bytes],
+    location: str,
+    header_only: bool = False,
+    *,
+    limit_reductions: bool = True,
 ) -> EvalLog:
+    """Read a log from a stream.
+
+    `limit_reductions=False` reads `reductions.json` without the summary size
+    limit. It is for a writer reading back the file it has just written: the
+    reductions are its own, and by then the destination holds the finished
+    log, so refusing them would report a failed write that had succeeded.
+    """
     with ZipFile(log, mode="r") as zip:
         eval_log = _read_header(zip, location)
         if REDUCTIONS_JSON in zip.namelist():
-            with zip.open(REDUCTIONS_JSON, "r") as f:
-                reductions = [
-                    EvalSampleReductions.model_validate(
-                        reduction, context=get_deserializing_context()
-                    )
-                    for reduction in json.load(f)
-                ]
-                if eval_log.results is not None:
-                    eval_log.reductions = reductions
+            if limit_reductions:
+                data = _read_summary_member_json_sync(zip, REDUCTIONS_JSON)
+            else:
+                with zip.open(REDUCTIONS_JSON, "r") as f:
+                    data = json.load(f)
+            reductions = [
+                EvalSampleReductions.model_validate(
+                    reduction, context=get_deserializing_context()
+                )
+                for reduction in data
+            ]
+            if eval_log.results is not None:
+                eval_log.reductions = reductions
 
         samples_list: list[EvalSample] | None = None
         if not header_only:
@@ -2154,6 +2196,31 @@ async def _read_member_json(reader: AsyncZipReader, member: str | ZipEntry) -> A
 MAX_HEADER_SIZE_ENV = "INSPECT_EVAL_LOG_MAX_HEADER_SIZE"
 DEFAULT_MAX_HEADER_SIZE = 256 * 1024 * 1024
 
+MAX_SUMMARY_SIZE_ENV = "INSPECT_EVAL_LOG_MAX_SUMMARY_SIZE"
+DEFAULT_MAX_SUMMARY_SIZE = 1024 * 1024 * 1024
+
+
+# Summary members of a large log run to tens of MiB compressed. Reading them
+# in the reader's 1 MiB chunks would turn one request to remote storage into
+# dozens, so they are requested in larger pieces. A piece is still bounded:
+# an archive that overstates a member's compressed size gets no more than
+# this per request, and reading stops where the file ends. Much larger pieces
+# cost more to decompress than they save in requests.
+_SUMMARY_READ_CHUNK_SIZE = 8 * 1024 * 1024
+
+
+def _max_member_size(env: str, default: int) -> int:
+    value = os.environ.get(env)
+    if value is None or not value.strip():
+        return default
+    try:
+        size = int(value)
+    except ValueError:
+        size = 0
+    if size <= 0:
+        raise ValueError(f"{env} must be a positive number of bytes (got '{value}').")
+    return size
+
 
 def _max_header_size() -> int:
     """Largest decompressed size (in bytes) accepted for a log header member.
@@ -2162,25 +2229,50 @@ def _max_header_size() -> int:
     log could expand to exhaust memory when it is opened or listed. Real
     headers are far smaller than the default (a few KiB to a few MiB).
     """
-    value = os.environ.get(MAX_HEADER_SIZE_ENV)
-    if value is None or not value.strip():
-        return DEFAULT_MAX_HEADER_SIZE
-    try:
-        size = int(value)
-    except ValueError:
-        size = 0
-    if size <= 0:
-        raise ValueError(
-            f"{MAX_HEADER_SIZE_ENV} must be a positive number of bytes (got '{value}')."
-        )
-    return size
+    return _max_member_size(MAX_HEADER_SIZE_ENV, DEFAULT_MAX_HEADER_SIZE)
 
 
-def _header_too_large_error(member: str, max_size: int) -> ValueError:
-    return ValueError(
+def _max_summary_size() -> int:
+    """Largest decompressed size (in bytes) accepted for a per-sample index member.
+
+    `reductions.json`, `summaries.json` and each journal summary member are
+    read whole into memory, and a header-only read includes the reductions, so
+    without a limit a small crafted log could expand to exhaust memory when it
+    is opened or listed. They hold a row per sample (and, for reductions, per
+    scorer), so the default is larger than the header limit.
+    """
+    return _max_member_size(MAX_SUMMARY_SIZE_ENV, DEFAULT_MAX_SUMMARY_SIZE)
+
+
+class EvalLogMemberTooLarge(ValueError):
+    """A log member is over its decompressed size limit, so the log was not read.
+
+    A `ValueError`, as other unreadable logs are, with its own type so that a
+    caller can tell a refusal from a malformed log.
+    """
+
+
+def _header_too_large_error(member: str, max_size: int) -> EvalLogMemberTooLarge:
+    return EvalLogMemberTooLarge(
         f"'{member}' in this log is larger than the {max_size:,} byte limit for "
         f"log headers, so the log was not read. If you trust this log, raise "
         f"the limit with the {MAX_HEADER_SIZE_ENV} environment variable (in bytes)."
+    )
+
+
+def _summary_too_large_error(member: str, max_size: int) -> EvalLogMemberTooLarge:
+    """The error for a member over the summary limit.
+
+    Callers raise it after leaving the `except` block that caught the
+    decompressor's error. Raised inside the handler, it would keep that error
+    as its context, and with it the traceback frames that hold the data
+    decompressed so far (up to the limit) for as long as the error is kept.
+    """
+    return EvalLogMemberTooLarge(
+        f"'{member}' in this log is larger than the {max_size:,} byte limit for "
+        f"log summaries and reductions, so the log was not read. If you trust "
+        f"this log, raise the limit with the {MAX_SUMMARY_SIZE_ENV} environment "
+        f"variable (in bytes)."
     )
 
 
@@ -2191,8 +2283,10 @@ async def _read_header_member_json(
     try:
         return json.loads(await reader.read_member_fully(member, max_size))
     except DecompressedSizeError:
-        name = member.filename if isinstance(member, ZipEntry) else member
-        raise _header_too_large_error(name, max_size) from None
+        pass
+    # raised outside the handler: see _summary_too_large_error
+    name = member.filename if isinstance(member, ZipEntry) else member
+    raise _header_too_large_error(name, max_size)
 
 
 def _read_header_member_json_sync(zip: ZipFile, member: str) -> Any:
@@ -2200,7 +2294,32 @@ def _read_header_member_json_sync(zip: ZipFile, member: str) -> Any:
     try:
         return json.loads(read_zip_member_bounded(zip, member, max_size))
     except DecompressedSizeError:
-        raise _header_too_large_error(member, max_size) from None
+        pass
+    raise _header_too_large_error(member, max_size)
+
+
+async def _read_summary_member_json(
+    reader: AsyncZipReader, member: str | ZipEntry
+) -> Any:
+    """Read `reductions.json`, `summaries.json` or a journal summary member."""
+    max_size = _max_summary_size()
+    try:
+        return json.loads(
+            await reader.read_member_fully(member, max_size, _SUMMARY_READ_CHUNK_SIZE)
+        )
+    except DecompressedSizeError:
+        pass
+    name = member.filename if isinstance(member, ZipEntry) else member
+    raise _summary_too_large_error(name, max_size)
+
+
+def _read_summary_member_json_sync(zip: ZipFile, member: str) -> Any:
+    max_size = _max_summary_size()
+    try:
+        return json.loads(read_zip_member_bounded(zip, member, max_size))
+    except DecompressedSizeError:
+        pass
+    raise _summary_too_large_error(member, max_size)
 
 
 async def _read_header_async(
@@ -2289,7 +2408,9 @@ JournalSummaryReader = Callable[
 async def _read_journal_summaries(
     reader: AsyncZipReader, path: str
 ) -> list[EvalSampleSummary]:
-    return _parse_summaries(await _read_member_json(reader, path), path.split("/")[-1])
+    return _parse_summaries(
+        await _read_summary_member_json(reader, path), path.split("/")[-1]
+    )
 
 
 async def _read_all_summaries_async(
@@ -2311,7 +2432,7 @@ async def _read_all_summaries_async(
         # both a requeued sample's rows
         return _dedupe_summaries(
             _parse_summaries(
-                await _read_member_json(reader, SUMMARIES_JSON), SUMMARIES_JSON
+                await _read_summary_member_json(reader, SUMMARIES_JSON), SUMMARIES_JSON
             )
         ), count
     else:
@@ -2464,10 +2585,21 @@ U = TypeVar("U")
 
 
 class _LazyLogData:
-    """Shared state for coordinated lazy loading of samples and reductions."""
+    """Shared state for coordinated lazy loading of samples and reductions.
 
-    def __init__(self, location: str) -> None:
+    Samples are read from the log at `location` on first access. Reductions
+    are not: the writer read them back from its own file when it closed, and
+    they are kept here, so a log that was written successfully never fails on
+    its own reductions. The read of the samples therefore leaves the
+    reductions member unread. It is otherwise a read like any other (the file
+    at `location` may have been replaced since), with the header size limit.
+    """
+
+    def __init__(
+        self, location: str, reductions: list[EvalSampleReductions] | None = None
+    ) -> None:
         self.location = location
+        self.reductions = reductions or []
         self.loaded = False
         self.samples_list: LazyList[EvalSample] | None = None
         self.reductions_list: LazyList[EvalSampleReductions] | None = None
@@ -2475,9 +2607,9 @@ class _LazyLogData:
     def load(self) -> None:
         if self.loaded:
             return
-        from .._file import read_eval_log
+        from .._file import read_written_eval_log
 
-        log = read_eval_log(self.location, header_only=False)
+        log = read_written_eval_log(self.location)
         # The synchronous reader can re-enter asyncio. Another access may
         # have loaded (and edited) these lists while this read was pending.
         if self.loaded:
@@ -2485,8 +2617,18 @@ class _LazyLogData:
         if self.samples_list is not None:
             list.extend(self.samples_list, log.samples or [])
         if self.reductions_list is not None:
-            list.extend(self.reductions_list, log.reductions or [])
+            list.extend(self.reductions_list, self.reductions)
         self.loaded = True
+
+
+def written_reductions(log: EvalLog) -> list[EvalSampleReductions] | None:
+    """The reductions of a log returned by its writer, without reading its file."""
+    reductions = log.reductions
+    if isinstance(reductions, LazyList):
+        lazy_data = reductions._lazy_data
+        if lazy_data is not None and not lazy_data.loaded:
+            return list(lazy_data.reductions)
+    return None if reductions is None else list(reductions)
 
 
 class LazyList(list[T], Generic[T]):

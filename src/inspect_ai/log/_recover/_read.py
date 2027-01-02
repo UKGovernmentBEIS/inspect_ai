@@ -160,6 +160,11 @@ async def _read_journal_summaries(
 
     Reads from _journal/summaries/*.json (intermediate flush files).
     A crashed log won't have consolidated summaries.json.
+
+    The summary size limit is not applied. Recovery completes a log that an
+    eval on this machine was writing (it needs that eval's sample buffer), and
+    a refused read here would be taken as "nothing to recover", so a retry
+    would silently rerun samples that recovery should finalize.
     """
     # If consolidated summaries exist (shouldn't for crashed logs, but handle it)
     if SUMMARIES_JSON in entry_names:

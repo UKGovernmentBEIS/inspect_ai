@@ -16,11 +16,12 @@ from inspect_ai.log._file import (
     EvalLogInfo,
     list_eval_logs_async,
     read_eval_log_async,
+    read_written_eval_log_async,
 )
 from inspect_ai.log._log import EvalLog, EvalSample, EvalSampleSummary
 from inspect_ai.log._metric import LogMetrics, resolve_log_metrics
 from inspect_ai.log._recorders.buffer.filestore import SampleBufferFilestore
-from inspect_ai.log._recorders.eval import _sample_filename
+from inspect_ai.log._recorders.eval import _sample_filename, written_reductions
 
 from ._buffer import (
     BufferRecoveryData,
@@ -434,9 +435,15 @@ async def recover_eval_log_async(
     # re-read so lazy sample data points to the correct location.
     if final_output is not None:
         fs = filesystem(final_output)
+        # The reductions are the ones just written, so they are carried over
+        # and not read back: that read applies the summary size limit, and
+        # must not fail now that the crashed log is replaced.
+        reductions = written_reductions(recovered_log)
         fs.rm(final_output)
         fs.mv(write_output, final_output)
-        recovered_log = await read_eval_log_async(final_output)
+        recovered_log = await read_written_eval_log_async(final_output)
+        if recovered_log.results is not None:
+            recovered_log.reductions = reductions
 
     # Cleanup buffer DB (only after successful write)
     remove_buffer = cleanup is True or (

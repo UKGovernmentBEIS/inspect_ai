@@ -62,6 +62,7 @@ from ._recorders import (
     recorder_type_for_format,
     recorder_type_for_location,
 )
+from ._recorders.eval import EvalRecorder
 from ._recorders.recorder import SampleRecordKey
 from ._shard_listing import filter_merged_shards, merged_logs_to_check
 
@@ -685,6 +686,28 @@ def read_eval_log(
     )
 
 
+def read_written_eval_log(location: str) -> EvalLog:
+    """Read back a `.eval` log this process wrote, without its reductions.
+
+    For the lazy lists of a log returned by its writer, which holds the
+    reductions already (see `_LazyLogData`). Not a way to read someone else's
+    log around the summary size limit: the reductions member is not read at
+    all, and the returned log has no reductions.
+    """
+    if current_async_backend() == "trio":
+        raise RuntimeError(
+            "read_eval_log cannot be called from a trio async context (please use read_eval_log_async instead)"
+        )
+    return run_coroutine(read_written_eval_log_async(location))
+
+
+async def read_written_eval_log_async(location: str) -> EvalLog:
+    """Async form of `read_written_eval_log`."""
+    return await _read_eval_log_async(
+        location, False, False, "eval", None, read_reductions=False
+    )
+
+
 async def read_eval_log_async(
     log_file: str | Path | EvalLogInfo | IO[bytes],
     header_only: bool = False,
@@ -712,6 +735,20 @@ async def read_eval_log_async(
     Returns:
        EvalLog object read from file.
     """
+    return await _read_eval_log_async(
+        log_file, header_only, resolve_attachments, format, exclude_fields
+    )
+
+
+async def _read_eval_log_async(
+    log_file: str | Path | EvalLogInfo | IO[bytes],
+    header_only: bool,
+    resolve_attachments: bool | Literal["full", "core"],
+    format: Literal["eval", "json", "auto"],
+    exclude_fields: set[str] | None,
+    *,
+    read_reductions: bool = True,
+) -> EvalLog:
     is_bytes = not isinstance(log_file, (str, Path, EvalLogInfo))
     if is_bytes:
         log_bytes = cast("IO[bytes]", log_file)
@@ -741,7 +778,12 @@ async def read_eval_log_async(
 
         exclude_fields = _normalize_excluded_fields(exclude_fields)
 
-        log = await recorder_type.read_log(log_file, header_only, exclude_fields)
+        if read_reductions:
+            log = await recorder_type.read_log(log_file, header_only, exclude_fields)
+        else:
+            log = await EvalRecorder.read_log(
+                log_file, header_only, exclude_fields, read_reductions=False
+            )
 
     if log.samples:
         log.samples = [
