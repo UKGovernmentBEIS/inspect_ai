@@ -6161,11 +6161,9 @@ async def message_block_params(
                         signature=content.reasoning,
                     )
                 ]
-            elif content.redacted and content.signature is not None:
+            elif (payload := content.redacted_replay) is not None:
                 return [
-                    RedactedThinkingBlockParam(
-                        type="redacted_thinking", data=content.signature
-                    )
+                    RedactedThinkingBlockParam(type="redacted_thinking", data=payload)
                 ]
 
         # if it's not in there then this is reasoning that is coming from another

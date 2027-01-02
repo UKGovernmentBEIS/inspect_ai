@@ -1528,6 +1528,15 @@ def reasoning_from_responses_reasoning(
         and item.encrypted_content is not None
     ):
         internal = {REASONING_ENCRYPTED_CONTENT: item.encrypted_content}
+    elif (
+        readable is None
+        and summary_text is None
+        and item.encrypted_content
+        and item.id is not None
+    ):
+        return ContentReasoning.from_redacted(
+            reasoning=item.encrypted_content, signature=item.id, replay="reasoning"
+        )
     return ContentReasoning(
         reasoning=reasoning,
         summary=summary_text,

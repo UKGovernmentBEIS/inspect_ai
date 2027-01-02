@@ -7,6 +7,8 @@ from pydantic import BaseModel, Field, JsonValue, model_validator
 from inspect_ai._util.citation import Citation
 from inspect_ai._util.url import data_uri_mime_type
 
+_REPLAY_REASONING = "responses_encrypted_reasoning"
+
 
 class ContentBase(BaseModel):
     internal: JsonValue | None = Field(default=None)
@@ -52,6 +54,43 @@ class ContentReasoning(ContentBase):
 
     redacted: bool = Field(default=False)
     """Indicates that the explicit content of this reasoning block has been redacted."""
+
+    @classmethod
+    def from_redacted(
+        cls,
+        *,
+        reasoning: str,
+        signature: str,
+        replay: Literal["reasoning", "signature"],
+    ) -> "ContentReasoning":
+        """Create a redacted block and select which field carries its replay payload.
+
+        Args:
+            reasoning: Opaque reasoning or a display placeholder.
+            signature: Item ID or opaque signature.
+            replay: Field to send when replaying the redacted block.
+        """
+        return cls(
+            reasoning=reasoning,
+            signature=signature,
+            redacted=True,
+            internal={_REPLAY_REASONING: True} if replay == "reasoning" else None,
+        )
+
+    @property
+    def redacted_replay(self) -> str | None:
+        """Opaque replay payload for redacted blocks without a summary.
+
+        Unmarked histories default to the signature.
+        """
+        if not self.redacted or self.signature is None or self.summary is not None:
+            return None
+        if (
+            isinstance(self.internal, dict)
+            and self.internal.get(_REPLAY_REASONING) is True
+        ):
+            return self.reasoning
+        return self.signature
 
     @property
     def text(self) -> str:
