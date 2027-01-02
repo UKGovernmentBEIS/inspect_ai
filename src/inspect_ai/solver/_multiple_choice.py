@@ -91,21 +91,11 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
     failed in the task so we'll ultimately just mark it as incorrect
     """
     # Remove wrappers before matching so trailing text still reaches the lenient fallback.
-    # Each run of spaces can match only one way in these patterns, so matching
-    # model output stays linear (the inner text cannot end in a space).
-    completion = re.sub(
-        r"\x24\s*([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)\s*\x24",
-        r"\1",
-        state.output.completion,
-    )
-    completion = re.sub(
-        r"\*\*\s*([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)\s*\*\*", r"\1", completion
-    )
-    completion = re.sub(
-        r"(?i)(^|[:,])(\s*)\(([A-Za-z\d])\)(?=\s*(?:,|\.|\n|\Z))",
-        r"\1\2\3",
-        completion,
-    )
+    # `plain` is the completion as main reads it; `completion` also has the
+    # markdown, code, quote and bracket marks around the answer removed. The
+    # two keep the same lines, so a line of one can be compared with the other.
+    plain = _unwrap_labels(state.output.completion)
+    completion = _unwrap_labels(_strip_answer_decoration(state.output.completion))
 
     # First check whether the string strictly ends with the expected answer
     # In this case, we're looking for a single line which contains the expected
@@ -115,30 +105,17 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
     # Possessive quantifiers keep matching linear on long runs of spaces. The
     # second branch keeps the whitespace-only answer that `\s*` reached by
     # backtracking (e.g. "ANSWER: \n").
-    matches = re.findall(
-        r"(?i)^ANSWER\s*:(?:\s*+|[^\S ]*+)([A-Za-z\d ,]++)\s*(?:$|\n|\.)",
-        completion,
-        flags=re.MULTILINE,
-    )
-
+    #
     # If we couldn't match the strict version, we can try the less strict
     # version for backward compatibility
-    lenient_tail = ""
-    if not matches:
-        lenient = list(
-            re.finditer(
-                r"(?i)ANSWER\s*:\s*([A-Za-z\d ,]+)(?:[^\w]|\n|$|\.)",
-                completion,
-            )
-        )
-        matches = [m.group(1) for m in lenient]
-        if lenient:
-            lenient_tail = completion[lenient[-1].end(1) :]
-
-    if not matches:
+    selected = _select_answer(plain, completion)
+    if selected is None:
         return set()
+    last_match, is_strict = selected
+    lenient_tail = "" if is_strict else completion[last_match.end(1) :]
+    decorated = _lines_differ(plain, completion, last_match)
 
-    matched = matches[-1]
+    matched = last_match.group(1)
 
     # Strip trailing period / full stop, and uppercase so that e.g.
     # "ANSWER: b" is accepted (the regex above is case-insensitive)
@@ -156,6 +133,22 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
             return set()
         matched = ",".join([matched, *separated])
 
+    # The new formats are read in full or not at all: no credit for the labels
+    # before a list item that can't be read ("A, {B}", "A) Berlin, B) Madrid"),
+    # or for a letter followed by another option's text.
+    if decorated and _has_unread_label(
+        last_match.group(1),
+        completion[last_match.end(1) :],
+        allowed_options - {last_match.group(1).strip(" \n,").upper(), *separated},
+    ):
+        return set()
+
+    def names_another_option(answers: set[str]) -> bool:
+        if not decorated or separated or len(answers) != 1:
+            return False
+        rest = completion[last_match.end(1) :]
+        return _names_another_option(rest, next(iter(answers)), state)
+
     if multiple_correct:
         # Match must contain only the allowed choices
         # (may be separated by commas, spaces, the word 'and', or nothing at all)
@@ -168,12 +161,12 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
         split_comma = set(x for x in matched.split(",") if x)
         if split_comma.issubset(allowed_options):
             answers = split_comma
-            return answers
+            return set() if names_another_option(answers) else answers
 
         split_nothing = set(matched)
         if split_nothing.issubset(allowed_options):
             answers = split_nothing
-            return answers
+            return set() if names_another_option(answers) else answers
 
     else:
         # Match must contain a single letter in the allowed choices; tolerate a
@@ -181,7 +174,22 @@ def parse_answers(state: TaskState, multiple_correct: bool) -> set[str]:
         single_tokens = [token for token in matched.split(",") if token]
         if len(single_tokens) == 1 and single_tokens[0] in allowed_options:
             answers = {single_tokens[0]}
-            return answers
+            return set() if names_another_option(answers) else answers
+
+        # An uppercase letter followed by exactly its option's text names that
+        # option. The whole answer line is compared, since the capture stops at "-".
+        answer_line = completion[last_match.start(1) :].partition("\n")[0]
+        letter_and_text = re.fullmatch(r"[ \t]*+([A-Z])[ \t]++(\S.*)", answer_line)
+        if (
+            letter_and_text
+            and letter_and_text.group(1) in allowed_options
+            # main reads no answer here, so a later one is not overridden
+            and not _LENIENT_ANSWER.search(completion, last_match.end())
+        ):
+            letter = letter_and_text.group(1)
+            option = state.choices[answer_index(letter)].value
+            if _same_option_text(letter_and_text.group(2), option):
+                return {letter}
 
     return set()
 
@@ -248,6 +256,207 @@ def _separated_choice_labels(
     if matched == "N" and labels == ["A"] and separators == ["/"]:
         return None
     return list(dict.fromkeys(label for label in labels if label != matched))
+
+
+# Each run of spaces can match only one way, so matching model output stays
+# linear (the inner text cannot end in a space).
+_LABELS = r"\s*([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)\s*"
+# "$C$" or "$A, B$" on one line. In "$A, and $B" the second "$" opens a label.
+_MATH_LABELS = re.compile(
+    r"\x24[ \t]*+([A-Za-z\d](?:[A-Za-z\d ,]*[A-Za-z\d,])?)[ \t]*\x24(?![A-Za-z\d])"
+)
+# Markdown emphasis or a code span closed around the label ("**ANSWER:** C",
+# "*Answer*: C", "**Final Answer:** C"); the colon may sit inside or outside.
+_DECORATED_LABEL = re.compile(
+    r"(?i)(?<![\w*_\x60])(\*\*|__|\*|_|\x60)[ \t]*+((?:final[ \t]+)?answer)"
+    r"[ \t]*+(:?)[ \t]*+\1[ \t]*+(:?)"
+)
+# A wrapper opened right after the label and closed at the end of that line
+# ("ANSWER: **C) Paris**"), with no other wrapper inside.
+_LINE_WRAPPED_AFTER_LABEL = re.compile(
+    r"(?im)(answer[ \t]*+:\s*+)(\*\*|__|\*|_|\x60)(?=[A-Za-z\d])([^\n*_\x60]*?)\2"
+    r"([ \t]*+\.?[ \t]*+)$"
+)
+# A single label in a closed pair of emphasis, code, quote or bracket marks
+# ("*C*", "`C`", "'C'", "(C)", "[C]"), or after the "$" that the default
+# templates' "ANSWER: $LETTER" invites models to copy ("$C").
+_WRAPPED_LABEL_BODY = (
+    r"(?:(?P<w>\*\*|__|\*|_|\x60|'|\")(?P<a>[A-Za-z\d])(?P=w)|\((?P<b>[A-Za-z\d])\)"
+    r"|\[(?P<c>[A-Za-z\d])\]|\x24(?P<d>[A-Za-z\d]))"
+    r"(?![\w*_\x60'\"])"
+)
+_WRAPPED_LABEL = re.compile(r"(?<![\w*_\x60'\"\x24])" + _WRAPPED_LABEL_BODY)
+# A wrapped label right after a list separator ("A / (B)", "A/B, [C]").
+_SEPARATED_WRAPPED_LABEL = re.compile(
+    rf"(?P<sep>{_ANY_SEPARATOR}[ \t]*+)" + _WRAPPED_LABEL_BODY
+)
+# A list item that is a label in marks ("/ {B}") or with text after it
+# (", B) Madrid", "and (B) Madrid").
+_UNREAD_LABEL = re.compile(
+    r"(?i)(?:[/&;+|,]|\b(?:or|and)\b)[ \t]*+"
+    r"(?:[^\w\s]++([A-Z]|\d+)(?!\w)|([A-Z]|\d+)[*_\x60]*+[)\]:.])"
+)
+_WRAPPED_TEXT = re.compile(r"(\*\*|__|\*|_|\x60|\"|'|\x24)(.+)\1")
+_STRICT_ANSWER = re.compile(
+    r"(?i)^ANSWER\s*:(?:\s*+|[^\S ]*+)([A-Za-z\d ,]++)\s*(?:$|\n|\.)",
+    flags=re.MULTILINE,
+)
+_LENIENT_ANSWER = re.compile(r"(?i)ANSWER\s*:\s*([A-Za-z\d ,]+)(?:[^\w]|\n|$|\.)")
+_ANSWER_LINE = re.compile(r"(?i)(answer[ \t]*+:\s*+)([^\n]*)")
+
+
+def _strip_answer_decoration(completion: str) -> str:
+    """Remove markdown, code, quote and bracket marks around the answer.
+
+    A decorated answer then reads like its undecorated form, never better. Only
+    closed pairs are removed, so "ANSWER: **A" keeps its current result.
+    """
+
+    def label(m: re.Match[str]) -> str:
+        return m.group(2) + ":" if (m.group(3) or m.group(4)) else m.group(0)
+
+    completion = _MATH_LABELS.sub(r"\1", completion)
+    completion = _DECORATED_LABEL.sub(label, completion)
+    completion = _LINE_WRAPPED_AFTER_LABEL.sub(r"\1\3\4", completion)
+    return _ANSWER_LINE.sub(_unwrap_answer_labels, completion)
+
+
+def _unwrap_answer_labels(line: re.Match[str]) -> str:
+    """Unwrap the wrapped labels of the list on an answer line.
+
+    "(A) or (B)" reads as "A or B" and "*C*, *D*" as "C, D", like their
+    undecorated forms. On a line that does not open with a wrapped label, only
+    those after a list separator are unwrapped ("A, [B]", "A / (B)"), so
+    "ANSWER: B (I)" is left alone.
+    """
+    prefix, rest = line.group(1), line.group(2)
+    if _WRAPPED_LABEL.match(rest):
+        return prefix + _WRAPPED_LABEL.sub(_wrapped_label, rest)
+    return prefix + _SEPARATED_WRAPPED_LABEL.sub(
+        lambda m: m["sep"] + _wrapped_label(m), rest
+    )
+
+
+def _wrapped_label(m: re.Match[str]) -> str:
+    return m["a"] or m["b"] or m["c"] or m["d"] or ""
+
+
+def _unwrap_labels(completion: str) -> str:
+    """Remove the wrappers `$C$` and `**C**`, and `(C)` after `:` or `,`.
+
+    A `$` or `**` pair can span lines. Its line breaks are moved after the word
+    it ends in, so the text reads the same and the line count is kept.
+    """
+
+    def unwrap(m: re.Match[str]) -> str:
+        return m.group(1) + m.group(2) + "\n" * m.group(0).count("\n")
+
+    completion = re.sub(rf"\x24{_LABELS}\x24([A-Za-z\d]*+)", unwrap, completion)
+    completion = re.sub(rf"\*\*{_LABELS}\*\*([A-Za-z\d]*+)", unwrap, completion)
+    return re.sub(
+        r"(?i)(^|[:,])(\s*)\(([A-Za-z\d])\)(?=\s*(?:,|\.|\n|\Z))",
+        r"\1\2\3",
+        completion,
+    )
+
+
+def _lines_of(text: str, first: int, last: int) -> str:
+    """Lines `first` to `last` of `text`."""
+    return "\n".join(text.split("\n")[first : last + 1])
+
+
+def _match_lines(completion: str, match: re.Match[str]) -> tuple[int, int]:
+    """The first and last line of an answer match, which can span lines."""
+    return completion.count("\n", 0, match.start()), completion.count(
+        "\n", 0, match.end(1)
+    )
+
+
+def _lines_differ(plain: str, completion: str, match: re.Match[str]) -> bool:
+    """Whether removing answer decoration changed the lines of `match`."""
+    lines = _match_lines(completion, match)
+    return _lines_of(plain, *lines) != _lines_of(completion, *lines)
+
+
+def _select_answer(plain: str, completion: str) -> tuple[re.Match[str], bool] | None:
+    """The answer to read, and whether it matched the strict pattern.
+
+    As on main, the last strict `ANSWER:` line wins over any lenient match. A
+    line that is strict only because its decoration was removed does not
+    outrank a later answer: "ANSWER: $A", then "Final ANSWER: C" reads C, as
+    it does on main.
+    """
+    strict = list(_STRICT_ANSWER.finditer(completion))
+    if strict:
+        last = strict[-1]
+        plain_lines = _lines_of(plain, *_match_lines(completion, last))
+        if _STRICT_ANSWER.search(plain_lines):
+            return last, True
+        later = list(_LENIENT_ANSWER.finditer(completion, last.end()))
+        if not later:
+            return last, True
+        return later[-1], False
+    lenient = list(_LENIENT_ANSWER.finditer(completion))
+    return (lenient[-1], False) if lenient else None
+
+
+def _has_unread_label(read: str, rest: str, unread_options: set[str]) -> bool:
+    """Whether the answer goes on to name a label that was not read.
+
+    True when the text read stops at a comma with more after it ("A, {B}"), or
+    when a later list item is a label in marks that are not removed ("A / {B}")
+    or a label with its text ("A) Berlin, B) Madrid").
+    """
+    line = rest.partition("\n")[0]
+    if read.rstrip(" \n").endswith(",") and line.strip(" \t*_\x60."):
+        return True
+    return any(
+        (m.group(1) or m.group(2)).upper() in unread_options
+        for m in _UNREAD_LABEL.finditer(line)
+    )
+
+
+def _option_text_key(text: str) -> str:
+    """Option text compared without case, spacing, wrappers or final punctuation.
+
+    Other symbols are kept, so "x > 1" and "x < 1" stay different, and so do
+    "5" and "-5".
+    """
+    key = " ".join(text.casefold().replace("\u2212", "-").split())
+    while True:
+        bare = key.rstrip(".,;:").rstrip()
+        if wrapped := _WRAPPED_TEXT.fullmatch(bare):
+            bare = wrapped.group(2).strip()
+        if bare == key:
+            return key
+        key = bare
+
+
+def _same_option_text(text: str, option: str) -> bool:
+    """Whether `text` is the option's text, ignoring case and spacing."""
+    text_key = _option_text_key(text)
+    return bool(text_key) and text_key == _option_text_key(option)
+
+
+def _names_another_option(rest: str, letter: str, state: TaskState) -> bool:
+    """Whether the text after a decorated answer letter is another option's text.
+
+    "ANSWER: **C) Berlin**" names C but gives option A's text, so it gets no
+    credit. Text that is no option's ("B (I)") is left as an explanation. The
+    text can be on the next line. A dash is first read as a minus sign ("-5")
+    and only then as a separator ("- Berlin").
+    """
+    text = re.sub(r"^\s*+[)\].:,]?\s*+", "", rest).partition("\n")[0]
+    chosen = answer_index(letter)
+    for candidate in (text, re.sub(r"^[-\u2013\u2014][ \t]*+", "", text)):
+        named = [
+            i
+            for i, choice in enumerate(state.choices)
+            if _same_option_text(candidate, choice.value)
+        ]
+        if named:
+            return chosen not in named
+    return False
 
 
 def set_choices_based_on_generated_response(
