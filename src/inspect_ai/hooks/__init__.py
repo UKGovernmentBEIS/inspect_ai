@@ -1,5 +1,6 @@
 from inspect_ai.hooks._hooks import (
     ApiKeyOverride,
+    BeforeModelCountTokens,
     BeforeModelGenerate,
     EvalSetEnd,
     EvalSetStart,
@@ -23,6 +24,7 @@ from inspect_ai.hooks._hooks import (
 
 __all__ = [
     "ApiKeyOverride",
+    "BeforeModelCountTokens",
     "BeforeModelGenerate",
     "ModelCacheUsageData",
     "Hooks",
