@@ -1,5 +1,6 @@
 import math
 import re
+import string
 from decimal import Decimal, InvalidOperation
 from typing import Callable, Literal
 
@@ -7,7 +8,7 @@ from inspect_ai._util.text import (
     strip_numeric_punctuation,
     strip_punctuation,
 )
-from inspect_ai.scorer._unicode import unicode_number_to_float
+from inspect_ai.scorer._unicode import _MINUS_CHARS, unicode_number_to_float
 from inspect_ai.solver._task_state import TaskState
 
 from ._metric import CORRECT, INCORRECT, Score
@@ -87,6 +88,10 @@ def match_str(
     if ignore_case:
         v = v.casefold()
         t = t.casefold()
+    # Decide from the original target whether its minus is attached to a
+    # number. Removing "$", "*" or "," below must not create one, as in
+    # "-$5 million" or "-*5%*", which score as they do without this check.
+    target_attached_minus = re.match(r"[^\w\s]*-\.?[0-9]", t) is not None
     if numeric:
         t = strip_numeric_punctuation(t)
     if numeric and _is_number(t):
@@ -114,11 +119,21 @@ def match_str(
             return "", False
         return normalize_number(number), _numbers_equal(number, t)
     elif ignore_punctuation:
-        v = strip_punctuation(v)
-        t = strip_punctuation(t)
+        if numeric:
+            v = _strip_punctuation_keep_attached_minus(v)
+            t = _strip_punctuation_keep_attached_minus(t)
+            if not target_attached_minus and re.match(r"-\.?[0-9]", t):
+                t = t[1:]
+        else:
+            v = strip_punctuation(v)
+            t = strip_punctuation(t)
 
     if numeric and t:
-        return answer, _match_text_at_number_boundary(v, t, location)
+        # A unicode minus attached to a number is the same sign as "-".
+        unicode_minus = "[" + "".join(_MINUS_CHARS - {"-"}) + r"](?=\.?[0-9])"
+        return answer, _match_text_at_number_boundary(
+            re.sub(unicode_minus, "-", v), re.sub(unicode_minus, "-", t), location
+        )
 
     # comparisons
     if location == "begin":
@@ -150,10 +165,21 @@ def _match_text_at_number_boundary(
     A target such as "60%" is compared as text, but a plain suffix, prefix or
     substring test would accept "160%" (or "5%" in "25"), so the match may not
     continue a digit run or decimal on the side where the target has a digit.
+    A minus directly attached to a number is its sign, so "-5%" and "5%" do
+    not match each other. A hyphen after a digit, "%" or degree sign is a
+    range ("40-60%"), not a sign.
     """
     if location == "exact":
         return value == target
-    before = r"(?<!\d)(?<!\d[.,])" if target[0].isdigit() else ""
+    if re.match(r"-\.?[0-9]", target):
+        # the sign must open the number: "GPT-5" and "40-5%" are not "-5%".
+        # The letter class is ASCII so text without spaces, such as CJK,
+        # still reads the minus as a sign.
+        before = r"(?<![A-Za-z0-9_%°])"
+    else:
+        before = r"(?<!\d)(?<!\d[.,])" if target[0].isdigit() else ""
+        if re.match(r"\.?[0-9]", target) or target[0].isdigit():
+            before += r"(?<!^-)(?<![^A-Za-z0-9_%°]-)(?<!-\.)"
     after = r"(?![.,]?\d)" if target[-1].isdigit() else ""
     pattern = before + re.escape(target) + after
     if location == "begin":
@@ -162,6 +188,21 @@ def _match_text_at_number_boundary(
         return re.search(pattern + r"\Z", value) is not None
     else:
         return re.search(pattern, value) is not None
+
+
+def _strip_punctuation_keep_attached_minus(s: str) -> str:
+    """Strip enclosing punctuation, keeping a minus attached to a number.
+
+    ``strip_punctuation("-5%")`` would drop the sign along with the other
+    leading punctuation. Only a minus directly before the digits (or the
+    decimal point) is kept, so "- 5%" and "-$5" strip as they always have.
+    """
+    stripped = strip_punctuation(s)
+    if not stripped or not stripped[0].isdigit():
+        return stripped
+    leading = s[: len(s) - len(s.lstrip(string.whitespace + string.punctuation))]
+    sign = re.search(r"-\.?\Z", leading)
+    return sign.group() + stripped if sign else stripped
 
 
 def _clean_numeric_word(s: str) -> str:
