@@ -329,6 +329,8 @@ class _EnteredCheckpointer:
         # Reset to 0 on any successful fire. Fresh (0) per session, so a
         # resumed attempt starts with a clean tolerance budget.
         self._consecutive_failures = 0
+        # Id the next fire writes; see `_checkpoint_id`.
+        self._next_checkpoint_id: int | None = None
         # Build the concrete trigger for this session. The user's
         # config carries a frozen-dataclass spec (immutable, safely
         # shared across many samples); per-session mutable state lives
@@ -412,8 +414,7 @@ class _EnteredCheckpointer:
         # `checkpoint 1`; on resume of an attempt with M prior commits,
         # opens `checkpoint M+1`. A sample that ends without firing
         # leaves an unclosed span at whatever id was about to fire next.
-        next_id = await _scan_next_checkpoint_id(self._sample_root)
-        return f"checkpoint {next_id}"
+        return f"checkpoint {await self._checkpoint_id()}"
 
     def track(
         self,
@@ -541,10 +542,7 @@ class _EnteredCheckpointer:
         # the per-checkpoint file.
         cycle_start = time.monotonic()
 
-        # Checkpoint file numbering continues from the latest committed
-        # checkpoint. Torn checkpoint files are intentionally ignored so
-        # the next successful fire can replace them.
-        next_checkpoint_id = await _scan_next_checkpoint_id(self._sample_root)
+        next_checkpoint_id = await self._checkpoint_id()
 
         # Wrap the whole fire in a trace action so an in-progress fire is
         # observable live (`inspect trace anomalies` Running Actions) and a
@@ -632,6 +630,7 @@ class _EnteredCheckpointer:
                         staging_dir=self._sample_staging_dir,
                         destination_dir=self._sample_checkpoints_dir,
                     )
+                self._next_checkpoint_id = next_checkpoint_id + 1
 
                 # Emit the CheckpointEvent now that the checkpoint file is
                 # committed (locally and, when remote, at the destination too).
@@ -650,6 +649,19 @@ class _EnteredCheckpointer:
                 # `span_session()`, e.g. in tests).
                 if not final and self._span_scope.is_open:
                     await self._span_scope.begin_span(await self._next_span_name())
+
+    async def _checkpoint_id(self) -> int:
+        """Id of the next checkpoint: one past the latest committed one.
+
+        Scanned from the sample root once per session, then advanced only
+        when a fire commits. A fire that fails after writing its checkpoint
+        file leaves that file uncommitted (it emitted no ``CheckpointEvent``),
+        so the next fire reuses the id and overwrites the file before any
+        egress ships it again (see ``_validate_resume_state``).
+        """
+        if self._next_checkpoint_id is None:
+            self._next_checkpoint_id = await _scan_next_checkpoint_id(self._sample_root)
+        return self._next_checkpoint_id
 
     async def _write_host_context(
         self,

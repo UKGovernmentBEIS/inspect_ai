@@ -108,9 +108,11 @@ async def _host_egress(staging: Directory, destination_dir: str) -> None:
             with staging.open_file(rel) as f:
                 await async_fs.write_file_streaming(dst, f)
     uploaded = set(ordered)
-    _write_manifest(staging, shipped | uploaded)
+    # prune before the manifest write, so an egress that raises (or is
+    # cancelled) has not recorded its files as shipped
     if is_remote_destination(destination_dir):
         await _prune_uploaded_packs(staging, uploaded)
+    _write_manifest(staging, shipped | uploaded)
 
 
 async def _prune_uploaded_packs(staging: Directory, uploaded: set[str]) -> None:

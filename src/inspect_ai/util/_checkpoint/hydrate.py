@@ -339,13 +339,22 @@ async def hydrate(
     # committed snapshot.
     committed_checkpoints: list[Checkpoint] = []
     latest_checkpoint: Checkpoint | None = None
-    latest_committed_id: int | None = None
     if resume_checkpoint:
         committed_checkpoints = await scan_committed_checkpoints(sample_root)
         # Resume detection parsed a committed checkpoint in this directory.
         assert committed_checkpoints
         latest_checkpoint = committed_checkpoints[-1]
-        latest_committed_id = latest_checkpoint.checkpoint_id
+        # Detection read the latest checkpoint earlier; a late upload can
+        # have replaced it since, and a scoring resume skips the agent.
+        if (resume_checkpoint.attempt == "resume_for_scoring") != (
+            latest_checkpoint.trigger == "agent_complete"
+        ):
+            raise RuntimeError(
+                f"[hydrate.validate] checkpoint {latest_checkpoint.checkpoint_id} "
+                f"has trigger '{latest_checkpoint.trigger}', which does not match "
+                f"the '{resume_checkpoint.attempt}' attempt chosen when the retry "
+                "started; the checkpoint changed in between"
+            )
 
     # Phase 2: host + sandboxes in parallel. Host work runs alongside
     # the per-sandbox fan-out; each sandbox's work is independent of
@@ -426,7 +435,7 @@ async def hydrate(
             restic_password=restic_config.restic_password,
             sample_root=sample_root,
             context_dir=sample_context_dir,
-            latest_committed_id=latest_committed_id,
+            latest_checkpoint=latest_checkpoint,
             action=action,
         )
 
@@ -480,7 +489,7 @@ async def _hydrate_host(
     restic_password: str,
     sample_root: str,
     context_dir: str,
-    latest_committed_id: int | None,
+    latest_checkpoint: Checkpoint | None,
     action: str,
 ) -> _HostHydrationResult:
     if resume is None:
@@ -490,16 +499,20 @@ async def _hydrate_host(
 
     # Resume: the repo is already in the sample root (the startup copy
     # put it there; for remote destinations the staging pull above).
-    if latest_committed_id is not None:
-        await drop_orphan_snapshots(
-            host_restic, host_repo, restic_password, latest_committed_id
-        )
+    assert latest_checkpoint is not None  # resume detection found one
+    latest_committed_id = latest_checkpoint.checkpoint_id
+    await drop_orphan_snapshots(
+        host_restic, host_repo, restic_password, latest_committed_id
+    )
     with trace_action(logger, action, "host restore"):
+        # The committed snapshot, not restic's newest: a failed fire's
+        # snapshot can carry the same `ckpt-NNNNN` tag.
         await restore_repo(
             host_restic,
             host_repo,
             restic_password,
             context_dir,
+            snapshot_id=latest_checkpoint.host.snapshot_id,
             max_files=_HOST_CONTEXT_MAX_FILES,
             max_bytes=_HOST_CONTEXT_MAX_BYTES,
         )
@@ -1023,7 +1036,7 @@ def _validate_resume_state(
     # Checkpoint spans must open in commit order, tolerating retry spans
     # left by tolerated (non-fatal) capture failures: a failed fire commits
     # nothing but reopens the next span under the same `checkpoint K` name
-    # (`_next_span_name` rescans committed ckpt-*.json), so `checkpoint K`
+    # (the next id advances only on a commit), so `checkpoint K`
     # may legitimately repeat until `CheckpointEvent K` commits. Walk in
     # event order, tracking the in-progress (not-yet-committed) id.
     expected_in_progress = 1
