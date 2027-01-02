@@ -734,7 +734,8 @@ def azureai_server(
     """A local endpoint that answers from a script of (status, served_by, body).
 
     `body` is "whole", "cut" (the connection closes part-way through it) or
-    "stalled" (the rest never arrives).
+    "stalled" (the rest never arrives), or a complete error ("filtered",
+    "no_message" or "invalid").
     """
     script: list[tuple[int, str, str]] = []
     release = threading.Event()
@@ -748,14 +749,27 @@ def azureai_server(
             status, served_by, body_kind = script.pop(0)
             if status != 200:
                 content_type = "application/json"
-                body = json.dumps({"error": {"code": "no", "message": "no"}}).encode()
+                error: dict[str, Any] = {"code": "no", "message": "no"}
+                if body_kind in ("filtered", "no_message"):
+                    error = {
+                        "code": "content_filter",
+                        "innererror": {"detail": "diagnostic-only"},
+                    }
+                    if body_kind == "filtered":
+                        error["message"] = "Prompt blocked"
+                elif body_kind == "invalid":
+                    error = {
+                        "code": "invalid_request",
+                        "message": "Unknown parameter: content_filter",
+                    }
+                body = json.dumps({"error": error}).encode()
             elif request.get("stream"):
                 content_type = "text/event-stream"
                 body = f"data: {json.dumps(_REAL_REPLY_CHUNK)}\n\ndata: [DONE]\n\n".encode()
             else:
                 content_type = "application/json"
                 body = json.dumps(_REAL_REPLY).encode()
-            unfinished = body_kind != "whole"
+            unfinished = body_kind in ("cut", "stalled")
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             # an unfinished response promises more body than it sends
@@ -802,6 +816,39 @@ async def _generate(api: AzureAIAPI) -> Any:
     return await api.generate(
         [ChatMessageUser(content="hello")], [], "auto", GenerateConfig()
     )
+
+
+@skip_if_trio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("kind", ["filtered", "no_message", "invalid"])
+async def test_azureai_prompt_filter(
+    azureai_server: tuple[str, list[tuple[int, str, str]]],
+    streaming: bool,
+    kind: str,
+) -> None:
+    from inspect_ai.model import ModelOutput
+
+    base_url, script = azureai_server
+    script.append((400, "gateway", kind))
+    output, call = await _generate(_real_api(base_url, streaming))
+    if kind != "invalid":
+        assert isinstance(output, ModelOutput)
+        assert output.stop_reason == "content_filter"
+        assert output._rejection is True
+        expected = (
+            "Prompt blocked"
+            if kind == "filtered"
+            else "Blocked by the Azure AI content filter."
+        )
+        assert output.completion == expected
+        details = output.choices[0].stop_details
+        assert details is not None
+        assert details.type == "refusal"
+        assert details.explanation == expected
+        assert "diagnostic-only" in str(call.response)
+    else:
+        assert isinstance(output, HttpResponseError)
+        assert output.status_code == 400
 
 
 # the Azure SDK's async transport needs an asyncio event loop
