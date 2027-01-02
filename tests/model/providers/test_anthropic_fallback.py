@@ -564,9 +564,12 @@ def test_refusal_hint_emitted(hint_warnings: list[str]) -> None:
         ("claude-sonnet-5-6", "bio", "claude-sonnet-5-5"),
         ("claude-sonnet-5-6", "cryptanalysis", "claude-sonnet-5-5"),
         ("claude-sonnet-5-6", "frontier_llm", "claude-sonnet-5"),
-        # a refusal with no category has no recommended model
+        # no model is recommended for the category, or it isn't known
+        ("claude-opus-5", "bio", None),
+        ("claude-sonnet-5-5", "bio", None),
+        ("claude-opus-5-6", "a_new_category", None),
         ("claude-opus-5-6", None, None),
-        # no target is known for Mythos or a release this provider doesn't list
+        # no recommendation is known for Mythos or a release this provider doesn't list
         ("claude-mythos-5", "cyber", None),
         ("claude-mythos-5-1", "cyber", None),
         ("claude-mythos-5-2", "cyber", None),
@@ -593,27 +596,6 @@ def test_refusal_hint_names_the_model_recommended_for_the_category(
         assert "--fallback-models" not in hint_warnings[0]
     else:
         assert f"(e.g. --fallback-models {target})" in hint_warnings[0]
-
-
-@pytest.mark.parametrize(
-    "model_name,category",
-    [
-        ("claude-opus-5", "bio"),
-        ("claude-sonnet-5-5", "bio"),
-        # server-side fallback never retries this category on the 5.6 models
-        ("claude-opus-5-6", "general_harms"),
-    ],
-)
-def test_refusal_hint_suppressed_without_a_recommended_fallback(
-    model_name: str, category: str, hint_warnings: list[str]
-) -> None:
-    api = AnthropicAPI(model_name=model_name, api_key="test-key")
-    _warn_refusal_without_fallback(
-        api,
-        GenerateConfig(),
-        _refusal_output(_refusal_details(category), model=model_name),
-    )
-    assert hint_warnings == []
 
 
 def test_refusal_hint_suppressed_when_fallback_configured(

@@ -5675,8 +5675,7 @@ def _warn_refusal_without_fallback(
     could actually have been used: fallback_models not configured, first-party
     non-batch API, and a requested model that accepts the `fallbacks` param
     (Opus 4.7/4.8 emit the same refusal stop_details but cannot fall back). The
-    hint names the model Anthropic recommends for the category, and is skipped
-    when Anthropic recommends none for it.
+    hint names the model Anthropic recommends for the category, if there is one.
     """
     # classifier refusal (stop_details.type == "refusal") distinguishes
     # safety-classifier declines from other content_filter stops
@@ -5707,8 +5706,6 @@ def _warn_refusal_without_fallback(
     if fallback is None:
         return
     target = fallback.recommended.get(details.category) if details.category else None
-    if details.category and fallback.recommended and target is None:
-        return
     category = f" (category: {details.category})" if details.category else ""
     example = f" (e.g. --fallback-models {target})" if target else ""
     warn_once(
