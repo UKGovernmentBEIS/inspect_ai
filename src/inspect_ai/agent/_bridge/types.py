@@ -17,8 +17,9 @@ from shortuuid import uuid
 
 from inspect_ai._util.exception import TerminateSampleError
 from inspect_ai._util.hash import content_key, mm3_hash
-from inspect_ai._util.json import jsonable_python
+from inspect_ai._util.json import jsonable_python, to_json_str_safe
 from inspect_ai.agent._agent import AgentState
+from inspect_ai.agent._bridge.context import AgentBridgeContext
 from inspect_ai.log._condense import ATTACHMENT_PROTOCOL
 from inspect_ai.model._assistant_internal import copy_assistant_internal
 from inspect_ai.model._chat_message import (
@@ -53,6 +54,7 @@ from inspect_ai.tool._tool_call import ToolCall, ToolCallViewer
 from inspect_ai.tool._tool_info import ToolInfo
 from inspect_ai.util._checkpoint.checkpointer import Checkpointer
 from inspect_ai.util._checkpoint.checkpointer_noop import _NoopCheckpointer
+from inspect_ai.util._limit import message_limit
 
 if TYPE_CHECKING:
     # deferred: `_bridge.types` is imported at the top of `inspect_ai.agent`, well
@@ -92,6 +94,11 @@ class _TrackingState(BaseModel):
 
     last_message_count: int
 
+    last_root: tuple[list[ChatMessage], ModelOutput] | None = None
+    """`AgentBridge._last_root`, left out if it is what `state` was last given."""
+    root_reported: bool = False
+    helper_digest: str | None = None
+
 
 class _PlacementState(BaseModel):
     """The threads a bridge places requests by (`AgentBridge._align_with_tracked`), as a checkpoint keeps them."""
@@ -100,6 +107,9 @@ class _PlacementState(BaseModel):
     """Each of the threads below once, so one held by several stays one object."""
 
     recent_threads: list[int] = []
+
+    helper_ids: list[tuple[str, str]] = []
+    """The tracked thread's ids if it is a helper's, as `state` may hold another."""
 
     latest_generation: int = 0
 
@@ -278,7 +288,7 @@ class AgentBridge:
         # a non-assistant final message. "resume_for_scoring" skips the agent
         # loop, so the tracked snapshot is the only source of the final state.
         self._resumed_state: tuple[list[ChatMessage], ModelOutput] | None = None
-        """The restored tracked thread and output, until the first generation after a resume that restored its tracking applies them (`_track_state`)."""
+        """The restored `state`, until the first generation after a resume that restored its tracking applies it (`_track_state`)."""
         restored_messages = self._cp.track(
             "bridge_messages",
             lambda: self._tracked_state()[0],
@@ -369,7 +379,7 @@ class AgentBridge:
         self._record_forms(self._compaction_prefix)
         # the tracked thread's ids, from the checkpoint on resume (which isn't
         # handed back to the scaffold, see above)
-        self._tracked_ids: list[tuple[str, str]] = [
+        self._tracked_ids: list[tuple[str, str]] = placement.helper_ids or [
             (m.id, m.role) for m in restored_messages if m.id is not None
         ]
         threads = [list(thread) for thread in placement.threads]
@@ -415,9 +425,15 @@ class AgentBridge:
         self._tracked_calls = 0
         self._tracked_descends: _Descent | None = None
         self._candidate_fps: list[_MessageFingerprint] | None = None
+        self._last_root: tuple[list[ChatMessage], ModelOutput] | None = None
+        """The `"root"` request that completed last, with its reply."""
+        self._root_reported = False
+        """Whether `_last_root` is the conversation last chosen for `state`."""
+        self._helper_digest: str | None = None
+        """While a helper's thread is tracked, a digest of `state` that shows whether the program changed it since."""
         if placement.tracking is not None and self._cp.attempt == "resume":
-            self._restore_tracking(placement.tracking)
             self._resumed_state = (restored_messages, restored_output)
+            self._restore_tracking(placement.tracking)
         self._pending_operator = 0
         self._awaited_results: dict[str, _AwaitedReply] = {}
         """Per reply handed to the scaffold, its executed calls awaiting their results."""
@@ -1063,6 +1079,7 @@ class AgentBridge:
         return _PlacementState(
             threads=[thread for _, thread in threads.values()],
             recent_threads=recent,
+            helper_ids=self._tracked_ids if self._helper_digest else [],
             latest_generation=generation,
             latest_request=request,
             forms={
@@ -1084,11 +1101,14 @@ class AgentBridge:
                 if self._candidate_fps is None
                 else list(self._candidate_fps),
                 last_message_count=self._last_message_count,
+                last_root=None if self._root_reported else self._last_root,
+                root_reported=self._root_reported,
+                helper_digest=self._helper_digest,
             ),
         )
 
     def _tracked_state(self) -> tuple[list[ChatMessage], ModelOutput]:
-        """The tracked thread and output, as checkpointed.
+        """The messages and output of `state`, as checkpointed.
 
         Before the first generation after a resume, these are the restored
         ones, which the checkpointed tracking state describes; `state` is
@@ -1116,6 +1136,11 @@ class AgentBridge:
             else [_MessageFingerprint(*fp) for fp in tracking.candidate_fps]
         )
         self._last_message_count = tracking.last_message_count
+        self._root_reported = tracking.root_reported
+        self._last_root = (
+            self._resumed_state if tracking.root_reported else tracking.last_root
+        )
+        self._helper_digest = tracking.helper_digest
 
     def _remember_thread(self, thread: list[tuple[str, str]]) -> None:
         """Keep `thread` for `_contested`, in place of the kept threads it extends.
@@ -1262,6 +1287,7 @@ class AgentBridge:
         input: list[ChatMessage],
         output: ModelOutput,
         transported: Sequence[list[ChatMessage]],
+        context: AgentBridgeContext | None,
     ) -> None:
         """Track agent state by observing generations made through the bridge.
 
@@ -1313,11 +1339,18 @@ class AgentBridge:
           loop reclaims it on resumption, by extension when it makes several
           further calls (candidate promotion) or by the longer-descending-call
           displacement above when it makes only one.
+
+        `context` has no part in this choice. While the tracked thread is a
+        helper's, `state` holds the last root request to complete, if any.
         """
+        kind = context.kind if context else "unknown"
         if self._resumed_state is not None:
             # applied only now: the scaffold builds its prompt from the state
             # it starts with (see `__init__`)
-            self.state.messages, self.state.output = self._resumed_state
+            if self._root_reported and self._helper_digest:
+                self._hold_root(*self._resumed_state)
+            else:
+                self.state.messages, self.state.output = self._resumed_state
             self._resumed_state = None
         for choice in output.choices:
             if choice.message.id is not None:
@@ -1348,17 +1381,20 @@ class AgentBridge:
         )
         messages = input + [output.message]
         fps = [_message_fingerprint(m) for m in messages]
+        if kind == "root":
+            self._last_root = (messages, output)
+            self._root_reported = False
 
         if self._tracked_fps is None:
             # first observed call: best information available so far (if it is
             # a side call the rules below displace it later)
-            self._adopt_thread(messages, output, fps, calls=1)
+            self._adopt_thread(messages, output, fps, 1, kind)
         elif _extends(self._tracked_fps, fps):
-            self._adopt_thread(messages, output, fps, calls=self._tracked_calls + 1)
+            self._adopt_thread(messages, output, fps, self._tracked_calls + 1, kind)
         elif self._candidate_fps is not None and _extends(self._candidate_fps, fps):
             # the candidate got continued so it is a live agent loop (e.g. the
             # post-compaction conversation): promote it over the tracked thread
-            self._adopt_thread(messages, output, fps, calls=2)
+            self._adopt_thread(messages, output, fps, 2, kind)
         else:
             descends = self._descends_from_initial(messages, fps)
             if (
@@ -1375,7 +1411,7 @@ class AgentBridge:
                 # that nothing extends). a short stray descending one-shot
                 # still can't displace an established weaker-anchored thread
                 # (flapping guard).
-                self._adopt_thread(messages, output, fps, calls=1)
+                self._adopt_thread(messages, output, fps, 1, kind)
             elif descends == self._tracked_descends and len(messages) > (
                 len(self._tracked_fps) if descends else self._last_message_count
             ):
@@ -1386,9 +1422,14 @@ class AgentBridge:
                 # rewrites message text every call (breaking fingerprint
                 # continuity and descent) recovers from compaction only
                 # through it.
-                self._adopt_thread(messages, output, fps, calls=1)
+                self._adopt_thread(messages, output, fps, 1, kind)
             else:
                 self._candidate_fps = fps
+                if kind == "root" and self._helper_digest:
+                    self._root_reported = True
+                    if self._helper_digest == self._state_digest():
+                        self.state.messages, self.state.output = messages, output
+                        self._helper_digest = self._state_digest()
 
         self._last_message_count = len(messages)
 
@@ -1401,6 +1442,7 @@ class AgentBridge:
         output: ModelOutput,
         fps: list["_MessageFingerprint"],
         calls: int,
+        kind: str,
     ) -> None:
         """Make `messages` the tracked main thread (see `_track_state`).
 
@@ -1408,8 +1450,22 @@ class AgentBridge:
         stronger-descending thread may displace a weaker-anchored one-shot
         (`calls == 1`) thread regardless of length.
         """
-        self.state.messages = messages
-        self.state.output = output
+        helper = kind in ("subagent", "utility")
+        written = True
+        if not helper or self._last_root is None:
+            self.state.messages = messages
+            self.state.output = output
+            self._root_reported = kind == "root"
+        elif not self._root_reported:
+            self._hold_root(*self._last_root)
+            self._root_reported = True
+        else:
+            written = False
+        if not helper:
+            self._helper_digest = None
+        elif written or self._helper_digest is None:
+            # kept while `state` isn't written, so a program's change still shows
+            self._helper_digest = self._state_digest()
         tracked: list[tuple[str, str]] = [
             (m.id, m.role) for m in messages if m.id is not None
         ]
@@ -1420,6 +1476,14 @@ class AgentBridge:
         self._tracked_calls = calls
         self._tracked_descends = self._descends_from_initial(messages, fps)
         self._candidate_fps = None
+
+    def _hold_root(self, messages: list[ChatMessage], output: ModelOutput) -> None:
+        """Put a root request in `state` in place of a helper's, whose message limit it isn't subject to."""
+        with message_limit(None):
+            self.state.messages, self.state.output = messages, output
+
+    def _state_digest(self) -> str:
+        return mm3_hash(to_json_str_safe([self.state.messages, self.state.output]))
 
     def _descends_from_initial(
         self, messages: list[ChatMessage], fps: list["_MessageFingerprint"]

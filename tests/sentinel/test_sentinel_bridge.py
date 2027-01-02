@@ -335,7 +335,7 @@ async def generate(
     input: list[ChatMessage],
     tools: list[ToolInfo] | None = None,
 ) -> ModelOutput:
-    output, _ = await bridge_generate(
+    output, _, _ = await bridge_generate(
         bridge,
         model.model,
         list(input),
@@ -10567,7 +10567,7 @@ async def test_an_anthropic_turn_a_response_filter_returned_continues_as_generat
 
     with active([bridge_recording([])]):
         for _ in range(2):
-            output, _ = await bridge_generate(
+            output, _, _ = await bridge_generate(
                 bridge,
                 model.model,
                 list(messages),
@@ -11219,7 +11219,7 @@ async def test_parallel_calls_never_replay_another_calls_state(
 
     messages: list[ChatMessage] = [ChatMessageUser(content=TASK)]
     with sentinel:
-        output, _ = await bridge_generate(
+        output, _, _ = await bridge_generate(
             bridge,
             model.model,
             list(messages),
@@ -11333,7 +11333,7 @@ async def test_a_google_anchor_naming_no_returned_call_signs_no_call(
 
     messages: list[ChatMessage] = [ChatMessageUser(content=TASK)]
     with sentinel:
-        output, _ = await bridge_generate(
+        output, _, _ = await bridge_generate(
             bridge,
             model.model,
             list(messages),
@@ -11450,7 +11450,7 @@ async def test_a_call_kept_from_calls_sharing_an_id_replays_unsigned(
 
     messages: list[ChatMessage] = [ChatMessageUser(content=TASK)]
     with sentinel:
-        output, _ = await bridge_generate(
+        output, _, _ = await bridge_generate(
             bridge,
             model.model,
             list(messages),
@@ -11618,7 +11618,7 @@ async def test_a_signed_text_parts_signature_goes_on_no_call(
 
     messages: list[ChatMessage] = [ChatMessageUser(content=TASK)]
     with sentinel:
-        output, _ = await bridge_generate(
+        output, _, _ = await bridge_generate(
             bridge,
             model.model,
             list(messages),
@@ -11733,7 +11733,7 @@ async def test_a_trailing_signature_goes_on_no_renamed_call(
 
     messages: list[ChatMessage] = [ChatMessageUser(content=TASK)]
     with sentinel:
-        output, _ = await bridge_generate(
+        output, _, _ = await bridge_generate(
             bridge,
             model.model,
             list(messages),
@@ -12611,7 +12611,7 @@ def _replays_reading(kind: str, wire: Any, call_id: str, generation: int) -> boo
 async def _generate_bridged(
     bridge: AgentBridge, model: Model, input: list[ChatMessage], tools: list[ToolInfo]
 ) -> ModelOutput:
-    output, _ = await bridge_generate(
+    output, _, _ = await bridge_generate(
         bridge, model, input, tools, None, GenerateConfig(), requested_model=None
     )
     return output
@@ -13316,7 +13316,7 @@ async def test_concurrent_requests_never_hand_two_calls_over_under_one_id() -> N
     handed: dict[str, ModelOutput] = {}
 
     async def request(name: str) -> None:
-        handed[name], _ = await bridge_generate(
+        handed[name], _, _ = await bridge_generate(
             bridge,
             model,
             [ChatMessageUser(content=name)],
@@ -13529,7 +13529,7 @@ async def test_calls_keep_the_models_ids_and_their_own_state(
     )
 
     async def request(messages: list[ChatMessage]) -> ModelOutput:
-        output, _ = await bridge_generate(
+        output, _, _ = await bridge_generate(
             bridge,
             model.model,
             list(messages),

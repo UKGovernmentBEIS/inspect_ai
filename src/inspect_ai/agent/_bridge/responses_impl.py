@@ -414,7 +414,7 @@ async def inspect_responses_api_request_impl(
         return config
 
     # if there is a bridge filter give it a shot first
-    output, c_message = await bridge_generate(
+    output, c_message, context = await bridge_generate(
         bridge,
         model,
         messages,
@@ -472,7 +472,7 @@ async def inspect_responses_api_request_impl(
     )
 
     # update state if we have more messages than the last generation
-    await bridge._track_state(messages, output, [transported])
+    await bridge._track_state(messages, output, [transported], context)
 
     for item_id, output_item_copy in emitted_output_items:
         bridge._responses_output_items[item_id] = output_item_copy

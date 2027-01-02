@@ -132,8 +132,10 @@ if TYPE_CHECKING:
 from .context import (
     _UNKNOWN_CONTEXT,
     _UTILITY_CONTEXT,
+    AgentBridgeContext,
     agent_bridge_context_scope,
     bridged_request_scope,
+    current_agent_bridge_context,
     set_agent_bridge_context,
 )
 
@@ -1383,6 +1385,12 @@ def granted_tool_search_tools(allow_remote_mcp: bool) -> AbstractContextManager[
     )
 
 
+class BridgeGeneration(NamedTuple):
+    output: ModelOutput
+    c_message: ChatMessageUser | None
+    context: AgentBridgeContext | None
+
+
 async def bridge_generate(
     bridge: AgentBridge,
     model: Model,
@@ -1400,7 +1408,7 @@ async def bridge_generate(
     ]
     | None = None,
     distinct_call_ids: bool = False,
-) -> tuple[ModelOutput, ChatMessageUser | None]:
+) -> BridgeGeneration:
     """Generate model output through the agent bridge.
 
     `declared_in_input` extracts the tools a scaffold declared to the model inside
@@ -1495,7 +1503,7 @@ async def _bridge_generate_impl(
     | None,
     generations: "_Generations",
     distinct_call_ids: bool,
-) -> tuple[ModelOutput, ChatMessageUser | None]:
+) -> BridgeGeneration:
     """Implementation of bridge_generate (see wrapper)."""
     # restore operator provenance lost to a bridged scaffold's round-trip (e.g.
     # claude_code re-emits an operator message as a plain user message). Done
@@ -1784,7 +1792,8 @@ async def _bridge_generate_impl(
                 bridge._proposing_call_verified = None
                 bridge._proposing_model_ids = None
                 bridge._proposing_execution_ids = None
-            return reviewed.output, c_message
+            context = current_agent_bridge_context()
+            return BridgeGeneration(reviewed.output, c_message, context)
 
         rejections += 1
         if rejections >= MAX_CONSECUTIVE_REJECTIONS:

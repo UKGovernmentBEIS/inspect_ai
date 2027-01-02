@@ -98,7 +98,7 @@ from inspect_ai.agent._bridge.util import bridge_generate
 from inspect_ai.model import ChatMessageUser, GenerateConfig, get_model
 
 async def main():
-    output, _ = await bridge_generate(
+    output, _, _ = await bridge_generate(
         AgentBridge(AgentState(messages=[])),
         get_model("mockllm/model"),
         [ChatMessageUser(content="hi")],

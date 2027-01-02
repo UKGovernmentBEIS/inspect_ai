@@ -600,7 +600,7 @@ async def test_approval_review_reads_utility() -> None:
             attribution_approver(_recording_model(judge_seen), policy_seen), "*"
         )
     ]
-    output, _ = await bridge_generate(
+    output, _, _ = await bridge_generate(
         bridge,
         model,
         [ChatMessageUser(content="hi")],

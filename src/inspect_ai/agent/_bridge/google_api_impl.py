@@ -166,7 +166,7 @@ async def inspect_google_api_request_impl(
     config = resolve_generate_config(model, config)
 
     # generate via bridge
-    output, c_message = await bridge_generate(
+    output, c_message, context = await bridge_generate(
         bridge,
         model,
         messages,
@@ -209,7 +209,7 @@ async def inspect_google_api_request_impl(
             )
 
     # update state if we have more messages than the last generation
-    await bridge._track_state(messages, output, [transported])
+    await bridge._track_state(messages, output, [transported], context)
 
     return response
 

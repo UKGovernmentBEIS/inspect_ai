@@ -11615,7 +11615,7 @@ def test_a_bridged_agent_whose_filter_generates_is_handed_the_turn_as_left() -> 
                 state=AgentState(messages=state.messages), filter=generating
             )
             try:
-                output, _ = await bridge_generate(
+                output, _, _ = await bridge_generate(
                     bridge,
                     get_model(),
                     state.messages,
@@ -11700,7 +11700,7 @@ def test_a_refusal_recovered_through_a_bridge_with_a_sentinel_is_acted_on(
                 filter=generating if filtered else None,
             )
             try:
-                output, _ = await bridge_generate(
+                output, _, _ = await bridge_generate(
                     bridge,
                     get_model(),
                     state.messages,
