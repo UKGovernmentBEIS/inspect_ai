@@ -23,6 +23,7 @@ from inspect_ai.dataset import Sample
 from inspect_ai.log._bundle import (
     _copy_viewer_to_log_dir,
     _insert_content_security_policy,
+    _inside_log_dir,
     _prepare_viewer,
     bundle_log_dir,
     copy_log_files,
@@ -472,6 +473,96 @@ def test_shipped_viewer_csp_matches_its_index_html() -> None:
     assert bundled.index(b">", charset) < 1024
 
 
+def _symlink(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not available")
+
+
+def test_bundle_leaves_out_eval_set_file_linked_outside_log_dir(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / _LOG_NAME).write_bytes(b"log")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret")
+    _symlink(log_dir / "eval-set.json", outside)
+    bundle_logs = tmp_path / "bundle" / "logs"
+
+    copy_log_files(str(log_dir), str(bundle_logs), lambda _: None)
+
+    assert [path.name for path in bundle_logs.iterdir()] == [_LOG_NAME]
+    assert "eval-set.json" in caplog.text
+    assert "outside the log directory" in caplog.text
+
+
+def test_bundle_leaves_out_logs_linked_outside_log_dir(tmp_path: Path) -> None:
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / _LOG_NAME).write_bytes(b"log")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / _LOG_NAME).write_bytes(b"secret")
+    (outside / "eval-set.json").write_text("secret")
+    _symlink(log_dir / "linked", outside)
+    _symlink(log_dir / f"linked-{_LOG_NAME}", outside / _LOG_NAME)
+    bundle_logs = tmp_path / "bundle" / "logs"
+
+    copy_log_files(str(log_dir), str(bundle_logs), lambda _: None)
+
+    assert [path.name for path in bundle_logs.iterdir()] == [_LOG_NAME]
+
+
+def test_bundle_copies_eval_set_file_linked_inside_log_dir(tmp_path: Path) -> None:
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / _LOG_NAME).write_bytes(b"log")
+    (log_dir / "eval-set-v2.json").write_text("{}")
+    _symlink(log_dir / "eval-set.json", log_dir / "eval-set-v2.json")
+    bundle_logs = tmp_path / "bundle" / "logs"
+
+    copy_log_files(str(log_dir), str(bundle_logs), lambda _: None)
+
+    assert (bundle_logs / "eval-set.json").read_text() == "{}"
+
+
+def test_bundle_copies_from_log_dir_that_is_a_link(tmp_path: Path) -> None:
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    (real_dir / _LOG_NAME).write_bytes(b"log")
+    (real_dir / "eval-set.json").write_text("{}")
+    _symlink(tmp_path / "logs", real_dir)
+    bundle_logs = tmp_path / "bundle" / "logs"
+
+    copy_log_files(str(tmp_path / "logs"), str(bundle_logs), lambda _: None)
+
+    assert sorted(path.name for path in bundle_logs.iterdir()) == sorted(
+        [_LOG_NAME, "eval-set.json"]
+    )
+
+
+def test_inside_log_dir_resolves_links_in_parent_directories(tmp_path: Path) -> None:
+    # a linked or junctioned directory that a listing walks into
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / _LOG_NAME).write_bytes(b"secret")
+    _symlink(log_dir / "linked", outside)
+    fs = filesystem(str(log_dir))
+
+    assert not _inside_log_dir(str(log_dir / "linked" / _LOG_NAME), str(log_dir), fs)
+    assert _inside_log_dir(str(log_dir / "sub" / _LOG_NAME), str(log_dir), fs)
+    assert _inside_log_dir((log_dir / _LOG_NAME).as_uri(), str(log_dir), fs)
+
+
+def test_inside_log_dir_does_not_apply_to_remote_stores(memory_fs: Any) -> None:
+    fs = filesystem("memory://logs")
+    assert _inside_log_dir(f"memory://logs/{_LOG_NAME}", "memory://logs", fs)
+
+
 @skip_if_link_followed
 @pytest.mark.parametrize("referent_exists", [True, False])
 @pytest.mark.parametrize(
@@ -572,3 +663,91 @@ def test_embed_writes_through_a_linked_log_dir(tmp_path: Path) -> None:
 
     assert log_dir.is_symlink()
     assert (real / "index.html").is_file() and (real / "assets" / "index.js").is_file()
+
+
+@pytest.mark.parametrize(
+    "dir_name", ["logs #1", "logs%20archive", "logs?x=1", "logs with space"]
+)
+@pytest.mark.parametrize("as_uri", [False, True])
+def test_bundle_reads_a_log_dir_name_as_written(
+    tmp_path: Path, dir_name: str, as_uri: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    # `#`, `?` and `%` in a local log directory's name are part of the name
+    log_dir = tmp_path / dir_name
+    (log_dir / "sub").mkdir(parents=True)
+    (log_dir / "sub" / _LOG_NAME).write_bytes(b"log")
+    (log_dir / "sub" / "eval-set.json").write_bytes(b"{}")
+    bundle_logs = tmp_path / "bundle" / "logs"
+
+    copy_log_files(
+        f"file://{log_dir.as_posix()}" if as_uri else str(log_dir),
+        str(bundle_logs),
+        lambda _: None,
+    )
+
+    assert (bundle_logs / "sub" / _LOG_NAME).read_bytes() == b"log"
+    assert (bundle_logs / "sub" / "eval-set.json").read_bytes() == b"{}"
+    assert "outside the log directory" not in caplog.text
+
+
+def test_bundle_checks_listed_files_before_any_log_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # finding the logs reads the header of a log whose name does not carry
+    # its task, so the check has to run on the listing first
+    import inspect_ai.log._bundle as bundle
+    import inspect_ai.log._file as log_file
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / _LOG_NAME).write_bytes(b"log")
+    (log_dir / "custom.eval").write_bytes(b"log")
+    (log_dir / "kept.eval").write_bytes(b"log")
+
+    real_inside = bundle._inside_log_dir
+    monkeypatch.setattr(
+        bundle,
+        "_inside_log_dir",
+        lambda file_path, log_dir, log_fs: (
+            not file_path.endswith("custom.eval")
+            and real_inside(file_path, log_dir, log_fs)
+        ),
+    )
+    header_reads: list[str] = []
+    real_try_read = log_file._try_read_header
+
+    def recording_try_read(name: str) -> Any:
+        header_reads.append(name)
+        return real_try_read(name)
+
+    monkeypatch.setattr(log_file, "_try_read_header", recording_try_read)
+    bundle_logs = tmp_path / "bundle" / "logs"
+
+    copy_log_files(str(log_dir), str(bundle_logs), lambda _: None)
+
+    # the header reader is reached for an accepted entry, never a rejected one
+    assert any(name.endswith("kept.eval") for name in header_reads)
+    assert not any(name.endswith("custom.eval") for name in header_reads)
+    assert not (bundle_logs / "custom.eval").exists()
+    assert (bundle_logs / _LOG_NAME).exists()
+
+
+def test_inside_log_dir_resolves_with_the_filesystem_it_is_given(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # the caller's filesystem carries its `fs_options`; building another one
+    # to resolve a path would lose them
+    import inspect_ai.log._bundle as bundle
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    fs = filesystem(str(log_dir))
+
+    def no_new_filesystem(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("a second filesystem was built")
+
+    monkeypatch.setattr(bundle, "filesystem", no_new_filesystem)
+    monkeypatch.setattr("inspect_ai.log._file.filesystem", no_new_filesystem)
+
+    assert _inside_log_dir(str(log_dir / _LOG_NAME), str(log_dir), fs)
+    assert not _inside_log_dir(str(tmp_path / "other" / _LOG_NAME), str(log_dir), fs)

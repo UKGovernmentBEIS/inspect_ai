@@ -12,7 +12,7 @@ from typing import Any, Callable, Iterator
 
 from inspect_ai._util.atomic_write import write_in_place
 from inspect_ai._util.error import PrerequisiteError, pip_dependency_error
-from inspect_ai._util.file import absolute_file_path, filesystem
+from inspect_ai._util.file import FileSystem, absolute_file_path, filesystem
 from inspect_ai._view._csp import read_content_security_policy
 
 from ._file import (
@@ -294,6 +294,53 @@ def copy_file_to_bundle(
     log_fs.get_file(file_path, output_path)
 
 
+def _local_real_path(path: str, log_fs: FileSystem) -> str:
+    """The file a local filesystem opens for `path`, with links resolved.
+
+    The name is read the way the filesystem's own copy reads it (fsspec's
+    `_strip_protocol`), which keeps `#`, `?` and `%` in a name as written.
+    """
+    return os.path.realpath(str(log_fs.fs._strip_protocol(path)))
+
+
+def _inside_log_dir(file_path: str, log_dir: str, log_fs: FileSystem) -> bool:
+    """Whether a file listed from a local log directory really is inside it.
+
+    A symbolic link (or, on Windows, a junction) in a log directory can point
+    anywhere, and copying through it would put a file from outside the log
+    directory into the bundle. Both paths are compared after links are
+    resolved, so a link that stays inside the log directory is fine, as is a
+    log directory that is itself a link. Both are resolved with the log
+    directory's own filesystem, the one that does the copy. Remote stores
+    have no links, so their files are always inside.
+    """
+    if not log_fs.is_local():
+        return True
+    root = os.path.normcase(_local_real_path(log_dir, log_fs))
+    resolved = os.path.normcase(_local_real_path(file_path, log_fs))
+    try:
+        return os.path.commonpath([root, resolved]) == root
+    except ValueError:
+        # different drives on Windows
+        return False
+
+
+def _without_files_outside_log_dir(
+    file_paths: list[str], log_dir: str, log_fs: FileSystem
+) -> list[str]:
+    """Drop files that a link leads out of the log directory, with a warning."""
+    inside = []
+    for file_path in file_paths:
+        if _inside_log_dir(file_path, log_dir, log_fs):
+            inside.append(file_path)
+        else:
+            logger.warning(
+                f"Leaving '{file_path}' out of the bundle: it is a link to a "
+                f"file outside the log directory '{log_dir}'."
+            )
+    return inside
+
+
 def copy_log_files(
     log_dir: str,
     target_dir: str,
@@ -305,6 +352,17 @@ def copy_log_files(
         files = without_excluded_dirs(
             log_fs.ls(log_dir, recursive=True), log_dir, log_fs
         )
+        # before anything reads a listed file (finding the logs can read a
+        # log's header): a link could lead outside log_dir
+        candidates = [
+            file.name
+            for file in files
+            if file.type != "directory" and file.name.endswith((".json", ".eval"))
+        ]
+        outside = set(candidates) - set(
+            _without_files_outside_log_dir(candidates, log_dir, log_fs)
+        )
+        files = [file for file in files if file.name not in outside]
         eval_logs = log_files_from_ls(files, ["json", "eval"], False)
         if len(eval_logs) == 0:
             raise PrerequisiteError(
@@ -314,11 +372,14 @@ def copy_log_files(
         eval_logs = without_merged_shards(eval_logs, fs_options)
 
         # find any eval-set files and move those as well
-        eval_set_files = set()
-        for eval_log in eval_logs:
-            eval_set_path = f"{os.path.dirname(eval_log.name)}/eval-set.json"
-            if log_fs.exists(eval_set_path):
-                eval_set_files.add(eval_set_path)
+        eval_set_paths = {
+            f"{os.path.dirname(eval_log.name)}/eval-set.json" for eval_log in eval_logs
+        }
+        eval_set_files = _without_files_outside_log_dir(
+            sorted(path for path in eval_set_paths if log_fs.exists(path)),
+            log_dir,
+            log_fs,
+        )
 
         base_log_dir = log_fs.info(log_dir).name
         with progress_adapter(p, 200, len(eval_logs) + len(eval_set_files)) as tick:
