@@ -1311,3 +1311,59 @@ def test_model_info_does_not_construct_the_logs_model(
     assert untrusted_models == []
     assert df["model_display_name"].to_list() == [UNTRUSTED_MODEL]
     assert df["model_organization_name"].isna().all()
+
+
+def test_recompute_rebuilds_recorded_converter() -> None:
+    """A converter recorded with plain values may be rebuilt from an untrusted log."""
+    log = _log(
+        scorer_metrics=[
+            EvalMetricDefinition(
+                name="accuracy",
+                options={
+                    "to_float": {
+                        "type": "value_to_float",
+                        "params": {
+                            "correct": "C",
+                            "incorrect": "I",
+                            "partial": "P",
+                            "noanswer": "N",
+                        },
+                    }
+                },
+            )
+        ]
+    )
+
+    recompute_metrics(log)
+
+    assert log.results is not None
+    assert log.results.scores[0].metrics["accuracy"].value == 1.0
+
+
+@pytest.mark.parametrize("source", ["scorer", "task"])
+def test_recompute_refuses_a_converter_with_a_non_plain_argument(
+    source: str,
+) -> None:
+    """A converter argument the log names as an object is refused, not constructed."""
+    definition = EvalMetricDefinition(
+        name="accuracy",
+        options={
+            "to_float": {
+                "type": "value_to_float",
+                "params": {
+                    "correct": SOLVER_DICT,
+                    "incorrect": "I",
+                    "partial": "P",
+                    "noanswer": "N",
+                },
+            }
+        },
+    )
+    log = (
+        _log(scorer_metrics=[definition])
+        if source == "scorer"
+        else _log(eval_metrics=[definition])
+    )
+
+    with pytest.raises(ValueError, match="plain value"):
+        recompute_metrics(log)

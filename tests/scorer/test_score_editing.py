@@ -14,6 +14,7 @@ from inspect_ai.event._score_edit import ScoreEditEvent
 from inspect_ai.log import (
     EvalLog,
     exclude_samples,
+    read_eval_log,
     read_eval_log_sample_async,
     write_eval_log_async,
 )
@@ -32,6 +33,7 @@ from inspect_ai.scorer import (
     mean,
     scorer,
     stderr,
+    value_to_float,
 )
 from inspect_ai.scorer._metric import ScoreEdit, score_is_excluded
 from inspect_ai.scorer._scorer import Scorer
@@ -1646,3 +1648,49 @@ async def test_exclude_samples_refusals_leave_log_unchanged():
     missing_reducer = log.model_copy(deep=True)
     missing_reducer.eval.config.epochs_reducer = ["no_such_reducer"]
     refused(missing_reducer, "no_such_reducer.*import")
+
+
+@scorer(metrics=[accuracy(to_float=value_to_float(correct="pass", incorrect="fail"))])
+def pass_fail_converter_scorer() -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score:
+        return Score(value="fail" if state.sample_id == 2 else "pass")
+
+    return score
+
+
+@pytest.mark.anyio
+async def test_recompute_keeps_value_to_float_converter(tmp_path: Path) -> None:
+    """Metrics rebuilt from a log keep the converter's sentinel values (#6942)."""
+    logs = await eval_async(
+        Task(
+            dataset=[Sample(input="q", id=sample_id) for sample_id in (1, 2, 3, 4)],
+            solver=[],
+            scorer=pass_fail_converter_scorer(),
+            epochs=Epochs(1, []),
+        ),
+        model="mockllm/model",
+    )
+    log = logs[0]
+    assert log.status == "success", log.error
+    assert log.results is not None
+    assert log.results.scores[0].metrics["accuracy"].value == 0.75
+
+    path = tmp_path / "converter.eval"
+    await write_eval_log_async(log, path.as_posix())
+    restored = read_eval_log(path.as_posix())
+    recompute_metrics(restored)
+    assert restored.results is not None
+    assert restored.results.scores[0].metrics["accuracy"].value == 0.75
+
+    # an explanation-only edit changes neither the value nor the metric
+    edit_score(
+        restored,
+        1,
+        "pass_fail_converter_scorer",
+        ScoreEdit(explanation="checked"),
+    )
+    assert restored.results.scores[0].metrics["accuracy"].value == 0.75
+
+    # excluding the failing sample leaves only correct answers
+    exclude_samples(restored, [2], ProvenanceData(author="me", reason="bad item"))
+    assert restored.results.scores[0].metrics["accuracy"].value == 1.0
