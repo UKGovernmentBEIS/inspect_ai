@@ -45,6 +45,7 @@ from test_helpers.message_ids import (
     recording_placements,
     tool_event_producers,
 )
+from test_helpers.mm3_collision import OTHER_PATH_ARGUMENT, PATH_ARGUMENT
 from test_helpers.service_dispatch import (
     dispatching_service,
     serve_beside_failure_monitor,
@@ -12811,6 +12812,20 @@ def test_denial_keeps_a_settled_calls_reply_linked(
         assert [e.message_id for e in events] == ["reply-result-0", "reply-result-1"]
     else:
         assert [e.message_id for e in events] == [None, None]
+
+
+def test_denial_of_a_call_with_an_equal_mm3_hash_keeps_the_reply_linked() -> None:
+    """A denied call unlinks no reply for a call with other arguments of the same `mm3_hash`."""
+    bridge = _recording_bridge()
+    calls = [
+        ToolCall(id="call", function="read_file", arguments={"path": PATH_ARGUMENT})
+    ]
+    [event] = _execute(bridge, "reply", calls)
+
+    bridge.unlink_denied_call("host", "read_file", {"path": OTHER_PATH_ARGUMENT})
+    _answer(bridge, "reply", calls, [0])
+
+    assert event.message_id == "reply-result-0"
 
 
 @pytest.mark.parametrize(

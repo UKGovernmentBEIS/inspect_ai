@@ -16,7 +16,7 @@ from pydantic import BaseModel
 from shortuuid import uuid
 
 from inspect_ai._util.exception import TerminateSampleError
-from inspect_ai._util.hash import content_key, mm3_hash
+from inspect_ai._util.hash import content_key, mm3_hash, text_sha256
 from inspect_ai._util.json import jsonable_python
 from inspect_ai.agent._agent import AgentState
 from inspect_ai.log._condense import ATTACHMENT_PROTOCOL
@@ -38,6 +38,7 @@ from inspect_ai.model._message_ids import (
     canonical_tool_arguments,
     content_hash,
     edit_id,
+    legacy_content_hash,
     shown_text,
 )
 from inspect_ai.model._model import (
@@ -366,6 +367,20 @@ class AgentBridge:
             )
         self._ids_with_content = Counter(self._content_by_id.values())
         """Per `content_hash`, how many ids have it (`_content_by_id`)."""
+        self._legacy_keys = {key for key in self._message_ids if _is_legacy_hash(key)}
+        """Keys of `_message_ids` that a checkpoint restored and `_rekey_restored` hasn't replaced."""
+        self._legacy_contents = {
+            content
+            for contents in (
+                self._content_by_id.values(),
+                self._dropped_reach,
+                *self._forms.values(),
+            )
+            for content in contents
+            if _is_legacy_hash(content)
+        }
+        """Content hashes that a checkpoint restored and `_rekey_restored` hasn't replaced."""
+        self._rekey_restored([*self._compaction_prefix, *restored_messages])
         self._record_forms(self._compaction_prefix)
         # the tracked thread's ids, from the checkpoint on resume (which isn't
         # handed back to the scaffold, see above)
@@ -845,6 +860,7 @@ class AgentBridge:
         arguments of the call it answers (`_named_result_key`).
         """
         self._requests += 1
+        self._rekey_restored(messages)
         contents = [content_hash(message) for message in messages]
         known = {content: self._ids_with_content[content] for content in contents}
         sent: Counter[str] = Counter()
@@ -908,6 +924,42 @@ class AgentBridge:
         )
         for key in keys.values():
             self._result_sent_in[key] = self._requests
+
+    def _rekey_restored(self, messages: Sequence[ChatMessage]) -> None:
+        """Move what a checkpoint recorded under the old hashes of `messages` to their current ones.
+
+        Checkpoints of Inspect versions that hashed messages with `mm3_hash`
+        hold those hashes (`_is_legacy_hash`), and not every message they
+        stand for. The first message seen with an old hash takes what is
+        recorded under it, so another message with that hash matches nothing.
+        """
+        if not self._legacy_keys and not self._legacy_contents:
+            return
+        contents: dict[str, str] = {}
+        for message in messages:
+            legacy_key = mm3_hash(_message_json(message))
+            if legacy_key in self._legacy_keys:
+                self._legacy_keys.remove(legacy_key)
+                key, ids = _unplaced_key(message), self._message_ids.pop(legacy_key)
+                self._message_ids[key] = ids
+                self._recorded.update((key, id) for id in ids)
+            legacy_content = legacy_content_hash(message)
+            if legacy_content in self._legacy_contents:
+                self._legacy_contents.remove(legacy_content)
+                contents[legacy_content] = content_hash(message)
+        if not contents:
+            return
+        for message_id, content in self._content_by_id.items():
+            self._content_by_id[message_id] = contents.get(content, content)
+        self._ids_with_content = Counter(self._content_by_id.values())
+        for message_id, forms in self._forms.items():
+            self._forms[message_id] = {contents.get(form, form) for form in forms}
+        for legacy_content, content in contents.items():
+            if legacy_content in self._dropped_reach:
+                self._dropped_reach[content] = max(
+                    self._dropped_reach.pop(legacy_content),
+                    self._dropped_reach.get(content, 0),
+                )
 
     def _unplaced_id(
         self, key: str, used: set[str], cursors: dict[str, int]
@@ -1353,9 +1405,11 @@ class AgentBridge:
             # first observed call: best information available so far (if it is
             # a side call the rules below displace it later)
             self._adopt_thread(messages, output, fps, calls=1)
-        elif _extends(self._tracked_fps, fps):
+        elif _extends(self._tracked_fps, fps, messages):
             self._adopt_thread(messages, output, fps, calls=self._tracked_calls + 1)
-        elif self._candidate_fps is not None and _extends(self._candidate_fps, fps):
+        elif self._candidate_fps is not None and _extends(
+            self._candidate_fps, fps, messages
+        ):
             # the candidate got continued so it is a live agent loop (e.g. the
             # post-compaction conversation): promote it over the tracked thread
             self._adopt_thread(messages, output, fps, calls=2)
@@ -1485,7 +1539,15 @@ class AgentBridge:
 
 @lru_cache(maxsize=100)
 def message_json_hash(message_json: str) -> str:
-    return mm3_hash(message_json)
+    return text_sha256(message_json)
+
+
+def _is_legacy_hash(key: str) -> bool:
+    """Whether a restored key is an `mm3_hash`, as earlier Inspect versions wrote, not a `text_sha256`.
+
+    The two differ in length, so an `mm3_hash` never equals a current key.
+    """
+    return len(key) == 32
 
 
 def _call_key(call: ToolCall) -> tuple[str, str]:
@@ -1591,13 +1653,18 @@ def _json_strings(text: str) -> list[str] | None:
 
 
 def _unplaced_key(message: ChatMessage) -> str:
-    """The key a request message's id is recorded under: its JSON without its id.
+    """The key a request message's id is recorded under: the hash of its JSON without its id."""
+    return message_json_hash(_message_json(message))
 
-    `json.dumps` escapes a lone surrogate, so no two messages share a key.
+
+def _message_json(message: ChatMessage) -> str:
+    """A message's JSON without its id.
+
+    `json.dumps` escapes a lone surrogate, so no two messages share it.
     """
     message_json: dict[str, Any] = jsonable_python(message)
     message_json.pop("id", None)
-    return message_json_hash(json.dumps(message_json))
+    return json.dumps(message_json)
 
 
 class _UnplacedId(NamedTuple):
@@ -1620,6 +1687,13 @@ class _MessageFingerprint(NamedTuple):
 
 
 def _message_fingerprint(message: ChatMessage) -> _MessageFingerprint:
+    return _MessageFingerprint(
+        role=message.role, text_hash=text_sha256(shown_text(message.content))
+    )
+
+
+def _legacy_fingerprint(message: ChatMessage) -> _MessageFingerprint:
+    """The `_message_fingerprint` of Inspect versions that used `mm3_hash`."""
     return _MessageFingerprint(
         role=message.role, text_hash=mm3_hash(shown_text(message.content))
     )
@@ -1735,6 +1809,18 @@ def _condensed_refs(message: ChatMessage) -> tuple[str, ...]:
     )
 
 
-def _extends(prefix: list[_MessageFingerprint], fps: list[_MessageFingerprint]) -> bool:
-    """Whether `fps` is a proper extension (continuation) of `prefix`."""
-    return len(fps) > len(prefix) and fps[: len(prefix)] == prefix
+def _extends(
+    prefix: list[_MessageFingerprint],
+    fps: list[_MessageFingerprint],
+    messages: list[ChatMessage],
+) -> bool:
+    """Whether `messages`, whose fingerprints are `fps`, are a proper extension (continuation) of `prefix`.
+
+    A `prefix` restored from a checkpoint of an Inspect version that used
+    `mm3_hash` holds such hashes, which are matched too. A current
+    fingerprint never equals one (`_is_legacy_hash`).
+    """
+    return len(fps) > len(prefix) and all(
+        kept == fp or kept == _legacy_fingerprint(message)
+        for kept, fp, message in zip(prefix, fps, messages)
+    )

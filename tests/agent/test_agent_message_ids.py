@@ -24,8 +24,15 @@ from test_helpers.message_ids import (
     assert_message_ids,
     edited_id,
     handed_calls,
+    legacy_message_hashes,
     recording_placements,
     tool_event_producers,
+)
+from test_helpers.mm3_collision import (
+    BRIDGE_MESSAGE,
+    OTHER_BRIDGE_MESSAGE,
+    OTHER_SHOWN_MESSAGE,
+    SHOWN_MESSAGE,
 )
 
 from inspect_ai import Task, eval
@@ -1932,6 +1939,71 @@ async def test_resumed_bridge_keeps_the_main_threads_id() -> None:
     assert {before[1], after[1]}.isdisjoint({side.id, first.id})
 
 
+@pytest.mark.parametrize(
+    "text,other",
+    [(BRIDGE_MESSAGE, OTHER_BRIDGE_MESSAGE), (SHOWN_MESSAGE, OTHER_SHOWN_MESSAGE)],
+    ids=["message", "shown"],
+)
+async def test_messages_with_equal_mm3_hashes_get_different_ids(
+    text: str, other: str
+) -> None:
+    """A message never takes the id of another one with the same `mm3_hash`.
+
+    The second conversation repeats the first one's reply after a different
+    prompt. The pairs have one hash as the message's JSON (which an unplaced
+    message is known by) and as what it shows (which a thread is placed by).
+    """
+    scaffold = _Scaffold(AgentBridge(AgentState(messages=[])))
+    reply = ChatMessageAssistant(content="OK")
+    [first] = await scaffold.request([ChatMessageUser(content=text)], reply)
+
+    second = await scaffold.request(
+        [ChatMessageUser(content=other), reply, ChatMessageUser(content="Next.")]
+    )
+
+    assert second[0] != first
+    assert second[1] != reply.id
+
+
+async def test_checkpoint_with_legacy_hashes_restores_message_ids() -> None:
+    """A bridge resumed from a checkpoint with `mm3_hash` hashes gives known messages their ids.
+
+    The checkpoint holds the main conversation and a side call's prompt,
+    known only by its hash. The resumed bridge gives each its id, and then
+    gives another message with the side prompt's hash an id of its own.
+    """
+    task, more = ChatMessageUser(content="Task."), ChatMessageUser(content="More.")
+    side = ChatMessageUser(content=BRIDGE_MESSAGE)
+    first, second = _call("call_1"), ChatMessageAssistant(content="Done.")
+    checkpointer = RecordingCheckpointer()
+    with legacy_message_hashes():
+        scaffold = _Scaffold(
+            AgentBridge(AgentState(messages=[task]), checkpointer=checkpointer)
+        )
+        main: list[ChatMessage] = [task, first, _result("call_1")]
+        await scaffold.request([task], first)
+        before = await scaffold.request(main, second)
+        [side_id] = await scaffold.request([side], ChatMessageAssistant(content="OK"))
+        snapshot = checkpointer.snapshot()
+    assert {len(key) for key in snapshot["bridge_message_ids"]} == {32}
+
+    resumed = _Scaffold(
+        AgentBridge(
+            AgentState(messages=[task]),
+            checkpointer=RecordingCheckpointer(restored=snapshot, serialized=True),
+        )
+    )
+    after = await resumed.request([*main, second, more])
+    [side_after] = await resumed.request([side])
+    [other_after] = await resumed.request(
+        [ChatMessageUser(content=OTHER_BRIDGE_MESSAGE)]
+    )
+
+    assert after[:4] == [*before, second.id]
+    assert side_after == side_id
+    assert other_after != side_id
+
+
 @contextlib.contextmanager
 def _serving(bridge: AgentBridge) -> Iterator[None]:
     """Serve the dialect clients' requests with `bridge`."""
@@ -2002,7 +2074,7 @@ def test_resumed_bridge_never_gives_a_conversation_another_conversations_ids(
     _assert_owned(events, sent, placements)
 
 
-@pytest.mark.parametrize("checkpoint", ["current", "without_reach"])
+@pytest.mark.parametrize("checkpoint", ["current", "legacy_hashes", "without_reach"])
 @pytest.mark.parametrize("dialect", DIALECTS)
 def test_resumed_bridge_places_as_uninterrupted_after_a_compacted_side_leaves_the_window(
     dialect: Dialect, checkpoint: str, tmp_path: Path, placements: list[set[str]]
@@ -2019,7 +2091,8 @@ def test_resumed_bridge_places_as_uninterrupted_after_a_compacted_side_leaves_th
     them the same ids. A checkpoint without the reach (the field removed,
     as in one written before it was kept) falls back to counting the threads
     it restores: only the branch's two replies, so the resumed bridge places
-    the main conversation's replies where the uninterrupted one didn't.
+    the main conversation's replies where the uninterrupted one didn't. One
+    with `mm3_hash` hashes, as earlier versions wrote, restores the same.
     """
     sent: _Sent = []
     one_shots = bridge_types._MAX_RECENT_THREADS - 2
@@ -2040,7 +2113,12 @@ def test_resumed_bridge_places_as_uninterrupted_after_a_compacted_side_leaves_th
                 main.user("Fourth main.")
                 await main.generate()
 
-            with _serving(AgentBridge(state, checkpointer=checkpointer)):
+            with (
+                legacy_message_hashes()
+                if checkpoint == "legacy_hashes"
+                else contextlib.nullcontext(),
+                _serving(AgentBridge(state, checkpointer=checkpointer)),
+            ):
                 main = _TextConversation(dialect, sent=sent)
                 main.user("Main task.")
                 await main.generate()
@@ -2083,7 +2161,7 @@ def test_resumed_bridge_places_as_uninterrupted_after_a_compacted_side_leaves_th
     uninterrupted, resumed = events[-3], events[-1]
     assert len(uninterrupted.input) == 7
     assert placements[-3] == set()
-    if checkpoint == "current":
+    if checkpoint != "without_reach":
         assert placements[-1] == placements[-3]
         # the new user message gets a new id in each run
         assert [m.id for m in resumed.input[:6]] == [
