@@ -86,6 +86,7 @@ SCENARIOS: dict[str, Scenario] = {
             "schema_enforcement_failed",
             False,
         ),
+        Scenario(12, "tool_calls", BOTH, "tool_calls", False),
     ]
 }
 

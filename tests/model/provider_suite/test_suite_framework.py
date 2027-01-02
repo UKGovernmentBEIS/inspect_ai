@@ -396,6 +396,8 @@ def _capture_base_url(player: Player, wire: str) -> str:
     + [
         ("google-genai", "ok.recorded.streamed"),
         ("google-genai", "ok.recorded.non_streamed"),
+        ("google-genai", "tool_calls.recorded.streamed"),
+        ("google-genai", "tool_calls.recorded.non_streamed"),
         ("bedrock-converse", "ok.recorded.streamed"),
         ("bedrock-converse", "ok.recorded.non_streamed"),
         ("bedrock-converse", "max_tokens.documented.streamed"),
@@ -1438,6 +1440,12 @@ async def test_grpc_player_stops_its_server_when_entry_fails(
             "anthropic-messages/content_filter.refusal.non_streamed.json",
             "ended with 'refusal'",
         ),
+        (
+            "google-genai",
+            "tool_calls",
+            "google-genai/ok.recorded.non_streamed.json",
+            "calls no tool",
+        ),
     ],
 )
 async def test_capture_refuses_another_stop_reason(
@@ -1448,9 +1456,7 @@ async def test_capture_refuses_another_stop_reason(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    _capture_env(monkeypatch)
     fixture = load_fixture(Path(__file__).parent / "fixtures" / served)
     existing = tmp_path / wire / f"{case}.recorded.non_streamed.json"
     existing.parent.mkdir()

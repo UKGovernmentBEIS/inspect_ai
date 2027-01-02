@@ -33,7 +33,7 @@ GAPS: list[Gap] = [
     ],
 ]
 
-# These cells wait on an incident or a documented error shape.
+# These cells wait on an incident, a documented response or a capture.
 MISSING: list[Missing] = [
     # openai-chat: a mid-stream error and a safety block
     *_missing("openai", "mid_stream_error", "streamed"),
@@ -51,6 +51,13 @@ MISSING: list[Missing] = [
     # xai-grpc: a mid-stream error and a streamed safety block
     *_missing("grok", "mid_stream_error", "streamed"),
     *_missing("grok", "content_filter", "streamed"),
+    # every wire but google-genai: a turn that calls a tool
+    *_missing("openai", "tool_calls", "streamed", "non_streamed"),
+    *_missing("openai-api", "tool_calls", "streamed", "non_streamed"),
+    *_missing("openai-responses", "tool_calls", "streamed", "non_streamed"),
+    *_missing("anthropic", "tool_calls", "streamed", "non_streamed"),
+    *_missing("bedrock", "tool_calls", "streamed", "non_streamed"),
+    *_missing("grok", "tool_calls", "streamed", "non_streamed"),
 ]
 
 DOES_NOT_APPLY: list[DoesNotApply] = [

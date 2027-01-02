@@ -365,6 +365,11 @@ async def _max_tokens(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
     assert retries == []
 
 
+async def _tool_calls(test: SuiteTest, monkeypatch: pytest.MonkeyPatch) -> None:
+    output = await _no_retry(test, monkeypatch, "tool_calls")
+    assert output.message.tool_calls
+
+
 class StreamBarrier:
     """Hold each streamed call at its first text delta until every call has one.
 
@@ -447,4 +452,5 @@ _RUNNERS = {
     "max_tokens": _max_tokens,
     "concurrent": _concurrent,
     "schema_enforcement_failed": _schema_enforcement_failed,
+    "tool_calls": _tool_calls,
 }

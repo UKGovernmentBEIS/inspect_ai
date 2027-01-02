@@ -3503,6 +3503,10 @@ def completion_choice_from_candidate(
     stop_reason = finish_reason_to_stop_reason(
         candidate.finish_reason or FinishReason.STOP
     )
+    # Gemini also ends a turn that calls tools with STOP. A turn with no finish
+    # reason was cut off, so its calls may be incomplete.
+    if tool_calls and candidate.finish_reason == FinishReason.STOP:
+        stop_reason = "tool_calls"
 
     # if finish reason is MALFORMED_FUNCTION_CALL then we should put words the model's
     # mouth indicating that it had trouble calling a tool

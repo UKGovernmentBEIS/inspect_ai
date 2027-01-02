@@ -138,6 +138,8 @@ also captures `bad_request`, by sending an out-of-range temperature.
 `schema_enforcement_failed` is captured on `anthropic-messages` only, from a
 model that has the stop reason (`--model claude-opus-5-6`), by sending a schema
 that no JSON matches.
+On `google-genai` the script also captures `tool_calls`, by sending a tool with a
+prompt that asks for it, and writes nothing when the model calls no tool.
 `model_length` sends a prompt of `--context-tokens` words; set it
 above the model's context window (the current fixtures used 1,100,000 for
 `gpt-4.1` and `gemini-3.8-flash`, and 1,500,000 for `claude-sonnet-4-6`). The script writes nothing when the response is not

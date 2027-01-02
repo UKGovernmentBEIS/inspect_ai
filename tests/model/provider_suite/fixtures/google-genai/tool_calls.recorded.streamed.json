@@ -1,0 +1,91 @@
+{
+  "wire": "google-genai",
+  "case": "tool_calls",
+  "mode": "streamed",
+  "source": {
+    "kind": "recorded",
+    "date": "2026-12-30",
+    "model": "gemini-3.8-flash",
+    "sdk_version": "google-genai 3.12.0"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "events": [
+      {
+        "data": {
+          "candidates": [
+            {
+              "content": {
+                "parts": [
+                  {
+                    "functionCall": {
+                      "name": "get_weather",
+                      "args": {
+                        "city": "Paris"
+                      },
+                      "id": "call_10771684298411447430"
+                    },
+                    "thoughtSignature": "EukCCuYCAVjVB3tl18vVhZilt4JLESA6vlPwaeSe44fglJPg9kPTUUnJAvIozuVP0BsGkoSWhqh8vX0cfjqgmm6WhkijdV+mUgUp/KeE0I9hHbXifxRFeoGyEr7+40tJmPYq8TQtieaM1gevvrr1StwSJIa9KOsG8CrBWMF4nMP7BsJ8o/2+sqdg8tf6NDq3gc6vkeyZRkJYQoiAOAUnaiWBqbN0ptp8eOiqFqW+384JNLtACfEPcN/hJlsKWZb5f4RgVuDy02BOgv1IW5hBO5FIzGf3b27T8yUNlX/tAWQXXfRoK7g6GF2rIALCWi7/mQfwaJoayC3LPVXk9/FvX86CulSXJ/FcKgXHL2iVbtLg4kcLLqamLYVVgjtPPy1mCYU/2frl3MDgH+B5py9aIf2SyrC9xFhh3EJRRBxqAdtarkyoF0fIGiNmlnMYB76DfxXG18OQtUA9Ei8Fx0LNQX4+cMSu3zLsKeGzHQ=="
+                  }
+                ],
+                "role": "model"
+              },
+              "index": 0
+            }
+          ],
+          "usageMetadata": {
+            "promptTokenCount": 60,
+            "candidatesTokenCount": 16,
+            "totalTokenCount": 116,
+            "promptTokensDetails": [
+              {
+                "modality": "TEXT",
+                "tokenCount": 60
+              }
+            ],
+            "thoughtsTokenCount": 40,
+            "serviceTier": "standard"
+          },
+          "modelVersion": "gemini-3.8-flash",
+          "responseId": "UGA0a6DRPJqi_PUPofiT4Aw"
+        }
+      },
+      {
+        "data": {
+          "candidates": [
+            {
+              "content": {
+                "parts": [
+                  {
+                    "text": ""
+                  }
+                ],
+                "role": "model"
+              },
+              "finishReason": "STOP",
+              "index": 0
+            }
+          ],
+          "usageMetadata": {
+            "promptTokenCount": 60,
+            "candidatesTokenCount": 16,
+            "totalTokenCount": 116,
+            "promptTokensDetails": [
+              {
+                "modality": "TEXT",
+                "tokenCount": 60
+              }
+            ],
+            "thoughtsTokenCount": 40,
+            "serviceTier": "standard"
+          },
+          "modelVersion": "gemini-3.8-flash",
+          "responseId": "UGA0a6DRPJqi_PUPofiT4Aw"
+        }
+      }
+    ]
+  }
+}
