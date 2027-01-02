@@ -23,7 +23,7 @@ from inspect_ai.model import (
     ModelRole,
 )
 from inspect_ai.model._model import get_model, init_active_model, init_model_roles
-from inspect_ai.model._model_output import ModelOutput
+from inspect_ai.model._model_output import ModelOutput, StopDetails, StopReason
 from inspect_ai.scorer import (
     CORRECT,
     INCORRECT,
@@ -529,6 +529,43 @@ def test_model_graded_answer_set_on_grade_parse_failure():
     score = log.samples[0].scores["model_graded_fact"]
     assert isinstance(score.value, float) and math.isnan(score.value)
     assert score.answer == subject_answer
+
+
+@pytest.mark.parametrize("text", ["", "I can't help with that."])
+@pytest.mark.parametrize(
+    "stop_reason,details,named",
+    [
+        (
+            "content_filter",
+            StopDetails(type="refusal", category="cyber"),
+            ", category cyber",
+        ),
+        ("content_filter", None, ""),
+        ("stop", StopDetails(type="refusal"), ""),
+    ],
+)
+def test_model_graded_explanation_names_grader_refusal(
+    text: str, stop_reason: StopReason, details: StopDetails | None, named: str
+) -> None:
+    # a refusal by a fallback model reports that model, not the one requested
+    refusal = ModelOutput.from_content(
+        "fallback-model", text, stop_reason=stop_reason, stop_details=details
+    )
+    grader = get_model("mockllm/model", custom_outputs=[refusal])
+    task = Task(
+        scorer=model_graded_qa(model=grader),
+        dataset=[Sample(input="What is the capital of France?", target="Paris")],
+    )
+    log = eval(task, model="mockllm/model")[0]
+
+    assert log.samples and log.samples[0].scores
+    score = log.samples[0].scores["model_graded_qa"]
+    assert isinstance(score.value, float) and math.isnan(score.value)
+    assert score.reason == "grader_failed"
+    assert score.explanation == (
+        f"Grader refused (fallback-model{named}). "
+        f"Grade not found in model output: {text}"
+    )
 
 
 def _grader_panel(*completions: str) -> list[Any]:
