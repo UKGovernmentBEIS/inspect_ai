@@ -12,7 +12,7 @@ def match(
     ignore_case: bool = True,
     numeric: bool = False,
 ) -> Scorer:
-    """Scorer which matches text or a number.
+    r"""Scorer which matches text or a number.
 
     Args:
        location: Location to match at. "any" matches anywhere in the
@@ -22,7 +22,10 @@ def match(
        numeric: Is this a numeric match? When True, currency symbols
           (`$`, `€`, `£`), thousands separators (`,`), and formatting
           markers (`*`, `_`) are stripped before numbers are normalized
-          and compared. When both the answer and the target parse as
+          and compared. With `location="end"`, if the output contains
+          `\boxed{...}`, only the contents of the last box are scanned.
+          For mathematical expression answers, use the `math()` scorer
+          instead. When both the answer and the target parse as
           finite numbers with Python's ordinary float syntax and represent
           integers, they are compared exactly. Other pairs, including any
           number only the Unicode fallback parses (such as fullwidth

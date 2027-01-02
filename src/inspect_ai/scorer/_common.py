@@ -10,6 +10,7 @@ from inspect_ai._util.text import (
 from inspect_ai.scorer._unicode import unicode_number_to_float
 from inspect_ai.solver._task_state import TaskState
 
+from ._math import _boxed_candidates
 from ._metric import CORRECT, INCORRECT, Score
 from ._scorer import Scorer
 from ._target import Target
@@ -94,6 +95,10 @@ def match_str(
         # value, normalize both, and compare for numeric equality. we do
         # NOT fall through to the text comparison below because e.g.
         # "25".endswith("5") is True but 25 != 5.
+        if location == "end":
+            boxed = _boxed_candidates(v)
+            if boxed:
+                v = boxed[-1]
         v = strip_numeric_punctuation(v)
         words = re.split(r"\s+", v)
         if location == "any":

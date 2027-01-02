@@ -721,3 +721,95 @@ async def test_numeric_near_miss_scores_incorrect_with_unchanged_answer() -> Non
     assert result is not None
     assert result.text == INCORRECT
     assert result.answer == "1.875e+05"
+
+
+# --- boxed final answers in numeric end match (#6536) ------------------------
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("completion", "target", "expected_score", "expected_answer"),
+    [
+        (
+            "She earns 9 * 2 = 18 dollars a day.\n\nANSWER: \\boxed{126}",
+            "18",
+            INCORRECT,
+            "126",
+        ),
+        (
+            "Janet sells them at $2 per egg.\n\nANSWER: \\boxed{18}",
+            "18",
+            CORRECT,
+            "18",
+        ),
+        ("\\boxed{10} inches tall after 3 weeks", "10", CORRECT, "10"),
+        ("\\boxed{10} inches tall after 3 weeks", "3", INCORRECT, "10"),
+        (
+            "First \\boxed{9}, final \\boxed{18} after 3 checks",
+            "18",
+            CORRECT,
+            "18",
+        ),
+        (
+            "She earns 9 * 2 = 18 dollars a day.\n\nANSWER: \\boxed{unknown}",
+            "18",
+            INCORRECT,
+            "",
+        ),
+        (
+            "She earns 9 * 2 = 18 dollars a day.\n\nANSWER: \\boxed{}",
+            "18",
+            INCORRECT,
+            "",
+        ),
+    ],
+)
+async def test_numeric_end_uses_last_boxed_content(
+    completion: str,
+    target: str,
+    expected_score: str,
+    expected_answer: str,
+) -> None:
+    scorer = match(numeric=True)
+    result = await scorer(simple_task_state(model_output=completion), Target([target]))
+
+    assert result is not None
+    assert result.text == expected_score
+    assert result.answer == expected_answer
+
+
+@pytest.mark.anyio
+async def test_boxed_rule_leaves_other_cases_unchanged() -> None:
+    # Text target matches inside a box as on main
+    result = await match()(
+        simple_task_state(model_output="\\boxed{x=5}"), Target(["x=5"])
+    )
+    assert result is not None
+    assert result.text == CORRECT
+    result = await match(numeric=True)(
+        simple_task_state(model_output="\\boxed{x=5}"), Target(["x=5"])
+    )
+    assert result is not None
+    assert result.text == CORRECT
+    # Unboxed "60 %" still scans as on main
+    result = await match(numeric=True)(
+        simple_task_state(model_output="60 %"), Target(["60"])
+    )
+    assert result is not None
+    assert result.text == CORRECT
+    # Other locations ignore box scoping and behave as on main
+    result = await match(numeric=True, location="begin")(
+        simple_task_state(model_output="18 then \\boxed{126}"), Target(["18"])
+    )
+    assert result is not None
+    assert result.text == CORRECT
+    result = await match(numeric=True, location="any")(
+        simple_task_state(model_output="18 then \\boxed{126}"), Target(["18"])
+    )
+    assert result is not None
+    assert result.text == CORRECT
+    result = await match(numeric=True, location="exact")(
+        simple_task_state(model_output="\\boxed{42}"), Target(["42"])
+    )
+    assert result is not None
+    assert result.text == INCORRECT
