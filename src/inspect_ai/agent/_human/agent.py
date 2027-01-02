@@ -1,3 +1,4 @@
+from collections.abc import Awaitable, Callable
 from typing import cast
 
 import anyio
@@ -21,6 +22,7 @@ def human_cli(
     user: str | None = None,
     instructions: str | None = None,
     bashrc: str | None = None,
+    on_ready: Callable[[], Awaitable[None]] | None = None,
 ) -> Agent:
     """Human CLI agent for tasks that run in a sandbox.
 
@@ -43,10 +45,26 @@ def human_cli(
        user: User to login as. Defaults to the sandbox environment's default user.
        instructions: Additional instructions beyond the default task command instructions.
        bashrc: Additional content to include in the .bashrc file for the human cli shell.
+       on_ready: Optional async callback invoked once the sandbox command service
+          has started and is ready to accept commands.
 
     Returns:
        Agent: Human CLI agent.
     """
+    if isinstance(on_ready, str):
+        raise ValueError(
+            "human_cli() cannot restore an `on_ready` callback from a string: "
+            "a solver override records a plain callable by name, so the callback "
+            "cannot be recreated on retry. Build the callback in a registered "
+            "`@agent` factory and pass that factory to eval instead:\n\n"
+            "    @agent\n"
+            "    def my_human(...) -> Agent:\n"
+            "        async def on_ready() -> None:\n"
+            "            ...\n\n"
+            "        return human_cli(on_ready=on_ready)\n\n"
+            "    eval(my_task(), solver=my_human(...))"
+        )
+
     # we can only run one human agent interaction at a time (use lock to enforce)
     agent_lock = anyio.Lock()
 
@@ -82,8 +100,11 @@ def human_cli(
                     # hookup the view ui
                     view.connect(connection)
 
-                    # run sandbox service
-                    return await run_human_agent_service(user, state, commands, view)
+                # run sandbox service (the on_ready callback records sandbox
+                # events normally, so run it outside the agent's event suppression)
+                return await run_human_agent_service(
+                    user, state, commands, view, on_ready=on_ready
+                )
 
             # support both fullscreen ui and fallback
             if display_type() == "full":

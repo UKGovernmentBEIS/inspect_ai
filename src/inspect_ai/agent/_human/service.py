@@ -1,6 +1,12 @@
+from collections.abc import Awaitable, Callable
+
+import anyio
+
+from inspect_ai._util._async import unwrap_exception_group
 from inspect_ai.agent._human.commands.clock import clock_action_event
 from inspect_ai.model import ModelOutput
 from inspect_ai.util._sandbox import sandbox
+from inspect_ai.util._sandbox.events import without_sandbox_events
 from inspect_ai.util._sandbox.service import sandbox_service
 
 from .._agent import AgentState
@@ -14,6 +20,7 @@ async def run_human_agent_service(
     state: AgentState,
     commands: list[HumanAgentCommand],
     view: HumanAgentView | None,
+    on_ready: Callable[[], Awaitable[None]] | None = None,
 ) -> AgentState:
     # initialise agent state
     instructions = "\n\n".join([message.text for message in state.messages]).strip()
@@ -37,13 +44,34 @@ async def run_human_agent_service(
         return agent_state.answer is not None
 
     # run the service
-    await sandbox_service(
-        name="human_agent",
-        methods=methods,
-        until=task_is_completed,
-        sandbox=sandbox(),
-        user=user,
-    )
+    async def run_service(started: anyio.Event | None) -> None:
+        sb = sandbox()
+        with without_sandbox_events(sb):
+            await sandbox_service(
+                name="human_agent",
+                methods=methods,
+                until=task_is_completed,
+                sandbox=sb,
+                user=user,
+                started=started,
+            )
+
+    if on_ready is None:
+        await run_service(None)
+    else:
+        started = anyio.Event()
+
+        # unwrap_exception_group keeps a single failure bare (rather than
+        # wrapping it in a group) while preserving concurrent failures, such as
+        # a callback cleanup error raised while the service is failing
+        async with unwrap_exception_group(), anyio.create_task_group() as tg:
+
+            async def start() -> None:
+                await run_service(started)
+
+            tg.start_soon(start)
+            await started.wait()
+            await on_ready()
 
     # set the answer if we have one
     if agent_state.answer is not None:

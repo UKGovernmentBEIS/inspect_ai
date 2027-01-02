@@ -6,6 +6,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from argparse import Namespace
 from collections.abc import AsyncIterator, Iterator
@@ -1115,9 +1116,19 @@ async def test_docker_install_refuses_bashrc_symlink(
 @skip_if_no_docker
 @pytest.mark.parametrize("user", ["root", "nonroot", None])
 def test_human_cli(capsys: pytest.CaptureFixture[str], user: str | None):
+    on_ready_entered = threading.Event()
+    release_on_ready = threading.Event()
+    on_ready_finished = threading.Event()
+
+    async def on_ready() -> None:
+        on_ready_entered.set()
+        while not release_on_ready.is_set():
+            await anyio.sleep(0.01)
+        on_ready_finished.set()
+
     def run_eval():
         task = Task(
-            solver=human_cli(user=user),
+            solver=human_cli(user=user, on_ready=on_ready),
             sandbox=(
                 "docker",
                 (Path(__file__).parent / "compose.human.yaml").as_posix(),
@@ -1128,17 +1139,14 @@ def test_human_cli(capsys: pytest.CaptureFixture[str], user: str | None):
     with concurrent.futures.ThreadPoolExecutor() as executor:
         future = executor.submit(run_eval)
 
-        out = ""
-        container_name = None
-        for _ in range(10):
-            out += capsys.readouterr().out
-            if match := re.search(r"inspect-task-\S+-default-1", out):
-                container_name = match.group(0)
-                break
-            time.sleep(1)
+        if not on_ready_entered.wait(timeout=90):
+            raise Exception("Human agent on_ready callback was not invoked")
 
-        if not container_name:
+        out = capsys.readouterr().out
+        match = re.search(r"inspect-task-\S+-default-1", out)
+        if not match:
             raise Exception("Failed to find container name")
+        container_name = match.group(0)
 
         docker_exec = [
             "docker",
@@ -1150,19 +1158,18 @@ def test_human_cli(capsys: pytest.CaptureFixture[str], user: str | None):
             "-c",
         ]
 
-        human_agent_found = False
-        for _ in range(10):
-            result = subprocess.run(
-                docker_exec
-                + ["ls /var/tmp/sandbox-services/human_agent/human_agent.py"]
-            )
-            if result.returncode == 0:
-                human_agent_found = True
-                break
-            time.sleep(1)
+        status = subprocess.run(
+            docker_exec + ["python3 /opt/human_agent/task.py status"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert status.returncode == 0, status.stderr
+        assert "Status" in status.stdout
+        assert not on_ready_finished.is_set()
 
-        if not human_agent_found:
-            raise Exception("Human agent sandbox service not found")
+        release_on_ready.set()
+        assert on_ready_finished.wait(timeout=10)
 
         subprocess.check_call(docker_exec + ["python3 /opt/human_agent/task.py start"])
         subprocess.check_call(
